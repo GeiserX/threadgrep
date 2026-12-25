@@ -86,6 +86,8 @@ Real stores hold much more tool output for each conversation, so compare the siz
 
 **Only the common endings of a word match.** "failing" finds "fails", because `scoring.word_forms` compares words without -s, -es, -ed, -ing and -ies. "decision" does not find "decide". On the tune split this setting raised the order class from 0.31 to 0.81 in the top 3, without more false hits.
 
+A message with only another form of a word counts it at `scoring.form_weight`, which is 0.9. On the tune split, every value from 0.5 to 1.0 gave the same results with three seeds, so the corpus does not decide this value. At 0, the order class fell from 0.81 to 0.72 in the first place. The setting is there so that a message with the word itself comes first when two are otherwise equal.
+
 **Most misses are empty answers, not wrong ones.** A message must hold 40% of a wording (`scoring.min_share`), and rare words count more. A lower limit finds more and also returns more for queries without an answer. On the tune split:
 
 | `scoring.min_share` | order, top 3 | typo, top 3 | vague, top 3 | False hits |

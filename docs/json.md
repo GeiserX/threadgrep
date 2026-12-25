@@ -146,4 +146,6 @@ The answer has `version`, `tool` and one of these three:
 | `not_found` | `show`: there is no such conversation, or the caller may not see it |
 | `broken` | The serving side has a problem, for example in its config |
 
+`serve` reads its settings and folders without the environment variables of the session. [The security page](security.md#what-the-caller-controls) says how to name another folder.
+
 `serve` exits with 0 when it handled the request, with 2 when the answer is an `error`, and with 3 when it could not write the answer.

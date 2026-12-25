@@ -14,6 +14,10 @@ The first version, 0.1.0, is not released yet.
 - `show`, `sources` and `config` commands, and `--json` output.
 - Search on other computers over ssh, and `threadgrep serve` with restrictions for a forced command.
 - An exclusion list for `serve`, which hides conversations or messages by folder, title, store and words.
+- `*` and `?` in the folders of a source or an archive, so that one line covers many profiles.
+- `--all-hosts`, which searches all computers although the config has `local = true`.
+- `scoring.form_weight`: another form of a word counts a little less than the word itself.
+- `limits.unpacked_mb`, `serve --home` and `serve --variable`.
 - An evaluation of search quality and speed.
 - A skill for AI agents.
 
@@ -25,4 +29,12 @@ The first version, 0.1.0, is not released yet.
 - Conversations with the same id get different references, and `show` opens each of them.
 - A conversation is found by the title that is shown for it, also when another tool gave it.
 - Damaged messages of T3 Code are counted.
+- `serve` ignores all environment variables of the session. Before, a caller could name another config where the ssh server accepts variables.
+- The exclusion list hides a conversation when a part of it could not be read, and the whole tool when nobody can say which conversation it was.
+- The exclusion list looks at everything that a tool stored, at old titles, and at every link that leads to a file. It resolves HTML entities, other escapes and wide letters.
+- A compressed file has a size limit, and the time limit counts while it is read.
+- `show` takes about the same time for a hidden conversation as for one that does not exist.
+- A link from another computer is dropped when it opens something else than a web page or the tool.
+- A custom SQL query cannot use the functions for `pragma` or load a tokenizer.
+- Spanish wordings ignore "entre" and "sin".
 - Archives of Continue, Gemini CLI and Cline can be compressed in more cases. See [docs/archives.md](docs/archives.md).

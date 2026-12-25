@@ -24,6 +24,11 @@ Ship an adapter only for a format that you can confirm in the published source c
    | `id_in_name` | The id of the conversation, when the file name contains it |
    | `resume`, `link` | Templates, when the tool has a command or a link that opens a conversation |
    | `root_variable` | The environment variable that points the tool to another root |
+   | `may_hold` | False when a file certainly does not hold a conversation. `show` then skips it. The default compares `id_in_name` |
+   | `dated_by_file` | False when a message can be newer than its file, because its time is stored elsewhere. The default is true for files and false for a database |
+   | `unreadable` | Data of this tool that is present and has a format that you cannot read, with the reason. `threadgrep sources` prints it |
+   | `owners` | Every conversation, as `source:id`, that a file can belong to. `None` when its name does not tell |
+   | `links`, `drives_others` | The conversations of other tools that this tool started. Only T3 Code has them |
 
 3. Write `read`. It gets one file or database and passes each conversation to `sink`:
 
@@ -39,9 +44,11 @@ Ship an adapter only for a format that you can confirm in the published source c
 
    `records` reads plain and compressed files, skips lines that are too long, and counts the lines for which you return `None`. For a database, use `db::read` and check the tables with `db::has_columns` first.
 
-4. Add the module and the adapter to `src/sources/mod.rs`, in the `mod` list and in `builtin()`.
+4. Add the module and the adapter to `src/sources/mod.rs`, in the `mod` list and in `builtin()`. If the tool is in the list `NO_ADAPTER` there, remove it.
 
 5. Add the tool to the table in `README.md`, and to `CHANGELOG.md`.
+
+6. Run `cargo test`. Some tests go through all adapters and name what is missing in yours.
 
 ## Rules for `read`
 
@@ -51,9 +58,27 @@ Ship an adapter only for a format that you can confirm in the published source c
 - Leave the title empty when the tool has none.
 - Record every working folder. The folder rule of `serve` needs all of them.
 - Mark subagents and archived conversations, and set `parent` when the tool records it.
-- Never fail silently. A damaged record or an unknown database version is reported with `ctx.report.warn`.
+- Never fail silently. The next section has the ways to report a problem.
 - Never panic. Use no `unwrap`, no indexing with a number from the file, and no recursion without a limit.
 - Never write, and never create a file.
+
+## What the exclusion list needs
+
+The [exclusion list](security.md#exclusion-list) of `serve` hides conversations. It can only do that if your adapter tells it everything that is stored, and everything that could not be read.
+
+- **Let it hear every record before you leave anything out.** `records` and `whole` do this for text files. `records_of_many` is for a file with several conversations. For a database, call `db::listen` first with the columns that hold the id of a conversation. For anything else, call `ctx.hear` for the whole file or `ctx.hear_about` for one conversation.
+- **Report what was not read.** Choose the call by what can be missing:
+
+  | Call | Use it when |
+  | --- | --- |
+  | `ctx.warn` | Something in this file was not read. The list hides every conversation that the file can belong to |
+  | `ctx.lose` with `ctx.note` | You know the one conversation that misses something |
+  | `ctx.lose_source` | It can belong to any conversation of a tool |
+  | `ctx.note` alone | The problem hides no text, title or folder |
+
+  When in doubt, use `ctx.warn`.
+- **Read other files with the helpers.** `side_file` reads a file beside the conversation, and `names_in` lists a folder. Both report what they cannot read.
+- **Set every title.** Use `retitle` when a later record changes the title, so that the old one still counts. If old titles take more reading, do it only when `ask.old_titles` is set.
 
 ## Tests
 
