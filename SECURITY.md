@@ -12,8 +12,6 @@ You will get an answer within 72 hours. Include what you found, how to reproduce
 
 Only the latest release receives security fixes.
 
-There is no release yet. Until the first one, fixes go to the `main` branch.
-
 ## What the program protects
 
 [Security of `threadgrep serve`](docs/security.md) describes the restrictions for a caller over ssh, and lists what they cannot do.
