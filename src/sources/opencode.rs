@@ -1,9 +1,27 @@
-//! OpenCode.
+//! OpenCode. Three layouts exist, and one data folder can hold all of them,
+//! because each version copies the older data and leaves it in place:
+//!
+//! - until 1.1, a JSON file for each session, message and part, first below
+//!   `project/<name>/storage/session`, later below `storage`;
+//! - from 1.2, SQLite with the tables `session`, `message` and `part`;
+//! - from 2.0, the tables `session_v2`, `session_message` and `session_part`.
+//!
+//! Format, in <https://github.com/anomalyco/opencode>: `packages/core/src/database/migration`,
+//! `packages/core/src/database/v1-migration.bun.ts`, `packages/core/src/session/sql.ts`,
+//! `packages/schema/src/session-message.ts`, `packages/schema/src/v1/session.ts` and
+//! `packages/cli/src/database-path.ts`. For the JSON files, `packages/opencode/src/storage/storage.ts`
+//! and `packages/opencode/src/session/message.ts` at the tags v0.1.40 to v1.1.30, and
+//! `packages/opencode/src/storage/json-migration.ts` at v1.2.24.
 
-use super::{Adapter, Ask, Unit};
+use super::{Adapter, Ask, Unit, stem};
 use crate::context::{Ctx, Env};
-use crate::model::Conversation;
-use std::path::PathBuf;
+use crate::db;
+use crate::injected;
+use crate::json::{self, Raw};
+use crate::model::{Conversation, Message, Role};
+use rusqlite::{Connection, OptionalExtension};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
 
 pub struct OpenCode;
 
@@ -18,13 +36,1072 @@ impl Adapter for OpenCode {
         "OpenCode"
     }
 
-    fn default_roots(&self, _env: &Env) -> Vec<PathBuf> {
-        vec![]
+    fn default_roots(&self, env: &Env) -> Vec<PathBuf> {
+        let data = env.xdg("XDG_DATA_HOME", ".local/share", "opencode");
+        // The variable names a database file, relative to the data folder.
+        let file = env.var("OPENCODE_DB").filter(|f| *f != ":memory:").map(|f| data.join(f));
+        std::iter::once(data).chain(file).collect()
     }
 
+    /// Test channels of OpenCode put their name into the database's name.
     fn files(&self) -> Vec<String> {
-        vec![]
+        ["opencode*.db", "storage/session/*/*.json", "project/*/storage/session/info/*.json"].map(String::from).to_vec()
     }
 
-    fn read(&self, _unit: &Unit, _ask: &Ask, _ctx: &Ctx, _sink: &mut dyn FnMut(Conversation)) {}
+    fn archive_files(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    fn resume(&self) -> Option<&str> {
+        Some("opencode --session {id}")
+    }
+
+    fn id_in_name(&self, unit: &Unit) -> Option<String> {
+        is_json(&unit.path).then(|| stem(&unit.path))
+    }
+
+    fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+        if is_json(&unit.path) {
+            if let Some(c) = session_file(&unit.path, ask, ctx) {
+                sink(c);
+            }
+            return;
+        }
+        let path = Some(unit.path.as_path());
+        let mut found = Found::default();
+        let result = db::read(&unit.path, ctx.deadline, |db| {
+            found = Found::default();
+            database(db, ask, ctx, &mut found)
+        });
+        if let Err(why) = result {
+            ctx.report.warn(ID, format!("the database {why}"), path);
+        }
+        if found.strange {
+            ctx.report.warn(ID, "the database has an unknown layout, probably from another version", path);
+        }
+        ctx.report.warn_many(ID, "records in the database are damaged and were skipped", path, found.bad);
+        ctx.report.warn_many(ID, "messages have an unknown kind and were skipped", path, found.unknown);
+        found.all.into_iter().for_each(sink);
+    }
+}
+
+fn is_json(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "json")
+}
+
+/// The title that a session has until it gets a real one.
+fn is_no_title(title: &str) -> bool {
+    let rest = ["New session - ", "New Session - ", "Child session - "].iter().find_map(|p| title.strip_prefix(p));
+    title.trim().is_empty()
+        || rest.is_some_and(|r| r.len() == 24 && r.ends_with('Z') && crate::time::parse(r).is_some())
+}
+
+fn session(id: String, parent: Option<String>, folder: &str, title: Option<String>, archived: bool) -> Conversation {
+    let mut c = Conversation::new(ID, id);
+    c.parent = parent.filter(|p| !p.is_empty()).map(|p| format!("{ID}:{p}"));
+    // Only a subagent has a parent. A fork records its origin elsewhere.
+    c.subagent = c.parent.is_some();
+    c.title = title.filter(|t| !is_no_title(t));
+    c.archived = archived;
+    c.add_folder(folder);
+    c
+}
+
+/// Collects the messages of one conversation.
+struct Talk<'a> {
+    c: &'a mut Conversation,
+    hidden: bool,
+    /// Every reply repeats the system prompt. It is kept once.
+    system: String,
+}
+
+impl Talk<'_> {
+    fn say(&mut self, key: &str, when: Option<i64>, role: Role, text: String) {
+        if !text.trim().is_empty() {
+            self.c.messages.push(Message::new(key, when, role, text));
+        }
+    }
+
+    fn hide(&mut self, key: &str, when: Option<i64>, role: Role, text: Option<String>) {
+        if let Some(text) = text.filter(|t| self.hidden && !t.trim().is_empty()) {
+            self.c.messages.push(Message::new(key, when, role, text).hidden());
+        }
+    }
+
+    fn user(&mut self, key: &str, when: Option<i64>, text: String) {
+        match injected::typed(&text).map(|t| t.into_owned()) {
+            Some(typed) => self.say(key, when, Role::User, typed),
+            None => self.hide(key, when, Role::System, Some(text)),
+        }
+    }
+
+    fn tool(&mut self, key: &str, when: Option<i64>, state: Raw) {
+        if !self.hidden {
+            return;
+        }
+        let Some(s) = state.and_then(|s| serde_json::from_str::<ToolState>(s.get()).ok()) else { return };
+        for raw in [s.input, s.args, s.output, s.result, s.error] {
+            self.hide(key, when, Role::Tool, plain(raw));
+        }
+        self.hide(key, when, Role::Tool, Some(texts(s.content)));
+    }
+}
+
+/// A text as it is, anything else as JSON.
+fn plain(raw: Raw) -> Option<String> {
+    json::string(raw).or_else(|| Some(raw?.get().to_owned()))
+}
+
+/// The texts in a list of strings or of parts.
+fn texts(list: Raw) -> String {
+    let text =
+        |raw| json::string(Some(raw)).or_else(|| json::string(serde_json::from_str::<Part>(raw.get()).ok()?.text));
+    json::list(list).into_iter().filter_map(text).collect::<Vec<_>>().join("\n")
+}
+
+/// One value inside a JSON object.
+fn inner(raw: Raw, path: &str) -> Option<serde_json::Value> {
+    json::value(raw)?.pointer(path).cloned()
+}
+
+fn inner_text(raw: Raw, path: &str) -> Option<String> {
+    inner(raw, path)?.as_str().map(str::to_owned)
+}
+
+#[derive(Deserialize)]
+struct ToolState<'a> {
+    #[serde(borrow)]
+    input: Raw<'a>,
+    #[serde(borrow)]
+    output: Raw<'a>,
+    #[serde(borrow)]
+    error: Raw<'a>,
+    #[serde(borrow)]
+    content: Raw<'a>,
+    // The names of early 2025.
+    #[serde(borrow)]
+    args: Raw<'a>,
+    #[serde(borrow)]
+    result: Raw<'a>,
+}
+
+#[derive(Deserialize)]
+struct Part<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Raw<'a>,
+    #[serde(borrow)]
+    text: Raw<'a>,
+    #[serde(borrow)]
+    synthetic: Raw<'a>,
+    #[serde(borrow)]
+    ignored: Raw<'a>,
+    #[serde(borrow)]
+    prompt: Raw<'a>,
+    #[serde(borrow)]
+    state: Raw<'a>,
+    #[serde(borrow, rename = "toolInvocation")]
+    invocation: Raw<'a>,
+}
+
+/// A message of version 1, from a file or from the table `message`.
+#[derive(Deserialize)]
+struct Info<'a> {
+    #[serde(borrow)]
+    role: Raw<'a>,
+    #[serde(borrow)]
+    time: Raw<'a>,
+    #[serde(borrow)]
+    path: Raw<'a>,
+    #[serde(borrow)]
+    summary: Raw<'a>,
+    #[serde(borrow)]
+    system: Raw<'a>,
+    // Early 2025: the parts are in the message, and the rest is one level down.
+    #[serde(borrow)]
+    metadata: Raw<'a>,
+    #[serde(borrow)]
+    parts: Raw<'a>,
+}
+
+impl Info<'_> {
+    fn created(&self) -> Option<i64> {
+        let time = inner(self.time, "/created").or_else(|| inner(self.metadata, "/time/created"));
+        json::value_time(time.as_ref())
+    }
+}
+
+/// Adds what a message of version 1 says about the conversation, and returns
+/// how to read its parts. `None` when it has no role.
+fn info(talk: &mut Talk, key: &str, when: Option<i64>, m: &Info) -> Option<Reader> {
+    let user = match &*json::cow(m.role)? {
+        "user" => true,
+        "assistant" => false,
+        _ => return None,
+    };
+    let cwd = inner_text(m.path, "/cwd").or_else(|| inner_text(m.metadata, "/assistant/path/cwd"));
+    if let Some(cwd) = cwd {
+        talk.c.add_folder(&cwd);
+    }
+    if talk.hidden {
+        let old = inner(m.metadata, "/assistant/system")
+            .map(|v| v.as_array().into_iter().flatten().filter_map(|t| t.as_str()).collect::<Vec<_>>().join("\n"));
+        let system = json::string(m.system).or(old).unwrap_or_else(|| texts(m.system));
+        if system != talk.system {
+            talk.hide(key, when, Role::System, Some(system.clone()));
+            talk.system = system;
+        }
+    }
+    // For a user message, `summary` is an object about changed files.
+    let summary = json::flag(m.summary) || inner(m.metadata, "/assistant/summary").is_some_and(|s| s == true);
+    Some(Reader { user, summary })
+}
+
+struct Reader {
+    user: bool,
+    summary: bool,
+}
+
+impl Reader {
+    /// `None` when the part is not valid.
+    fn part(&self, talk: &mut Talk, key: &str, when: Option<i64>, part: &str) -> Option<()> {
+        let p: Part = serde_json::from_str(part).ok()?;
+        match &*json::cow(p.kind)? {
+            "text" => {
+                let text = json::string(p.text)?;
+                if self.summary || json::flag(p.synthetic) || json::flag(p.ignored) {
+                    talk.hide(key, when, Role::System, Some(text));
+                } else if self.user {
+                    talk.user(key, when, text);
+                } else {
+                    talk.say(key, when, Role::Assistant, text);
+                }
+            }
+            "reasoning" => talk.hide(key, when, Role::Assistant, json::string(p.text)),
+            // The prompt that a command gave to a subagent.
+            "subtask" => talk.hide(key, when, Role::System, json::string(p.prompt)),
+            "tool" => talk.tool(key, when, p.state),
+            "tool-invocation" => talk.tool(key, when, p.invocation),
+            // Files, snapshots and step marks have no text of their own.
+            _ => {}
+        }
+        Some(())
+    }
+}
+
+/// The data of a message of version 2, without its type.
+#[derive(Deserialize)]
+struct Data<'a> {
+    #[serde(borrow)]
+    text: Raw<'a>,
+    #[serde(borrow)]
+    content: Raw<'a>,
+    #[serde(borrow)]
+    command: Raw<'a>,
+    #[serde(borrow)]
+    output: Raw<'a>,
+    #[serde(borrow)]
+    summary: Raw<'a>,
+    #[serde(borrow)]
+    location: Raw<'a>,
+    #[serde(borrow)]
+    previous: Raw<'a>,
+}
+
+#[derive(Default)]
+struct Found {
+    all: Vec<Conversation>,
+    /// A table is there, but not as this adapter knows it.
+    strange: bool,
+    bad: u64,
+    unknown: u64,
+}
+
+const SESSION: &[&str] = &["id", "parent_id", "directory", "title", "time_updated", "time_archived"];
+const PROJECTED: &[&str] = &["id", "session_id", "type", "time_created", "data"];
+/// Version 2 parks messages here while it converts an older database.
+const PARKED: &str = "migration_v1_api_message";
+
+fn database(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::Result<()> {
+    let mut known = |table: &str, columns: &[&str]| -> rusqlite::Result<bool> {
+        let sql = "select exists(select 1 from sqlite_master where type = 'table' and name = ?1)";
+        if !db.query_row(sql, [table], |r| r.get(0))? {
+            return Ok(false);
+        }
+        let ok = db::has_columns(db, &[(table, columns)])?;
+        found.strange |= !ok;
+        Ok(ok)
+    };
+    let new = known("session_v2", SESSION)?;
+    let old = known("session", SESSION)?;
+    let projected = known("session_message", PROJECTED)?;
+    let parts = known("session_part", &["message_id", "ordinal", "data"])?;
+    let messages = known("message", &["id", "session_id", "time_created", "data"])?
+        && known("part", &["id", "message_id", "data"])?;
+    let parked = known(PARKED, PROJECTED)?;
+    let kv = new && known("kv", &["key", "value", "time_updated"])?;
+    found.strange |= !(new && projected || old && (messages || projected));
+
+    let run = Run { db, ask, ctx };
+    if new && projected {
+        for mut c in run.sessions("session_v2", "true")? {
+            run.projected("session_message", parts, &mut c, found)?;
+            found.all.push(c);
+        }
+    }
+    if !old {
+        return Ok(());
+    }
+    // Version 2 converts each session once and keeps the old row. After that,
+    // an old row without a new one belongs to a session that was deleted. But
+    // a version 1 that still runs on this database goes on writing old rows.
+    let done = "select time_updated from kv where key = 'migration.v1-v2' and value like '%\"completed\"%'";
+    let done: Option<i64> = if kv { db.query_row(done, [], |r| r.get(0)).optional()? } else { None };
+    let only = match done {
+        Some(done) => format!("s.time_updated > {done}"),
+        None if new => "s.id not in (select id from session_v2)".into(),
+        None => "true".into(),
+    };
+    for mut c in run.sessions("session", &only)? {
+        let mut any = messages && run.messages(&mut c, found)?;
+        // Sessions of the first version 2 are only here.
+        for (table, there) in [("session_message", projected), (PARKED, parked)] {
+            any = any || there && run.projected(table, false, &mut c, found)?;
+        }
+        found.all.push(c);
+    }
+    Ok(())
+}
+
+struct Run<'a> {
+    db: &'a Connection,
+    ask: &'a Ask,
+    ctx: &'a Ctx,
+}
+
+impl Run<'_> {
+    fn sessions(&self, table: &str, only: &str) -> rusqlite::Result<Vec<Conversation>> {
+        let query = format!(
+            "select s.id, s.parent_id, s.directory, s.title, s.time_archived is not null from {table} s \
+             where (?1 or s.parent_id is null) and (?2 is null or s.id = ?2) and {only} order by s.rowid"
+        );
+        let mut stmt = self.db.prepare(&query)?;
+        let subagents = self.ask.subagents || self.ask.id.is_some();
+        let rows = stmt.query_map(rusqlite::params![subagents, self.ask.id], |row| {
+            // A value of another type reads as missing.
+            let text = |i| row.get::<_, Option<String>>(i).ok().flatten();
+            Ok(session(row.get(0)?, text(1), &text(2).unwrap_or_default(), text(3), row.get(4)?))
+        })?;
+        rows.collect()
+    }
+
+    /// False when the caller wants only newer messages than this session has.
+    fn wanted(&self, table: &str, id: &str) -> rusqlite::Result<bool> {
+        let Some(since) = self.ask.since else { return Ok(!self.ctx.expired()) };
+        let query = format!("select exists(select 1 from {table} where session_id = ?1 and time_created >= ?2)");
+        Ok(!self.ctx.expired()
+            && self.db.prepare_cached(&query)?.query_row(rusqlite::params![id, since], |r| r.get(0))?)
+    }
+
+    /// Reads messages of version 1. False when the session has none.
+    fn messages(&self, c: &mut Conversation, found: &mut Found) -> rusqlite::Result<bool> {
+        let id = c.id.clone();
+        if !self.wanted("message", &id)? {
+            return Ok(false);
+        }
+        let query = "select id, time_created, data from message where session_id = ?1 order by time_created, id";
+        let mut stmt = self.db.prepare_cached(query)?;
+        let mut parts = self.db.prepare_cached("select data from part where message_id = ?1 order by id")?;
+        let mut rows = stmt.query([&id])?;
+        let mut talk = Talk { c, hidden: self.ask.hidden, system: String::new() };
+        let mut any = false;
+        while let Some(row) = rows.next()? {
+            any = true;
+            if self.ctx.expired() {
+                break;
+            }
+            let when = row.get::<_, f64>(1).ok().and_then(crate::time::from_epoch);
+            let read = row.get::<_, String>(0).ok().and_then(|key| {
+                let m = serde_json::from_str(row.get_ref(2).ok()?.as_str().ok()?).ok()?;
+                Some((info(&mut talk, &key, when, &m)?, key))
+            });
+            let Some((reader, key)) = read else {
+                found.bad += 1;
+                continue;
+            };
+            let mut rows = parts.query([&key])?;
+            while let Some(row) = rows.next()? {
+                let text = row.get_ref(0)?.as_str().ok();
+                if text.and_then(|t| reader.part(&mut talk, &key, when, t)).is_none() {
+                    found.bad += 1;
+                }
+            }
+        }
+        Ok(any)
+    }
+
+    /// Reads messages of version 2. False when the session has none.
+    fn projected(&self, table: &str, parts: bool, c: &mut Conversation, found: &mut Found) -> rusqlite::Result<bool> {
+        let id = c.id.clone();
+        if !self.wanted(table, &id)? {
+            return Ok(false);
+        }
+        let order = if db::has_columns(self.db, &[(table, &["seq"])])? { "seq" } else { "time_created, id" };
+        let query = format!("select id, time_created, type, data from {table} where session_id = ?1 order by {order}");
+        let mut stmt = self.db.prepare_cached(&query)?;
+        let query = "select data from session_part where message_id = ?1 order by ordinal";
+        let mut parts = if parts { Some(self.db.prepare_cached(query)?) } else { None };
+        let mut rows = stmt.query([&id])?;
+        let mut talk = Talk { c, hidden: self.ask.hidden, system: String::new() };
+        let mut any = false;
+        while let Some(row) = rows.next()? {
+            any = true;
+            if self.ctx.expired() {
+                break;
+            }
+            let when = row.get::<_, f64>(1).ok().and_then(crate::time::from_epoch);
+            let kind: Option<String> = row.get(2).ok();
+            let data = row.get_ref(3)?.as_str().ok().and_then(|t| serde_json::from_str::<Data>(t).ok());
+            let (Ok(key), Some(kind), Some(d)) = (row.get::<_, String>(0), kind, data) else {
+                found.bad += 1;
+                continue;
+            };
+            match kind.as_str() {
+                "user" => match json::string(d.text) {
+                    Some(text) => talk.user(&key, when, text),
+                    None => found.bad += 1,
+                },
+                "assistant" => {
+                    // The parts have a table of their own since late 2026.
+                    let reader = Reader { user: false, summary: false };
+                    if let Some(parts) = &mut parts {
+                        let mut rows = parts.query([&key])?;
+                        while let Some(row) = rows.next()? {
+                            let text = row.get_ref(0)?.as_str().ok();
+                            if text.and_then(|t| reader.part(&mut talk, &key, when, t)).is_none() {
+                                found.bad += 1;
+                            }
+                        }
+                    }
+                    for part in json::list(d.content) {
+                        if reader.part(&mut talk, &key, when, part.get()).is_none() {
+                            found.bad += 1;
+                        }
+                    }
+                }
+                "synthetic" | "system" | "skill" => talk.hide(&key, when, Role::System, json::string(d.text)),
+                "compaction" => talk.hide(&key, when, Role::System, json::string(d.summary)),
+                // A command that the person ran from the prompt with `!`.
+                "shell" => {
+                    if let Some(command) = json::string(d.command) {
+                        talk.say(&key, when, Role::User, command);
+                    }
+                    let output = inner_text(d.output, "/output").or_else(|| plain(d.output));
+                    talk.hide(&key, when, Role::Tool, output);
+                }
+                "location-switched" => {
+                    let folders = [inner_text(d.previous, "/location/directory"), inner_text(d.location, "/directory")];
+                    folders.into_iter().flatten().for_each(|f| talk.c.add_folder(&f));
+                }
+                "agent-switched" | "model-switched" | "idle" => {}
+                _ => found.unknown += 1,
+            }
+        }
+        Ok(any)
+    }
+}
+
+#[derive(Deserialize)]
+struct SessionFile<'a> {
+    #[serde(borrow, rename = "parentID")]
+    parent: Raw<'a>,
+    #[serde(borrow)]
+    directory: Raw<'a>,
+    #[serde(borrow)]
+    title: Raw<'a>,
+    #[serde(borrow)]
+    time: Raw<'a>,
+}
+
+/// Reads one session of the JSON layouts from its own file and from the
+/// folders with its messages and their parts.
+fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
+    let id = stem(path);
+    if ask.id.as_ref().is_some_and(|wanted| *wanted != id) {
+        return None;
+    }
+    // storage/session/<project>/<id>.json, or
+    // project/<name>/storage/session/info/<id>.json in the first versions.
+    let session_folder = path.ancestors().nth(2)?;
+    let storage = path.ancestors().nth(3)?;
+    let first = path.ancestors().nth(5).and_then(Path::file_name).is_some_and(|n| n == "project")
+        && path.parent()?.file_name().is_some_and(|n| n == "info");
+    let (messages, parts, data) = if first {
+        (session_folder.join("message").join(&id), session_folder.join("part").join(&id), path.ancestors().nth(6)?)
+    } else {
+        (storage.join("message").join(&id), storage.join("part"), storage.parent()?)
+    };
+    // The newest copy counts. An older one does not know that the session was
+    // archived or went on since.
+    if first && data.join("storage/message").join(&id).is_dir() || in_database(data, &id, ctx) {
+        return None;
+    }
+    let text = file(path, ctx)?;
+    let Ok(s) = serde_json::from_str::<SessionFile>(&text) else {
+        not_json(path, ctx);
+        return None;
+    };
+    let archived = inner(s.time, "/archived").is_some_and(|t| !t.is_null());
+    let folder = json::string(s.directory).unwrap_or_default();
+    let mut c = session(id, json::string(s.parent), &folder, json::string(s.title), archived);
+    if c.subagent && !ask.subagents && ask.id.is_none() {
+        return None;
+    }
+    let mut all: Vec<(Option<i64>, String, PathBuf, String)> = Vec::new();
+    for path in listing(&messages, ctx) {
+        if ctx.expired() {
+            break;
+        }
+        let Some(text) = file(&path, ctx) else { continue };
+        match serde_json::from_str::<Info>(&text) {
+            Ok(m) => all.push((m.created(), stem(&path), path, text)),
+            Err(_) => not_json(&path, ctx),
+        }
+    }
+    if ask.since.is_some_and(|since| all.iter().all(|m| m.0.is_some_and(|t| t < since))) {
+        return None;
+    }
+    all.sort();
+    let mut talk = Talk { c: &mut c, hidden: ask.hidden, system: String::new() };
+    for (when, key, path, text) in &all {
+        let Ok(m) = serde_json::from_str::<Info>(text) else { continue };
+        let Some(reader) = info(&mut talk, key, *when, &m) else {
+            not_json(path, ctx);
+            continue;
+        };
+        for part in json::list(m.parts) {
+            if reader.part(&mut talk, key, *when, part.get()).is_none() {
+                not_json(path, ctx);
+            }
+        }
+        for path in listing(&parts.join(key), ctx) {
+            if ctx.expired() {
+                break;
+            }
+            let Some(text) = file(&path, ctx) else { continue };
+            if reader.part(&mut talk, key, *when, &text).is_none() {
+                not_json(&path, ctx);
+            }
+        }
+    }
+    Some(c)
+}
+
+fn not_json(path: &Path, ctx: &Ctx) {
+    ctx.report.warn(ID, "files are not valid records and were skipped", Some(path));
+}
+
+fn file(path: &Path, ctx: &Ctx) -> Option<String> {
+    let read = || {
+        if path.metadata()?.len() > ctx.max_line as u64 {
+            return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
+        }
+        std::fs::read(path)
+    };
+    match read() {
+        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) => {
+            ctx.report.warn(ID, format!("a file cannot be read: {}", e.kind()), Some(path));
+            None
+        }
+    }
+}
+
+/// The JSON files in a folder, oldest first: the names begin with the time.
+fn listing(folder: &Path, ctx: &Ctx) -> Vec<PathBuf> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) => {
+            // A message without parts has no folder for them.
+            if e.kind() != std::io::ErrorKind::NotFound {
+                ctx.report.warn(ID, format!("a folder cannot be read: {}", e.kind()), Some(folder));
+            }
+            return vec![];
+        }
+    };
+    let mut out: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| is_json(p)).collect();
+    out.sort();
+    out
+}
+
+/// True when a database beside the files has this session with its messages. A
+/// database that cannot be read is reported when it is read as a unit.
+fn in_database(data: &Path, id: &str, ctx: &Ctx) -> bool {
+    let Ok(entries) = std::fs::read_dir(data) else { return false };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("opencode")
+            && name.ends_with(".db")
+            && db::read(&entry.path(), ctx.deadline, |db| {
+                let wanted: [(&str, &[&str]); 3] =
+                    [("session", SESSION), ("message", &["session_id", "data"]), ("part", &["message_id", "data"])];
+                let sql = "select exists(select 1 from session where id = ?1) \
+                           and exists(select 1 from message where session_id = ?1)";
+                Ok(db::has_columns(db, &wanted)? && db.query_row(sql, [id], |r| r.get(0))?)
+            })
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::*;
+    use super::*;
+
+    /// `20260127222353_familiar_lady_ursula.ts`, the first database: the tables
+    /// about conversations.
+    const FIRST: &str = "
+        CREATE TABLE `project` (`id` text PRIMARY KEY, `worktree` text NOT NULL, `vcs` text, `name` text,
+          `icon_url` text, `icon_color` text, `time_created` integer NOT NULL, `time_updated` integer NOT NULL,
+          `time_initialized` integer, `sandboxes` text NOT NULL);
+        CREATE TABLE `message` (`id` text PRIMARY KEY, `session_id` text NOT NULL, `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL, `data` text NOT NULL,
+          CONSTRAINT `fk_message_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE);
+        CREATE TABLE `part` (`id` text PRIMARY KEY, `message_id` text NOT NULL, `session_id` text NOT NULL,
+          `time_created` integer NOT NULL, `time_updated` integer NOT NULL, `data` text NOT NULL,
+          CONSTRAINT `fk_part_message_id_message_id_fk` FOREIGN KEY (`message_id`) REFERENCES `message`(`id`) ON DELETE CASCADE);
+        CREATE TABLE `session` (`id` text PRIMARY KEY, `project_id` text NOT NULL, `parent_id` text, `slug` text NOT NULL,
+          `directory` text NOT NULL, `title` text NOT NULL, `version` text NOT NULL, `share_url` text,
+          `summary_additions` integer, `summary_deletions` integer, `summary_files` integer, `summary_diffs` text,
+          `revert` text, `permission` text, `time_created` integer NOT NULL, `time_updated` integer NOT NULL,
+          `time_compacting` integer, `time_archived` integer,
+          CONSTRAINT `fk_session_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE);
+        CREATE INDEX `message_session_idx` ON `message` (`session_id`);
+        CREATE INDEX `part_message_idx` ON `part` (`message_id`);
+        INSERT INTO project VALUES('global','/',null,null,null,null,1,1,null,'[]');";
+
+    /// `20260427172553_slow_nightmare.ts` and
+    /// `20260603040000_session_message_projection_order.ts`.
+    const PROJECTION: &str = "
+        CREATE TABLE `session_message` (`id` text PRIMARY KEY, `session_id` text NOT NULL, `type` text NOT NULL,
+          `time_created` integer NOT NULL, `time_updated` integer NOT NULL, `data` text NOT NULL,
+          CONSTRAINT `fk_session_message_session_id_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session`(`id`) ON DELETE CASCADE);
+        ALTER TABLE `session_message` ADD COLUMN `seq` integer NOT NULL;";
+
+    /// `schema.gen.ts`: the tables of version 2.
+    const SECOND: &str = "
+        CREATE TABLE `kv` (`key` text PRIMARY KEY, `value` text NOT NULL, `time_created` integer NOT NULL,
+          `time_updated` integer NOT NULL);
+        CREATE TABLE `session_message` (`id` text PRIMARY KEY, `session_id` text NOT NULL, `type` text NOT NULL,
+          `seq` integer NOT NULL, `time_created` integer NOT NULL, `time_updated` integer NOT NULL, `data` text NOT NULL,
+          CONSTRAINT `fk_session_message_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE);
+        CREATE TABLE `session_v2` (`id` text PRIMARY KEY, `project_id` text NOT NULL, `workspace_id` text, `parent_id` text,
+          `fork_session_id` text, `fork_boundary` text, `slug` text NOT NULL, `directory` text NOT NULL, `path` text,
+          `title` text, `version` text NOT NULL, `share_url` text, `summary_additions` integer, `summary_deletions` integer,
+          `summary_files` integer, `summary_diffs` text, `metadata` text, `cost` real DEFAULT 0 NOT NULL,
+          `tokens_input` integer DEFAULT 0 NOT NULL, `tokens_output` integer DEFAULT 0 NOT NULL,
+          `tokens_reasoning` integer DEFAULT 0 NOT NULL, `tokens_cache_read` integer DEFAULT 0 NOT NULL,
+          `tokens_cache_write` integer DEFAULT 0 NOT NULL, `revert` text, `permission` text, `agent` text, `model` text,
+          `time_created` integer NOT NULL, `time_updated` integer NOT NULL, `time_busy` integer, `time_idle` integer,
+          `time_viewed` integer, `idle_outcome` text, `time_compacting` integer, `time_archived` integer,
+          `time_suspended` integer, `resume_attempts` integer DEFAULT 0 NOT NULL, `doorbell` integer DEFAULT false NOT NULL,
+          CONSTRAINT `fk_session_v2_project_id_project_id_fk` FOREIGN KEY (`project_id`) REFERENCES `project`(`id`) ON DELETE CASCADE);";
+
+    /// `20261029002625_session_part.ts`.
+    const PARTS: &str = "
+        CREATE TABLE `session_part` (`message_id` text NOT NULL, `session_id` text NOT NULL, `ordinal` integer NOT NULL,
+          `type` text NOT NULL, `call_id` text, `time_created` integer NOT NULL, `time_updated` integer NOT NULL,
+          `data` text NOT NULL, CONSTRAINT `session_part_pk` PRIMARY KEY(`message_id`, `ordinal`),
+          CONSTRAINT `fk_session_part_message_id_session_message_id_fk` FOREIGN KEY (`message_id`) REFERENCES `session_message`(`id`) ON DELETE CASCADE,
+          CONSTRAINT `fk_session_part_session_id_session_v2_id_fk` FOREIGN KEY (`session_id`) REFERENCES `session_v2`(`id`) ON DELETE CASCADE);";
+
+    const T: i64 = 1_893_456_000_000;
+
+    fn make(file: &Path, schema: &[&str]) -> Connection {
+        let db = Connection::open(file).unwrap();
+        db.execute_batch("pragma journal_mode=wal").unwrap();
+        schema.iter().for_each(|s| db.execute_batch(s).unwrap());
+        db
+    }
+
+    fn session_row(db: &Connection, table: &str, id: &str, parent: Option<&str>, title: &str, updated: i64) {
+        let sql = format!(
+            "insert into {table}(id, project_id, parent_id, slug, directory, title, version, time_created, time_updated) \
+             values(?1, 'global', ?2, 'x', '/work/shop', ?3, '1', ?4, ?4)"
+        );
+        db.execute(&sql, rusqlite::params![id, parent, title, updated]).unwrap();
+    }
+
+    fn message_row(db: &Connection, session: &str, id: &str, at: i64, data: &str) {
+        let sql = "insert into message values(?1, ?2, ?3, ?3, ?4)";
+        db.execute(sql, rusqlite::params![id, session, at, data]).unwrap();
+    }
+
+    fn part_row(db: &Connection, session: &str, message: &str, id: &str, data: &str) {
+        db.execute("insert into part values(?1, ?2, ?3, 1, 1, ?4)", [id, message, session, data]).unwrap();
+    }
+
+    fn projected_row(db: &Connection, session: &str, id: &str, kind: &str, seq: i64, data: &str) {
+        let sql = "insert into session_message(id, session_id, type, seq, time_created, time_updated, data) \
+                   values(?1, ?2, ?3, ?4, ?5, ?5, ?6)";
+        db.execute(sql, rusqlite::params![id, session, kind, seq, T + seq, data]).unwrap();
+    }
+
+    const USER: &str = r#"{"role":"user","time":{"created":1893456000000},"agent":"build","summary":{"diffs":[]}}"#;
+    const REPLY: &str = r#"{"role":"assistant","time":{"created":1893456001000},"parentID":"msg_1","path":{"cwd":"/work/shop/web","root":"/work/shop"}}"#;
+    const SUMMARY: &str = r#"{"role":"assistant","time":{"created":1893456002000},"parentID":"msg_1","summary":true}"#;
+
+    /// Message, part and data of one conversation in the shape of version 1.
+    const V1: [(&str, &str, &str); 9] = [
+        ("msg_1", "prt_1", r#"{"type":"text","text":"Why is the cart empty?"}"#),
+        ("msg_1", "prt_2", r#"{"type":"text","text":"Called the Read tool","synthetic":true}"#),
+        ("msg_1", "prt_3", r#"{"type":"subtask","prompt":"look at carts","description":"d","agent":"a"}"#),
+        ("msg_2", "prt_4", r#"{"type":"step-start"}"#),
+        ("msg_2", "prt_5", r#"{"type":"reasoning","text":"thinking hard","time":{"start":1}}"#),
+        (
+            "msg_2",
+            "prt_6",
+            r#"{"type":"tool","callID":"c","tool":"bash","state":{"status":"completed","input":{"command":"ls"},"output":"cart.json","title":"","metadata":{}}}"#,
+        ),
+        ("msg_2", "prt_7", r#"{"type":"text","text":"The cookie expired."}"#),
+        ("msg_3", "prt_8", r#"{"type":"text","text":"So far: carts"}"#),
+        ("msg_3", "prt_9", r#"{"type":"compaction","auto":true}"#),
+    ];
+    const SAID: [&str; 2] = ["User: Why is the cart empty?", "Assistant: The cookie expired."];
+
+    fn fill_v1(db: &Connection) {
+        session_row(db, "session", "ses_1", None, "Empty cart", T);
+        message_row(db, "ses_1", "msg_1", T, USER);
+        message_row(db, "ses_1", "msg_2", T + 1000, REPLY);
+        message_row(db, "ses_1", "msg_3", T + 2000, SUMMARY);
+        V1.iter().for_each(|(message, id, data)| part_row(db, "ses_1", message, id, data));
+        session_row(db, "session", "ses_2", Some("ses_1"), "Child session - 2030-01-01T00:00:00.000Z", T);
+        message_row(db, "ses_2", "msg_9", T, USER);
+        part_row(db, "ses_2", "msg_9", "prt_99", r#"{"type":"text","text":"Look at the carts"}"#);
+    }
+
+    fn all() -> Ask {
+        Ask { hidden: true, subagents: true, ..Ask::default() }
+    }
+
+    fn hidden(c: &Conversation) -> Vec<&str> {
+        c.messages.iter().filter(|m| m.hidden).map(|m| m.text.as_str()).collect()
+    }
+
+    const V1_HIDDEN: [&str; 6] =
+        ["Called the Read tool", "look at carts", "thinking hard", r#"{"command":"ls"}"#, "cart.json", "So far: carts"];
+
+    #[test]
+    fn reads_the_first_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = make(&dir.path().join("opencode.db"), &[FIRST]);
+        fill_v1(&db);
+        let (got, warnings) = read_root(&OpenCode, dir.path(), &Ask::default());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(got.len(), 1);
+        assert_eq!(visible(&got[0]), SAID);
+        assert_eq!(got[0].messages.len(), 2);
+        assert_eq!((got[0].title.as_deref(), got[0].archived), (Some("Empty cart"), false));
+        assert_eq!(got[0].folders, ["/work/shop", "/work/shop/web"]);
+        assert_eq!((got[0].messages[1].key.as_str(), got[0].messages[1].time), ("msg_2", Some(T + 1000)));
+
+        db.execute_batch("update session set time_archived = 5").unwrap();
+        let (got, _) = read_root(&OpenCode, dir.path(), &all());
+        assert_eq!(hidden(&got[0]), V1_HIDDEN);
+        assert!(got[0].archived && got[1].subagent);
+        assert_eq!((got[1].parent.as_deref(), got[1].title.as_deref()), (Some("opencode:ses_1"), None));
+
+        let late = Ask { since: Some(T + 5000), ..Ask::default() };
+        assert!(read_root(&OpenCode, dir.path(), &late).0[0].messages.is_empty());
+        let one = Ask { id: Some("ses_2".into()), ..Ask::default() };
+        assert_eq!(visible(&read_root(&OpenCode, dir.path(), &one).0[0]), ["User: Look at the carts"]);
+    }
+
+    /// Fills the tables of version 2. The assistant's words are in the part
+    /// table or, before late 2026, in the message.
+    fn fill_v2(db: &Connection, sessions: &str, parts: bool) {
+        session_row(db, sessions, "ses_1", None, "Garden plan", T);
+        let text = r#"{"type":"text","text":"In the south bed."}"#;
+        let thought = r#"{"type":"reasoning","text":"sun or shade"}"#;
+        let tool = r#"{"type":"tool","id":"c","name":"read","state":{"status":"completed","input":{"path":"beds.md"},"content":[{"type":"text","text":"south: free"}]},"time":{"created":1}}"#;
+        let rows = [
+            ("user", r#"{"text":"Where do tomatoes go?","time":{"created":1}}"#.to_owned()),
+            (
+                "assistant",
+                format!(r#"{{"content":[{}]}}"#, if parts { String::new() } else { [thought, tool, text].join(",") }),
+            ),
+            ("synthetic", r#"{"text":"<background-result>done</background-result>"}"#.into()),
+            ("system", r#"{"text":"date changed"}"#.into()),
+            ("skill", r#"{"skill":"s","name":"s","text":"how to plant"}"#.into()),
+            (
+                "shell",
+                r#"{"shellID":"sh_1","command":"ls beds","status":"exited","output":{"output":"south","cursor":5}}"#
+                    .into(),
+            ),
+            ("compaction", r#"{"status":"completed","reason":"auto","summary":"So far: beds"}"#.into()),
+            (
+                "location-switched",
+                r#"{"location":{"directory":"/work/garden"},"previous":{"location":{"directory":"/work/shop"}}}"#
+                    .into(),
+            ),
+            ("idle", r#"{"outcome":"succeeded"}"#.into()),
+        ];
+        for (seq, (kind, data)) in rows.iter().enumerate() {
+            projected_row(db, "ses_1", &format!("msg_{seq}"), kind, seq as i64, data);
+        }
+        if parts {
+            for (i, data) in [thought, tool, text].iter().enumerate() {
+                let sql = "insert into session_part values('msg_1', 'ses_1', ?1, 'x', null, 1, 1, ?2)";
+                db.execute(sql, rusqlite::params![i as i64, data]).unwrap();
+            }
+        }
+        session_row(db, sessions, "ses_2", Some("ses_1"), "Soil", T);
+        projected_row(db, "ses_2", "msg_x", "user", 0, r#"{"text":"Check the soil"}"#);
+    }
+
+    #[test]
+    fn reads_every_form_of_version_2() {
+        let forms: [(&[&str], &str, bool); 3] = [
+            (&[FIRST, PROJECTION], "session", false),
+            (&[FIRST, SECOND], "session_v2", false),
+            (&[FIRST, SECOND, PARTS], "session_v2", true),
+        ];
+        for (schema, sessions, parts) in forms {
+            let dir = tempfile::tempdir().unwrap();
+            // The name of a test channel.
+            let db = make(&dir.path().join("opencode-next.db"), schema);
+            fill_v2(&db, sessions, parts);
+            let (got, warnings) = read_root(&OpenCode, dir.path(), &all());
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let want = ["User: Where do tomatoes go?", "Assistant: In the south bed.", "User: ls beds"];
+            assert_eq!(visible(&got[0]), want);
+            let want = [
+                "sun or shade",
+                r#"{"path":"beds.md"}"#,
+                "south: free",
+                "<background-result>done</background-result>",
+                "date changed",
+                "how to plant",
+                "south",
+                "So far: beds",
+            ];
+            assert_eq!(hidden(&got[0]), want);
+            assert_eq!(got[0].folders, ["/work/shop", "/work/garden"]);
+            assert_eq!(got[0].messages[0].time, Some(T));
+            assert_eq!((got[1].subagent, got[1].parent.as_deref()), (true, Some("opencode:ses_1")));
+            let (got, _) = read_root(&OpenCode, dir.path(), &Ask::default());
+            assert_eq!((got.len(), got[0].messages.len()), (1, 3));
+        }
+    }
+
+    #[test]
+    fn a_converted_session_is_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = make(&dir.path().join("opencode.db"), &[FIRST, SECOND, PARTS]);
+        let old = |id: &str, updated: i64, text: &str| {
+            session_row(&db, "session", id, None, "Old", updated);
+            message_row(&db, id, &format!("msg_{id}"), T, USER);
+            part_row(
+                &db,
+                id,
+                &format!("msg_{id}"),
+                &format!("prt_{id}"),
+                &format!(r#"{{"type":"text","text":"{text}"}}"#),
+            );
+        };
+        old("a", 10, "converted");
+        old("b", 10, "not converted yet");
+        session_row(&db, "session_v2", "a", None, "New", T);
+        projected_row(&db, "a", "msg_new", "user", 0, r#"{"text":"converted"}"#);
+        let said = || {
+            let (got, warnings) = read_root(&OpenCode, dir.path(), &Ask::default());
+            assert!(warnings.is_empty(), "{warnings:?}");
+            got.iter()
+                .map(|c| format!("{} {}", c.title.as_deref().unwrap_or(""), visible(c).join(" ")))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(said(), ["New User: converted", "Old User: not converted yet"]);
+        // Once everything is converted, a missing session was deleted.
+        db.execute_batch(r#"insert into kv values('migration.v1-v2', '{"phase":"completed"}', 1, 20)"#).unwrap();
+        assert_eq!(said(), ["New User: converted"]);
+        old("c", 30, "written later by version 1");
+        assert_eq!(said(), ["New User: converted", "Old User: written later by version 1"]);
+    }
+
+    #[test]
+    fn damaged_rows_are_counted_and_the_rest_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = make(&dir.path().join("opencode.db"), &[FIRST]);
+        fill_v1(&db);
+        message_row(&db, "ses_1", "msg_4", T, "{\"role\":");
+        message_row(&db, "ses_1", "msg_5", T, "{}");
+        part_row(&db, "ses_1", "msg_1", "prt_0", "[]");
+        part_row(&db, "ses_1", "msg_1", "prt_00", r#"{"type":"text","text":7}"#);
+        db.execute_batch("insert into part values('prt_b', 'msg_1', 'ses_1', 1, 1, x'00ff')").unwrap();
+        let other = make(&dir.path().join("opencode-dev.db"), &[FIRST, SECOND, PARTS]);
+        session_row(&other, "session_v2", "ses_7", None, "Beds", T);
+        projected_row(&other, "ses_7", "m1", "user", 0, r#"{"text":"Which bed?"}"#);
+        projected_row(&other, "ses_7", "m2", "hologram", 1, "{}");
+        projected_row(&other, "ses_7", "m3", "user", 2, "nothing");
+        let (got, warnings) = read_root(&OpenCode, dir.path(), &Ask::default());
+        assert_eq!(visible(&got[0]), SAID);
+        assert_eq!(visible(&got[1]), ["User: Which bed?"]);
+        assert_eq!(
+            warnings,
+            [
+                "1 messages have an unknown kind and were skipped",
+                "6 records in the database are damaged and were skipped"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_layout_is_reported() {
+        let strange: [&[&str]; 5] = [
+            &["create table notes(id text)"],
+            &["create table session_v3(id text primary key)"],
+            &["create table session(id text, name text)"],
+            &[FIRST, "alter table message rename column data to body"],
+            &[FIRST, SECOND, PARTS, "alter table session_part rename column data to body"],
+        ];
+        for schema in strange {
+            let dir = tempfile::tempdir().unwrap();
+            make(&dir.path().join("opencode.db"), schema);
+            let (_, warnings) = read_root(&OpenCode, dir.path(), &Ask::default());
+            assert_eq!(warnings, ["1 the database has an unknown layout, probably from another version"], "{schema:?}");
+        }
+    }
+
+    const SESSION_FILE: &str = r#"{"id":"ses_1","slug":"x","projectID":"p1","directory":"/work/shop","title":"Empty cart","version":"1.1.30","time":{"created":1893456000000,"updated":1893456000000}}"#;
+
+    /// The files of one conversation in the layout from 0.6 to 1.1.
+    fn json_files() -> Vec<(String, String)> {
+        let mut out = vec![("storage/session/p1/ses_1.json".to_owned(), SESSION_FILE.to_owned())];
+        for (id, data) in [("msg_1", USER), ("msg_2", REPLY), ("msg_3", SUMMARY)] {
+            out.push((format!("storage/message/ses_1/{id}.json"), data.into()));
+        }
+        out.extend(V1.iter().map(|(m, id, data)| (format!("storage/part/{m}/{id}.json"), (*data).to_owned())));
+        out
+    }
+
+    fn read_json(files: &[(String, String)], ask: &Ask) -> (Vec<Conversation>, Vec<String>) {
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (n.as_str(), d.as_bytes())).collect();
+        read_files(&OpenCode, &files, ask)
+    }
+
+    #[test]
+    fn reads_json_files() {
+        let mut files = json_files();
+        files.push((
+            "storage/session/p1/ses_2.json".into(),
+            r#"{"id":"ses_2","parentID":"ses_1","title":"Child session - 2030-01-01T00:00:00.000Z","time":{"archived":5}}"#.into(),
+        ));
+        let (got, warnings) = read_json(&files, &Ask::default());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(got.len(), 1);
+        assert_eq!(visible(&got[0]), SAID);
+        assert_eq!(got[0].messages.len(), 2);
+        assert_eq!(got[0].title.as_deref(), Some("Empty cart"));
+        assert_eq!(got[0].folders, ["/work/shop", "/work/shop/web"]);
+        assert_eq!((got[0].messages[0].key.as_str(), got[0].messages[0].time), ("msg_1", Some(T)));
+        let (got, _) = read_json(&files, &all());
+        assert_eq!(hidden(&got[0]), V1_HIDDEN);
+        assert!(got[1].subagent && got[1].archived && got[1].title.is_none());
+        assert_eq!(got[1].parent.as_deref(), Some("opencode:ses_1"));
+        assert!(read_json(&files, &Ask { since: Some(T + 9000), ..Ask::default() }).0.is_empty());
+    }
+
+    const OLD: &str = "project/work-shop/storage/session";
+
+    #[test]
+    fn reads_the_first_json_files() {
+        let session = r#"{"id":"ses_1","title":"Empty cart","time":{"created":1,"updated":1}}"#;
+        // The first versions: the parts are in the message.
+        let user = r#"{"id":"msg_1","role":"user","parts":[{"type":"text","text":"Why is the cart empty?"}],"metadata":{"time":{"created":1893456000000},"sessionID":"ses_1","tool":{}}}"#;
+        let reply = r#"{"id":"msg_2","role":"assistant","parts":[{"type":"step-start"},{"type":"tool-invocation","toolInvocation":{"state":"result","toolCallId":"c","toolName":"bash","args":{"command":"ls"},"result":"cart.json"}},{"type":"text","text":"The cookie expired."}],"metadata":{"time":{"created":1893456001000},"sessionID":"ses_1","tool":{},"assistant":{"system":["You are","helpful"],"path":{"cwd":"/work/shop","root":"/work/shop"},"summary":false}}}"#;
+        let summary = r#"{"id":"msg_3","role":"assistant","parts":[{"type":"text","text":"So far: carts"}],"metadata":{"time":{"created":1893456002000},"assistant":{"system":["You are","helpful"],"summary":true}}}"#;
+        let files = [
+            (format!("{OLD}/info/ses_1.json"), session.to_owned()),
+            (format!("{OLD}/message/ses_1/msg_1.json"), user.into()),
+            (format!("{OLD}/message/ses_1/msg_2.json"), reply.into()),
+            (format!("{OLD}/message/ses_1/msg_3.json"), summary.into()),
+        ];
+        let (got, warnings) = read_json(&files, &all());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(visible(&got[0]), SAID);
+        assert_eq!(hidden(&got[0]), ["You are\nhelpful", r#"{"command":"ls"}"#, "cart.json", "So far: carts"]);
+        assert_eq!(got[0].folders, ["/work/shop"]);
+        assert_eq!(got[0].messages[0].time, Some(T));
+
+        // Later ones, until 0.5: the parts have their own files.
+        let mut files = vec![(format!("{OLD}/info/ses_1.json"), session.to_owned())];
+        for (id, data) in [("msg_1", USER), ("msg_2", REPLY), ("msg_3", SUMMARY)] {
+            files.push((format!("{OLD}/message/ses_1/{id}.json"), data.into()));
+        }
+        files.extend(V1.iter().map(|(m, id, data)| (format!("{OLD}/part/ses_1/{m}/{id}.json"), (*data).to_owned())));
+        let (got, warnings) = read_json(&files, &all());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!((visible(&got[0]), hidden(&got[0])), (SAID.map(String::from).to_vec(), V1_HIDDEN.to_vec()));
+
+        // The later copy of the same session replaces it.
+        files.extend(json_files());
+        assert_eq!(read_json(&files, &Ask::default()).0.len(), 1);
+    }
+
+    #[test]
+    fn files_that_were_copied_into_the_database_are_not_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, data) in json_files() {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+        let db = make(&dir.path().join("opencode.db"), &[FIRST]);
+        assert_eq!(visible(&read_root(&OpenCode, dir.path(), &Ask::default()).0[0]), SAID);
+        fill_v1(&db);
+        db.execute_batch("update session set time_archived = 5").unwrap();
+        let (got, _) = read_root(&OpenCode, dir.path(), &Ask::default());
+        assert_eq!((got.len(), got[0].archived), (1, true));
+    }
+
+    #[test]
+    fn damaged_files_are_counted_and_the_rest_is_read() {
+        let mut files = json_files();
+        files.push(("storage/session/p1/ses_3.json".into(), "{\"id\":".into()));
+        files.push(("storage/message/ses_1/msg_4.json".into(), "".into()));
+        files.push(("storage/message/ses_1/msg_5.json".into(), "{}".into()));
+        files.push(("storage/part/msg_1/prt_0.json".into(), "[7]".into()));
+        let (got, warnings) = read_json(&files, &Ask::default());
+        assert_eq!(visible(&got[0]), SAID);
+        assert_eq!(warnings, ["4 files are not valid records and were skipped"]);
+    }
+
+    #[test]
+    fn damage_is_survived() {
+        survives_damage(&OpenCode, "storage/session/p1/ses_1.json", SESSION_FILE.as_bytes());
+        // The helper writes one file. Here the damage is in one of several.
+        let good = json_files();
+        for i in 1..good.len() {
+            for at in (0..good[i].1.len()).step_by(17) {
+                let mut files = good.clone();
+                files[i].1.truncate(at);
+                files[i].1.push_str(["", "\"", "}", "[{", "null}"][at % 5]);
+                read_json(&files, &all());
+            }
+        }
+    }
+
+    #[test]
+    fn variables_move_the_folder() {
+        let env = |vars: &[(&str, &str)]| Env {
+            home: "/home/me".into(),
+            vars: vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        };
+        let roots = |vars: &[(&str, &str)]| OpenCode.default_roots(&env(vars));
+        assert_eq!(roots(&[]), [PathBuf::from("/home/me/.local/share/opencode")]);
+        assert_eq!(roots(&[("OPENCODE_DB", ":memory:")]).len(), 1);
+        let got = roots(&[("XDG_DATA_HOME", "/x"), ("OPENCODE_DB", "mine.db")]);
+        assert_eq!(got, ["/x/opencode", "/x/opencode/mine.db"].map(PathBuf::from));
+        assert_eq!(roots(&[("OPENCODE_DB", "/y/a.db")])[1], PathBuf::from("/y/a.db"));
+    }
 }

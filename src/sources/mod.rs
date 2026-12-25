@@ -423,6 +423,10 @@ pub mod testing {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
             (seed >> 33) as usize % n.max(1)
         };
+        // One folder for all rounds: creating hundreds is slow on some computers.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         for round in 0..150 {
             let mut bytes = good.to_vec();
             match round % 5 {
@@ -456,7 +460,8 @@ pub mod testing {
                     bytes.splice(at..at, [0u8, 0xff, b'"', b'\n', b'{'].into_iter().take(1 + next(5)));
                 }
             }
-            read_files(adapter, &[(name, &bytes)], &Ask { hidden: true, subagents: true, ..Ask::default() });
+            std::fs::write(&path, bytes).unwrap();
+            read_root(adapter, dir.path(), &Ask { hidden: true, subagents: true, ..Ask::default() });
         }
     }
 }

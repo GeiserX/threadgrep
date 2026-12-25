@@ -3,7 +3,7 @@
 use crate::model::Resume;
 use std::collections::BTreeMap;
 
-pub const NAMES: [&str; 6] = ["id", "source", "folder", "title", "root", "environment"];
+pub const NAMES: [&str; 7] = ["id", "source", "folder", "title", "root", "environment", "session"];
 
 pub type Vars<'a> = BTreeMap<&'a str, String>;
 
