@@ -103,7 +103,11 @@ pub fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     while let Some(dir) = todo.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            if path.is_dir() { todo.push(path) } else { out.push((path.clone(), std::fs::read(&path).unwrap_or_default())) }
+            if path.is_dir() {
+                todo.push(path)
+            } else {
+                out.push((path.clone(), std::fs::read(&path).unwrap_or_default()))
+            }
         }
     }
     out.sort();

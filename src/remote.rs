@@ -3,6 +3,7 @@
 use crate::config::{Host, Settings};
 use crate::protocol::{ArchiveRoot, Code, Failure, Request, Response, VERSION};
 use crate::text;
+use serde_json::Value;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -65,6 +66,16 @@ pub fn ask(settings: &Settings, host: &Host, request: &Request) -> Result<Respon
         }
     }
     Err(Failure::new(Code::Broken, text::shorten(&why, 300)))
+}
+
+/// Another computer is not trusted to have cleaned its texts.
+fn clean(value: &mut Value) {
+    match value {
+        Value::String(s) => *s = text::clean(s),
+        Value::Array(all) => all.iter_mut().for_each(clean),
+        Value::Object(all) => all.values_mut().for_each(clean),
+        _ => {}
+    }
 }
 
 fn exchange(mut command: Command, body: &[u8], deadline: Instant, max: usize) -> Result<Response, String> {
@@ -135,7 +146,9 @@ fn exchange(mut command: Command, body: &[u8], deadline: Instant, max: usize) ->
             (None, None) => "ssh ended with no answer".into(),
         });
     };
-    let response: Response = serde_json::from_slice(line).map_err(|e| format!("unreadable answer: {e}"))?;
+    let mut value: Value = serde_json::from_slice(line).map_err(|e| format!("unreadable answer: {e}"))?;
+    clean(&mut value);
+    let response: Response = serde_json::from_value(value).map_err(|e| format!("unreadable answer: {e}"))?;
     if response.version != VERSION {
         return Err(format!(
             "it speaks version {} of the answer, not {VERSION}. Install the same threadgrep there",

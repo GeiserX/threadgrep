@@ -124,6 +124,7 @@ impl Adapter for Codex {
                 "session_meta" => {
                     // A fork repeats the records of its origin. Only the first
                     // one is about this session.
+                    let own = !has_meta || json::cow(p.id).is_some_and(|id| id == c.id);
                     if !has_meta {
                         has_meta = true;
                         c.subagent = json::cow(p.thread_source).is_some_and(|s| s == "subagent")
@@ -131,9 +132,7 @@ impl Adapter for Codex {
                             || p.source.is_some_and(|s| s.get().contains("subagent") || s.get() == "\"exec\"");
                         c.parent = parent(p.source);
                     }
-                    if json::cow(p.id).is_none_or(|id| id == c.id)
-                        && let Some(cwd) = json::cow(p.cwd)
-                    {
+                    if own && let Some(cwd) = json::cow(p.cwd) {
                         c.add_folder(&cwd);
                     }
                 }

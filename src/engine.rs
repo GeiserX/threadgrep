@@ -176,7 +176,7 @@ impl Engine<'_> {
         for (i, s) in all.iter().enumerate().filter(|(_, s)| wanted(s)) {
             jobs.extend(s.units(self.ctx, &mut seen).into_iter().map(|u| (i, u)));
         }
-        if archived != Archived::Exclude {
+        if self.policy.archive() && archived != Archived::Exclude {
             let own = self
                 .settings
                 .archives
@@ -237,7 +237,7 @@ impl Engine<'_> {
                 return Err(Failure::new(Code::Refused, format!("source \"{id}\" {why}")));
             }
         }
-        let archived = self.policy.archived(request.archived);
+        let archived = request.archived;
         let mut jobs = self.jobs(&all, &request.sources, archived, &request.archives);
         if jobs.is_empty() {
             return Err(Failure::new(Code::NothingToSearch, "no conversation store found"));
@@ -245,8 +245,10 @@ impl Engine<'_> {
         let read: BTreeMap<usize, (u64, u64)> = jobs.iter().map(|(i, _)| (*i, (0, 0))).collect();
         if let Some(since) = request.since {
             // A text file is not older than the last message in it. A database
-            // can have newer rows in its log, so it is always read.
-            jobs.retain(|(i, u)| all[*i].adapter.archive_files().is_none() || u.modified >= since);
+            // can have newer rows in its log, so it is always read. A date in the
+            // future says nothing about files.
+            let past = since < time::now();
+            jobs.retain(|(i, u)| !past || all[*i].adapter.archive_files().is_none() || u.modified >= since);
         }
         let links = self.links(&all);
         let filter = Filter {
@@ -366,8 +368,7 @@ impl Engine<'_> {
         let all = self.sources();
         let hidden = self.policy.hidden(request.hidden);
         let ask = Ask { hidden, subagents: true, since: None, id: Some(id.to_owned()) };
-        let archived = self.policy.archived(Archived::Include);
-        let jobs = self.jobs(&all, &[source.to_owned()], archived, &request.archives);
+        let jobs = self.jobs(&all, &[source.to_owned()], Archived::Include, &request.archives);
         let mut best: Option<(Conversation, &Job)> = None;
         for job in jobs.iter().filter(|(i, u)| all[*i].adapter.may_hold(u, id)) {
             all[job.0].adapter.read(&job.1, &ask, self.ctx, &mut |mut c| {

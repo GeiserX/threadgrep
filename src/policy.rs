@@ -3,7 +3,7 @@
 //! The rules are fixed when the program starts, from its own flags and config.
 //! Nothing in a request reaches this file.
 
-use crate::config::{Archived, Serve};
+use crate::config::Serve;
 use crate::context::Env;
 use crate::model::Conversation;
 use std::path::{Component, Path, PathBuf};
@@ -55,10 +55,6 @@ impl Policy {
 
     pub fn hidden(&self, asked: bool) -> bool {
         asked && !self.no_hidden
-    }
-
-    pub fn archived(&self, asked: Archived) -> Archived {
-        if self.no_archive { Archived::Exclude } else { asked }
     }
 
     /// Every folder that the conversation recorded must be allowed.
