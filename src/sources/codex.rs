@@ -51,6 +51,8 @@ struct Payload<'a> {
     #[serde(borrow)]
     source: Raw<'a>,
     #[serde(borrow)]
+    originator: Raw<'a>,
+    #[serde(borrow)]
     thread_source: Raw<'a>,
     #[serde(borrow)]
     thread_name: Raw<'a>,
@@ -157,6 +159,8 @@ impl Adapter for Codex {
                             .is_some_and(|s| matches!(&*s, "subagent" | "guardian_review" | "memory_consolidation"))
                             // A headless run (`codex exec`) has no person in it.
                             || p.source.is_some_and(|s| s.get().contains("subagent") || s.get().contains("\"internal\"") || s.get() == "\"exec\"");
+                        // The programs of Codex itself have it in their names.
+                        c.driven = json::cow(p.originator).is_some_and(|o| !o.to_lowercase().starts_with("codex"));
                         c.parent = parent(p.source);
                     }
                     if own && let Some(cwd) = json::cow(p.cwd) {

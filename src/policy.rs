@@ -6,7 +6,9 @@
 use crate::config::Serve;
 use crate::context::Env;
 use crate::exclude::Exclusions;
+use crate::logins::Logins;
 use crate::model::Conversation;
+use crate::sources::Link;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,6 +21,11 @@ pub struct Policy {
     no_archive: bool,
     no_hidden: bool,
     exclusions: Option<Arc<Exclusions>>,
+    /// Hide each conversation about which something is not known.
+    pub strict: bool,
+    pub no_subagents: bool,
+    pub logins: Option<Logins>,
+    is_restricted: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,15 +55,26 @@ impl Policy {
             no_archive: !serve.archive,
             no_hidden: !serve.hidden,
             exclusions: list.map(|f| Exclusions::load(f, env).map(Arc::new)).transpose()?,
+            strict: serve.strict,
+            no_subagents: !serve.subagents,
+            logins: Logins::load(serve, env)?,
+            is_restricted: serve.is_restricted(),
         })
     }
 
     pub fn is_restricted(&self) -> bool {
-        !self.under.is_empty()
-            || !self.sources.is_empty()
-            || self.no_archive
-            || self.no_hidden
-            || self.exclusions.is_some()
+        self.is_restricted
+    }
+
+    /// True when a conversation can be hidden for what another one says.
+    pub fn is_guarded(&self) -> bool {
+        self.exclusions.is_some() || self.strict || self.logins.is_some()
+    }
+
+    /// False for a subagent or a run without a person, when these are forbidden.
+    /// Without a link, nobody knows whether a person used the other program.
+    pub fn admits(&self, c: &Conversation, link: Option<&Link>) -> bool {
+        !(self.no_subagents && (c.subagent || link.map_or(c.driven, |l| l.subagent)))
     }
 
     pub fn exclusions(&self) -> Option<&Arc<Exclusions>> {

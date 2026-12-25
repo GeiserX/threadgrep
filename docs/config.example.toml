@@ -122,6 +122,17 @@
 # What no caller may see. docs/security.md describes the file. When it is
 # missing or not valid, every request is refused.
 #: exclude_file = "~/.config/threadgrep/exclude.toml"
+# true: hide every conversation about which something is not known: its folder, the one
+# that started it, or a record that cannot be read.
+#: strict = false
+# false: nothing about subagents and about runs without a person.
+#: subagents = true
+# Only conversations of these logins. * stands for any text. An unknown login is
+# not allowed. `login_of` is a file with lines such as "claude:<id> me@example.com"
+# or "~/.claude-work work". It can also be a command that prints such lines, as in
+# ["/usr/local/bin/logins", "--all"].
+#: logins = ["me@example.com"]
+#: login_of = "~/.config/threadgrep/logins"
 # `serve` ignores the variables of the tools, such as CODEX_HOME, because an ssh
 # session can bring its own. Name the ones that count here. Better, write the
 # folders under `roots` below.

@@ -146,6 +146,8 @@ pub struct Ctx {
     report: Arc<Report>,
     stopped: Arc<AtomicBool>,
     list: Option<Arc<Exclusions>>,
+    /// All that is stored must be readable, also without a list.
+    pub strict: bool,
     notes: Mutex<Notes>,
 }
 
@@ -160,6 +162,7 @@ impl Ctx {
             report: Arc::default(),
             stopped: Arc::default(),
             list: None,
+            strict: false,
             notes: Mutex::default(),
         }
     }
@@ -175,6 +178,7 @@ impl Ctx {
             report: self.report.clone(),
             stopped: self.stopped.clone(),
             list: self.list.clone(),
+            strict: self.strict,
             notes: Mutex::default(),
         }
     }
@@ -182,7 +186,7 @@ impl Ctx {
     /// The same limits with warnings of its own, which nobody sees. With a list,
     /// it listens for the words in it.
     pub fn quiet(&self, list: Option<Arc<Exclusions>>) -> Self {
-        Self { report: Arc::default(), stopped: Arc::default(), list, ..self.one() }
+        Self { report: Arc::default(), stopped: Arc::default(), list, strict: false, ..self.one() }
     }
 
     pub fn guard(&self) -> Guard {
@@ -230,10 +234,10 @@ impl Ctx {
         self.report.take()
     }
 
-    /// True when the words of an exclusion list are looked for in all that a
-    /// tool recorded. An adapter that reads more than it needs asks this first.
+    /// True when all that a tool recorded is looked at, for the words of an
+    /// exclusion list or in strict mode. An adapter that reads more than it needs asks this first.
     pub fn listens(&self) -> bool {
-        self.list.is_some()
+        self.list.is_some() || self.strict
     }
 
     /// Takes a record as it was stored, before anything is left out of it. It

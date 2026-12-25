@@ -85,6 +85,8 @@ pub struct Link {
     /// The conversation of this tool was deleted. Only its title still counts,
     /// for the exclusion list.
     pub deleted: bool,
+    /// The account that the other tool ran on. Empty when it is not recorded.
+    pub login: String,
     /// Marks of the user turns that no person typed. The inner tool cannot
     /// know this: to it, they came from the user.
     pub not_typed: std::sync::Arc<HashSet<u64>>,
@@ -284,6 +286,12 @@ impl Configured {
     /// The roots with their patterns replaced by the folders that match.
     pub fn roots(&self, ctx: &Ctx) -> Vec<(PathBuf, Place)> {
         self.roots.iter().flat_map(|(root, place)| self.expanded(root, ctx).into_iter().map(|r| (r, *place))).collect()
+    }
+
+    /// The roots from the config that are not on this computer.
+    pub fn missing_roots(&self, ctx: &Ctx) -> Vec<PathBuf> {
+        let own = self.roots.iter().filter(|(_, place)| *place == Place::Extra).map(|(root, _)| root);
+        own.filter(|root| !self.expanded(root, ctx).iter().any(|r| r.exists())).cloned().collect()
     }
 
     /// The folders that a root with `*` or `?` stands for. Each of them stays
@@ -518,10 +526,62 @@ pub fn stem(path: &Path) -> String {
 /// Calls `each` with every line of a text file and its number. `each` returns
 /// `None` for a line it cannot read. Such lines are counted and reported.
 pub fn records(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &str) -> Option<()>) {
+    let mut beside = Beside::new(source, unit, ctx);
     records_of_many(source, unit, ctx, |number, line| {
         ctx.hear(line, Spot::Line(number));
+        beside.look(number, line);
         each(number, line)
     });
+    beside.hear(source, ctx);
+}
+
+/// The files in the folder beside a transcript that has its name. Tools put long
+/// results there. Only the exclusion list looks at them.
+struct Beside {
+    /// The name of the folder, as a record would write it.
+    folder: String,
+    /// Each file with its name and the first line that names it.
+    files: Vec<(PathBuf, String, Option<u64>)>,
+}
+
+impl Beside {
+    fn new(source: &str, unit: &Unit, ctx: &Ctx) -> Self {
+        let mut files = Vec::new();
+        let mut todo = vec![unit.path.with_file_name(stem(&unit.path))];
+        if !ctx.listens() || todo[0] == unit.path {
+            todo.clear();
+        }
+        while let Some(folder) = todo.pop() {
+            for name in names_in(source, &folder, ctx) {
+                let path = folder.join(&name);
+                match path.symlink_metadata() {
+                    Ok(meta) if meta.is_dir() => todo.push(path),
+                    // The transcript of a subagent is a conversation of its own.
+                    Ok(meta) if meta.is_file() && name.starts_with("agent-") && name.contains(".jsonl") => {}
+                    Ok(meta) if meta.is_file() => files.push((path, name, None)),
+                    Ok(meta) if meta.is_symlink() && path.is_file() => files.push((path, name, None)),
+                    _ => ctx.warn(source, "a file beside a conversation cannot be read", Some(&path)),
+                }
+            }
+        }
+        Self { folder: format!("{}/", stem(&unit.path)), files }
+    }
+
+    fn look(&mut self, number: u64, line: &str) {
+        if !self.files.is_empty() && line.contains(&self.folder) {
+            for (_, name, at) in self.files.iter_mut().filter(|(.., at)| at.is_none()) {
+                *at = line.contains(name.as_str()).then_some(number);
+            }
+        }
+    }
+
+    fn hear(self, source: &str, ctx: &Ctx) {
+        for (path, _, at) in self.files {
+            if let Some(bytes) = side_file(source, &path, ctx) {
+                ctx.hear(&String::from_utf8_lossy(&bytes), at.map_or(Spot::Whole, Spot::Line));
+            }
+        }
+    }
 }
 
 /// The same for a file that holds several conversations. Here, `each` has to

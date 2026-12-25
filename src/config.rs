@@ -246,11 +246,47 @@ pub struct Serve {
     pub hidden: bool,
     /// A file with what no caller may see. Empty means none.
     pub exclude_file: String,
+    /// Hide what is not fully known: see docs/security.md.
+    pub strict: bool,
+    /// Subagents and runs without a person.
+    pub subagents: bool,
+    /// Patterns for the logins that a caller may see. Empty means all.
+    pub logins: Vec<String>,
+    /// Says which login a conversation belongs to.
+    pub login_of: LoginOf,
     /// Variables of the tools, such as `CODEX_HOME`, that count for the caller.
     pub variables: Vec<String>,
     pub max_seconds: u64,
     pub max_results: usize,
     pub request_kb: usize,
+}
+
+/// A list of logins: a file, or a command that prints it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, expecting = "expected the path of a file, or a list with a command and its arguments")]
+pub enum LoginOf {
+    File(String),
+    Command(Vec<String>),
+}
+
+impl Default for LoginOf {
+    fn default() -> Self {
+        Self::File(String::new())
+    }
+}
+
+impl Serve {
+    /// Some rule limits what the caller may see.
+    pub fn is_restricted(&self) -> bool {
+        !self.only_under.is_empty()
+            || !self.sources.is_empty()
+            || !self.archive
+            || !self.hidden
+            || !self.exclude_file.is_empty()
+            || self.strict
+            || !self.subagents
+            || !self.logins.is_empty()
+    }
 }
 
 impl Default for Serve {
@@ -261,6 +297,10 @@ impl Default for Serve {
             archive: true,
             hidden: true,
             exclude_file: String::new(),
+            strict: false,
+            subagents: true,
+            logins: vec![],
+            login_of: LoginOf::default(),
             variables: vec![],
             max_seconds: 50,
             max_results: 100,
@@ -698,6 +738,18 @@ impl Loaded {
         if s.serve.exclude_file.is_empty() && matches!(self.origins.get("serve.exclude_file"), Some(Origin::Flag(_))) {
             bad("serve.exclude_file", "names no file".into());
         }
+        if s.serve.logins.iter().any(|l| l.trim().is_empty()) {
+            bad("serve.logins", "has an empty name".into());
+        }
+        match &s.serve.login_of {
+            LoginOf::Command(words) if words.first().is_none_or(String::is_empty) => {
+                bad("serve.login_of", "names no command".into());
+            }
+            of if s.serve.logins.is_empty() && *of != LoginOf::default() => {
+                bad("serve.login_of", "has no effect without serve.logins".into());
+            }
+            _ => {}
+        }
 
         for (key, value, low, high) in [
             ("search.limit", s.search.limit as f64, 1.0, 1000.0),
@@ -850,6 +902,11 @@ impl Loaded {
         }
         if !s.serve.exclude_file.is_empty() {
             folder("serve.exclude_file".into(), &s.serve.exclude_file);
+        }
+        if let LoginOf::File(path) = &s.serve.login_of
+            && !path.is_empty()
+        {
+            folder("serve.login_of".into(), path);
         }
         s.serve.only_under.iter().for_each(|r| folder("serve.only_under".into(), r));
         out

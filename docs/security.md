@@ -50,6 +50,10 @@ The serving side sets these, with flags or in the `[serve]` section of its own c
 | `--no-archive` | `archive = false` | No archived conversations and no archive folders |
 | `--no-hidden` | `hidden = false` | Never return injected instructions, thinking or tool text |
 | `--exclude-file FILE` | `exclude_file` | Leave out what an [exclusion list](#exclusion-list) names |
+| `--strict` | `strict = true` | Hide every conversation about which something is [not known](#strict-mode) |
+| `--no-subagents` | `subagents = false` | Nothing about subagents and runs without a person, whatever the caller asks |
+| `--only-login LOGIN` | `logins` | Only conversations of this [login](#logins). Can be repeated |
+| `--login-of FILE` | `login_of` | Says which login a conversation belongs to |
 | `--max-seconds N` | `max_seconds` | End every request after this time. The default is 50 |
 | | `max_results` | Most conversations in one answer. The default is 100 |
 | | `request_kb` | Largest request. The default is 64 KB |
@@ -71,6 +75,48 @@ The caller controls the bytes on standard input. threadgrep treats them as data:
 - The config of the serving side can name archive folders. A caller can name some only when `serve` runs with `--allow-caller-roots`, and that flag cannot be combined with a restriction.
 - A request must arrive within 10 seconds.
 - If the config is not valid, or if a folder in a rule does not exist, `serve` refuses every request. The answer does not say why, because the reason can quote the config. Run `threadgrep config check` on that computer to see it.
+
+## Strict mode
+
+Without strict mode, a rule hides what it recognizes. With `--strict`, something that cannot be known also hides a conversation. It works with every other rule and also alone.
+
+A conversation is hidden in these cases:
+
+- It has no recorded folder, or one of its folders does not exist any more.
+- Its origin is not known or was deleted. That is the conversation that started it, that it was forked from, or that it continues. An agent run by a script or by another program has no known origin, unless a thread of T3 Code names it.
+- Its thread in T3 Code was deleted or has no message left.
+- A record of it is damaged or cannot be read. This includes tool calls.
+
+What came out of a hidden conversation is hidden too: its subagents, forks and copies. A conversation stays visible when only a subagent of it is hidden for its folder or its origin. An unreadable record hides all that belongs together.
+
+`serve` refuses every request when something that it needs is missing:
+
+- The T3 Code database. It says which conversations of other tools belong together. If the computer has none, write `enabled = false` under `[sources.t3code]`.
+- The data of a source in `serve.sources`.
+- A root or an archive folder that the config names.
+
+`threadgrep config check` names what is missing.
+
+Strict mode hides much. Tools delete old sessions and work in folders that are removed later. The number in `LEFT OUT` shows how many conversations that affects.
+
+## Logins
+
+`--only-login` allows the conversations of some accounts only. `*` stands for any text, and capitals do not matter. A conversation whose login is not known is not allowed.
+
+T3 Code records an account for each thread and each session that it runs. That is the id of the provider in its settings. Most other tools do not record the account in a transcript, so you tell it in a list:
+
+```text
+# a conversation, or everything stored below a folder, and then the login
+claude:5f0c2f8e-0000-4000-8000-000000000001  me@example.com
+~/.claude-work  work@example.com
+```
+
+Name the file with `--login-of` or with `login_of`. In the config it can also be a command that prints such lines, as in `login_of = ["/usr/local/bin/logins", "--all"]`. The command runs for each request, without a shell and without the environment of the caller, and has 10 seconds. If the file or the command fails, every request is refused.
+
+- A line about a conversation counts more than a line about a folder.
+- When several logins are known for a conversation, all of them must be allowed.
+- A subagent without a login of its own has that of the conversation that started it.
+- The subagents, forks and copies of a conversation that is not allowed are hidden too. A conversation that started a subagent on another login stays visible, with the answer of that subagent in it.
 
 ## Exclusion list
 
@@ -106,12 +152,17 @@ folders = ["~/projects/shop"]
 [[terms]]
 words = ["JB"]
 whole_words = true
+
+# Regular expressions, for names that follow a rule.
+[[terms]]
+patterns = ['\bJB-\d{4}\b']
 ```
 
 Name the file with `--exclude-file` in the forced command, or with `exclude_file` in the `[serve]` section. Then run `threadgrep config check --set serve.exclude_file='"~/.config/threadgrep/exclude.toml"'` to see whether it is valid.
 
 - Matching ignores case, accents, spacing and punctuation. `Juniper Bay` also finds `juniper-bay`, `JUNIPERBAY` and `juniper_bay_api`. The same goes for titles and folder names.
 - Wide letters, ligatures and letters in circles count as the plain letters. Escapes such as `&#74;`, `%4A` and `\u004a` are resolved first.
+- `patterns` uses the syntax of the [regex crate](https://docs.rs/regex/latest/regex/#syntax). Capitals do not matter. A pattern sees the text with its spaces and punctuation, and also with plain letters in place of accents and wide letters. The time to match grows only with the length of the text. A pattern that is not valid, too large or that matches an empty text makes the list invalid, and `serve` then refuses every request.
 - When two sections apply to a conversation, the stricter one counts.
 - The list applies to every source, to subagents, to archives and to `show`. `show` answers for a hidden conversation as if it did not exist.
 - If one record of a conversation is hidden, its copies in other tools, its subagents and the conversation that started it are hidden too. A fork and its origin also hide each other, as far as [the tool records the origin](#forks).
@@ -121,6 +172,8 @@ Name the file with `--exclude-file` in the forced command, or with `exclude_file
 - With `hide = "messages"`, a message is also hidden when an attachment, a reminder, a linked pull request or a tool result that was recorded with it contains the word. When threadgrep cannot tell which message such a record belongs to, the whole conversation is hidden.
 - A title rule counts for every title that a conversation had, as far as the tool keeps the old ones.
 - A `roots` rule counts for the path in the config, for every link on the way, and for the real place of the file.
+- Words, patterns and bare names in `folders` are also looked for in the remotes of the git repository around a folder. When its configuration is there and cannot be read, the conversation is hidden.
+- The title of a project in T3 Code counts as a title. Text files in the folder beside a transcript that has its name count as tool text. Claude Code keeps long tool results there.
 - With a folder rule, a conversation without a known folder is hidden. A git worktree counts as part of its repository, as long as it still exists.
 - The answer holds one number: how many conversations were left out, wholly or in part. It counts what a title, a folder, a store or a visible message hides. It is the same for every request, so a caller cannot use it to test for a word. Subagents and copies are counted separately.
 - When only tool text, an attachment or another text that is never shown hides a conversation, the answer does not mention it at all. The number of conversations that were searched still includes it.
@@ -141,7 +194,7 @@ Unless the damage is in a text that is never shown, the answer then has the warn
 
 - The list is missing, cannot be read, has a mistake or has no rule.
 - The time limit passes before all messages are read.
-- The database of T3 Code cannot be read. It says which conversations of other tools belong together, so nobody can know what to hide. A database that is not there at all does not stop the search.
+- The database of T3 Code cannot be read. It says which conversations of other tools belong together, so nobody can know what to hide. A database that is not there at all stops the search only in [strict mode](#strict-mode).
 
 If the time limit passes later, the answer holds the conversations that were checked until then, and `incomplete` is `true`.
 
@@ -164,6 +217,7 @@ Where the answer is no, a fork is judged by its own text, title and folder. The 
 
 ### What the list cannot do
 
+- It does not follow `include` in the configuration of a repository. A folder that was deleted has no remotes any more. Strict mode hides its conversations.
 - It compares letters. A nickname, a translation, a misspelling, or a letter from another alphabet that looks the same is not found. Neither is a word inside an image.
 - It does not look at field names of only letters, digits and `_`, at ids, or at encoded data of 200 characters or more, such as a picture.
 - It does not check sources that are switched off, or files that `exclude_files` skips. The caller gets nothing from them either, but a title or a word that is only there hides no copy elsewhere.
@@ -178,9 +232,10 @@ A conversation records the folders that it ran in. threadgrep follows symlinks a
 
 - A conversation without a recorded folder, or with a relative one, is left out and counted.
 - A folder that no longer exists is compared as it is written. threadgrep cannot know whether it was a symlink.
-- A damaged line cannot be read, so a folder that only this line names is not checked. With an exclusion list, the whole conversation is hidden instead.
+- A damaged line cannot be read, so a folder that only this line names is not checked. With an exclusion list or in strict mode, the whole conversation is hidden instead.
 - A git worktree outside the allowed folder is outside, even when its repository is inside.
 - A subagent is judged by its own folders.
+- With `--no-subagents`, a session that another program started counts as a run without a person, unless a thread of T3 Code names it. threadgrep recognizes such runs of Claude Code, Codex and T3 Code. For other tools, it knows only the subagents that they record.
 
 ## What this does not protect
 

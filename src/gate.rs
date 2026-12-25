@@ -5,6 +5,7 @@
 //! for. [`Gate::check`] then reads everything that is stored about a few of them:
 //! those that would be returned, with all that belongs to them.
 
+use crate::config::Settings;
 use crate::context::{Ctx, Lost};
 use crate::engine::{Engine, Job};
 use crate::exclude::{Exclusions, Left};
@@ -24,8 +25,19 @@ struct Record {
     source: usize,
     job: usize,
     left: Left,
-    /// Outside the allowed folders, or archived.
+    /// Outside the allowed folders, archived, or a subagent where none may pass.
     refused: bool,
+    /// Those that started it or that it was copied from.
+    origins: Vec<String>,
+    /// Its other names. These are the same conversation.
+    copies: Vec<String>,
+    /// Something started it that was not a person in this tool.
+    is_started: bool,
+    is_subagent: bool,
+    /// Its folder is not known, or its login is not allowed.
+    is_barred: bool,
+    /// Nothing tells its login.
+    is_nobody: bool,
     /// Never shown, so it does not count as left out.
     gone: bool,
     /// Messages that a caller can search.
@@ -35,6 +47,8 @@ struct Record {
 pub struct Gate<'a> {
     policy: &'a Policy,
     list: Option<Arc<Exclusions>>,
+    /// One conversation can decide about others.
+    is_guarded: bool,
     threads: usize,
     /// Its warnings go nowhere: they can come from what the caller may not see.
     quiet: Ctx,
@@ -63,8 +77,45 @@ pub struct Gate<'a> {
 fn unknown() -> Failure {
     Failure::new(
         Code::Broken,
-        "a conversation store could not be read to check the exclusion list, so nothing was searched",
+        "a conversation store could not be read to check what may be shown, so nothing was searched",
     )
+}
+
+/// What strict mode needs and what is not there: T3 Code, which says which
+/// conversations of other tools belong together, every source that the policy
+/// names, and every root in the config.
+pub fn missing(settings: &Settings, ctx: &Ctx) -> Vec<String> {
+    let serve = &settings.serve;
+    if !serve.strict {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    let quiet = ctx.quiet(None);
+    let all = sources::configured(settings, &ctx.env);
+    for id in serve.sources.iter().filter(|id| !all.iter().any(|s| s.enabled && s.adapter.id() == **id)) {
+        out.push(format!("{id}: it is allowed in serve.sources and switched off"));
+    }
+    for s in all.iter().filter(|s| s.enabled) {
+        let id = s.adapter.id();
+        out.extend(s.missing_roots(&quiet).into_iter().map(|r| format!("{id}: {} is not there", r.display())));
+        let is_needed = s.adapter.drives_others() || serve.sources.iter().any(|o| o == id);
+        if is_needed && s.units(&quiet, &mut HashSet::new()).is_empty() {
+            let off = format!("If this computer has none, write `enabled = false` under [sources.{id}]");
+            out.push(format!("{id}: no conversations were found. {off}"));
+        }
+    }
+    for a in settings.archives.iter().filter(|a| a.host.is_none() && serve.archive) {
+        if !ctx.env.expand(&a.path).exists() && !a.path.contains(['*', '?']) {
+            out.push(format!("archives: {} is not there", a.path));
+        }
+    }
+    out
+}
+
+/// A folder that is on this computer.
+fn is_known(folder: &str) -> bool {
+    let path = Path::new(folder);
+    path.is_absolute() && path.is_dir()
 }
 
 impl<'a> Gate<'a> {
@@ -72,16 +123,22 @@ impl<'a> Gate<'a> {
     pub fn new(engine: &Engine<'a>, only: Option<&str>) -> Result<Self, Failure> {
         let (policy, ctx) = (engine.policy, engine.ctx);
         let list = policy.exclusions().cloned();
+        let is_guarded = policy.is_guarded();
+        if !missing(engine.settings, ctx).is_empty() {
+            return Err(unknown());
+        }
         let mut all = sources::configured(engine.settings, &ctx.env);
         all.retain(|s| {
             let id = s.adapter.id();
-            s.enabled && (list.is_some() || policy.source(id) && only.is_none_or(|o| o == id))
+            let tells = policy.no_subagents && s.adapter.drives_others();
+            s.enabled && (is_guarded || tells || policy.source(id) && only.is_none_or(|o| o == id))
         });
         let mut gate = Self {
             policy,
             threads: engine.threads(),
             quiet: ctx.quiet(list.clone().filter(|l| l.needs_hidden_text())),
             list,
+            is_guarded,
             all: Arc::new(all),
             jobs: vec![],
             links: HashMap::new(),
@@ -94,11 +151,12 @@ impl<'a> Gate<'a> {
             excluded: 0,
             counts: BTreeMap::new(),
         };
+        gate.quiet.strict = policy.strict;
         for (i, s) in gate.all.iter().enumerate() {
             let ctx = gate.quiet.one();
             let mut seen = HashSet::new();
             let mut units = s.units(&ctx, &mut seen);
-            if policy.archive() || gate.list.is_some() {
+            if policy.archive() || is_guarded {
                 for a in engine.settings.archives.iter().filter(|a| a.host.is_none() && a.source == s.adapter.id()) {
                     units.extend(s.archive(&ctx.env.expand(&a.path), &a.files, &ctx, &mut seen));
                 }
@@ -111,7 +169,7 @@ impl<'a> Gate<'a> {
             let missed = ctx.lost();
             if missed.unit {
                 gate.has_holes = true;
-                if s.adapter.drives_others() && gate.list.is_some() {
+                if s.adapter.drives_others() && is_guarded {
                     return Err(unknown());
                 }
                 gate.lost.sources.insert(s.adapter.id().to_owned());
@@ -137,7 +195,7 @@ impl<'a> Gate<'a> {
         new: impl Fn() -> T + Sync,
         visit: impl Fn(&Job, Conversation, Left, &mut T) + Sync,
     ) -> Result<Vec<T>, Failure> {
-        let ask = Ask { hidden, subagents: true, every: self.list.is_some(), ..Ask::default() };
+        let ask = Ask { hidden, subagents: true, every: self.is_guarded, ..Ask::default() };
         let next = AtomicUsize::new(0);
         let results = Mutex::new((Vec::new(), std::mem::take(&mut self.lost), false));
         // Nothing listens here: that is the work of `check`.
@@ -203,7 +261,7 @@ impl<'a> Gate<'a> {
     }
 
     fn settle(&mut self, records: Vec<Record>, lost: Lost, holes: bool) -> Result<(), Failure> {
-        if self.list.is_none() {
+        if !self.is_guarded {
             // Folders are recorded in the conversation, so nothing else counts.
             self.families = Families::new(&records, &[], &Lost::default());
             return Ok(());
@@ -214,15 +272,18 @@ impl<'a> Gate<'a> {
         self.has_holes |= holes;
         let pairs: Vec<_> = self.links.values().flatten().map(|l| [l.inner.clone(), l.outer.clone()]).collect();
         self.families = Families::new(&records, &pairs, &lost);
+        let barred = self.barred(&records, &pairs);
+        self.families.open.retain(|name| !barred.contains(name.as_str()));
         let mut out = HashSet::new();
         for r in &records {
             let name = r.names[0].as_str();
             let Some(family) = self.families.of(name) else { continue };
             let closed = self.families.closed.contains(&family);
-            if !r.gone && (closed || r.refused || r.left != Left::All) {
+            let refused = r.refused || barred.contains(name);
+            if !r.gone && (closed || refused || r.left != Left::All) {
                 out.insert(name);
             }
-            if !r.gone && !closed && !r.refused && r.messages > 0 {
+            if !r.gone && !closed && !refused && r.messages > 0 {
                 let sum = self.counts.entry(r.source).or_default();
                 *sum = (sum.0 + 1, sum.1 + r.messages);
             }
@@ -243,6 +304,53 @@ impl<'a> Gate<'a> {
         Ok(())
     }
 
+    /// The conversations that strict mode or their login keeps from the caller.
+    /// What came out of a hidden one is hidden too, because it can hold the same
+    /// text. So are its copies. The one that it came from stays.
+    fn barred<'r>(&self, records: &'r [Record], pairs: &'r [[String; 2]]) -> HashSet<&'r str> {
+        let mut out: HashSet<&str> = HashSet::new();
+        if !self.policy.strict && self.policy.logins.is_none() {
+            return out;
+        }
+        let there: HashSet<&str> = records.iter().filter(|r| !r.gone).map(|r| r.names[0].as_str()).collect();
+        let mut leads: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut todo = Vec::new();
+        for r in records {
+            let name = r.names[0].as_str();
+            r.origins.iter().for_each(|o| leads.entry(o).or_default().push(name));
+            for copy in &r.copies {
+                leads.entry(copy).or_default().push(name);
+                leads.entry(name).or_default().push(copy);
+            }
+            let has_origin = r.origins.iter().any(|o| there.contains(o.as_str()));
+            let is_orphan = r.is_started && !has_origin || r.origins.iter().any(|o| !there.contains(o.as_str()));
+            // A subagent works on the login of the one that started it.
+            let is_nobody = r.is_nobody && !(r.is_subagent && has_origin);
+            if r.is_barred || is_nobody || self.policy.strict && is_orphan {
+                todo.push(name);
+            }
+        }
+        for [inner, outer] in pairs {
+            leads.entry(inner).or_default().push(outer);
+            leads.entry(outer).or_default().push(inner);
+        }
+        while let Some(name) = todo.pop() {
+            if out.insert(name) {
+                todo.extend(leads.get(name).into_iter().flatten());
+            }
+        }
+        out
+    }
+
+    /// Whether it breaks a rule about folders or logins by itself, and whether
+    /// its login is not known.
+    fn is_barred(&self, c: &Conversation, links: &[Link], files: &[PathBuf]) -> (bool, bool) {
+        let told: Vec<&str> = links.iter().map(|l| l.login.as_str()).collect();
+        let allowed = self.policy.logins.as_ref().map(|l| l.allows(c, files, &told));
+        let is_lost = self.policy.strict && (c.folders.is_empty() || !c.folders.iter().all(|f| is_known(f)));
+        (is_lost || allowed == Some(Some(false)), allowed == Some(None))
+    }
+
     /// What the rules say about a conversation as far as the survey reads it.
     fn record(&self, job: usize, c: &mut Conversation, files: &[PathBuf]) -> Record {
         let (source, unit) = &self.jobs[job];
@@ -250,7 +358,11 @@ impl<'a> Gate<'a> {
         c.archived |= unit.place == Place::Archive || known.iter().any(|l| l.archived && !l.deleted);
         let mut names = vec![c.key()];
         names.extend(c.aliases.iter().chain(&c.parent).chain(&c.family).cloned());
-        let refused = self.policy.check(c).is_err();
+        let link = known.iter().rfind(|l| !l.deleted);
+        let refused = self.policy.check(c).is_err() || !self.policy.admits(c, link);
+        let mut origins: Vec<String> = c.parent.iter().chain(&c.family).cloned().collect();
+        origins.extend(known.iter().map(|l| l.outer.clone()));
+        let (is_barred, is_nobody) = self.is_barred(c, known, files);
         let titles: Vec<&str> = known.iter().filter_map(|l| l.title.as_deref()).collect();
         // Text that was asked for in addition waits for `check`, so that the
         // counts are the same for every request.
@@ -259,7 +371,21 @@ impl<'a> Gate<'a> {
         let left = self.list.as_ref().map_or(Left::All, |l| l.apply(c, &titles, files));
         let messages = c.messages.iter().filter(|m| !m.text.trim().is_empty()).count() as u64;
         c.messages.extend::<Vec<_>>(hidden);
-        Record { names, source: *source, job, left, refused, gone: c.gone, messages }
+        Record {
+            names,
+            source: *source,
+            job,
+            left,
+            refused,
+            origins,
+            copies: c.aliases.clone(),
+            is_started: c.subagent || c.driven,
+            is_subagent: c.subagent,
+            is_barred,
+            is_nobody,
+            gone: c.gone,
+            messages,
+        }
     }
 
     fn missed(&self, adapter: &dyn Adapter, unit: &Unit, ctx: &Ctx) -> Lost {
@@ -364,12 +490,11 @@ impl<'a> Gate<'a> {
         if ctx.expired() || missed.unit || !missed.sources.is_empty() || missed.names.iter().any(is_ours) {
             return false;
         }
-        let Some(list) = &self.list else { return true };
         if found.is_empty() {
             // Its folder is not known. A record that the survey saw is gone now.
             let absent = self.absent.get(&family).into_iter().flatten();
             let is_absent = absent.filter_map(|n| n.split_once(':')).any(|n| n == (adapter.id(), id));
-            return is_absent && !list.hides(&[], &ctx.heard_about(id));
+            return is_absent && !self.list.as_ref().is_some_and(|l| l.hides(&[], &ctx.heard_about(id)));
         }
         let heard = ctx.heard(id);
         let files = ways_to(&unit.path, &self.aliases[*source]);
@@ -377,16 +502,23 @@ impl<'a> Gate<'a> {
             let known = self.links.get(&c.key()).map_or(&[][..], Vec::as_slice);
             c.archived |= unit.place == Place::Archive || known.iter().any(|l| l.archived && !l.deleted);
             let titles: Vec<&str> = known.iter().filter_map(|l| l.title.as_deref()).collect();
-            // Before a rule takes the folder away.
-            let is_allowed = self.policy.check(&c).is_ok();
-            if list.hides(&c.folders, &heard) || !list.mute(&mut c, &titles, &heard) {
-                return false;
+            // Asked again, because it can have moved since the survey, and before a
+            // rule takes the folder away.
+            let is_open = self.is_open(&c.key())
+                && self.policy.check(&c).is_ok()
+                && self.policy.admits(&c, known.iter().rfind(|l| !l.deleted))
+                && !self.is_barred(&c, known, &files).0;
+            let mut left = Left::All;
+            if let Some(list) = &self.list {
+                if list.hides(&c.folders, &heard) || !list.mute(&mut c, &titles, &heard) {
+                    return false;
+                }
+                left = list.apply(&mut c, &titles, &files);
             }
-            let left = list.apply(&mut c, &titles, &files);
             if left == Left::Nothing {
                 return false;
             }
-            if !c.gone && is_allowed {
+            if !c.gone && is_open {
                 visit(c, left);
             }
         }
@@ -490,6 +622,12 @@ mod tests {
             job: 0,
             left,
             refused: false,
+            origins: vec![],
+            copies: vec![],
+            is_started: false,
+            is_subagent: false,
+            is_barred: false,
+            is_nobody: false,
             gone: false,
             messages: 1,
         };

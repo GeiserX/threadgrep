@@ -90,7 +90,8 @@ impl Adapter for T3Code {
                     n.thread_id, t.title, case when json_valid(t.payload_json) then {SUBAGENT} end, \
                     t.archived_at is not null, case when json_valid(t.payload_json) then {folder} end, \
                     t.thread_id is null or t.deleted_at is not null, json_valid(n.payload_json) is 1, \
-                    t.thread_id is null or json_valid(t.payload_json) is 1 \
+                    t.thread_id is null or json_valid(t.payload_json) is 1, \
+                    case when json_valid(n.payload_json) then json_extract(n.payload_json,'$.providerInstanceId') end \
              from {NATIVE} n left join {THREADS} t on t.thread_id = n.thread_id where n.thread_id is not null"
             )
         };
@@ -98,7 +99,7 @@ impl Adapter for T3Code {
             if !db::has_columns(db, &[(NATIVE, &["thread_id", "driver", "payload_json"])])? {
                 return Ok(vec![]);
             }
-            let mut stmt = db.prepare(&query(&folder(db)?))?;
+            let mut stmt = db.prepare_cached(&query(&folder(db)?))?;
             let mut rows = stmt.query([])?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
@@ -127,6 +128,7 @@ impl Adapter for T3Code {
                         archived: row.get(5)?,
                         folder: row.get(6).unwrap_or_default(),
                         deleted: row.get(7)?,
+                        login: row.get::<_, Option<String>>(10).unwrap_or_default().unwrap_or_default(),
                     });
                 }
             }
@@ -198,7 +200,7 @@ impl Adapter for T3Code {
             Err(why) => ctx.warn(ID, format!("the database {why}"), Some(&unit.path)),
         }
         for c in &mut all {
-            c.titles = titles.remove(&c.id).unwrap_or_default();
+            c.titles.extend(titles.remove(&c.id).unwrap_or_default());
         }
         if ask.every {
             // The log can know a thread that has no record any more.
@@ -245,7 +247,7 @@ fn old_titles(unit: &Unit, ask: &Ask, ctx: &Ctx) -> HashMap<String, Vec<String>>
                     "select distinct t.{thread}, case when json_valid(t.payload_json) then json_extract(t.payload_json,'$.title') end \
                  from {table} t where {about} and t.payload_json like '%\"title\"%'"
                 );
-                let mut stmt = db.prepare(&query)?;
+                let mut stmt = db.prepare_cached(&query)?;
                 let mut rows = stmt.query([&ask.id])?;
                 while let Some(row) = rows.next()? {
                     if let (Ok(id), Ok(title)) = (row.get::<_, String>(0), lossy(row, 1)) {
@@ -280,6 +282,12 @@ fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>
         if !db::has_columns(db, &wanted)? {
             return Ok(None);
         }
+        // The title of the project is never shown, but it can hold a name.
+        let project = if db::has_columns(db, &[("projection_projects", &["project_id", "title"])])? {
+            "(select p.title from projection_projects p where p.project_id = t.project_id)"
+        } else {
+            "null"
+        };
         // `?2 is null or` would keep SQLite from using its index.
         let own = if ask.id.is_some() { "t.thread_id = ?2" } else { "?2 is null" };
         let query = format!(
@@ -288,12 +296,12 @@ fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>
                     json_extract(t.payload_json,'$.lineage.rootThreadId'), \
                     json_extract(t.payload_json,'$.forkedFrom.threadId'), \
                     json_extract(t.payload_json,'$.delegatedFrom.threadId'), \
-                    t.deleted_at is not null \
+                    t.deleted_at is not null, json_extract(t.payload_json,'$.providerInstanceId'), {project} \
              from {THREADS} t where (?3 or t.deleted_at is null) and json_valid(t.payload_json) \
                and (?1 or not {SUBAGENT}) and {own} order by t.rowid",
             folder(db)?
         );
-        let mut stmt = db.prepare(&query)?;
+        let mut stmt = db.prepare_cached(&query)?;
         let mut rows = stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id, ask.every])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
@@ -309,14 +317,31 @@ fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>
                 row.get::<_, Option<String>>(i).unwrap_or_default().iter().for_each(|other| c.relate(other));
             }
             c.gone = row.get(9)?;
+            c.logins.extend(row.get::<_, Option<String>>(10).unwrap_or_default());
+            c.titles.extend(row.get::<_, Option<String>>(11).unwrap_or_default());
             out.push(c);
+        }
+        if ask.every && db::has_columns(db, &[(NATIVE, &["thread_id", "payload_json"])])? {
+            // A thread can have moved from one account to another.
+            let own = if ask.id.is_some() { "thread_id = ?1" } else { "?1 is null" };
+            let query = format!(
+                "select distinct thread_id, coalesce(json_extract(payload_json,'$.providerInstanceId'),'') \
+                 from {NATIVE} where json_valid(payload_json) and thread_id is not null and {own}"
+            );
+            let mut logins: HashMap<String, Vec<String>> = HashMap::new();
+            let mut stmt = db.prepare_cached(&query)?;
+            let mut rows = stmt.query([&ask.id])?;
+            while let Some(row) = rows.next()? {
+                logins.entry(row.get(0)?).or_default().push(row.get(1).unwrap_or_default());
+            }
+            out.iter_mut().for_each(|c| c.logins.extend(logins.remove(&c.id).unwrap_or_default()));
         }
         let shown = if ask.every { "" } else { "deleted_at is null and" };
         let query = format!(
             "select t.thread_id from {THREADS} t where {shown} json_valid(t.payload_json) is not 1 and {}",
             own.replace("?2", "?1")
         );
-        let mut stmt = db.prepare(&query)?;
+        let mut stmt = db.prepare_cached(&query)?;
         let mut rows = stmt.query([&ask.id])?;
         while let Some(row) = rows.next()? {
             ctx.lose(format!("{ID}:{}", row.get::<_, String>(0)?));
