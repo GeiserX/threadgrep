@@ -115,7 +115,7 @@ Name the file with `--exclude-file` in the forced command, or with `exclude_file
 - When two sections apply to a conversation, the stricter one counts.
 - The list applies to every source, to subagents, to archives and to `show`. `show` answers for a hidden conversation as if it did not exist.
 - If one record of a conversation is hidden, its copies in other tools, its subagents and the conversation that started it are hidden too.
-- A word is looked for in everything that the tool stored: thinking, tool text, injected text, attachments and fields that threadgrep does not know. The caller does not get these texts. This reads much more. `hidden_text = false` at the top of the file switches it off for speed.
+- A word is looked for in everything that the tool stored: thinking, tool text, injected text, attachments and fields that threadgrep does not know. The caller does not get these texts. This reads much more: on a Mac with about 10 GB of history, a request with a word rule took 14 seconds, and 7 without these texts. `hidden_text = false` at the top of the file switches it off.
 - A title rule counts for every title that a conversation had, as far as the tool keeps the old ones.
 - A `roots` rule counts for the path in the config, for every link on the way, and for the real place of the file.
 - With a folder rule, a conversation without a known folder is hidden. A git worktree counts as part of its repository, as long as it still exists.
