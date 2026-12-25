@@ -603,3 +603,50 @@ fn the_best_messages_are_kept_however_many_match() {
     assert!(hits.iter().all(|h| h["text"].as_str().unwrap().starts_with("cart")));
     assert_eq!(v["conversations"][0]["more"], 47);
 }
+
+#[test]
+fn one_pattern_covers_all_profiles() {
+    let home = Home::new();
+    for (profile, id) in [("one", "p1"), ("two", "p2")] {
+        home.write(&format!("profiles/{profile}/claude/projects/p/{id}.jsonl"), claude("/w", &["a lantern"]));
+    }
+    home.write("profiles/three/notes.txt", "nothing");
+    home.write("profiles/file", "nothing");
+    home.config("[sources.claude]\nroots = [\"~/profiles/*/claude\"]\n[[archives]]\npath = \"~/attic-?\"\nsource = \"claude\"\n");
+    home.write("attic-1/old.jsonl", claude("/w", &["a lantern"]));
+    let v = home.json(&["lantern"]);
+    let mut names: Vec<_> = v["conversations"].as_array().unwrap().iter().map(|c| c["ref"].to_string()).collect();
+    names.sort();
+    assert_eq!(names, ["\"claude:old\"", "\"claude:p1\"", "\"claude:p2\""]);
+    assert!(!home.run(&["lantern"]).out.contains("WARNING"));
+    let one = v["conversations"].as_array().unwrap().iter().find(|c| c["ref"] == "claude:p1").unwrap();
+    assert!(one["resume"]["env"]["CLAUDE_CONFIG_DIR"].as_str().unwrap().ends_with("profiles/one/claude"), "{one}");
+    let sources = home.run(&["sources"]).out;
+    assert!(sources.contains("profiles/one/claude") && !sources.contains('*'), "{sources}");
+
+    home.config("[sources.claude]\nroots = [\"~/profile/*/claude\"]\n");
+    assert!(home.run(&["sources"]).out.contains("no folder matches this root"));
+    // A folder can have such a name.
+    home.write("a*b/projects/p/star.jsonl", claude("/w", &["a lantern"]));
+    home.write("axb/projects/p/other.jsonl", claude("/w", &["a lantern"]));
+    home.config("[sources.claude]\nroots = [\"~/a*b\"]\n");
+    let v = home.json(&["lantern"]);
+    assert_eq!(
+        (v["conversations"].as_array().unwrap().len(), &v["conversations"][0]["ref"]),
+        (1, &"claude:star".into())
+    );
+}
+
+#[test]
+fn sources_say_how_to_name_another_folder() {
+    let out = shop().run(&["sources"]).out;
+    assert!(out.contains("[sources.t3code]") && out.contains("roots = ["), "{out}");
+}
+
+#[test]
+fn a_command_name_can_be_searched() {
+    let home = Home::new();
+    home.claude("s1", "/w", &["the config is wrong"]);
+    assert!(home.run(&["search", "config"]).out.contains("claude:s1"));
+    assert!(home.run(&["--help"]).out.contains("threadgrep search config"));
+}

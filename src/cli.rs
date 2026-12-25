@@ -21,7 +21,8 @@ const USAGE: u8 = 2;
 const NOTHING: u8 = 3;
 
 const AFTER_HELP: &str = "\
-`threadgrep \"some words\"` is short for `threadgrep search \"some words\"`.
+`threadgrep \"some words\"` is short for `threadgrep search \"some words\"`. \
+A wording that is a command name needs the long form: `threadgrep search config`.
 
 Exit codes: 0 something was found, 1 nothing was found, 2 the command or the config is wrong, \
 3 nothing could be searched.";
@@ -87,6 +88,9 @@ struct SearchArgs {
     /// Search this computer only
     #[arg(long, conflicts_with = "host")]
     local: bool,
+    /// Search all computers from the config, although it has `local = true`
+    #[arg(long, conflicts_with_all = ["host", "local"])]
+    all_hosts: bool,
     /// Search only this computer from the config. Can be repeated
     #[arg(long, value_name = "NAME")]
     host: Vec<String>,
@@ -271,6 +275,7 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
     match cli.command {
         Command::Search(a) => {
             flags.on(a.local, "search.local", true, "--local");
+            flags.on(a.all_hosts, "search.local", false, "--all-hosts");
             flags.word(a.days.map(i64::from), "search.days", "--days");
             flags.list(&a.source, "search.only_sources", "--source");
             flags.list(&whole_paths(&a.folder)?, "search.folders", "--folder");

@@ -64,6 +64,9 @@
 # Let "failing" also find "fails", "failed" and "fail". It covers the endings
 # -s, -es, -ed, -ing and -ies.
 #: word_forms = true
+# A message that has only another form of a word counts it at this weight. It
+# comes after a message with the word itself, and is found just as well.
+#: form_weight = 0.9
 # When a search word appears nowhere, accept words that are one slip away, and
 # count them at this weight. Shorter words are never treated as misspelled.
 #: typos = true
@@ -133,7 +136,8 @@
 #: enabled = true
 # Also look where the tool keeps its data by default.
 #: default_roots = true
-# More folders of the same kind, for tools with several profiles.
+# More folders of the same kind, for tools with several profiles. * and ? stand
+# for a part of one folder name, so "~/.claude-*" covers all profiles.
 #: roots = ["~/.claude-work"]
 # Which files to read below each root, instead of the usual ones, and which to
 # skip. * stays inside a folder name, ** crosses folders.

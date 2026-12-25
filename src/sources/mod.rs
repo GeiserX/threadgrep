@@ -277,8 +277,50 @@ pub fn configured(settings: &Settings, env: &Env) -> Vec<Configured> {
 }
 
 impl Configured {
-    pub fn roots(&self) -> impl Iterator<Item = (&Path, Place)> {
-        self.roots.iter().map(|(p, place)| (p.as_path(), *place))
+    /// The roots with their patterns replaced by the folders that match.
+    pub fn roots(&self, ctx: &Ctx) -> Vec<(PathBuf, Place)> {
+        self.roots.iter().flat_map(|(root, place)| self.expanded(root, ctx).into_iter().map(|r| (r, *place))).collect()
+    }
+
+    /// The folders that a root with `*` or `?` stands for. Each of them stays
+    /// inside one folder name.
+    fn expanded(&self, root: &Path, ctx: &Ctx) -> Vec<PathBuf> {
+        let is_pattern = |part: &std::ffi::OsStr| part.as_encoded_bytes().iter().any(|b| b"*?".contains(b));
+        // A folder can have such a name too.
+        if !is_pattern(root.as_os_str()) || root.symlink_metadata().is_ok() {
+            return vec![root.to_owned()];
+        }
+        let is_absent =
+            |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory);
+        let mut out = vec![PathBuf::new()];
+        for part in root.components() {
+            if !is_pattern(part.as_os_str()) {
+                out.iter_mut().for_each(|p| p.push(part));
+                continue;
+            }
+            let pattern = part.as_os_str().to_string_lossy();
+            let mut next = Vec::new();
+            for folder in &out {
+                let names = std::fs::read_dir(folder)
+                    .and_then(|entries| entries.map(|e| Ok(e?.file_name())).collect::<std::io::Result<Vec<_>>>());
+                match names {
+                    Ok(names) => next.extend(
+                        names.iter().filter(|n| glob::matches(&pattern, &n.to_string_lossy())).map(|n| folder.join(n)),
+                    ),
+                    Err(e) if is_absent(&e) => {}
+                    Err(e) => {
+                        ctx.warn(self.adapter.id(), format!("a folder cannot be read: {}", e.kind()), Some(folder));
+                    }
+                }
+            }
+            out = next;
+        }
+        out.retain(|p| !p.symlink_metadata().is_err_and(|e| is_absent(&e)));
+        out.sort();
+        if out.is_empty() {
+            ctx.warn(self.adapter.id(), "no folder matches this root", Some(root));
+        }
+        out
     }
 
     /// `None` for something that is not a regular file, such as a pipe.
@@ -313,8 +355,8 @@ impl Configured {
     /// The files of all roots, each once, however many roots lead to it.
     pub fn units(&self, ctx: &Ctx, seen: &mut HashSet<PathBuf>) -> Vec<Unit> {
         let mut out = Vec::new();
-        for (root, place) in &self.roots {
-            self.walk(root, *place, &self.files, ctx, seen, &mut out);
+        for (root, place) in self.roots(ctx) {
+            self.walk(&root, place, &self.files, ctx, seen, &mut out);
         }
         out
     }
@@ -322,8 +364,11 @@ impl Configured {
     /// The files of one archive folder.
     pub fn archive(&self, root: &Path, files: &[String], ctx: &Ctx, seen: &mut HashSet<PathBuf>) -> Vec<Unit> {
         let own = self.adapter.archive_files().unwrap_or_default();
+        let files = if files.is_empty() { &own } else { files };
         let mut out = Vec::new();
-        self.walk(root, Place::Archive, if files.is_empty() { &own } else { files }, ctx, seen, &mut out);
+        for root in self.expanded(root, ctx) {
+            self.walk(&root, Place::Archive, files, ctx, seen, &mut out);
+        }
         out
     }
 

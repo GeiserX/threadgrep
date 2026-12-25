@@ -107,6 +107,7 @@ pub struct Scoring {
     pub length_unit: f64,
     pub whole_word_below: usize,
     pub word_forms: bool,
+    pub form_weight: f64,
     pub typos: bool,
     pub typo_min_length: usize,
     pub typo_weight: f64,
@@ -123,6 +124,7 @@ impl Default for Scoring {
             length_unit: 500.0,
             whole_word_below: 4,
             word_forms: true,
+            form_weight: 0.9,
             typos: true,
             typo_min_length: 5,
             typo_weight: 0.85,
@@ -137,6 +139,7 @@ impl Scoring {
         let boost = 0.0..=100.0;
         (0.0..=1.0).contains(&self.min_share)
             && (0.0..=1.0).contains(&self.typo_weight)
+            && (0.0..=1.0).contains(&self.form_weight)
             && boost.contains(&self.phrase_boost)
             && boost.contains(&self.user_boost)
             && boost.contains(&self.length_penalty)
@@ -700,6 +703,7 @@ impl Loaded {
             ("scoring.whole_word_below", s.scoring.whole_word_below as f64, 0.0, 100.0),
             ("scoring.typo_min_length", s.scoring.typo_min_length as f64, 4.0, 100.0),
             ("scoring.typo_weight", s.scoring.typo_weight, 0.0, 1.0),
+            ("scoring.form_weight", s.scoring.form_weight, 0.0, 1.0),
             ("output.snippet_chars", s.output.snippet_chars as f64, 20.0, 10_000.0),
             ("output.title_chars", s.output.title_chars as f64, 10.0, 1000.0),
             ("output.context", s.output.context as f64, 0.0, 1000.0),

@@ -10,7 +10,9 @@
 //! - `config/storage.ts`, `config/projectRegistry.ts`, `utils/paths.ts`: the
 //!   folders. `<project>` is the SHA-256 of the working folder, or since
 //!   February 2026 a short name listed in `projects.json` and `.project_root`.
-//! - `packages/cli/src/config/config.ts`: `--resume`.
+//! - `packages/cli/src/config/config.ts` and `utils/sessionUtils.ts` beside it:
+//!   `--resume` takes a number, `latest` or the full id. `--help` does not name
+//!   the id, but the error for an unknown session does.
 //!
 //! Qwen Code began as a fork and wrote the same files, so `qwen.rs` uses the
 //! readers here too.

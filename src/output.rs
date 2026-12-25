@@ -303,6 +303,14 @@ pub fn survey(s: &Survey, settings: &Settings) -> String {
     if !absent.is_empty() {
         let names: Vec<_> = absent.iter().map(|i| i.source.as_str()).collect();
         let _ = writeln!(out, "\nNo data found for: {}", names.join(", "));
+        // The tool with a hint that fits is one that somebody expected here.
+        let example = names.iter().find(|n| **n == "t3code").or(names.first()).copied().unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "If one of them keeps its data in another folder, name it in the config of this computer:\n    \
+             [sources.{example}]\n    roots = [\"~/path/to/folder\"]\n\
+             A search over ssh does not see the variables of your shell, such as T3CODE_HOME."
+        );
     }
     for (name, path, why) in &s.unreadable {
         let _ = writeln!(out, "{}", paint.warn(&format!("CANNOT READ: {name}: {} {why}", clean_line(path))));

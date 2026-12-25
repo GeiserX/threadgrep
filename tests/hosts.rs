@@ -47,6 +47,9 @@ fn all_computers_are_searched_and_named() {
     assert!(run.out.contains("cart again"), "{run:?}");
     assert_eq!(me.run(&["show", "--host", "desktop", "claude:zz"]).code, 1);
     assert!(!me.run(&["--local", "cart"]).out.contains("desktop"));
+    assert!(!me.run(&["--set", "search.local=true", "cart"]).out.contains("desktop"));
+    assert!(me.run(&["--set", "search.local=true", "--all-hosts", "cart"]).out.contains("claude:d1"));
+    assert_eq!(me.run(&["--local", "--all-hosts", "cart"]).code, 2);
     assert!(!me.run(&["--host", "desktop", "cart"]).out.contains("claude:m1"));
 }
 

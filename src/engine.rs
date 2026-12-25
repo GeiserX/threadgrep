@@ -11,7 +11,7 @@ use crate::protocol::{
     ShowAnswer, ShowRequest, Shown, SourceCount,
 };
 use crate::sources::{self, Adapter, Ask, Configured, Link, Place, Unit};
-use crate::text::{self, Finder, Slips};
+use crate::text::{self, Finder, Seen, Slips};
 use crate::time;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -94,13 +94,14 @@ impl Matcher {
         })
     }
 
-    /// The terms in a message, as written and as a possible misspelling, and
-    /// the wordings that it contains whole.
-    fn look(&self, low: &str) -> (Mask, Mask, u32) {
-        let (mut exact, mut near) = (Mask::default(), Mask::default());
+    /// The terms in a message, and the wordings that it contains whole.
+    fn look(&self, low: &str) -> (Terms, u32) {
+        let Terms { mut exact, mut forms, mut near } = Terms::default();
         for (i, finder) in self.finders.iter().enumerate() {
-            if finder.find(low).is_some() {
-                set(&mut exact, i);
+            let Some(seen) = finder.seen(low) else { continue };
+            set(&mut exact, i);
+            if seen == Seen::OtherForm {
+                set(&mut forms, i);
             }
         }
         self.slips.scan(low, |term, _| set(&mut near, term));
@@ -110,8 +111,19 @@ impl Matcher {
                 phrases |= 1 << i;
             }
         }
-        (exact, near, phrases)
+        (Terms { exact, forms, near }, phrases)
     }
+}
+
+/// The terms in a message.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct Terms {
+    /// As written or in another form.
+    exact: Mask,
+    /// Only in another form.
+    forms: Mask,
+    /// As a possible misspelling.
+    near: Mask,
 }
 
 /// A message with at least one term.
@@ -120,8 +132,7 @@ struct Match {
     time: Option<i64>,
     role: Role,
     chars: usize,
-    exact: Mask,
-    near: Mask,
+    terms: Terms,
     phrases: u32,
     /// For each wording with a term in it: its number and the text to show.
     snippets: Vec<(u8, String)>,
@@ -756,6 +767,7 @@ impl Engine<'_> {
         let counts: Vec<[AtomicUsize; 2]> = all.iter().map(|_| Default::default()).collect();
         let next = AtomicUsize::new(0);
         let ask = Ask { subagents: true, ..Ask::default() };
+        let quiet = self.ctx.quiet(None);
         std::thread::scope(|scope| {
             for _ in 0..self.threads() {
                 scope.spawn(|| {
@@ -779,7 +791,12 @@ impl Engine<'_> {
                     source: s.adapter.id().to_owned(),
                     name: s.adapter.label().to_owned(),
                     enabled: s.enabled,
-                    roots: s.roots().filter(|(r, _)| r.exists()).map(|(r, _)| r.display().to_string()).collect(),
+                    roots: s
+                        .roots(&quiet)
+                        .iter()
+                        .filter(|(r, _)| r.exists())
+                        .map(|(r, _)| r.display().to_string())
+                        .collect(),
                     files: own().count() as u64,
                     bytes: own().map(|u| u.size).sum(),
                     conversations: counts[i][0].load(Ordering::Relaxed) as u64,
@@ -986,7 +1003,8 @@ impl Filter<'_> {
             let mut low = title.clone().unwrap_or_default();
             low.push('\n');
             low.push_str(&text::normalize(&m.text, matcher.fold));
-            let (exact, near, phrases) = matcher.look(&low);
+            let (terms, phrases) = matcher.look(&low);
+            let Terms { exact, near, .. } = terms;
             for i in 0..matcher.finders.len() {
                 part.exact[i] += u64::from(has(&exact, i));
                 part.near[i] += u64::from(has(&exact, i) || has(&near, i));
@@ -996,7 +1014,7 @@ impl Filter<'_> {
             }
             let chars = low.chars().count();
             let weight = if self.request.scoring.length_penalty > 0.0 { chars } else { 0 };
-            let kept = best.entry((exact, near, phrases, m.role == Role::User)).or_default();
+            let kept = best.entry((terms, phrases, m.role == Role::User)).or_default();
             let place = kept.partition_point(|(w, _)| *w <= weight);
             let wanted = place < self.request.hits && part.kept.load(Ordering::Relaxed) <= MAX_KEPT;
             if wanted {
@@ -1022,16 +1040,7 @@ impl Filter<'_> {
                 })
                 .collect();
             part.kept.fetch_add(snippets.iter().map(|s| s.1.len()).sum(), Ordering::Relaxed);
-            matches.push(Match {
-                key: m.key.clone(),
-                time: m.time,
-                role: m.role,
-                chars,
-                exact,
-                near,
-                phrases,
-                snippets,
-            });
+            matches.push(Match { key: m.key.clone(), time: m.time, role: m.role, chars, terms, phrases, snippets });
         }
         part.undated += undated;
         if count == 0 {
@@ -1143,13 +1152,17 @@ fn score_talk(talk: &Talk, matcher: &Matcher, weights: &[(f64, f64)], s: &Scorin
     for (at, m) in talk.matches.iter().enumerate() {
         let mut best: Option<(f64, u8)> = None;
         for (i, w) in matcher.wordings.iter().enumerate() {
-            let (mut sum, mut total) = (0.0, 0.0);
+            // Another form of a word lowers the score, not the share.
+            let (mut sum, mut total, mut lower) = (0.0, 0.0, 0.0);
             for t in &w.terms {
                 let (full, slip) = weights[*t];
                 total += full;
-                if has(&m.exact, *t) {
+                if has(&m.terms.exact, *t) {
                     sum += full;
-                } else if has(&m.near, *t) {
+                    if has(&m.terms.forms, *t) {
+                        lower += full * (1.0 - s.form_weight);
+                    }
+                } else if has(&m.terms.near, *t) {
                     sum += slip;
                 }
             }
@@ -1157,7 +1170,7 @@ fn score_talk(talk: &Talk, matcher: &Matcher, weights: &[(f64, f64)], s: &Scorin
             if share <= 0.0 || share < s.min_share {
                 continue;
             }
-            let mut score = share;
+            let mut score = (sum - lower) / total;
             if m.phrases >> i & 1 == 1 {
                 score *= s.phrase_boost;
             }

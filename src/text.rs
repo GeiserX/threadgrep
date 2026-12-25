@@ -16,8 +16,8 @@ const WORDS: &[(&str, &str)] = &[
     ),
     (
         "es",
-        "al algo como con cual cuando de del donde el ella ellos en era es esa ese eso esta estaba este esto fue ha \
-         hay hice la las le lo los me mi muy nos o para pero por porque que quien se ser si sobre su sus te tenia un \
+        "al algo como con cual cuando de del donde el ella ellos en entre era es esa ese eso esta estaba este esto fue ha \
+         hay hice la las le lo los me mi muy nos o para pero por porque que quien se ser si sin sobre su sus te tenia un \
          una y ya yo",
     ),
     (
@@ -242,6 +242,12 @@ fn root(word: &str) -> Option<(&str, bool)> {
     Some((left, false))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Seen {
+    AsWritten,
+    OtherForm,
+}
+
 /// Finds one term in normalized text. A short term must be a whole word ("mit"
 /// is not in "commit"); a longer one also matches inside a word. With `forms`,
 /// other forms of the term match as whole words.
@@ -266,7 +272,25 @@ impl Finder {
     }
 
     pub fn find(&self, low: &str) -> Option<usize> {
+        self.next(low, 0).map(|(at, _)| at)
+    }
+
+    /// Whether the text has the term as written, or else only another form.
+    pub fn seen(&self, low: &str) -> Option<Seen> {
         let mut from = 0;
+        let mut seen = None;
+        while let Some((at, as_written)) = self.next(low, from) {
+            if as_written {
+                return Some(Seen::AsWritten);
+            }
+            seen = Some(Seen::OtherForm);
+            from = at + low[at..].chars().next().map_or(1, char::len_utf8);
+        }
+        seen
+    }
+
+    /// The first place from here on, and whether it has the term as written.
+    fn next(&self, low: &str, mut from: usize) -> Option<(usize, bool)> {
         loop {
             let at = from + self.find.find(&low.as_bytes()[from..])?;
             let rest = &low[at..];
@@ -274,14 +298,14 @@ impl Finder {
             if let Some(after) = rest.strip_prefix(self.term.as_str())
                 && (!self.whole || (starts && !after.chars().next().is_some_and(word_char)))
             {
-                return Some(at);
+                return Some((at, true));
             }
             if let Some((own, y)) = &self.root
                 && starts
             {
                 let end = rest.find(|c| !word_char(c)).unwrap_or(rest.len());
                 if root(&rest[..end]).is_some_and(|r| r == (own.as_str(), *y)) {
-                    return Some(at);
+                    return Some((at, false));
                 }
             }
             from = at + rest.chars().next().map_or(1, char::len_utf8);
@@ -514,6 +538,13 @@ mod tests {
     fn stop_words_follow_the_language_of_the_wording() {
         assert_eq!(terms("cómo arreglé la caché del servidor"), ["arregle", "cache", "servidor"]);
         assert_eq!(terms("la build"), ["la", "build"]);
+        assert_eq!(
+            terms("diferencia entre rebase y merge sin conflictos"),
+            ["diferencia", "rebase", "merge", "conflictos"]
+        );
+        // Both languages in one wording, with only one word that tells.
+        let both = Language { languages: vec!["en".into(), "es".into()], ..Language::default() };
+        assert_eq!(super::terms("why falla el deploy", &both, true), ["falla", "deploy"]);
         let only = |l: &str| Language { languages: vec![l.into()], ..Language::default() };
         assert_eq!(super::terms("the build", &only("es"), true), ["the", "build"]);
         let own =

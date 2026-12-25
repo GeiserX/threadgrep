@@ -70,3 +70,12 @@ fn a_typo_counts_less_than_the_word() {
     let score = |args: &[&str]| home.json(args)["conversations"][0]["score"].as_f64().unwrap();
     assert!(score(&["tomato"]) < score(&["--set", "scoring.typo_weight=1.0", "tomato"]));
 }
+
+#[test]
+fn the_word_itself_comes_before_another_form() {
+    let home = home(&[("a", false, "the deploy fails"), ("b", false, "the deploy failing")]);
+    first(&home, "deploy failing now", "b", "scoring.form_weight=1.0");
+    // The share decides whether it is a hit, and does not get smaller.
+    let args = ["--set", "scoring.form_weight=0.1", "--set", "scoring.min_share=0.9", "deploy failing"];
+    assert_eq!(order(&home, &args), ["b", "a"]);
+}
