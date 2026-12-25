@@ -526,7 +526,7 @@ impl Filter<'_> {
             .chain(c.parent.as_deref())
             .chain(link.map(|l| l.outer.as_str()))
             .collect();
-        let skipped = |name: &str| self.skip.iter().any(|s| *s == name);
+        let skipped = |name: &str| self.skip.contains(&name);
         if (subagent && !self.request.subagents)
             || self.archived == (if c.archived { Archived::Exclude } else { Archived::Only })
             || skipped(&c.key())

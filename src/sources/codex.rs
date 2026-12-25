@@ -234,10 +234,8 @@ fn item(p: &Payload, number: u64, when: Option<i64>, ask: &Ask, out: &mut Vec<Me
         },
         Some("reasoning") => hide(Role::Assistant, text_of(p.summary).join("\n")),
         Some(_) if ask.hidden => {
-            for raw in [p.arguments, p.input] {
-                if let Some(raw) = raw {
-                    hide(Role::Tool, json::string(Some(raw)).unwrap_or_else(|| raw.get().to_owned()));
-                }
+            for raw in [p.arguments, p.input].into_iter().flatten() {
+                hide(Role::Tool, json::string(Some(raw)).unwrap_or_else(|| raw.get().to_owned()));
             }
             hide(Role::Tool, text_of(p.output).join("\n"));
         }

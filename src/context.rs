@@ -52,10 +52,13 @@ pub struct Warning {
     pub example: Option<String>,
 }
 
+/// Source and message, with the count and one example.
+type Warnings = BTreeMap<(String, String), (u64, Option<String>)>;
+
 /// Collects problems from all threads and joins the ones that are alike.
 #[derive(Default)]
 pub struct Report {
-    warnings: Mutex<BTreeMap<(String, String), (u64, Option<String>)>>,
+    warnings: Mutex<Warnings>,
 }
 
 impl Report {
