@@ -71,6 +71,18 @@ pub struct Link {
     pub outer: String,
     pub title: Option<String>,
     pub subagent: bool,
+    /// Marks of the user turns that no person typed. The inner tool cannot
+    /// know this: to it, they came from the user.
+    pub not_typed: std::sync::Arc<HashSet<u64>>,
+}
+
+/// A mark for comparing one message in two records, which can differ in
+/// spacing and in what follows a long text.
+pub fn mark(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    text.chars().filter(|c| c.is_alphanumeric()).take(200).for_each(|c| c.hash(&mut hasher));
+    hasher.finish()
 }
 
 pub trait Adapter: Send + Sync {
@@ -101,9 +113,15 @@ pub trait Adapter: Send + Sync {
         vec![]
     }
 
+    /// The id of the only conversation in a unit, when the file name tells it.
+    /// A file that a filter would drop is then never opened.
+    fn id_in_name(&self, _unit: &Unit) -> Option<String> {
+        None
+    }
+
     /// False when the unit certainly does not hold this conversation.
-    fn may_hold(&self, _unit: &Unit, _id: &str) -> bool {
-        true
+    fn may_hold(&self, unit: &Unit, id: &str) -> bool {
+        self.id_in_name(unit).is_none_or(|own| own == id)
     }
 
     /// Template of a link that opens the conversation.

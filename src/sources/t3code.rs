@@ -7,7 +7,9 @@ use crate::context::{Ctx, Env};
 use crate::db;
 use crate::model::{Conversation, Message, Role};
 use crate::time;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub struct T3Code;
 
@@ -70,19 +72,37 @@ impl Adapter for T3Code {
              from {NATIVE} n join {THREADS} t using(thread_id) \
              where t.deleted_at is null and json_valid(n.payload_json) and json_valid(t.payload_json)"
         );
+        let by_others = format!(
+            "select t.thread_id, json_extract(m.payload_json,'$.text') from {THREADS} t cross join {MESSAGES} m using(thread_id) \
+             where t.deleted_at is null and m.role = 'user' and json_valid(m.payload_json) and json_valid(t.payload_json) \
+               and not {SUBAGENT} and json_extract(m.payload_json,'$.createdBy') is not null \
+               and json_extract(m.payload_json,'$.createdBy') <> 'user'"
+        );
         let read = db::read(&unit.path, ctx.deadline, |db| {
             if !db::has_columns(db, &[(NATIVE, &["thread_id", "driver", "payload_json"])])? {
                 return Ok(vec![]);
             }
+            let mut not_typed: HashMap<String, HashSet<u64>> = HashMap::new();
+            let mut stmt = db.prepare(&by_others)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                if let Ok(Some(text)) = row.get::<_, Option<String>>(1) {
+                    not_typed.entry(row.get(0)?).or_default().insert(super::mark(&text));
+                }
+            }
+            let not_typed: HashMap<String, Arc<HashSet<u64>>> =
+                not_typed.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
             let mut stmt = db.prepare(&query)?;
             let mut rows = stmt.query([])?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
                 let (driver, native): (Option<String>, Option<String>) = (row.get(0)?, row.get(1)?);
                 if let (Some(source), Some(native)) = (driver.as_deref().and_then(ours), native) {
+                    let thread: String = row.get(2)?;
                     out.push(Link {
                         inner: format!("{source}:{native}"),
-                        outer: format!("{ID}:{}", row.get::<_, String>(2)?),
+                        not_typed: not_typed.get(&thread).cloned().unwrap_or_default(),
+                        outer: format!("{ID}:{thread}"),
                         title: row.get(3)?,
                         subagent: row.get(4)?,
                     });

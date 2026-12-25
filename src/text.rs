@@ -81,8 +81,18 @@ pub fn normalize(text: &str, fold: bool) -> String {
         return text.to_ascii_lowercase();
     }
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        normal_char(c, fold, &mut |n| out.push(n));
+    let mut rest = text;
+    // Most text is long runs of ASCII with a few other characters between.
+    while !rest.is_empty() {
+        let ascii = rest.bytes().position(|b| !b.is_ascii()).unwrap_or(rest.len());
+        let from = out.len();
+        out.push_str(&rest[..ascii]);
+        out[from..].make_ascii_lowercase();
+        rest = &rest[ascii..];
+        if let Some(c) = rest.chars().next() {
+            normal_char(c, fold, &mut |n| out.push(n));
+            rest = &rest[c.len_utf8()..];
+        }
     }
     out
 }

@@ -201,12 +201,11 @@ impl Engine<'_> {
     fn links(&self, all: &[Configured]) -> HashMap<String, Link> {
         let quiet = Ctx::new(self.ctx.env.clone(), self.ctx.deadline);
         let mut out = HashMap::new();
-        for s in all {
+        // Only tools with a database of their own drive other tools.
+        for s in all.iter().filter(|s| s.adapter.archive_files().is_none()) {
             for unit in s.units(&quiet, &mut HashSet::new()) {
-                if s.adapter.archive_files().is_none() {
-                    for link in s.adapter.links(&unit, self.ctx) {
-                        out.insert(link.inner.clone(), link);
-                    }
+                for link in s.adapter.links(&unit, self.ctx) {
+                    out.insert(link.inner.clone(), link);
                 }
             }
         }
@@ -251,6 +250,15 @@ impl Engine<'_> {
             jobs.retain(|(i, u)| !past || all[*i].adapter.archive_files().is_none() || u.modified >= since);
         }
         let links = self.links(&all);
+        if !request.subagents {
+            // One tool can start hundreds of subagents in another. Their files
+            // would be read only to be dropped.
+            jobs.retain(|(i, u)| {
+                let s = &all[*i].adapter;
+                let link = s.id_in_name(u).and_then(|id| links.get(&format!("{}:{id}", s.id())));
+                !link.is_some_and(|l| l.subagent)
+            });
+        }
         let filter = Filter {
             request,
             policy: self.policy,
@@ -536,6 +544,14 @@ impl Filter<'_> {
             || !self.folder(&c)
         {
             return;
+        }
+        if let Some(link) = link.filter(|l| !l.not_typed.is_empty()) {
+            for m in c.messages.iter_mut().filter(|m| m.role == Role::User) {
+                if link.not_typed.contains(&sources::mark(&m.text)) {
+                    m.role = Role::System;
+                    m.hidden = true;
+                }
+            }
         }
         let dated = self.request.since.is_some() || self.request.until.is_some();
         let mut undated = 0;

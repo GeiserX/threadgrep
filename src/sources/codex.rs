@@ -95,8 +95,8 @@ impl Adapter for Codex {
         Some("CODEX_HOME")
     }
 
-    fn may_hold(&self, unit: &Unit, id: &str) -> bool {
-        id_of(unit) == id
+    fn id_in_name(&self, unit: &Unit) -> Option<String> {
+        Some(id_of(unit))
     }
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {

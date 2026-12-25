@@ -119,8 +119,8 @@ impl Adapter for Claude {
         Some("CLAUDE_CONFIG_DIR")
     }
 
-    fn may_hold(&self, unit: &Unit, id: &str) -> bool {
-        stem(&unit.path) == id
+    fn id_in_name(&self, unit: &Unit) -> Option<String> {
+        Some(stem(&unit.path))
     }
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {

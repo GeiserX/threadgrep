@@ -116,6 +116,17 @@ fn one_conversation_in_two_tools_is_shown_once() {
 }
 
 #[test]
+fn a_turn_that_another_agent_wrote_is_not_yours_in_either_copy() {
+    let home = Home::new();
+    home.claude("s1", "/work/shop", &["Submarine from\nanother agent", "cart fixed"]);
+    t3(&home, "human");
+    assert_eq!(home.run(&["submarine"]).code, 1);
+    // Without T3 Code's record there is no way to know.
+    std::fs::remove_dir_all(home.path(".t3")).unwrap();
+    assert_eq!(home.run(&["submarine"]).code, 0);
+}
+
+#[test]
 fn a_subagent_of_one_tool_is_a_subagent_in_the_other() {
     let home = shop();
     t3(&home, "subagent");
@@ -138,7 +149,7 @@ fn t3(home: &Home, relation: &str) {
         insert into orchestration_v2_projection_threads values('t1','p1','Cart bug',null,null,'{{"lineage":{{"relationshipToParent":"{relation}"}}}}');
         insert into orchestration_v2_projection_threads values('t2','p1','Gone',null,'2030-01-01','{{}}');
         insert into orchestration_v2_projection_messages values('m1','t1','user','2030-01-02T10:00:00.000Z','{{"text":"Why is the cart empty after login?","createdBy":"user"}}');
-        insert into orchestration_v2_projection_messages values('m2','t1','user','2030-01-02T10:01:00.000Z','{{"text":"submarine from another agent","createdBy":"agent"}}');
+        insert into orchestration_v2_projection_messages values('m2','t1','user','2030-01-02T10:01:00.000Z','{{"text":"Submarine from another agent","createdBy":"agent"}}');
         insert into orchestration_v2_projection_messages values('m3','t2','user','2030-01-02T10:01:00.000Z','{{"text":"deleted zeppelin"}}');
         insert into orchestration_v2_projection_messages values('m4','t1','user','2030-01-02T10:01:00.000Z','not json');
         insert into orchestration_v2_projection_provider_threads values('x','t1','claudeAgent','{{"nativeThreadRef":{{"nativeId":"s1"}}}}');"#
