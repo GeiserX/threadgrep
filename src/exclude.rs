@@ -75,12 +75,19 @@ pub struct Heard {
     whole: BTreeSet<usize>,
     /// Rules that hide messages, each with the place and the text.
     parts: BTreeSet<(usize, Place, String)>,
+    /// Lines that only give the conversation a title.
+    titles: BTreeSet<u64>,
 }
 
 impl Heard {
     pub fn add(&mut self, other: Heard) {
         self.whole.extend(other.whole);
         self.parts.extend(other.parts);
+        self.titles.extend(other.titles);
+    }
+
+    pub fn title_at(&mut self, line: u64) {
+        self.titles.insert(line);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -509,40 +516,45 @@ impl Exclusions {
             return true;
         }
         let places = self.places(&c.folders);
-        // `apply` looks at the title, the folders and the text of each message.
-        let names: Vec<&str> = c
-            .title
-            .iter()
-            .chain(&c.titles)
-            .chain(&c.folders)
-            .map(String::as_str)
-            .chain(titles.iter().copied())
-            .collect();
+        let known: Vec<&str> =
+            c.title.iter().chain(&c.titles).map(String::as_str).chain(titles.iter().copied()).collect();
+        // Some tools give their messages other names than the number of a line.
+        let line = |m: &Message| m.key.parse::<u64>().ok();
+        let has_lines = c.messages.iter().any(|m| line(m).is_some());
         let mut keys: BTreeSet<String> = BTreeSet::new();
         for (rule, place, text) in &heard.parts {
-            if !self.rules[*rule].applies(&places) || names.contains(&text.as_str()) {
+            // `apply` looks at the folders, the titles and the text of each message.
+            let is_title = match place {
+                Place::Line(number) => !has_lines || heard.titles.contains(number),
+                Place::Message(_) => false,
+                Place::Whole => true,
+            };
+            if !self.rules[*rule].applies(&places)
+                || c.folders.contains(text)
+                || is_title && known.contains(&text.as_str())
+            {
                 continue;
             }
-            match place {
-                Place::Message(key) => {
-                    keys.insert(key.clone());
-                }
-                Place::Line(number) => {
+            let key = match place {
+                Place::Message(key) => c.messages.iter().find(|m| m.key == *key),
+                Place::Line(number) if has_lines => {
                     let own = number.to_string();
-                    let line = |m: &Message| m.key.parse::<u64>().ok();
-                    let mut key = c.messages.iter().find(|m| m.key == own);
                     // It belongs to the message that the reader saw before it.
                     let seen = || c.messages.iter().filter(|m| !m.hidden);
-                    key = key.or_else(|| seen().rfind(|m| line(m).is_some_and(|l| l < *number)));
-                    key = key.or_else(|| seen().next());
-                    keys.extend(key.map(|m| m.key.clone()));
+                    let before = || seen().rfind(|m| line(m).is_some_and(|l| l < *number));
+                    c.messages.iter().find(|m| m.key == own).or_else(before).or_else(|| seen().next())
                 }
-                Place::Whole => {
-                    if !c.messages.iter().any(|m| m.text.contains(text.as_str())) {
-                        return false;
+                Place::Line(_) | Place::Whole => {
+                    if c.messages.iter().any(|m| m.text.contains(text.as_str())) {
+                        continue;
                     }
+                    None
                 }
-            }
+            };
+            match key {
+                Some(m) => keys.insert(m.key.clone()),
+                None => return false,
+            };
         }
         c.messages.retain(|m| !keys.contains(&m.key));
         true

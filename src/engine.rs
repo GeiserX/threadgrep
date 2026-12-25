@@ -527,15 +527,38 @@ impl Engine<'_> {
                 }
             }
         }
+        // How much each term counts, from what passed alone.
+        let weigh = |passed: &[Talk]| {
+            let (mut exact, mut near) = (vec![0; matcher.finders.len()], vec![0; matcher.finders.len()]);
+            for m in passed.iter().flat_map(|talk| &talk.matches) {
+                for i in 0..matcher.finders.len() {
+                    exact[i] += u64::from(has(&m.terms.exact, i));
+                    near[i] += u64::from(has(&m.terms.exact, i) || has(&m.terms.near, i));
+                }
+            }
+            (exact, near)
+        };
         // More than asked for, so that the final order has something to choose from.
-        let enough = (3 * request.limit).max(30);
+        let step = (3 * request.limit).max(30);
+        let mut enough = step;
         let mut done: HashSet<usize> = HashSet::new();
         let mut names: HashSet<String> = HashSet::new();
         let mut passed: Vec<Talk> = Vec::new();
         let mut count = 0;
-        while count < enough
-            && let Some(next) = heap.pop()
-        {
+        loop {
+            if count >= enough {
+                // The first order is a guess. Some of these can hold too little of
+                // a wording, now that the weights are known.
+                let (exact, near) = weigh(&passed);
+                let weights = weights(USUAL_SIZE, &exact, &near, scoring);
+                let good = passed.iter().filter(|t| score_talk(t, matcher, &weights, scoring).is_some());
+                // One conversation can have a record in two tools.
+                if good.take(step).count() >= 2 * request.limit {
+                    break;
+                }
+                enough += step;
+            }
+            let Some(next) = heap.pop() else { break };
             let family = match next.what {
                 Candidate::Checked(talk) => {
                     // The records of one conversation in two tools count once.
@@ -549,7 +572,7 @@ impl Engine<'_> {
             };
             // The next ones are checked at the same time, to use every thread.
             let (mut families, mut back) = (vec![family], Vec::new());
-            while families.len() < self.threads() && back.len() < 4 * enough {
+            while families.len() < self.threads() && back.len() < 4 * step {
                 let Some(next) = heap.pop() else { break };
                 match next.what {
                     Candidate::Family(f) if done.contains(&f) || families.contains(&f) => {}
@@ -576,16 +599,12 @@ impl Engine<'_> {
             Candidate::Checked(talk) if talk.head.keys.iter().any(|k| names.contains(k)) => Some(*talk),
             _ => None,
         }));
-        let (mut exact, mut near) = (vec![0; matcher.finders.len()], vec![0; matcher.finders.len()]);
+        let (exact, near) = weigh(&passed);
         let (mut undated, mut size) = (0, 0);
         for talk in &passed {
             undated += talk.undated;
             for m in &talk.matches {
                 size += m.snippets.iter().map(|s| s.1.len()).sum::<usize>();
-                for i in 0..matcher.finders.len() {
-                    exact[i] += u64::from(has(&m.terms.exact, i));
-                    near[i] += u64::from(has(&m.terms.exact, i) || has(&m.terms.near, i));
-                }
             }
         }
         if size > MAX_KEPT {
@@ -701,7 +720,7 @@ impl Engine<'_> {
         let mut found: Vec<(Conversation, Job, Left, u64)> = Vec::new();
         let mut take = |mut c: Conversation, job: &Job, left: Left| {
             c.archived |= job.1.place == Place::Archive || links.get(&c.key()).is_some_and(|l| l.archived);
-            if c.id != id || self.policy.check(&c).is_err() {
+            if c.id != id || checked.is_none() && self.policy.check(&c).is_err() {
                 return;
             }
             let own = mark_of(&c);
@@ -892,7 +911,9 @@ impl Filter<'_> {
         }
         let link = self.links.get(&c.key());
         c.archived |= unit.place == Place::Archive || link.is_some_and(|l| l.archived);
-        match self.policy.check(&c) {
+        // The gate asked this already. A rule can have removed the folder since.
+        let checked = if self.policy.exclusions().is_some() { Ok(()) } else { self.policy.check(&c) };
+        match checked {
             Ok(()) => {}
             Err(Refusal::Archived) => return,
             Err(Refusal::Outside) => return part.outside += 1,
@@ -1152,6 +1173,14 @@ fn score_talk(talk: &Talk, matcher: &Matcher, weights: &[(f64, f64)], s: &Scorin
     Some(Scored { score: hits.first()?.0, hits })
 }
 
+/// What each term counts, and what a possible misspelling of it does.
+fn weights(messages: u64, exact: &[u64], near: &[u64], s: &Scoring) -> Vec<(f64, f64)> {
+    let weigh = |n: u64| (1.0 + messages as f64 / (1.0 + n as f64)).ln();
+    // A near match counts only for a term that nobody wrote that way.
+    let both = exact.iter().zip(near);
+    both.map(|(&e, &n)| if e == 0 && n > 0 { (weigh(n), weigh(n) * s.typo_weight) } else { (weigh(e), 0.0) }).collect()
+}
+
 fn score(
     talks: Vec<Talk>,
     matcher: &Matcher,
@@ -1161,13 +1190,7 @@ fn score(
     near: &[u64],
 ) -> Vec<Found> {
     let s = &request.scoring;
-    let weigh = |n: u64| (1.0 + messages as f64 / (1.0 + n as f64)).ln();
-    // A near match counts only for a term that nobody wrote that way.
-    let weights: Vec<(f64, f64)> = exact
-        .iter()
-        .zip(near)
-        .map(|(&e, &n)| if e == 0 && n > 0 { (weigh(n), weigh(n) * s.typo_weight) } else { (weigh(e), 0.0) })
-        .collect();
+    let weights = weights(messages, exact, near, s);
     let mut scored: Vec<(Talk, Scored)> =
         talks.into_iter().filter_map(|t| score_talk(&t, matcher, &weights, s).map(|x| (t, x))).collect();
     scored.sort_by(|(a, x), (b, y)| {

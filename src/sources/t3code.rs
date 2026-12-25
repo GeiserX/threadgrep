@@ -312,9 +312,12 @@ fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>
             out.push(c);
         }
         let shown = if ask.every { "" } else { "deleted_at is null and" };
-        let query = format!("select thread_id from {THREADS} where {shown} json_valid(payload_json) is not 1");
+        let query = format!(
+            "select t.thread_id from {THREADS} t where {shown} json_valid(t.payload_json) is not 1 and {}",
+            own.replace("?2", "?1")
+        );
         let mut stmt = db.prepare(&query)?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([&ask.id])?;
         while let Some(row) = rows.next()? {
             ctx.lose(format!("{ID}:{}", row.get::<_, String>(0)?));
             ctx.note(ID, "threads have damaged records and were skipped", Some(path), 1);

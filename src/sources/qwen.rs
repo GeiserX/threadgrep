@@ -209,7 +209,11 @@ impl Adapter for Qwen {
                 if r.managed_session.is_some() {
                     event(&r, number, unit, ask, ctx, &mut store, &mut c);
                 } else {
+                    let before = c.titles.len() + usize::from(c.title.is_some());
                     record(&r, number, ask, &mut c);
+                    if c.titles.len() + usize::from(c.title.is_some()) > before {
+                        ctx.title_at(number);
+                    }
                 }
             }
             Some(())

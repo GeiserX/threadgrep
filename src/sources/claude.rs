@@ -171,6 +171,9 @@ impl Adapter for Claude {
             for session in [r.session_id, fork.and_then(|f| f.session_id)] {
                 json::cow(session).into_iter().for_each(|id| c.relate(&id));
             }
+            if matches!(&*kind, "custom-title" | "ai-title" | "summary") {
+                ctx.title_at(number);
+            }
             match &*kind {
                 "custom-title" => {
                     custom = json::string(r.custom_title).or(custom.take()).inspect(|t| titles.push(t.clone()))

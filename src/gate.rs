@@ -130,7 +130,7 @@ impl<'a> Gate<'a> {
 
     /// Reads every conversation once, without tool text. What this learns, and
     /// the time it takes, say nothing about the request. `visit` gets each one
-    /// that the list does not hide, with its source and file.
+    /// that the policy allows and the list does not hide, with its source and file.
     pub fn survey<T: Send>(
         &mut self,
         hidden: bool,
@@ -160,7 +160,7 @@ impl<'a> Gate<'a> {
                         let first = records.len();
                         adapter.read(unit, &ask, &ctx, &mut |mut c| {
                             let record = self.record(number, &mut c, &files);
-                            let shown = record.left != Left::Nothing && !record.gone;
+                            let shown = record.left != Left::Nothing && !record.gone && !record.refused;
                             let left = record.left;
                             records.push(record);
                             if shown {
@@ -377,6 +377,8 @@ impl<'a> Gate<'a> {
             let known = self.links.get(&c.key()).map_or(&[][..], Vec::as_slice);
             c.archived |= unit.place == Place::Archive || known.iter().any(|l| l.archived && !l.deleted);
             let titles: Vec<&str> = known.iter().filter_map(|l| l.title.as_deref()).collect();
+            // Before a rule takes the folder away.
+            let is_allowed = self.policy.check(&c).is_ok();
             if list.hides(&c.folders, &heard) || !list.mute(&mut c, &titles, &heard) {
                 return false;
             }
@@ -384,7 +386,7 @@ impl<'a> Gate<'a> {
             if left == Left::Nothing {
                 return false;
             }
-            if !c.gone {
+            if !c.gone && is_allowed {
                 visit(c, left);
             }
         }

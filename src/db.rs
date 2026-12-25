@@ -368,13 +368,16 @@ fn hear(db: &Connection, about: &About, id: &str, source: &str, ctx: &Ctx) -> ru
         };
         for (i, column) in columns.iter().enumerate() {
             let (ValueRef::Text(text) | ValueRef::Blob(text)) = row.get_ref(i)? else { continue };
-            if text == id.as_bytes() || text.contains(&0) {
+            if text == id.as_bytes() {
                 continue;
             }
-            let text = String::from_utf8_lossy(text);
+            let (is_binary, text) = (text.contains(&0), String::from_utf8_lossy(text));
             // Nobody knows what the missing part of a damaged record said.
             if column.ends_with("_json") && !text.is_empty() && !crate::json::is_whole(&text) {
                 ctx.lose(format!("{source}:{id}"));
+            }
+            if is_binary {
+                continue;
             }
             let named;
             let spot = match &key {

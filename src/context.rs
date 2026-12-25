@@ -259,6 +259,13 @@ impl Ctx {
         }
     }
 
+    /// The record on this line only gives a title, so it belongs to no message.
+    pub fn title_at(&self, line: u64) {
+        if self.list.is_some() {
+            self.notes().heard.title_at(line);
+        }
+    }
+
     pub fn heard(&self, id: &str) -> Heard {
         let notes = self.notes();
         let mut all = notes.heard.clone();

@@ -755,7 +755,9 @@ fn answer(home: &Home, rules: &str, more: Value) -> Value {
     let mut search = json!({"queries": ["lantern harbour", "copper kettle"], "limit": 5, "subagents": true});
     search.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
     let request = json!({"version": 1, "search": search}).to_string().into_bytes();
-    home.serve(&["--exclude-file", &list], &request).0
+    let (v, code) = home.serve(&["--exclude-file", &list], &request);
+    assert!(code == 0 && v["search"].is_object(), "{v:#}");
+    v
 }
 
 /// The whole answer, scores and order included, is the one of a computer that
@@ -839,6 +841,9 @@ fn a_damaged_tool_record_hides_its_thread() {
     assert_eq!(found(&home, &other), ["claude:far", "claude:other", "codex:rollout-1", "t3code:t1"], "the control");
     threads(&home, &items(r#"{"output":"it was for Mapl"#));
     assert_eq!(found(&home, &other), ["claude:far", "claude:other", "codex:rollout-1"]);
+    // Such a text looks like binary data.
+    threads(&home, &items("").replace("'t1',''", "'t1',cast(x'7b2261223a2262006d' as text)"));
+    assert_eq!(found(&home, &other), ["claude:far", "claude:other", "codex:rollout-1"]);
     threads(&home, &items(r#"{"output":"it was for Maple Bay"}"#));
     assert_eq!(found(&home, &other), ["claude:far", "claude:other", "codex:rollout-1"]);
 }
@@ -864,9 +869,15 @@ fn a_message_is_hidden_for_what_belongs_to_it() {
         all.iter().map(|m| m["text"].as_str().unwrap().to_owned()).filter(|t| t.contains("lantern")).collect()
     };
     let (one, two, three) = (said("a lantern one"), said("a lantern two"), said("a lantern three"));
+    let same = format!("{file}{}", line(json!({"type": "custom-title", "customTitle": "Juniper Bay.pdf"})));
     let marked = said("a lantern two <system-reminder>for Juniper Bay</system-reminder>");
     for (what, text, left) in [
         ("an attachment", [&one, &two, &file, &three], vec!["a lantern one", "a lantern three"]),
+        (
+            "an attachment with the name of the title",
+            [&one, &two, &same, &three],
+            vec!["a lantern one", "a lantern three"],
+        ),
         ("a reminder", [&one, &marked, &three, &three], vec!["a lantern one", "a lantern three", "a lantern three"]),
         ("a linked pull request", [&one, &two, &link, &three], vec![]),
         ("tool text", [&one, &two, &tool, &three], vec!["a lantern one", "a lantern two", "a lantern three"]),
@@ -890,11 +901,13 @@ fn a_message_is_hidden_for_what_belongs_to_it() {
         insert into orchestration_v2_projection_turn_items values
             ('i1','t1','{\"messageId\":\"m5\",\"text\":\"a lantern in the cart. Reminder: Juniper Bay\"}')";
     let tool = item.replace("messageId", "itemId");
+    let lost = item.replace("m5", "gone");
     let link = "update orchestration_v2_projection_threads set payload_json =
         '{\"pullRequests\":[{\"repository\":\"juniper-bay/app\"}]}' where thread_id = 't1'";
     for (what, sql, left) in [
         ("an attachment in T3 Code", message, 0),
         ("a reminder in T3 Code", item, 0),
+        ("a reminder of a message that is not there", &lost, 0),
         ("tool text in T3 Code", &tool, 1),
         ("a linked pull request in T3 Code", link, 0),
     ] {
@@ -908,4 +921,61 @@ fn a_message_is_hidden_for_what_belongs_to_it() {
         threads(&home, sql);
         assert_eq!(found(&home, RULE).len(), left, "{what}");
     }
+}
+
+/// Tools name their messages in their own way. Only the one with the word goes.
+#[test]
+fn a_rule_for_messages_leaves_the_others() {
+    const RULE: &str = "[[terms]]\nwords = [\"Juniper Bay\"]\nhide = \"messages\"";
+    let home = Home::new();
+    let line = |v: Value| format!("{v}\n");
+    home.write(
+        ".gemini/tmp/g/chats/session-one.jsonl",
+        line(json!({"sessionId": "one"}))
+            + &line(json!({"id": "u1", "type": "user", "content": "a lantern one"}))
+            + &line(json!({"id": "g1", "type": "gemini", "content": "a lantern for Juniper Bay"})),
+    );
+    let db = rusqlite::Connection::open(home.path("notes.db")).unwrap();
+    db.execute_batch(
+        "create table notes(id, k, who, body, name);
+         insert into notes values ('n', 'a', 'user', 'a lantern one', 'About Juniper Bay'),
+             ('n', 'b', 'user', 'a lantern for Juniper Bay', 'About Juniper Bay');",
+    )
+    .unwrap();
+    home.config(
+        "[custom.notes]\nkind = \"sqlite\"\nroots = [\"~/notes.db\"]\n\
+         query = \"select id, k as key, who as role, body as text, name as title from notes\"\n",
+    );
+    // The rule also takes a folder with the word away, and `--only-under` allowed it.
+    std::fs::create_dir_all(home.path("w/juniper-bay")).unwrap();
+    let under = home.path("w").canonicalize().unwrap().display().to_string();
+    home.claude("s1", &format!("{under}/juniper-bay"), &["a lantern one", "a lantern for Juniper Bay"]);
+    let list = home.write("exclude.toml", RULE).display().to_string();
+    for (id, more) in [("gemini:one", vec![]), ("notes:n", vec![]), ("claude:s1", vec!["--only-under", &under])] {
+        let args = [&["--exclude-file", list.as_str()], &more[..]].concat();
+        let v = home.serve(&args, &show(id)).0;
+        let texts: Vec<&str> =
+            v["show"]["messages"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str()).collect();
+        assert_eq!(texts, ["a lantern one"], "{id}: {v:#}");
+        assert!(found_with(&home, &args).contains(&id.to_owned()), "{id}");
+        assert!(!v.to_string().to_lowercase().contains("juniper"), "{id}: {v:#}");
+    }
+}
+
+fn found_with(home: &Home, args: &[&str]) -> Vec<String> {
+    refs(&home.serve(args, &search(&["lantern"])).0)
+}
+
+/// Many conversations with a part of the wording rank first until the weights
+/// are known. They must not push out the one that has all of it.
+#[test]
+fn a_whole_match_is_found_behind_many_partial_ones() {
+    let home = Home::new();
+    for i in 0..70 {
+        home.claude(&format!("part-{i}"), "/w/shop", &["lantern harbour"]);
+    }
+    home.claude("whole", "/w/shop", &["hello", "lantern harbour kettle"]);
+    let scoring = json!({"min_share": 1.0, "user_boost": 2.0, "phrase_boost": 1.0, "length_penalty": 0.0});
+    let more = json!({"queries": ["lantern harbour kettle"], "limit": 1, "scoring": scoring});
+    assert_eq!(refs(&answer(&home, TERM, more)), ["claude:whole"]);
 }

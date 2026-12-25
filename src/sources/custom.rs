@@ -133,6 +133,7 @@ impl CustomSource {
             }
             let c = all.get(id);
             if let Some(title) = text_at(&v, f.title.as_ref()) {
+                ctx.title_at(number);
                 c.retitle(Some(title));
             }
             if let Some(folder) = text_at(&v, f.folder.as_ref()) {
@@ -182,9 +183,12 @@ impl CustomSource {
                 nameless += 1;
                 return Ok(true);
             };
+            let key = string("key").unwrap_or_else(|| number.to_string());
+            let about = [column("title"), column("folder")];
             for i in (0..stmt.column_count()).filter(|_| ctx.listens()) {
                 if let ValueRef::Text(t) | ValueRef::Blob(t) = row.get_ref(i)? {
-                    ctx.hear_about(&id, &String::from_utf8_lossy(t), Spot::Line(number));
+                    let spot = if about.contains(&Some(i)) { Spot::Whole } else { Spot::Message(&key) };
+                    ctx.hear_about(&id, &String::from_utf8_lossy(t), spot);
                 }
             }
             let (Some(role), Some(text)) = (string("role"), string("text")) else {
@@ -204,7 +208,7 @@ impl CustomSource {
                 Err(_) => crate::time::parse(&t),
             });
             if !text.trim().is_empty() {
-                c.messages.push(self.message(string("key").unwrap_or_else(|| number.to_string()), when, &role, text));
+                c.messages.push(self.message(key, when, &role, text));
             }
             Ok(!ctx.expired())
         });

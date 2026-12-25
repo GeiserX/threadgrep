@@ -167,7 +167,10 @@ impl Adapter for Pi {
                     message(&body, number, when.or_else(|| json::time(body.timestamp)), ask, &mut c.messages);
                 }
                 // An empty name takes the name away again.
-                "session_info" => c.retitle(json::string(r.name).filter(|n| !n.trim().is_empty())),
+                "session_info" => {
+                    ctx.title_at(number);
+                    c.retitle(json::string(r.name).filter(|n| !n.trim().is_empty()));
+                }
                 "compaction" | "branch_summary" => hidden(json::string(r.summary).into_iter().collect()),
                 // Written by an extension.
                 "custom_message" => hidden(texts(r.content)),
