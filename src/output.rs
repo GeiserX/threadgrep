@@ -2,6 +2,7 @@
 //! conversation or from another computer is cleaned before it is printed.
 
 use crate::config::{Color, Format, Settings};
+use crate::context::Warning;
 use crate::engine::Inventory;
 use crate::model::{Resume, Role};
 use crate::protocol::{Code, Coverage, Found, ShowAnswer};
@@ -32,6 +33,9 @@ pub struct HostReport {
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<Code>,
+    /// Only when the computer was not searched. Else they are in `coverage`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Warning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage: Option<Coverage>,
 }
@@ -120,7 +124,8 @@ pub fn command(resume: &Resume) -> String {
     }
     for (name, value) in &resume.env {
         // A name from another computer is not trusted to be only a name.
-        if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        let may_start = |c: char| c.is_ascii_alphabetic() || c == '_';
+        if name.starts_with(may_start) && name.chars().all(|c| may_start(c) || c.is_ascii_digit()) {
             let _ = write!(out, "{name}={} ", quote(value));
         }
     }
@@ -186,6 +191,9 @@ fn coverage(hosts: &[HostReport], paint: &Paint) -> String {
     for h in hosts {
         if let Some(reason) = &h.reason {
             loud(format!("NOT SEARCHED: {}: {}", h.host, clean_line(reason)));
+        }
+        for w in &h.warnings {
+            loud(warning(&h.host, w));
         }
         let Some(c) = &h.coverage else { continue };
         if c.incomplete {
@@ -295,6 +303,14 @@ pub fn survey(s: &Survey, settings: &Settings) -> String {
     if !absent.is_empty() {
         let names: Vec<_> = absent.iter().map(|i| i.source.as_str()).collect();
         let _ = writeln!(out, "\nNo data found for: {}", names.join(", "));
+        // The tool with a hint that fits is one that somebody expected here.
+        let example = names.iter().find(|n| **n == "t3code").or(names.first()).copied().unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "If one of them keeps its data in another folder, name it in the config of this computer:\n    \
+             [sources.{example}]\n    roots = [\"~/path/to/folder\"]\n\
+             A search over ssh does not see the variables of your shell, such as T3CODE_HOME."
+        );
     }
     for (name, path, why) in &s.unreadable {
         let _ = writeln!(out, "{}", paint.warn(&format!("CANNOT READ: {name}: {} {why}", clean_line(path))));
@@ -316,7 +332,13 @@ mod tests {
     fn a_command_from_elsewhere_stays_one_command() {
         let resume = Resume {
             folder: Some("/w/$(touch x)\n; reboot".into()),
-            env: [("A".into(), "b c".into()), ("X;reboot;".into(), "1".into())].into(),
+            env: [
+                ("A".into(), "b c".into()),
+                ("X;reboot;".into(), "1".into()),
+                ("".into(), "2".into()),
+                ("1BAD".into(), "3".into()),
+            ]
+            .into(),
             argv: vec!["claude".into(), "--resume".into(), "`x`\u{1b}[2J".into()],
         };
         assert_eq!(command(&resume), "cd '/w/$(touch x) ; reboot' && A='b c' claude --resume '`x`'");

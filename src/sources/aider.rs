@@ -8,7 +8,7 @@
 //! (`split_chat_history_markdown`, how Aider reads it back) and
 //! `aider/reasoning_tags.py`. The format is the same since version 0.5.
 
-use super::{Adapter, Ask, Place, Unit, records};
+use super::{Adapter, Ask, Place, Unit, records_of_many};
 use crate::context::{Ctx, Env};
 use crate::model::{Conversation, Message, Role};
 use std::collections::HashMap;
@@ -93,6 +93,10 @@ impl Adapter for Aider {
             if *same > 1 {
                 id = format!("{id}-{same}");
             }
+            if ctx.listens() {
+                let text: Vec<&str> = lines.iter().map(|(_, line)| line.as_str()).collect();
+                ctx.hear_about(&id, &text.join("\n"));
+            }
             let mut c = Conversation::new(ID, id);
             c.messages = messages(lines, time.and_then(|t| clock.utc(t)), ask);
             lines.clear();
@@ -103,7 +107,7 @@ impl Adapter for Aider {
             }
         };
         let (mut time, mut lines): (Option<String>, Vec<(u64, String)>) = (None, Vec::new());
-        records(ID, unit, ctx, |number, line| {
+        records_of_many(ID, unit, ctx, |number, line| {
             let line = line.strip_suffix('\r').unwrap_or(line);
             if let Some(next) = started(line) {
                 finish(time.as_deref(), &mut lines);
@@ -346,7 +350,7 @@ mod tests {
             root: "/w".into(),
             place: Place::Default,
             size: 0,
-            modified: 0,
+            changed: 0,
         };
         assert!(Aider.may_hold(&unit, &format!("{}-start", project(&unit))));
         assert!(!Aider.may_hold(&unit, "shop-2030-01-02T10-00-00"));

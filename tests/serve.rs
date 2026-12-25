@@ -140,7 +140,7 @@ fn a_home_config_wins_over_one_that_the_session_names() {
     s.home.write("loose/threadgrep/config.toml", "");
     use std::io::Write;
     use std::process::Stdio;
-    let mut c = s.home.command(&["serve"]);
+    let mut c = s.home.serve_command(&[]);
     c.env("XDG_CONFIG_HOME", s.home.path("loose")).stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = c.spawn().unwrap();
     child.stdin.take().unwrap().write_all(&ask(&["harbour"])).unwrap();
@@ -186,7 +186,7 @@ fn a_caller_cannot_loosen_the_rules() {
         assert_eq!(try_search(unknown)["error"]["code"], "bad_request");
     }
     // The environment of an ssh session can come from the caller.
-    let mut c = s.home.command(&["serve", "--only-under", &s.open]);
+    let mut c = s.home.serve_command(&["--only-under", &s.open]);
     c.env("THREADGREP_SERVE_ONLY_UNDER", "/")
         .env("THREADGREP_CONFIG", "/dev/null")
         .env("SSH_ORIGINAL_COMMAND", "threadgrep serve");
@@ -304,14 +304,21 @@ fn caller_roots_need_an_unrestricted_side() {
     let body = json!({"version": 1, "search": {"queries": ["harbour archive"], "archives": [{"path": "~/attic", "source": "claude"}]}}).to_string();
     let (v, _) = s.home.serve(&["--allow-caller-roots"], body.as_bytes());
     assert!(refs(&v).contains(&"claude:old".to_owned()), "{v:#}");
-    let run = s.home.run(&["serve", "--allow-caller-roots", "--only-under", &s.open]);
+    let run = s.home.run(&[
+        "serve",
+        "--home",
+        s.home.dir.path().to_str().unwrap(),
+        "--allow-caller-roots",
+        "--only-under",
+        &s.open,
+    ]);
     assert_eq!(run.code, 2);
 }
 
 #[test]
 fn a_caller_that_never_finishes_is_dropped() {
     let s = site();
-    let mut c = s.home.command(&["serve"]);
+    let mut c = s.home.serve_command(&[]);
     let mut child = c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
     let start = std::time::Instant::now();
     let held = child.stdin.take();

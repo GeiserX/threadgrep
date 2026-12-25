@@ -3,10 +3,54 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
+use std::time::Instant;
 
 /// A longer line is skipped and counted. The largest real lines seen are about
 /// 15 MB (a tool result with an embedded image).
 pub const MAX_LINE: usize = 64 << 20;
+pub const MAX_UNPACKED: u64 = 4096 << 20;
+
+/// What stops the reading of one file.
+#[derive(Clone, Copy, Debug)]
+pub struct Guard {
+    pub deadline: Option<Instant>,
+    pub max_unpacked: u64,
+}
+
+/// Checks the time and the size at every step, because a small compressed file
+/// can unpack to any size without a single line break.
+struct Guarded<R> {
+    inner: R,
+    left: Option<u64>,
+    deadline: Option<Instant>,
+}
+
+impl<R: Read> Read for Guarded<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let n = self.inner.read(buf)?;
+        if let Some(left) = &mut self.left {
+            *left = left.checked_sub(n as u64).ok_or(io::ErrorKind::FileTooLarge)?;
+        }
+        Ok(n)
+    }
+}
+
+/// A decompressor with the limits of `guard`.
+pub fn unpacked(decoder: impl Read, guard: Guard) -> impl Read {
+    Guarded { inner: decoder, left: Some(guard.max_unpacked), deadline: guard.deadline }
+}
+
+/// Why a file was not read to its end.
+pub fn why(e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::FileTooLarge => "it unpacks to more than limits.unpacked_mb".into(),
+        io::ErrorKind::TimedOut => "the time limit passed".into(),
+        kind => kind.to_string(),
+    }
+}
 
 thread_local! {
     /// Kept between files. Growing a new buffer for every file with a long
@@ -42,7 +86,7 @@ pub enum Line<'a> {
 
 /// Opens a file, choosing the decompressor from its first bytes and not from
 /// its name, so that a renamed file still reads.
-pub fn open(path: &Path) -> io::Result<Box<dyn BufRead>> {
+pub fn open(path: &Path, guard: Guard) -> io::Result<Box<dyn BufRead>> {
     let mut file = File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
@@ -56,18 +100,19 @@ pub fn open(path: &Path) -> io::Result<Box<dyn BufRead>> {
         }
     }
     let whole = io::Cursor::new(magic[..have].to_vec()).chain(file);
+    fn buffered(reader: impl Read + 'static) -> Box<dyn BufRead> {
+        Box::new(BufReader::with_capacity(1 << 18, reader))
+    }
     Ok(match magic {
-        [0x1f, 0x8b, ..] => Box::new(BufReader::with_capacity(1 << 18, flate2::read::MultiGzDecoder::new(whole))),
-        [0x28, 0xb5, 0x2f, 0xfd] => {
-            Box::new(BufReader::with_capacity(1 << 18, zstd::stream::read::Decoder::new(whole)?))
-        }
-        _ => Box::new(BufReader::with_capacity(1 << 18, whole)),
+        [0x1f, 0x8b, ..] => buffered(unpacked(flate2::read::MultiGzDecoder::new(whole), guard)),
+        [0x28, 0xb5, 0x2f, 0xfd] => buffered(unpacked(zstd::stream::read::Decoder::new(whole)?, guard)),
+        _ => buffered(Guarded { inner: whole, left: None, deadline: guard.deadline }),
     })
 }
 
 impl Lines {
-    pub fn open(path: &Path, max: usize) -> io::Result<Self> {
-        Ok(Self::new(open(path)?, max))
+    pub fn open(path: &Path, max: usize, guard: Guard) -> io::Result<Self> {
+        Ok(Self::new(open(path, guard)?, max))
     }
 
     pub fn new(reader: Box<dyn BufRead>, max: usize) -> Self {
@@ -127,6 +172,28 @@ impl Lines {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::time::Duration;
+
+    const FREE: Guard = Guard { deadline: None, max_unpacked: MAX_UNPACKED };
+
+    /// 200 MB without a line break, in a few hundred KB.
+    #[test]
+    fn a_small_file_cannot_unpack_without_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let packed = zstd::encode_all(io::repeat(b'a').take(200 << 20), 1).unwrap();
+        let path = dir.path().join("a.jsonl.zst");
+        std::fs::write(&path, packed).unwrap();
+        let read = |guard| match Lines::open(&path, 1 << 20, guard).unwrap().next_line() {
+            Ok(_) => "read to the end".to_owned(),
+            Err(e) => why(&e),
+        };
+        let small = Guard { max_unpacked: 10 << 20, ..FREE };
+        assert_eq!(read(small), "it unpacks to more than limits.unpacked_mb");
+        let start = Instant::now();
+        let late = Guard { deadline: Some(start + Duration::from_millis(5)), ..FREE };
+        assert_eq!(read(late), "the time limit passed");
+        assert_eq!(read(FREE), "read to the end");
+    }
 
     fn collect(mut lines: Lines) -> Vec<String> {
         let mut out = vec![];
@@ -155,13 +222,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.jsonl");
         std::fs::write(&path, "x\ny\n").unwrap();
-        assert_eq!(collect(Lines::open(&path, MAX_LINE).unwrap()), ["1:x:true", "2:y:true"]);
+        assert_eq!(collect(Lines::open(&path, MAX_LINE, FREE).unwrap()), ["1:x:true", "2:y:true"]);
         let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
         gz.write_all(b"x\ny\n").unwrap();
         std::fs::write(&path, gz.finish().unwrap()).unwrap();
-        assert_eq!(collect(Lines::open(&path, MAX_LINE).unwrap()), ["1:x:true", "2:y:true"]);
+        assert_eq!(collect(Lines::open(&path, MAX_LINE, FREE).unwrap()), ["1:x:true", "2:y:true"]);
         std::fs::write(&path, zstd::encode_all(&b"x\ny\n"[..], 1).unwrap()).unwrap();
-        assert_eq!(collect(Lines::open(&path, MAX_LINE).unwrap()), ["1:x:true", "2:y:true"]);
+        assert_eq!(collect(Lines::open(&path, MAX_LINE, FREE).unwrap()), ["1:x:true", "2:y:true"]);
     }
 
     #[test]
@@ -172,7 +239,7 @@ mod tests {
         gz.write_all("line of text\n".repeat(50_000).as_bytes()).unwrap();
         let whole = gz.finish().unwrap();
         std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
-        let mut lines = Lines::open(&path, MAX_LINE).unwrap();
+        let mut lines = Lines::open(&path, MAX_LINE, FREE).unwrap();
         let mut good = 0;
         let failed = loop {
             match lines.next_line() {
@@ -186,6 +253,6 @@ mod tests {
 
     #[test]
     fn refuses_a_folder() {
-        assert!(open(tempfile::tempdir().unwrap().path()).is_err());
+        assert!(open(tempfile::tempdir().unwrap().path(), FREE).is_err());
     }
 }

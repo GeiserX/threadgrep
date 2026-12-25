@@ -40,6 +40,8 @@ const TABLES: [(&str, &[&str]); 2] = [
 /// Names that Goose gives a session before it knows a better one.
 const PLACEHOLDERS: [&str; 3] = ["CLI Session", "ACP Session", "New Chat"];
 
+const OWNERS: db::Owners = db::Owners { main: &[("sessions", "id")], columns: &["session_id"], through: &[] };
+
 /// An object split into its fields.
 type Fields<'a> = BTreeMap<String, &'a RawValue>;
 
@@ -77,6 +79,10 @@ impl Adapter for Goose {
         !is_text(unit) || stem(&unit.path) == id
     }
 
+    fn owners(&self, unit: &Unit) -> Option<Vec<String>> {
+        is_text(unit).then(|| vec![format!("{ID}:{}", stem(&unit.path))])
+    }
+
     fn resume(&self) -> Option<&str> {
         Some("goose session --resume --session-id {id}")
     }
@@ -111,7 +117,8 @@ fn imported(unit: &Unit, id: &str, ctx: &Ctx) -> bool {
 
 fn read_file(unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
     let id = stem(&unit.path);
-    if imported(unit, &id, ctx) {
+    // What only the file has still counts for the exclusion list.
+    if !ctx.listens() && imported(unit, &id, ctx) {
         return;
     }
     let mut c = Conversation::new(ID, id);
@@ -123,6 +130,7 @@ fn read_file(unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversatio
             if !["description", "name", "working_dir", "message_count"].iter().any(|k| r.contains_key(*k)) {
                 return None;
             }
+            c.titles.extend([get("name"), get("description")].into_iter().filter_map(json::string));
             c.title = title(json::string(get("name"))).or_else(|| title(json::string(get("description"))));
             if let Some(folder) = json::cow(get("working_dir")) {
                 c.add_folder(&folder);
@@ -146,11 +154,14 @@ fn title(name: Option<String>) -> Option<String> {
 /// What reading a database gave, apart from the conversations.
 struct Outcome {
     known: bool,
+    /// Rows that do not say to which session they belong.
+    nameless: u64,
     damaged: u64,
 }
 
 fn read_database(unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
     let mut all: Vec<Conversation> = Vec::new();
+    db::listen(ID, &unit.path, &OWNERS, ctx);
     let result = db::read(&unit.path, ctx.deadline, |db| {
         all.clear();
         rows(db, ask, ctx, &mut |c| all.push(c))
@@ -158,10 +169,13 @@ fn read_database(unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Convers
     let path = Some(unit.path.as_path());
     match result {
         Ok(Outcome { known: false, .. }) => {
-            ctx.report.warn(ID, "the database has an unknown layout, probably from another version", path);
+            ctx.warn(ID, "the database has an unknown layout, probably from another version", path);
         }
-        Ok(o) => ctx.report.warn_many(ID, "messages are damaged and were skipped, whole or in part", path, o.damaged),
-        Err(why) => ctx.report.warn(ID, format!("the database {why}"), path),
+        Ok(o) => {
+            ctx.warn_many(ID, "sessions have damaged records and were skipped", path, o.nameless);
+            ctx.note(ID, "messages are damaged and were skipped, whole or in part", path, o.damaged);
+        }
+        Err(why) => ctx.warn(ID, format!("the database {why}"), path),
     }
     all.into_iter().for_each(sink);
 }
@@ -174,7 +188,7 @@ fn text(row: &rusqlite::Row, column: usize) -> Option<String> {
 
 fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) -> rusqlite::Result<Outcome> {
     if !db::has_columns(db, &TABLES)? {
-        return Ok(Outcome { known: false, damaged: 0 });
+        return Ok(Outcome { known: false, nameless: 0, damaged: 0 });
     }
     // Later versions added columns. A missing one reads as null.
     let column = |table: &str, name: &str, short: &str| -> rusqlite::Result<String> {
@@ -201,11 +215,12 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
     // A schedule from before `session_type` has the type `user`.
     let subagent =
         format!("(coalesce({kind}, 'user') in ('sub_agent', 'scheduled', 'hidden') or coalesce({schedule}, '') <> '')");
+    let all = if ask.every { "left" } else { "cross" };
     // Some messages have their time in seconds and some in milliseconds.
     let query = format!(
         "select s.id, {name}, s.description, s.working_dir, {subagent}, {archived} is not null, {parent}, \
                 m.id, m.role, m.content_json, m.created_timestamp, {metadata}, {thread} \
-         from sessions s {join} cross join messages m on m.session_id = s.id \
+         from sessions s {join} {all} join messages m on m.session_id = s.id \
          where (?1 or not {subagent}) and (?2 is null or s.id = ?2) \
          order by s.rowid, \
                   case when m.created_timestamp > 10000000000 then m.created_timestamp / 1000 \
@@ -214,18 +229,19 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
     let mut stmt = db.prepare(&query)?;
     let mut rows = stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id])?;
     let mut current: Option<Conversation> = None;
-    let mut damaged = 0;
+    let (mut nameless, mut damaged) = (0, 0);
     while let Some(row) = rows.next()? {
         if ctx.expired() {
             break;
         }
         let Some(id) = text(row, 0) else {
-            damaged += 1;
+            nameless += 1;
             continue;
         };
         if current.as_ref().is_none_or(|c| c.id != id) {
             current.take().into_iter().for_each(&mut *sink);
             let mut c = Conversation::new(ID, id);
+            c.titles = [1, 2, 12].into_iter().filter_map(|i| text(row, i)).collect();
             c.title = title(text(row, 1)).or_else(|| title(text(row, 2))).or_else(|| title(text(row, 12)));
             c.subagent = row.get(4)?;
             c.archived = row.get::<_, bool>(5)? || text(row, 14).is_some();
@@ -236,7 +252,11 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
             current = Some(c);
         }
         let Some(c) = current.as_mut() else { continue };
-        let key: i64 = row.get(7)?;
+        // A session without a message.
+        let Some(key) = row.get::<_, Option<i64>>(7)? else {
+            c.gone = true;
+            continue;
+        };
         let when = row.get::<_, f64>(10).ok().and_then(time::from_epoch);
         let content = text(row, 9);
         let content = content.as_deref().and_then(|t| serde_json::from_str::<&RawValue>(t).ok());
@@ -244,11 +264,12 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
         let metadata = metadata.as_deref().and_then(|t| serde_json::from_str::<&RawValue>(t).ok());
         let role = text(row, 8).unwrap_or_default();
         if messages(&role, content, metadata, &key.to_string(), when, ask, &mut c.messages).is_none() {
+            ctx.lose(c.key());
             damaged += 1;
         }
     }
     current.into_iter().for_each(sink);
-    Ok(Outcome { known: true, damaged })
+    Ok(Outcome { known: true, nameless, damaged })
 }
 
 /// Turns one stored message into ours. `None` when it has no readable content.
@@ -628,5 +649,22 @@ mod tests {
     #[test]
     fn damage_is_survived() {
         survives_damage(&Goose, "sessions/a.jsonl", FILE.as_bytes());
+    }
+
+    #[test]
+    fn the_exclusion_list_hears_every_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let row = |id: &str, recipe: &str, content: &str| {
+            format!(
+                "insert into sessions(id, working_dir, recipe_json) values('{id}', '/w', '{recipe}');
+                 insert into messages(session_id, role, content_json, created_timestamp) values('{id}', 'user', '{content}', 1);"
+            )
+        };
+        let hello = r#"[{"type":"text","text":"hello"}]"#;
+        let rows = [row("a", "Juniper Bay", hello), row("b", "", hello), row("c", "", "no json")].concat();
+        database(dir.path(), &format!("{FIRST}{rows}"));
+        let (heard, lost) = listen_to(&Goose, dir.path());
+        assert_eq!(heard, ["a"]);
+        assert!(!lost.unit && lost.names.iter().eq(["goose:c"]), "{lost:?}");
     }
 }

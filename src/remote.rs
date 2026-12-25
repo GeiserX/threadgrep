@@ -62,9 +62,10 @@ pub fn ask(settings: &Settings, host: &Host, request: &Request) -> Result<Respon
                 return match response.error {
                     Some(mut e) => {
                         e.message = text::shorten(&e.message, 300);
+                        limit(&mut e.warnings);
                         Err(e)
                     }
-                    None => Ok(cut(response, &request)),
+                    None => Ok(only_known_links(cut(response, &request), settings)),
                 };
             }
             Err(e) => why = e,
@@ -77,27 +78,26 @@ pub fn ask(settings: &Settings, host: &Host, request: &Request) -> Result<Respon
     Err(Failure::new(Code::Broken, text::shorten(&why, 300)))
 }
 
+fn short(text: &mut String, max: usize) {
+    if let Some((at, _)) = text.char_indices().nth(max) {
+        text.truncate(at);
+    }
+}
+
+fn limit(warnings: &mut Vec<Warning>) {
+    warnings.truncate(50);
+    warnings.iter_mut().for_each(|w| short(&mut w.message, 500));
+}
+
 /// Another computer is not trusted to keep to what was asked.
 fn cut(mut response: Response, request: &Request) -> Response {
-    const TEXT: usize = 500;
-    fn short(text: &mut String, max: usize) {
-        if let Some((at, _)) = text.char_indices().nth(max) {
-            text.truncate(at);
-        }
-    }
+    // Only the variables that say where a tool keeps its data. Others, such as
+    // `PATH` or `LD_PRELOAD`, could start another program.
+    let tools = crate::sources::builtin();
     let name = |r: &mut Option<Resume>| {
         if let Some(r) = r {
-            // Names that a shell would not accept, or would read as something else.
-            r.env.retain(|k, _| {
-                !k.starts_with(|c: char| c.is_ascii_digit())
-                    && !k.is_empty()
-                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            });
+            r.env.retain(|k, _| tools.iter().any(|t| t.root_variable() == Some(k)));
         }
-    };
-    let warn = |all: &mut Vec<Warning>| {
-        all.truncate(50);
-        all.iter_mut().for_each(|w| short(&mut w.message, TEXT));
     };
     if let (Some(answer), Some(asked)) = (&mut response.search, &request.search) {
         answer.conversations.truncate(asked.limit);
@@ -111,12 +111,12 @@ fn cut(mut response: Response, request: &Request) -> Response {
             name(&mut c.resume);
         }
         answer.searched.sources.truncate(100);
-        warn(&mut answer.searched.warnings);
+        limit(&mut answer.searched.warnings);
     }
     if let (Some(answer), Some(asked)) = (&mut response.show, &request.show) {
         answer.messages.truncate(asked.before.saturating_add(asked.after).saturating_add(100));
         name(&mut answer.resume);
-        warn(&mut answer.warnings);
+        limit(&mut answer.warnings);
     }
     response
 }
@@ -215,6 +215,28 @@ fn exchange(mut command: Command, body: &[u8], deadline: Instant, max: usize) ->
 }
 
 /// Asks all hosts at once, at most `ssh.parallel` at a time. Keeps the order.
+/// Takes out a link that would open something else than a web page or a program
+/// for which this side has a link itself. Whoever controls the other computer
+/// chooses the link, and a person clicks on it here.
+fn only_known_links(mut response: Response, settings: &Settings) -> Response {
+    let known = |link: &String| {
+        let scheme = |link: &str| link.split_once(':').map(|(scheme, _)| scheme.trim().to_ascii_lowercase());
+        let templates = settings.sources.values().map(|s| &s.link).chain(settings.custom.values().map(|c| &c.link));
+        let own: Vec<String> = templates.flatten().filter_map(|t| scheme(t)).collect();
+        let builtin = crate::sources::builtin();
+        scheme(link).is_some_and(|s| {
+            matches!(s.as_str(), "http" | "https")
+                || own.contains(&s)
+                || builtin.iter().filter_map(|a| scheme(a.link()?)).any(|b| b == s)
+        })
+    };
+    let found = response.search.iter_mut().flat_map(|s| &mut s.conversations).map(|c| &mut c.link);
+    for link in found.chain(response.show.iter_mut().map(|s| &mut s.link)) {
+        *link = link.take().filter(known);
+    }
+    response
+}
+
 pub fn ask_all(settings: &Settings, hosts: &[&Host], request: &Request) -> Vec<Result<Response, Failure>> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::new());

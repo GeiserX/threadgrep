@@ -64,6 +64,9 @@
 # Let "failing" also find "fails", "failed" and "fail". It covers the endings
 # -s, -es, -ed, -ing and -ies.
 #: word_forms = true
+# A message that has only another form of a word counts it at this weight. It
+# comes after a message with the word itself, and is found just as well.
+#: form_weight = 0.9
 # When a search word appears nowhere, accept words that are one slip away, and
 # count them at this weight. Shorter words are never treated as misspelled.
 #: typos = true
@@ -93,6 +96,9 @@
 [limits]
 # A longer line in a text file is skipped with a warning.
 #: line_mb = 64
+# A compressed file that unpacks to more than this is read up to there, with a
+# warning.
+#: unpacked_mb = 4096
 # The largest answer to accept from another computer.
 #: answer_mb = 16
 
@@ -116,6 +122,10 @@
 # What no caller may see. docs/security.md describes the file. When it is
 # missing or not valid, every request is refused.
 #: exclude_file = "~/.config/threadgrep/exclude.toml"
+# `serve` ignores the variables of the tools, such as CODEX_HOME, because an ssh
+# session can bring its own. Name the ones that count here. Better, write the
+# folders under `roots` below.
+#: variables = []
 #: max_seconds = 50
 #: max_results = 100
 #: request_kb = 64
@@ -126,7 +136,8 @@
 #: enabled = true
 # Also look where the tool keeps its data by default.
 #: default_roots = true
-# More folders of the same kind, for tools with several profiles.
+# More folders of the same kind, for tools with several profiles. * and ? stand
+# for a part of one folder name, so "~/.claude-*" covers all profiles.
 #: roots = ["~/.claude-work"]
 # Which files to read below each root, instead of the usual ones, and which to
 # skip. * stays inside a folder name, ** crosses folders.
@@ -164,8 +175,9 @@
 #: order by m.created_at
 #: """
 
-# Folders with old conversations that were moved away. The files can be plain,
-# .zst or .gz, in any folder structure. A file keeps its original name.
+# Folders with old conversations that were moved away. Not every tool can be
+# read that way, and some need their original folders: see docs/archives.md.
+# A file keeps its original name. It can be plain, .zst or .gz.
 #: [[archives]]
 #: path = "~/archive/claude"
 #: source = "claude"

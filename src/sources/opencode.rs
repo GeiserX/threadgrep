@@ -13,7 +13,7 @@
 //! and `packages/opencode/src/session/message.ts` at the tags v0.1.40 to v1.1.30, and
 //! `packages/opencode/src/storage/json-migration.ts` at v1.2.24.
 
-use super::{Adapter, Ask, Unit, stem};
+use super::{Adapter, Ask, Unit, names_in, side_file, stem};
 use crate::context::{Ctx, Env};
 use crate::db;
 use crate::injected;
@@ -69,18 +69,19 @@ impl Adapter for OpenCode {
         }
         let path = Some(unit.path.as_path());
         let mut found = Found::default();
+        db::listen(ID, &unit.path, &OWNERS, ctx);
         let result = db::read(&unit.path, ctx.deadline, |db| {
             found = Found::default();
             database(db, ask, ctx, &mut found)
         });
         if let Err(why) = result {
-            ctx.report.warn(ID, format!("the database {why}"), path);
+            ctx.warn(ID, format!("the database {why}"), path);
         }
         if found.strange {
-            ctx.report.warn(ID, "the database has an unknown layout, probably from another version", path);
+            ctx.warn(ID, "the database has an unknown layout, probably from another version", path);
         }
-        ctx.report.warn_many(ID, "records in the database are damaged and were skipped", path, found.bad);
-        ctx.report.warn_many(ID, "messages have an unknown kind and were skipped", path, found.unknown);
+        ctx.note(ID, "records in the database are damaged and were skipped", path, found.bad);
+        ctx.note(ID, "messages have an unknown kind and were skipped", path, found.unknown);
         found.all.into_iter().for_each(sink);
     }
 }
@@ -101,11 +102,18 @@ fn session(id: String, parent: Option<String>, folder: &str, title: Option<Strin
     c.parent = parent.filter(|p| !p.is_empty()).map(|p| format!("{ID}:{p}"));
     // Only a subagent has a parent. A fork records its origin elsewhere.
     c.subagent = c.parent.is_some();
+    c.titles.extend(title.clone());
     c.title = title.filter(|t| !is_no_title(t));
     c.archived = archived;
     c.add_folder(folder);
     c
 }
+
+const OWNERS: db::Owners = db::Owners {
+    main: &[("session", "id"), ("session_v2", "id")],
+    columns: &["session_id"],
+    through: &[("part", "message_id", "message"), ("session_part", "message_id", "session_message")],
+};
 
 /// Collects the messages of one conversation.
 struct Talk<'a> {
@@ -316,6 +324,12 @@ struct Found {
     unknown: u64,
 }
 
+impl Found {
+    fn trouble(&self) -> u64 {
+        self.bad + self.unknown
+    }
+}
+
 const SESSION: &[&str] = &["id", "parent_id", "directory", "title", "time_updated", "time_archived"];
 const PROJECTED: &[&str] = &["id", "session_id", "type", "time_created", "data"];
 /// Version 2 parks messages here while it converts an older database.
@@ -343,8 +357,12 @@ fn database(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlit
 
     let run = Run { db, ask, ctx };
     if new && projected {
-        for mut c in run.sessions("session_v2", "true")? {
+        for mut c in run.sessions("session_v2", "0")? {
+            let before = found.trouble();
             run.projected("session_message", parts, &mut c, found)?;
+            if found.trouble() > before {
+                ctx.lose(c.key());
+            }
             found.all.push(c);
         }
     }
@@ -356,16 +374,20 @@ fn database(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlit
     // a version 1 that still runs on this database goes on writing old rows.
     let done = "select time_updated from kv where key = 'migration.v1-v2' and value like '%\"completed\"%'";
     let done: Option<i64> = if kv { db.query_row(done, [], |r| r.get(0)).optional()? } else { None };
-    let only = match done {
-        Some(done) => format!("s.time_updated > {done}"),
-        None if new => "s.id not in (select id from session_v2)".into(),
-        None => "true".into(),
+    let gone = match done {
+        Some(done) => format!("s.time_updated <= {done}"),
+        None if new => "s.id in (select id from session_v2)".into(),
+        None => "0".into(),
     };
-    for mut c in run.sessions("session", &only)? {
+    for mut c in run.sessions("session", &gone)? {
+        let before = found.trouble();
         let mut any = messages && run.messages(&mut c, found)?;
         // Sessions of the first version 2 are only here.
         for (table, there) in [("session_message", projected), (PARKED, parked)] {
             any = any || there && run.projected(table, false, &mut c, found)?;
+        }
+        if found.trouble() > before {
+            ctx.lose(c.key());
         }
         found.all.push(c);
     }
@@ -379,17 +401,24 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    fn sessions(&self, table: &str, only: &str) -> rusqlite::Result<Vec<Conversation>> {
+    /// `gone` is the condition for a session that is not shown.
+    fn sessions(&self, table: &str, gone: &str) -> rusqlite::Result<Vec<Conversation>> {
+        // Version 1 does not record the origin of a fork.
+        let fork = db::has_columns(self.db, &[(table, &["fork_session_id"])])?;
+        let fork = if fork { "s.fork_session_id" } else { "null" };
         let query = format!(
-            "select s.id, s.parent_id, s.directory, s.title, s.time_archived is not null from {table} s \
-             where (?1 or s.parent_id is null) and (?2 is null or s.id = ?2) and {only} order by s.rowid"
+            "select s.id, s.parent_id, s.directory, s.title, s.time_archived is not null, {fork}, {gone} from {table} s \
+             where (?1 or s.parent_id is null) and (?2 is null or s.id = ?2) and (?3 or not {gone}) order by s.rowid"
         );
         let mut stmt = self.db.prepare(&query)?;
         let subagents = self.ask.subagents || self.ask.id.is_some();
-        let rows = stmt.query_map(rusqlite::params![subagents, self.ask.id], |row| {
+        let rows = stmt.query_map(rusqlite::params![subagents, self.ask.id, self.ask.every], |row| {
             // A value of another type reads as missing.
             let text = |i| row.get::<_, Option<String>>(i).ok().flatten();
-            Ok(session(row.get(0)?, text(1), &text(2).unwrap_or_default(), text(3), row.get(4)?))
+            let mut c = session(row.get(0)?, text(1), &text(2).unwrap_or_default(), text(3), row.get(4)?);
+            text(5).into_iter().for_each(|origin| c.relate(&origin));
+            c.gone = row.get(6)?;
+            Ok(c)
         })?;
         rows.collect()
     }
@@ -542,7 +571,7 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     };
     // The newest copy counts. An older one does not know that the session was
     // archived or went on since.
-    if first && data.join("storage/message").join(&id).is_dir() || in_database(data, &id, ctx) {
+    if first && data.join("storage/message").join(&id).is_dir() || !ctx.listens() && in_database(data, &id, ctx) {
         return None;
     }
     let text = file(path, ctx)?;
@@ -597,38 +626,20 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
 }
 
 fn not_json(path: &Path, ctx: &Ctx) {
-    ctx.report.warn(ID, "files are not valid records and were skipped", Some(path));
+    ctx.warn(ID, "files are not valid records and were skipped", Some(path));
 }
 
 fn file(path: &Path, ctx: &Ctx) -> Option<String> {
-    let read = || {
-        if path.metadata()?.len() > ctx.max_line as u64 {
-            return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
-        }
-        std::fs::read(path)
-    };
-    match read() {
-        Ok(bytes) => Some(json::text_of(bytes)),
-        Err(e) => {
-            ctx.report.warn(ID, format!("a file cannot be read: {}", e.kind()), Some(path));
-            None
-        }
-    }
+    let text = json::text_of(side_file(ID, path, ctx)?);
+    ctx.hear(&text);
+    Some(text)
 }
 
 /// The JSON files in a folder, oldest first: the names begin with the time.
 fn listing(folder: &Path, ctx: &Ctx) -> Vec<PathBuf> {
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(e) => {
-            // A message without parts has no folder for them.
-            if e.kind() != std::io::ErrorKind::NotFound {
-                ctx.report.warn(ID, format!("a folder cannot be read: {}", e.kind()), Some(folder));
-            }
-            return vec![];
-        }
-    };
-    let mut out: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| is_json(p)).collect();
+    // A message without parts has no folder for them.
+    let names = names_in(ID, folder, ctx).into_iter().map(|name| folder.join(name));
+    let mut out: Vec<PathBuf> = names.filter(|p| is_json(p)).collect();
     out.sort();
     out
 }
@@ -636,13 +647,10 @@ fn listing(folder: &Path, ctx: &Ctx) -> Vec<PathBuf> {
 /// True when a database beside the files has this session with its messages. A
 /// database that cannot be read is reported when it is read as a unit.
 fn in_database(data: &Path, id: &str, ctx: &Ctx) -> bool {
-    let Ok(entries) = std::fs::read_dir(data) else { return false };
-    entries.flatten().any(|entry| {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
+    names_in(ID, data, ctx).into_iter().any(|name| {
         name.starts_with("opencode")
             && name.ends_with(".db")
-            && db::read(&entry.path(), ctx.deadline, |db| {
+            && db::read(&data.join(&name), ctx.deadline, |db| {
                 let wanted: [(&str, &[&str]); 3] =
                     [("session", SESSION), ("message", &["session_id", "data"]), ("part", &["message_id", "data"])];
                 let sql = "select exists(select 1 from session where id = ?1) \
@@ -1103,5 +1111,23 @@ mod tests {
         let got = roots(&[("XDG_DATA_HOME", "/x"), ("OPENCODE_DB", "mine.db")]);
         assert_eq!(got, ["/x/opencode", "/x/opencode/mine.db"].map(PathBuf::from));
         assert_eq!(roots(&[("OPENCODE_DB", "/y/a.db")])[1], PathBuf::from("/y/a.db"));
+    }
+
+    #[test]
+    fn the_exclusion_list_hears_every_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = make(&dir.path().join("opencode.db"), &[FIRST]);
+        for id in ["a", "b", "c"] {
+            session_row(&db, "session", id, None, "x", T);
+            message_row(&db, id, &format!("m{id}"), T, USER);
+            part_row(&db, id, &format!("m{id}"), &format!("p{id}"), r#"{"type":"text","text":"hello"}"#);
+        }
+        db.execute("update session set share_url = 'https://x/juniper-bay' where id = 'a'", []).unwrap();
+        db.execute("update part set data = '{\"type\":\"file\",\"filename\":\"juniper_bay.md\"}' where id = 'pb'", [])
+            .unwrap();
+        db.execute("update message set data = 'no json' where id = 'mc'", []).unwrap();
+        let (heard, lost) = listen_to(&OpenCode, dir.path());
+        assert_eq!(heard, ["a", "b"]);
+        assert!(!lost.unit && lost.names.iter().eq(["opencode:c"]), "{lost:?}");
     }
 }

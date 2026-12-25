@@ -57,6 +57,9 @@ pub struct Conversation {
     /// A title the tool or its user gave. Leave it empty when there is none:
     /// the first message is then shown as the title, and is not searched twice.
     pub title: Option<String>,
+    /// Titles that it had before, and those that are not shown. The exclusion
+    /// list of `serve` looks at them.
+    pub titles: Vec<String>,
     /// Every working folder the conversation recorded, the first one first.
     pub folders: Vec<String>,
     pub archived: bool,
@@ -65,6 +68,14 @@ pub struct Conversation {
     pub parent: Option<String>,
     /// Other names of the same conversation, as `source:id`.
     pub aliases: Vec<String>,
+    /// Other conversations that this one was copied from or belongs to, as
+    /// `source:id`. The exclusion list of `serve` hides all of them together.
+    pub family: Vec<String>,
+    /// It is never shown: deleted, or without a message. Only [`Ask::every`]
+    /// gives such a conversation.
+    ///
+    /// [`Ask::every`]: crate::sources::Ask::every
+    pub gone: bool,
     /// The tool cannot continue this one by its id.
     pub no_resume: bool,
     /// More values for the link and resume templates.
@@ -79,6 +90,23 @@ impl Conversation {
 
     pub fn key(&self) -> String {
         format!("{}:{}", self.source, self.id)
+    }
+
+    /// Records another conversation of the same source that this one was copied
+    /// from or belongs to.
+    pub fn relate(&mut self, id: &str) {
+        let is = |name: &String| {
+            name.strip_prefix(self.source.as_str()).and_then(|n| n.strip_prefix(':')).is_some_and(|n| n == id)
+        };
+        // Every record of a file can name the same one.
+        if !id.is_empty() && id != self.id && !self.family.last().is_some_and(is) && !self.family.iter().any(is) {
+            self.family.push(format!("{}:{id}", self.source));
+        }
+    }
+
+    /// Gives it another title and remembers the one before.
+    pub fn retitle(&mut self, title: Option<String>) {
+        self.titles.extend(std::mem::replace(&mut self.title, title));
     }
 
     /// Records a working folder once.

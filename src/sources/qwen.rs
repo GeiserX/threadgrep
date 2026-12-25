@@ -40,6 +40,8 @@ struct Record<'a> {
     #[serde(borrow)]
     session_id: Raw<'a>,
     #[serde(borrow)]
+    forked_from: Raw<'a>,
+    #[serde(borrow)]
     timestamp: Raw<'a>,
     #[serde(borrow)]
     cwd: Raw<'a>,
@@ -51,6 +53,13 @@ struct Record<'a> {
     external_input_kind: Raw<'a>,
     #[serde(borrow)]
     managed_session: Raw<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForkedFrom<'a> {
+    #[serde(borrow)]
+    session_id: Raw<'a>,
 }
 
 #[derive(Deserialize)]
@@ -191,6 +200,11 @@ impl Adapter for Qwen {
             // A write that was cut off can leave two records on one line.
             for r in serde_json::Deserializer::from_str(line).into_iter::<Record>() {
                 let r = r.ok()?;
+                // A copy of a session names its origin in each record.
+                let fork = r.forked_from.and_then(|f| serde_json::from_str::<ForkedFrom>(f.get()).ok());
+                for session in [r.session_id, fork.and_then(|f| f.session_id)] {
+                    json::cow(session).into_iter().for_each(|id| c.relate(&id));
+                }
                 if r.managed_session.is_some() {
                     event(&r, number, unit, ask, ctx, &mut store, &mut c);
                 } else {
@@ -199,12 +213,17 @@ impl Adapter for Qwen {
             }
             Some(())
         });
-        ctx.report.warn_many(
+        ctx.warn_many(
             ID,
             "messages are kept in files outside the session file and could not be read",
             Some(&unit.path),
             store.missing,
         );
+        if subagent && ctx.lost().unit {
+            // `subagents/<session>/agent-1.jsonl`
+            let session = folder.and_then(std::path::Path::file_name).unwrap_or_default();
+            ctx.lose(format!("{ID}:{}", session.to_string_lossy()));
+        }
         sink(c);
     }
 }
@@ -269,7 +288,11 @@ fn is_typed(r: &Record, subtype: &str) -> bool {
 
 fn system(p: &Payload, subtype: &str, key: &str, when: Option<i64>, ask: &Ask, c: &mut Conversation) {
     match subtype {
-        "custom_title" => c.title = json::string(p.custom_title).filter(|t| !t.trim().is_empty()).or(c.title.take()),
+        "custom_title" => {
+            if let Some(title) = json::string(p.custom_title).filter(|t| !t.trim().is_empty()) {
+                c.retitle(Some(title));
+            }
+        }
         "parent_session" => c.parent = json::cow(p.parent_session_id).map(|s| format!("{ID}:{s}")).or(c.parent.take()),
         // The task of a subagent that starts with a copy of its parent's history.
         "agent_launch_prompt" => {
@@ -325,11 +348,14 @@ fn event(r: &Record, number: u64, unit: &Unit, ask: &Ask, ctx: &Ctx, store: &mut
         store.folder = above.find_map(|a| Some(a.join("resources").join(&c.id)).filter(|f| f.is_dir()));
     }
     let reference = reference.and_then(|r| serde_json::from_str::<Reference>(r.get()).ok());
-    let body = store.folder.as_deref().zip(reference).and_then(|(f, r)| body(f, &r, ctx.max_line));
+    let body = store.folder.as_deref().zip(reference).and_then(|(f, r)| body(f, &r, ctx));
     let done = body.and_then(|text| {
+        ctx.hear(&text);
         if is_title {
             let value: Value = serde_json::from_str(&text).ok()?;
-            c.title = value.get("title").and_then(Value::as_str).map(str::to_owned).or(c.title.take());
+            if let Some(title) = value.get("title").and_then(Value::as_str) {
+                c.retitle(Some(title.to_owned()));
+            }
         } else {
             record(&serde_json::from_str(&text).ok()?, number, ask, c);
         }
@@ -339,13 +365,14 @@ fn event(r: &Record, number: u64, unit: &Unit, ask: &Ask, ctx: &Ctx, store: &mut
 }
 
 /// One stored message. A long one is cut into parts at any byte.
-fn body(folder: &Path, reference: &Reference, max: usize) -> Option<String> {
+fn body(folder: &Path, reference: &Reference, ctx: &Ctx) -> Option<String> {
+    let max = ctx.max_line;
     let read = |r: &Reference| {
         let plain = |name: &str| !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0']);
         if !plain(&r.kind) || !plain(&r.resource_id) {
             return None;
         }
-        gemini::read_capped(&folder.join(&r.kind).join(&r.resource_id), max).ok()?
+        gemini::read_capped(&folder.join(&r.kind).join(&r.resource_id), max, ctx.guard()).ok()?
     };
     let mut bytes = read(reference)?;
     if reference.kind == "managed-message-chunks" {
@@ -364,23 +391,30 @@ fn body(folder: &Path, reference: &Reference, max: usize) -> Option<String> {
 /// `advanced.runtimeOutputDir` in the settings. A relative folder depends on
 /// where the tool was started, so it cannot be found.
 fn runtime_folder(home: &Path, env: &Env) -> Option<PathBuf> {
-    let text = gemini::text_of(gemini::read_capped(&home.join("settings.json"), 4 << 20).ok()??);
+    let text = gemini::text_of(gemini::read_capped(&home.join("settings.json"), 4 << 20, gemini::SMALL).ok()??);
     let value: Value = serde_json::from_str(&text).ok()?;
     let folder = env.expand(value.get("advanced")?.get("runtimeOutputDir")?.as_str()?);
     folder.is_absolute().then_some(folder)
 }
 
 /// The working folder in one session of each project.
-fn working_folders(home: &Path) -> Vec<String> {
+fn working_folders(home: &Path, whole: &mut bool) -> Vec<String> {
     let projects = home.join("projects");
-    let one = |name: String| {
+    let mut out = Vec::new();
+    for name in gemini::names(&projects, whole) {
         let chats = projects.join(name).join("chats");
-        let file = gemini::names(&chats).into_iter().find(|n| n.ends_with(".jsonl"))?;
-        let mut lines = Lines::open(&chats.join(file), 1 << 20).ok()?;
-        let Ok(Some(Line::Text { bytes, .. })) = lines.next_line() else { return None };
-        json::with_record(bytes, |text| json::string(serde_json::from_str::<Record>(text).ok()?.cwd))
-    };
-    gemini::names(&projects).into_iter().filter_map(one).collect()
+        let Some(file) = gemini::names(&chats, whole).into_iter().find(|n| n.ends_with(".jsonl")) else { continue };
+        let mut lines = Lines::open(&chats.join(file), 1 << 20, gemini::SMALL);
+        let folder = match lines.as_mut().map(Lines::next_line) {
+            Ok(Ok(Some(Line::Text { bytes, .. }))) => {
+                json::with_record(bytes, |text| json::string(serde_json::from_str::<Record>(text).ok()?.cwd))
+            }
+            _ => None,
+        };
+        *whole &= folder.is_some();
+        out.extend(folder);
+    }
+    out
 }
 
 /// True when a session file holds the same session as the list of typed messages.
@@ -589,7 +623,7 @@ mod tests {
 
     #[test]
     fn may_hold_goes_by_the_name() {
-        let unit = Unit { path: FILE.into(), root: "/r".into(), place: Place::Default, size: 1, modified: 0 };
+        let unit = Unit { path: FILE.into(), root: "/r".into(), place: Place::Default, size: 1, changed: 0 };
         assert!(Qwen.may_hold(&unit, "s1"));
         assert!(!Qwen.may_hold(&unit, "s2"));
     }

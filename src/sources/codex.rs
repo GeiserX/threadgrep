@@ -2,7 +2,7 @@
 //! Format: `codex-rs/protocol/src/protocol.rs` and `codex-rs/rollout` in
 //! <https://github.com/openai/codex>.
 
-use super::{Adapter, Ask, Unit, records, stem};
+use super::{Adapter, Ask, Unit, records, side_file, stem};
 use crate::context::{Ctx, Env};
 use crate::injected;
 use crate::json::{self, Raw};
@@ -42,6 +42,12 @@ struct Payload<'a> {
     cwd: Raw<'a>,
     #[serde(borrow)]
     id: Raw<'a>,
+    #[serde(borrow)]
+    session_id: Raw<'a>,
+    #[serde(borrow)]
+    forked_from_id: Raw<'a>,
+    #[serde(borrow)]
+    parent_thread_id: Raw<'a>,
     #[serde(borrow)]
     source: Raw<'a>,
     #[serde(borrow)]
@@ -116,7 +122,9 @@ impl Adapter for Codex {
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let mut c = Conversation::new(ID, id_of(unit));
         c.archived = unit.path.components().any(|p| p.as_os_str() == "archived_sessions");
-        c.title = name_of(unit, &c.id);
+        let mut names = names_of(unit, &c.id, ctx);
+        c.title = names.pop();
+        c.titles = names;
         // The same words are recorded as model input and as an event for the
         // screen. The first kind is preferred; an event counts only when its
         // text is nowhere else.
@@ -138,7 +146,10 @@ impl Adapter for Codex {
             match &*kind {
                 "session_meta" => {
                     // A fork repeats the records of its origin. Only the first
-                    // one is about this session.
+                    // one is about this session, but all of them are its family.
+                    for id in [p.id, p.forked_from_id, p.parent_thread_id, p.session_id] {
+                        json::cow(id).into_iter().for_each(|id| c.relate(&id));
+                    }
                     let own = !has_meta || json::cow(p.id).is_some_and(|id| id == c.id);
                     if !has_meta {
                         has_meta = true;
@@ -161,7 +172,7 @@ impl Adapter for Codex {
                 "realtime_item" => c.messages.extend(spoken(payload.get(), number, when)),
                 "event_msg" => {
                     if let Some(name) = json::string(p.thread_name) {
-                        c.title = Some(name);
+                        c.retitle(Some(name));
                     }
                     if let Some((role, text)) = event(&p) {
                         events.push((c.messages.len(), Message::new(number, when, role, text)));
@@ -171,6 +182,10 @@ impl Adapter for Codex {
             }
             Some(())
         });
+        if !has_meta && ctx.lost().unit {
+            // The first record says which session started this one.
+            ctx.lose_source(ID);
+        }
         let items = std::mem::take(&mut c.messages);
         c.messages.reserve(items.len() + events.len());
         let mut events = events.into_iter().peekable();
@@ -222,17 +237,20 @@ fn spoken(payload: &str, number: u64, when: Option<i64>) -> Option<Message> {
     Some(Message::new(number, when, role, text))
 }
 
-/// The user's name for a session is in an index file at the root. The last
+/// The user's names for a session are in an index file at the root. The last
 /// entry for an id counts.
-fn name_of(unit: &Unit, id: &str) -> Option<String> {
+fn names_of(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<String> {
     let index = unit.root.join("session_index.jsonl");
-    if index.metadata().ok()?.len() > 32 << 20 {
-        return None;
+    let Some(text) = side_file(ID, &index, ctx).map(json::text_of) else { return vec![] };
+    let mut names = Vec::new();
+    for line in text.lines().filter(|l| l.contains(id)) {
+        match serde_json::from_str::<Value>(line) {
+            Ok(entry) if entry["id"] == id => names.extend(entry["thread_name"].as_str().map(str::to_owned)),
+            Ok(_) => {}
+            Err(_) => ctx.warn(ID, "names of sessions are not valid records and were skipped", Some(&index)),
+        }
     }
-    let text = std::fs::read_to_string(index).ok()?;
-    let line = text.lines().rev().find(|l| l.contains(id))?;
-    let entry: Value = serde_json::from_str(line).ok()?;
-    (entry["id"] == id).then(|| entry["thread_name"].as_str().map(str::to_owned)).flatten()
+    names
 }
 
 fn parent(source: Raw) -> Option<String> {

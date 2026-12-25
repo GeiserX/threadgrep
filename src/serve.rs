@@ -1,8 +1,8 @@
 //! `threadgrep serve`: one JSON request on stdin, one JSON answer on stdout.
 //!
 //! It is made to be the forced command of an ssh key. The caller controls the
-//! bytes on stdin and nothing else: not the flags, not the config and, for
-//! threadgrep's own settings, not the environment.
+//! bytes on stdin and nothing else: not the flags, not the config and not the
+//! environment.
 
 use crate::config::{Loaded, Settings};
 use crate::context::{Ctx, Env};
@@ -110,6 +110,7 @@ pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) ->
     let context = |asked| {
         let mut ctx = Ctx::new(env.clone(), deadline(asked));
         ctx.max_line = settings.limits.line_mb << 20;
+        ctx.max_unpacked = settings.limits.unpacked_mb << 20;
         ctx
     };
     let roots_refused =

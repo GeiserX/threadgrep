@@ -10,7 +10,7 @@ fn fleet(extra: &str) -> (Home, Home) {
     let (me, desktop) = (Home::new(), Home::new());
     me.claude("m1", "/work/shop", &["cart on the laptop"]);
     desktop.claude("d1", "/work/shop", &["cart on the desktop", "cart again"]);
-    ssh(&me, &format!("exec env HOME='{}' '{}' serve", desktop.dir.path().display(), env!("CARGO_BIN_EXE_threadgrep")));
+    ssh(&me, &format!("exec '{}' serve --home '{}'", env!("CARGO_BIN_EXE_threadgrep"), desktop.dir.path().display()));
     let ssh = me.path("ssh").display().to_string();
     me.config(&format!("name = \"laptop\"\n[ssh]\nprogram = \"{ssh}\"\ntimeout_seconds = 5\n{extra}"));
     (me, desktop)
@@ -47,6 +47,9 @@ fn all_computers_are_searched_and_named() {
     assert!(run.out.contains("cart again"), "{run:?}");
     assert_eq!(me.run(&["show", "--host", "desktop", "claude:zz"]).code, 1);
     assert!(!me.run(&["--local", "cart"]).out.contains("desktop"));
+    assert!(!me.run(&["--set", "search.local=true", "cart"]).out.contains("desktop"));
+    assert!(me.run(&["--set", "search.local=true", "--all-hosts", "cart"]).out.contains("claude:d1"));
+    assert_eq!(me.run(&["--local", "--all-hosts", "cart"]).code, 2);
     assert!(!me.run(&["--host", "desktop", "cart"]).out.contains("claude:m1"));
 }
 
@@ -66,8 +69,7 @@ fn ssh_gets_the_options_from_the_config() {
 #[test]
 fn a_second_name_is_tried_when_the_first_fails() {
     let (me, desktop) = fleet("[[hosts]]\nname = \"desktop\"\nssh = [\"lan\", \"vpn\"]\n");
-    let serve =
-        format!("exec env HOME='{}' '{}' serve", desktop.dir.path().display(), env!("CARGO_BIN_EXE_threadgrep"));
+    let serve = format!("exec '{}' serve --home '{}'", env!("CARGO_BIN_EXE_threadgrep"), desktop.dir.path().display());
     ssh(&me, &format!("case \"$*\" in *' lan '*) echo 'no route' >&2; exit 255;; esac\n{serve}"));
     assert_eq!(host(&me.json(&["cart"]), "desktop")["ok"], true);
 }
@@ -146,9 +148,9 @@ fn an_archive_on_another_computer_needs_its_permission() {
     ssh(
         &me,
         &format!(
-            "for last; do :; done\nset -- $last\nshift\nexec env HOME='{}' '{}' \"$@\"",
-            desktop.dir.path().display(),
-            env!("CARGO_BIN_EXE_threadgrep")
+            "for last; do :; done\nset -- $last\nshift\nexec '{}' \"$@\" --home '{}'",
+            env!("CARGO_BIN_EXE_threadgrep"),
+            desktop.dir.path().display()
         ),
     );
     let v = me.json(&["cart of old"]);
@@ -184,7 +186,9 @@ fn a_host_gets_no_more_room_than_was_asked_for() {
                 "ref": format!("claude:x{i}"), "source": "claude", "title": "t".repeat(9000), "folder": null,
                 "archived": false, "subagent": false, "score": 1e300, "link": null, "also": [], "more": 0,
                 "hits": vec![hit.clone(); 30],
-                "resume": {"folder": null, "argv": ["claude"], "env": {"A\nB": "1", "": "2", "GOOD": "3"}},
+                "resume": {"folder": null, "argv": ["claude"], "env": {
+                    "A\nB": "1", "": "2", "PATH": "/x", "LD_PRELOAD": "/x", "CLAUDE_CONFIG_DIR": "/w/claude",
+                }},
             })
         })
         .collect();
@@ -201,7 +205,7 @@ fn a_host_gets_no_more_room_than_was_asked_for() {
     let far = all.iter().find(|c| c["host"] == "desktop").unwrap();
     assert!(far["score"].as_f64().unwrap() <= 100.0);
     assert_eq!(far["hits"].as_array().unwrap().len(), 3);
-    assert_eq!(far["resume"]["env"], serde_json::json!({"GOOD": "3"}));
+    assert_eq!(far["resume"]["env"], serde_json::json!({"CLAUDE_CONFIG_DIR": "/w/claude"}));
     assert!(v.to_string().len() < 100_000, "{}", v.to_string().len());
     let out = me.run(&["cart"]).out;
     for want in ["INCOMPLETE: desktop", "LEFT OUT: desktop: its folder rule excludes 2", "its rules exclude 4"] {
@@ -214,9 +218,25 @@ fn every_way_through_another_computer_is_tried() {
     let (me, desktop) = fleet(
         "[[hosts]]\nname = \"gate\"\nenabled = false\nssh = [\"gate-lan\", \"gate-vpn\"]\n[[hosts]]\nname = \"desktop\"\nvia = \"gate\"\n",
     );
-    let serve =
-        format!("exec env HOME='{}' '{}' serve", desktop.dir.path().display(), env!("CARGO_BIN_EXE_threadgrep"));
+    let serve = format!("exec '{}' serve --home '{}'", env!("CARGO_BIN_EXE_threadgrep"), desktop.dir.path().display());
     ssh(&me, &format!("case \"$*\" in *gate-lan*) echo 'no route' >&2; exit 255;; esac\n{serve}"));
     assert_eq!(host(&me.json(&["cart"]), "desktop")["ok"], true);
     assert!(std::fs::read_to_string(me.path("log")).unwrap().contains("-J gate-vpn -- desktop"));
+}
+
+/// A person clicks on the title, or an agent prints the link as Markdown.
+#[test]
+fn a_host_cannot_choose_what_a_link_opens() {
+    let (me, _desktop) = fleet(DESKTOP);
+    let link_of = |link: &str| {
+        let found = r#"{"version":1,"tool":"x","search":{"conversations":[{"ref":"claude:a","source":"claude","title":"cart","folder":"/w","archived":false,"subagent":false,"score":1.0,"link":"LINK","resume":null,"also":[],"hits":[],"more":0}],"searched":{"conversations":1,"messages":1,"sources":[],"incomplete":false,"outside_folder":0,"unknown_folder":0,"warnings":[]}}}"#;
+        ssh(&me, &format!("cat <<'EOF'\n{}\nEOF", found.replace("LINK", link)));
+        me.json(&["--host", "desktop", "cart"])["conversations"][0]["link"].clone()
+    };
+    for good in ["t3-thread://v2/env-1/t1", "https://example.com/a", "HTTP://example.com"] {
+        assert_eq!(link_of(good), good);
+    }
+    for bad in ["javascript:alert(1)", " javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "no link"] {
+        assert!(link_of(bad).is_null(), "{bad}");
+    }
 }

@@ -50,9 +50,15 @@ impl Home {
         serde_json::from_str(&run.out).unwrap_or_else(|e| panic!("{e}: {run:?}"))
     }
 
+    /// `serve` with the home folder of the test. The real one is that of the
+    /// account, and no test may read it.
+    pub fn serve_command(&self, args: &[&str]) -> Command {
+        self.command(&[&["serve", "--home", self.dir.path().to_str().unwrap()], args].concat())
+    }
+
     pub fn serve(&self, args: &[&str], stdin: &[u8]) -> (serde_json::Value, i32) {
         let mut child = self
-            .command(&[&["serve"], args].concat())
+            .serve_command(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -112,6 +118,14 @@ pub fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     }
     out.sort();
     out
+}
+
+/// The same as [`t3`], without the damaged message in it.
+pub fn whole_t3(home: &Home, relation: &str) -> rusqlite::Connection {
+    t3(home, relation);
+    let db = rusqlite::Connection::open(home.path(".t3/userdata/statev2.sqlite")).unwrap();
+    db.execute("delete from orchestration_v2_projection_messages where message_id = 'm4'", []).unwrap();
+    db
 }
 
 /// A T3 Code database with one thread that drives the Claude session s1.

@@ -33,6 +33,8 @@ const OWN_PROMPTS: [&str; 3] = [
 /// The titles of a session that has no title yet.
 const NO_TITLE: [&str; 3] = ["New Session", "Untitled Session", "Generate a title"];
 
+const OWNERS: db::Owners = db::Owners { main: &[("sessions", "id")], columns: &["session_id"], through: &[] };
+
 /// The folders that hold the registry.
 fn registries(env: &Env) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = env.var("CRUSH_GLOBAL_DATA").map(|p| env.expand(p)).into_iter().collect();
@@ -47,6 +49,7 @@ struct Project {
 
 /// The registered projects. `None` when the file is not a registry.
 fn projects(file: &Path) -> Option<Vec<Project>> {
+    // `read` opens the same file as a unit, and there every problem is named.
     let list: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
     let list = list.get("projects")?;
     if list.is_null() {
@@ -115,11 +118,12 @@ impl Adapter for Crush {
         let path = Some(unit.path.as_path());
         if unit.path.file_name().is_some_and(|n| n == REGISTRY) {
             if projects(&unit.path).is_none() {
-                ctx.report.warn(ID, "the list of projects cannot be read, so their conversations are missing", path);
+                ctx.warn(ID, "the list of projects cannot be read, so their conversations are missing", path);
             }
             return;
         }
         let mut found = Found::default();
+        db::listen(ID, &unit.path, &OWNERS, ctx);
         let result = db::read(&unit.path, ctx.deadline, |db| {
             found = Found::default();
             rows(db, ask, ctx, &mut found)
@@ -127,12 +131,13 @@ impl Adapter for Crush {
         match result {
             Ok(true) => {}
             Ok(false) => {
-                ctx.report.warn(ID, "the database has an unknown layout, probably from another version", path);
+                ctx.warn(ID, "the database has an unknown layout, probably from another version", path);
             }
-            Err(why) => ctx.report.warn(ID, format!("the database {why}"), path),
+            Err(why) => ctx.warn(ID, format!("the database {why}"), path),
         }
-        ctx.report.warn_many(ID, "messages have damaged records and were skipped", path, found.bad);
-        ctx.report.warn_many(ID, "message parts have an unknown kind and were skipped", path, found.unknown);
+        ctx.warn_many(ID, "sessions have damaged records and were skipped", path, found.nameless);
+        ctx.note(ID, "messages have damaged records and were skipped", path, found.bad);
+        ctx.note(ID, "message parts have an unknown kind and were skipped", path, found.unknown);
         let real = unit.path.parent().unwrap_or(&unit.path);
         // The root is how the user writes the folder, without resolved links.
         let as_written = unit.root.canonicalize().is_ok_and(|r| r == real);
@@ -149,6 +154,8 @@ impl Adapter for Crush {
 #[derive(Default)]
 struct Found {
     all: Vec<Conversation>,
+    /// Rows that do not say to which session they belong.
+    nameless: u64,
     bad: u64,
     unknown: u64,
 }
@@ -170,10 +177,11 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::R
         summary.push("m.is_summary_message is 1");
     }
     let summary = if summary.is_empty() { "0".to_owned() } else { summary.join(" or ") };
-    // The cross join reads sessions first, so that skipped ones cost nothing.
+    // Both joins read sessions first, so that skipped ones cost nothing.
+    let join = if ask.every { "left" } else { "cross" };
     let query = format!(
-        "select s.id, s.title, s.parent_session_id, m.id, m.role, m.created_at, {summary}, m.parts \
-         from sessions s cross join messages m on m.session_id = s.id \
+        "select s.id, s.title, s.parent_session_id, m.id, m.role, m.created_at, {summary}, m.parts, m.rowid is null \
+         from sessions s {join} join messages m on m.session_id = s.id \
          where (?1 or coalesce(s.parent_session_id, '') = '') and (?2 is null or s.id = ?2) \
          order by s.rowid, m.created_at, m.rowid"
     );
@@ -183,18 +191,25 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::R
         if ctx.expired() {
             break;
         }
-        let (Ok(id), Ok(key)) = (row.get::<_, String>(0), row.get::<_, String>(3)) else {
-            found.bad += 1;
+        let gone: bool = row.get(8)?;
+        let key = if gone { Ok(String::new()) } else { row.get(3) };
+        let (Ok(id), Ok(key)) = (row.get::<_, String>(0), key) else {
+            found.nameless += 1;
             continue;
         };
         if found.all.last().is_none_or(|c| c.id != id) {
             let mut c = Conversation::new(ID, id);
             let title: Option<String> = row.get(1).ok().flatten();
+            c.titles.extend(title.clone());
             c.title = title.filter(|t| !t.trim().is_empty() && !NO_TITLE.contains(&t.as_str()));
             let parent: Option<String> = row.get(2).ok().flatten();
             c.parent = parent.filter(|p| !p.is_empty()).map(|p| format!("{ID}:{p}"));
             c.subagent = c.parent.is_some();
+            c.gone = gone;
             found.all.push(c);
+        }
+        if gone {
+            continue;
         }
         let role = row.get_ref(4)?.as_str().unwrap_or("");
         let when = row.get::<_, f64>(5).ok().and_then(crate::time::from_epoch);
@@ -202,6 +217,7 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::R
         let parts = row.get_ref(7)?.as_str().ok().and_then(|t| serde_json::from_str::<Vec<&RawValue>>(t).ok());
         let (Some(parts), Some(c)) = (parts, found.all.last_mut()) else {
             found.bad += 1;
+            found.all.iter().last().into_iter().for_each(|c| ctx.lose(c.key()));
             continue;
         };
         for part in parts {
@@ -212,8 +228,14 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::R
                         if hidden { m.hidden() } else { m }
                     }));
                 }
-                Read::Unknown => found.unknown += 1,
-                Read::Bad => found.bad += 1,
+                Read::Unknown => {
+                    found.unknown += 1;
+                    ctx.lose(c.key());
+                }
+                Read::Bad => {
+                    found.bad += 1;
+                    ctx.lose(c.key());
+                }
             }
         }
     }
@@ -504,5 +526,30 @@ mod tests {
         let vars = vars.map(|(k, v)| (k.to_owned(), v.to_owned())).into();
         let env = Env { home: "/home/me".into(), vars };
         assert_eq!(Crush.default_roots(&env), ["/g", "/x/crush", "/d"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn the_exclusion_list_hears_every_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = make(dir.path(), &[FIRST, LATER]);
+        for id in ["a", "b", "c", "d"] {
+            session(&db, id, None, "x");
+            message(&db, id, &format!("m{id}"), "user", r#"[{"type":"text","data":{"text":"hello"}}]"#);
+        }
+        assert_eq!(listen(dir.path()), (vec![], vec![]), "the control");
+        db.execute("update sessions set todos = '[{\"content\":\"Juniper Bay\"}]' where id = 'a'", []).unwrap();
+        db.execute(
+            "update messages set parts = '[{\"type\":\"news\",\"x\":\"juniper bay\"}]' where session_id = 'b'",
+            [],
+        )
+        .unwrap();
+        db.execute("update messages set parts = 'no json' where session_id = 'c'", []).unwrap();
+        assert_eq!(listen(dir.path()), (vec!["a".into(), "b".into()], vec!["crush:b".into(), "crush:c".into()]));
+    }
+
+    fn listen(root: &Path) -> (Vec<String>, Vec<String>) {
+        let (heard, lost) = listen_to(&Crush, root);
+        assert!(!lost.unit && lost.sources.is_empty(), "{lost:?}");
+        (heard, lost.names.into_iter().collect())
     }
 }

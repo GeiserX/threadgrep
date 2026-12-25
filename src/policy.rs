@@ -8,6 +8,7 @@ use crate::context::Env;
 use crate::exclude::Exclusions;
 use crate::model::Conversation;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Default)]
 pub struct Policy {
@@ -17,7 +18,7 @@ pub struct Policy {
     sources: Vec<String>,
     no_archive: bool,
     no_hidden: bool,
-    exclusions: Option<Exclusions>,
+    exclusions: Option<Arc<Exclusions>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +47,7 @@ impl Policy {
             sources: serve.sources.clone(),
             no_archive: !serve.archive,
             no_hidden: !serve.hidden,
-            exclusions: list.map(|f| Exclusions::load(f, env)).transpose()?,
+            exclusions: list.map(|f| Exclusions::load(f, env).map(Arc::new)).transpose()?,
         })
     }
 
@@ -58,7 +59,7 @@ impl Policy {
             || self.exclusions.is_some()
     }
 
-    pub fn exclusions(&self) -> Option<&Exclusions> {
+    pub fn exclusions(&self) -> Option<&Arc<Exclusions>> {
         self.exclusions.as_ref()
     }
 

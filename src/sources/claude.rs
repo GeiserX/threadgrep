@@ -27,6 +27,8 @@ struct Record<'a> {
     #[serde(borrow)]
     session_id: Raw<'a>,
     #[serde(borrow)]
+    forked_from: Raw<'a>,
+    #[serde(borrow)]
     entrypoint: Raw<'a>,
     #[serde(borrow)]
     tool_use_result: Raw<'a>,
@@ -87,6 +89,13 @@ struct Attachment<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForkedFrom<'a> {
+    #[serde(borrow)]
+    session_id: Raw<'a>,
+}
+
+#[derive(Deserialize)]
 struct Origin<'a> {
     #[serde(borrow)]
     kind: Raw<'a>,
@@ -125,6 +134,17 @@ impl Adapter for Claude {
         Some(stem(&unit.path))
     }
 
+    fn owners(&self, unit: &Unit) -> Option<Vec<String>> {
+        let name = stem(&unit.path);
+        let own = format!("{ID}:{name}");
+        if !name.starts_with("agent-") {
+            return Some(vec![own]);
+        }
+        // `<session>/subagents/agent-1.jsonl`
+        let folder = unit.path.ancestors().find(|a| a.ends_with("subagents"))?.parent()?;
+        Some(vec![own, format!("{ID}:{}", folder.file_name()?.to_string_lossy())])
+    }
+
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let name = stem(&unit.path);
         // A workflow keeps its bookkeeping beside the agents' files.
@@ -140,13 +160,24 @@ impl Adapter for Claude {
         c.no_resume = subagent;
         let (mut scripted, mut by_hand) = (false, false);
         let (mut custom, mut generated, mut summary) = (None, None, None);
+        let mut titles: Vec<String> = Vec::new();
         records(ID, unit, ctx, |number, line| {
             let r: Record = serde_json::from_str(line).ok()?;
             let kind = json::cow(r.kind)?;
+            // A session that began as a copy keeps the id of its origin in the
+            // records that it took over, or names it in a field.
+            let fork = r.forked_from.and_then(|f| serde_json::from_str::<ForkedFrom>(f.get()).ok());
+            for session in [r.session_id, fork.and_then(|f| f.session_id)] {
+                json::cow(session).into_iter().for_each(|id| c.relate(&id));
+            }
             match &*kind {
-                "custom-title" => custom = json::string(r.custom_title).or(custom.take()),
-                "ai-title" => generated = json::string(r.ai_title).or(generated.take()),
-                "summary" => summary = json::string(r.summary).or(summary.take()),
+                "custom-title" => {
+                    custom = json::string(r.custom_title).or(custom.take()).inspect(|t| titles.push(t.clone()))
+                }
+                "ai-title" => {
+                    generated = json::string(r.ai_title).or(generated.take()).inspect(|t| titles.push(t.clone()))
+                }
+                "summary" => summary = json::string(r.summary).or(summary.take()).inspect(|t| titles.push(t.clone())),
                 "user" | "assistant" | "attachment" | "system" => {
                     if let Some(cwd) = json::cow(r.cwd) {
                         c.add_folder(&cwd);
@@ -173,6 +204,7 @@ impl Adapter for Claude {
         });
         c.subagent |= scripted && !by_hand;
         c.title = custom.or(generated).or(summary);
+        c.titles = titles;
         sink(c);
     }
 }

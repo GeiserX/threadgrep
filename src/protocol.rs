@@ -114,7 +114,7 @@ impl Response {
     }
 
     pub fn failure(code: Code, message: impl Into<String>) -> Self {
-        Self { error: Some(Failure { code, message: message.into() }), ..Self::new() }
+        Self { error: Some(Failure::new(code, message)), ..Self::new() }
     }
 }
 
@@ -137,11 +137,14 @@ pub enum Code {
 pub struct Failure {
     pub code: Code,
     pub message: String,
+    /// What was found on the way, such as a folder that cannot be read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Warning>,
 }
 
 impl Failure {
     pub fn new(code: Code, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self { code, message: message.into(), warnings: vec![] }
     }
 }
 
