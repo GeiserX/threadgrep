@@ -14,7 +14,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-CI runs the same commands. The minimum Rust version is in `Cargo.toml`.
+CI runs the same commands, and also the search quality check from [docs/evals.md](docs/evals.md). The minimum Rust version is in `Cargo.toml`.
 
 A change to scoring or to the splitting of words also needs the evaluation. [docs/evals.md](docs/evals.md) explains how to run it and which half of the queries to tune on.
 
@@ -33,6 +33,8 @@ A change to scoring or to the splitting of words also needs the evaluation. [doc
 | `tests/` | The program from the outside, with a hostile caller and a hostile host |
 | `evals/` | Search quality and speed |
 
+[docs/RELEASING.md](docs/RELEASING.md) describes a release.
+
 ## What a change needs
 
 - A test that fails without the change.
@@ -43,4 +45,4 @@ A change to scoring or to the splitting of words also needs the evaluation. [doc
 
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
-By contributing, you agree to license your work under [GPL-3.0](LICENSE).
+By contributing, you agree to license your work under [GPL-3.0-or-later](LICENSE).
