@@ -110,9 +110,8 @@ pub trait Adapter: Send + Sync {
     fn files(&self) -> Vec<String>;
 
     /// Reads one unit and passes on each conversation. Problems go to `ctx.warn`.
-    /// Every record goes to `ctx.hear` as it was stored: [`records`] and
-    /// [`whole`] do that. An adapter never panics and never stops at a bad
-    /// record.
+    /// Every record goes to `ctx.hear` as it was stored: [`records`] does that. An
+    /// adapter never panics and never stops at a bad record.
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation));
 
     /// Patterns for an archive folder. `None` means that this tool's data

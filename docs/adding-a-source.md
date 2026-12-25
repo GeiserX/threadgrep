@@ -66,7 +66,7 @@ Ship an adapter only for a format that you can confirm in the published source c
 
 The [exclusion list](security.md#exclusion-list) of `serve` hides conversations. It can only do that if your adapter tells it everything that is stored, and everything that could not be read.
 
-- **Let it hear every record before you leave anything out.** `records` and `whole` do this for text files. `records_of_many` is for a file with several conversations. For a database, call `db::listen` first with the columns that hold the id of a conversation. For anything else, call `ctx.hear` for the whole file or `ctx.hear_about` for one conversation.
+- **Let it hear every record before you leave anything out.** `records` does this for text files. `records_of_many` is for a file with several conversations. For a database, call `db::listen` first with the columns that hold the id of a conversation. For anything else, call `ctx.hear` for the whole file or `ctx.hear_about` for one conversation.
 - **Report what was not read.** Choose the call by what can be missing:
 
   | Call | Use it when |

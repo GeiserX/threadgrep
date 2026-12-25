@@ -594,6 +594,12 @@ mod tests {
             "[note] for Juniper Bay",
             "{Juniper Bay} and \"more\"",
             r#"{"cut off":"Juniper Bay"#,
+            // An escape that is a part of the next one.
+            r#"{"a":"Juniper\u0026nbsp;Bay"}"#,
+            r#"{"a":"Juniper&nbsp\u003bBay"}"#,
+            r#"{"a":"Juniper\u002520Bay"}"#,
+            r#"{"a":"Juniper\u005cnBay"}"#,
+            r#"{"a":"J\u0026\u0023117;niper Bay"}"#,
         ] {
             assert!(heard(record), "{record}");
         }

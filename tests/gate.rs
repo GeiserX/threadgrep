@@ -304,3 +304,29 @@ fn the_home_folder_is_not_taken_from_the_session() {
     let v = serve_with(&home, &["--config", &file], &[("HOME", own)], &search(&["lantern"]));
     assert_eq!(v["error"]["code"], "nothing_to_search", "{v:#}");
 }
+
+#[test]
+fn a_tool_whose_files_have_no_names_is_judged_by_what_was_read() {
+    let home = Home::new();
+    let config = |id: &str| {
+        home.config(&format!(
+            "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nfields = {{ role = \"who\", text = \"text\"{id} }}\n"
+        ));
+    };
+    config("");
+    let line = |chat: &str| format!("{}\n", json!({"who": "user", "text": "a lantern", "chat": chat}));
+    home.claude("ok", "/w/shop", &["a lantern"]);
+    home.write("notes/a.jsonl", line("x"));
+    home.write("notes/b.jsonl", line("y"));
+    assert_eq!(found(&home, TERM), ["claude:ok", "notes:a", "notes:b"], "the control");
+    // One conversation for each file: the damaged one is known.
+    home.write("notes/b.jsonl", line("y") + "{\"who\n");
+    assert_eq!(found(&home, TERM), ["claude:ok", "notes:a"], "a damaged line");
+    // Nothing in the file could be read, so nobody knows what it was.
+    home.write("notes/b.jsonl", "{\"who\n");
+    assert_eq!(found(&home, TERM), ["claude:ok"], "a damaged file");
+    // Several conversations in a file: the line can belong to any.
+    config(", id = \"chat\"");
+    home.write("notes/b.jsonl", line("y") + "{\"who\n");
+    assert_eq!(found(&home, TERM), ["claude:ok"], "a file of several");
+}
