@@ -1,0 +1,141 @@
+//! `threadgrep serve`: one JSON request on stdin, one JSON answer on stdout.
+//!
+//! It is made to be the forced command of an ssh key. The caller controls the
+//! bytes on stdin and nothing else: not the flags, not the config and, for
+//! threadgrep's own settings, not the environment.
+
+use crate::config::{Loaded, Settings};
+use crate::context::{Ctx, Env};
+use crate::engine::Engine;
+use crate::policy::Policy;
+use crate::protocol::{Code, Request, Response, VERSION};
+use std::io::{Read, Write};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// How long the caller has to send its request.
+const REQUEST_TIME: Duration = Duration::from_secs(10);
+
+pub struct Options {
+    pub allow_caller_roots: bool,
+}
+
+/// Always writes an answer. The exit code is 0 when the request was handled.
+pub fn run(loaded: Result<Loaded, String>, options: &Options, env: Env) -> u8 {
+    let response = match loaded {
+        Ok(loaded) => match read_request(loaded.settings.serve.request_kb * 1024) {
+            Ok(bytes) => answer(&bytes, &loaded.settings, options, env),
+            Err(why) => Response::failure(Code::BadRequest, why),
+        },
+        // The details stay here: they can quote the config.
+        Err(why) => {
+            eprintln!("threadgrep: {why}");
+            Response::failure(Code::Broken, "the config of the serving side is not valid")
+        }
+    };
+    let failed = response.error.is_some();
+    let mut out = serde_json::to_vec(&response).unwrap_or_default();
+    out.push(b'\n');
+    let mut stdout = std::io::stdout().lock();
+    if stdout.write_all(&out).and_then(|()| stdout.flush()).is_err() {
+        return 3;
+    }
+    u8::from(failed) * 2
+}
+
+/// Reads one line, or everything up to the end of the input.
+fn read_request(max: usize) -> Result<Vec<u8>, String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut stdin = std::io::stdin().lock();
+        let result = loop {
+            match stdin.read(&mut chunk) {
+                Ok(0) => break Ok(bytes),
+                Ok(n) => {
+                    let end = memchr::memchr(b'\n', &chunk[..n]);
+                    bytes.extend_from_slice(&chunk[..end.unwrap_or(n)]);
+                    if bytes.len() > max {
+                        break Err(format!("the request is larger than {} KB", max / 1024));
+                    }
+                    if end.is_some() {
+                        break Ok(bytes);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e.to_string()),
+            }
+        };
+        let _ = tx.send(result);
+    });
+    rx.recv_timeout(REQUEST_TIME).unwrap_or_else(|_| Err("no complete request arrived in time".into()))
+}
+
+pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) -> Response {
+    #[derive(serde::Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    match serde_json::from_slice::<Version>(bytes) {
+        Ok(v) if v.version != VERSION => {
+            let why = format!("this side speaks version {VERSION} of the request, not {}", v.version);
+            return Response::failure(Code::BadRequest, why);
+        }
+        Ok(_) => {}
+        Err(e) => return Response::failure(Code::BadRequest, format!("not a request: {e}")),
+    }
+    let request: Request = match serde_json::from_slice(bytes) {
+        Ok(r) => r,
+        Err(e) => return Response::failure(Code::BadRequest, format!("not a request: {e}")),
+    };
+    let policy = match Policy::new(&settings.serve, &env) {
+        Ok(policy) => policy,
+        Err(why) => {
+            eprintln!("threadgrep: {why}");
+            return Response::failure(Code::Broken, "a folder rule of the serving side is not valid");
+        }
+    };
+    let deadline = |asked: Option<u64>| {
+        let seconds = asked.unwrap_or(u64::MAX).clamp(1, settings.serve.max_seconds);
+        Some(Instant::now() + Duration::from_secs(seconds))
+    };
+    let context = |asked| {
+        let mut ctx = Ctx::new(env.clone(), deadline(asked));
+        ctx.max_line = settings.limits.line_mb << 20;
+        ctx
+    };
+    let roots_refused =
+        || Response::failure(Code::Refused, "this side does not accept archive folders from the caller");
+    match (request.search, request.show) {
+        (Some(mut r), None) => {
+            if !r.archives.is_empty() && !options.allow_caller_roots {
+                return roots_refused();
+            }
+            let sane = r.scoring.is_sane();
+            if !sane {
+                return Response::failure(Code::BadRequest, "a scoring value is out of range");
+            }
+            r.limit = r.limit.clamp(1, settings.serve.max_results);
+            r.hits = r.hits.clamp(1, 50);
+            r.snippet_chars = r.snippet_chars.clamp(20, 10_000);
+            r.title_chars = r.title_chars.clamp(10, 1000);
+            let ctx = context(r.seconds);
+            match (Engine { settings, policy: &policy, ctx: &ctx }).search(&r) {
+                Ok(found) => Response { search: Some(found), ..Response::new() },
+                Err(e) => Response { error: Some(e), ..Response::new() },
+            }
+        }
+        (None, Some(r)) => {
+            if !r.archives.is_empty() && !options.allow_caller_roots {
+                return roots_refused();
+            }
+            let ctx = context(r.seconds);
+            match (Engine { settings, policy: &policy, ctx: &ctx }).show(&r) {
+                Ok(shown) => Response { show: Some(shown), ..Response::new() },
+                Err(e) => Response { error: Some(e), ..Response::new() },
+            }
+        }
+        _ => Response::failure(Code::BadRequest, "ask for either \"search\" or \"show\""),
+    }
+}

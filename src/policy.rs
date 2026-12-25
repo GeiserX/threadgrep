@@ -1,0 +1,178 @@
+//! What the caller of `threadgrep serve` may see.
+//!
+//! The rules are fixed when the program starts, from its own flags and config.
+//! Nothing in a request reaches this file.
+
+use crate::config::{Archived, Serve};
+use crate::context::Env;
+use crate::model::Conversation;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Clone, Debug, Default)]
+pub struct Policy {
+    /// Resolved folders. Empty means any folder.
+    under: Vec<PathBuf>,
+    /// Empty means any source.
+    sources: Vec<String>,
+    no_archive: bool,
+    no_hidden: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Archived,
+    /// The conversation does not say in which folder it ran.
+    UnknownFolder,
+    Outside,
+}
+
+impl Policy {
+    pub fn new(serve: &Serve, env: &Env) -> Result<Self, String> {
+        let under = serve
+            .only_under
+            .iter()
+            .map(|p| {
+                // A rule about a folder that is not there would be a guess.
+                let full = env.expand(p);
+                let real = full.canonicalize().map_err(|e| format!("only-under {p}: {e}"))?;
+                if real.is_dir() { Ok(real) } else { Err(format!("only-under {p}: not a folder")) }
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { under, sources: serve.sources.clone(), no_archive: !serve.archive, no_hidden: !serve.hidden })
+    }
+
+    pub fn is_restricted(&self) -> bool {
+        !self.under.is_empty() || !self.sources.is_empty() || self.no_archive || self.no_hidden
+    }
+
+    pub fn source(&self, id: &str) -> bool {
+        self.sources.is_empty() || self.sources.iter().any(|s| s == id)
+    }
+
+    pub fn archive(&self) -> bool {
+        !self.no_archive
+    }
+
+    pub fn hidden(&self, asked: bool) -> bool {
+        asked && !self.no_hidden
+    }
+
+    pub fn archived(&self, asked: Archived) -> Archived {
+        if self.no_archive { Archived::Exclude } else { asked }
+    }
+
+    /// Every folder that the conversation recorded must be allowed.
+    pub fn check(&self, conversation: &Conversation) -> Result<(), Refusal> {
+        if self.no_archive && conversation.archived {
+            return Err(Refusal::Archived);
+        }
+        if self.under.is_empty() {
+            return Ok(());
+        }
+        if conversation.folders.is_empty() {
+            return Err(Refusal::UnknownFolder);
+        }
+        for folder in &conversation.folders {
+            let real = resolve(Path::new(folder)).ok_or(Refusal::UnknownFolder)?;
+            if !self.under.iter().any(|u| real.starts_with(u)) {
+                return Err(Refusal::Outside);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The real place of a recorded folder, with symlinks and `..` followed in the
+/// order in which the system would. The folder may be gone by now: the part
+/// that is missing is then taken as written. A relative path has no known place.
+pub fn resolve(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut at = PathBuf::from("/");
+    for part in path.components() {
+        match part {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                at.pop();
+            }
+            Component::Normal(name) => {
+                at.push(name);
+                match at.canonicalize() {
+                    Ok(real) => at = real,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && !at.is_symlink() => {}
+                    // A broken link, a loop or a folder we may not enter: the
+                    // place cannot be known.
+                    Err(_) => return None,
+                }
+            }
+            Component::Prefix(_) => return None,
+        }
+    }
+    Some(at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn talk(folders: &[&Path]) -> Conversation {
+        let mut c = Conversation::new("claude", "1");
+        folders.iter().for_each(|f| c.add_folder(f.to_str().unwrap()));
+        c
+    }
+
+    #[test]
+    fn only_folders_that_are_really_below_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (open, secret) = (base.join("open"), base.join("secret"));
+        std::fs::create_dir_all(open.join("a")).unwrap();
+        std::fs::create_dir_all(secret.join("deep")).unwrap();
+        symlink(&secret, open.join("out")).unwrap();
+        symlink(open.join("a"), base.join("in")).unwrap();
+        symlink("nowhere", open.join("broken")).unwrap();
+        symlink("loop", open.join("loop")).unwrap();
+        let serve = Serve { only_under: vec![open.display().to_string()], ..Serve::default() };
+        let policy = Policy::new(&serve, &Env::default()).unwrap();
+        let check = |p: PathBuf| policy.check(&talk(&[&p]));
+        for good in [
+            open.clone(),
+            open.join("a"),
+            open.join("gone/long/ago"),
+            base.join("in"),
+            open.join("a/../a/./"),
+            base.join("in/../a"),
+        ] {
+            assert_eq!(check(good.clone()), Ok(()), "{}", good.display());
+        }
+        for outside in [
+            base.clone(),
+            secret.clone(),
+            base.join("open-too"),
+            open.join("../secret"),
+            open.join("out"),
+            open.join("out/deep"),
+            // `..` after a link leads to the parent of its target.
+            open.join("out/../open-looking"),
+            open.join("gone/../../secret"),
+            PathBuf::from("/"),
+        ] {
+            assert_eq!(check(outside.clone()), Err(Refusal::Outside), "{}", outside.display());
+        }
+        for unknown in ["", "open", "~/open", "./open"] {
+            assert_eq!(check(unknown.into()), Err(Refusal::UnknownFolder), "{unknown}");
+        }
+        assert_eq!(check(open.join("broken")), Err(Refusal::UnknownFolder));
+        assert_eq!(check(open.join("loop/x")), Err(Refusal::UnknownFolder));
+        assert_eq!(policy.check(&talk(&[&open, &secret])), Err(Refusal::Outside));
+        assert_eq!(policy.check(&talk(&[])), Err(Refusal::UnknownFolder));
+    }
+
+    #[test]
+    fn a_rule_about_a_missing_folder_is_refused() {
+        let serve = Serve { only_under: vec!["/no/such/folder".into()], ..Serve::default() };
+        assert!(Policy::new(&serve, &Env::default()).is_err());
+    }
+}

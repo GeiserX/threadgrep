@@ -1,0 +1,341 @@
+//! A source that exists only in the config: JSON lines with field paths, or a
+//! SQLite database with one read-only query.
+
+use super::{Adapter, Ask, Unit, records, stem};
+use crate::config::{Custom, Kind};
+use crate::context::{Ctx, Env};
+use crate::db;
+use crate::injected;
+use crate::json;
+use crate::model::{Conversation, Message, Role};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+pub struct CustomSource {
+    id: String,
+    config: Custom,
+}
+
+/// Mistakes in a definition, each with the key it belongs to.
+pub fn check(c: &Custom) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut bad = |key: &str, why: &str| out.push((key.to_owned(), why.to_owned()));
+    match c.kind {
+        Kind::Sqlite => {
+            match &c.query {
+                None => bad("query", "is missing. A sqlite source needs one select statement"),
+                Some(q) => {
+                    if let Err(why) = db::check_query(q) {
+                        bad("query", &why);
+                    }
+                }
+            }
+            if c.fields != crate::config::Fields::default() || !c.only.is_empty() {
+                bad("fields", "belongs to a jsonl source. Name the columns in the query instead");
+            }
+            if c.files.is_empty() && c.roots.iter().any(|r| r.ends_with('/')) {
+                bad("files", "is missing. Say which files below the root are databases");
+            }
+        }
+        Kind::Jsonl => {
+            if c.query.is_some() {
+                bad("query", "belongs to a sqlite source");
+            }
+            if c.fields.text.is_none() {
+                bad("fields.text", "is missing");
+            }
+            if c.fields.role.is_none() {
+                bad("fields.role", "is missing");
+            }
+            let f = &c.fields;
+            for (name, path) in [
+                ("id", &f.id),
+                ("title", &f.title),
+                ("folder", &f.folder),
+                ("time", &f.time),
+                ("role", &f.role),
+                ("text", &f.text),
+            ] {
+                if path.as_ref().is_some_and(|p| p.split('.').any(|s| s.trim_end_matches("[]").is_empty())) {
+                    bad(&format!("fields.{name}"), "is not a path. Write it as outer.inner or list[].inner");
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every value at a path such as `message.content[].text`.
+fn at<'a>(value: &'a Value, path: &str) -> Vec<&'a Value> {
+    let mut found = vec![value];
+    for step in path.split('.') {
+        let (name, each) = step.strip_suffix("[]").map_or((step, false), |n| (n, true));
+        found = found.into_iter().filter_map(|v| v.get(name)).collect();
+        if each {
+            // Some tools write a plain string where others write a list.
+            found =
+                found.into_iter().flat_map(|v| v.as_array().map_or_else(|| vec![v], |a| a.iter().collect())).collect();
+        }
+    }
+    found
+}
+
+fn text_at(value: &Value, path: Option<&String>) -> Option<String> {
+    let parts: Vec<String> = at(value, path?)
+        .into_iter()
+        .filter_map(|v| match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+impl CustomSource {
+    pub fn new(id: &str, config: &Custom) -> Self {
+        Self { id: id.to_owned(), config: config.clone() }
+    }
+
+    fn message(&self, key: String, when: Option<i64>, role: &str, text: String) -> Message {
+        let has = |names: &[String]| names.iter().any(|n| n == role);
+        if has(&self.config.roles.user) {
+            match injected::typed(&text) {
+                Some(typed) => Message::new(key, when, Role::User, typed),
+                None => Message::new(key, when, Role::System, text).hidden(),
+            }
+        } else if has(&self.config.roles.assistant) {
+            Message::new(key, when, Role::Assistant, text)
+        } else {
+            Message::new(key, when, Role::System, text).hidden()
+        }
+    }
+
+    fn read_jsonl(&self, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+        let f = &self.config.fields;
+        let mut all = Gathered::new(&self.id);
+        let mut without_role = 0;
+        records(&self.id, unit, ctx, |number, line| {
+            let v: Value = serde_json::from_str(line).ok()?;
+            for (path, wanted) in &self.config.only {
+                if !text_at(&v, Some(path)).is_some_and(|got| wanted.contains(&got)) {
+                    return Some(());
+                }
+            }
+            let c = all.get(text_at(&v, f.id.as_ref()).unwrap_or_else(|| stem(&unit.path)));
+            if let Some(title) = text_at(&v, f.title.as_ref()) {
+                c.title = Some(title);
+            }
+            if let Some(folder) = text_at(&v, f.folder.as_ref()) {
+                c.add_folder(&folder);
+            }
+            if let Some(text) = text_at(&v, f.text.as_ref()).filter(|t| !t.trim().is_empty()) {
+                let Some(role) = text_at(&v, f.role.as_ref()) else {
+                    without_role += 1;
+                    return Some(());
+                };
+                let when = f.time.as_ref().and_then(|p| json::value_time(at(&v, p).first().copied()));
+                c.messages.push(self.message(number.to_string(), when, &role, text));
+            }
+            Some(())
+        });
+        ctx.report.warn_many(
+            &self.id,
+            "records have a text and no role, and were skipped",
+            Some(&unit.path),
+            without_role,
+        );
+        all.list.into_iter().for_each(sink);
+    }
+
+    fn read_sqlite(&self, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+        use rusqlite::types::ValueRef;
+        let Some(query) = &self.config.query else { return };
+        let mut all = Gathered::new(&self.id);
+        let (mut skipped, mut number) = (0, 0u64);
+        let mut missing: Option<&str> = None;
+        let result = db::read_guarded(&unit.path, query, ctx.deadline, |row| {
+            let stmt = row.as_ref();
+            let column = |name: &str| stmt.column_index(name).ok();
+            let string = |name: &str| -> Option<String> {
+                match row.get_ref(column(name)?).ok()? {
+                    ValueRef::Text(t) | ValueRef::Blob(t) => Some(String::from_utf8_lossy(t).into_owned()),
+                    ValueRef::Integer(i) => Some(i.to_string()),
+                    ValueRef::Real(r) => Some(r.to_string()),
+                    ValueRef::Null => None,
+                }
+            };
+            if let Some(name) = ["id", "role", "text"].into_iter().find(|n| column(n).is_none()) {
+                missing = Some(name);
+                return Ok(false);
+            }
+            number += 1;
+            let (Some(id), Some(role), Some(text)) = (string("id"), string("role"), string("text")) else {
+                skipped += 1;
+                return Ok(true);
+            };
+            let c = all.get(id);
+            if let Some(title) = string("title") {
+                c.title = Some(title);
+            }
+            if let Some(folder) = string("folder") {
+                c.add_folder(&folder);
+            }
+            let when = string("time").and_then(|t| match t.parse::<f64>() {
+                Ok(n) => crate::time::from_epoch(n),
+                Err(_) => crate::time::parse(&t),
+            });
+            if !text.trim().is_empty() {
+                c.messages.push(self.message(string("key").unwrap_or_else(|| number.to_string()), when, &role, text));
+            }
+            Ok(!ctx.expired())
+        });
+        let path = Some(unit.path.as_path());
+        if let Err(why) = result {
+            ctx.report.warn(&self.id, format!("the database {why}"), path);
+        }
+        if let Some(name) = missing {
+            ctx.report.warn(&self.id, format!("the query has no column named {name}"), path);
+        }
+        ctx.report.warn_many(&self.id, "rows have no id, role or text and were skipped", path, skipped);
+        all.list.into_iter().for_each(sink);
+    }
+}
+
+/// Conversations by id, in the order in which they appear.
+struct Gathered {
+    source: String,
+    list: Vec<Conversation>,
+    by_id: HashMap<String, usize>,
+}
+
+impl Gathered {
+    fn new(source: &str) -> Self {
+        Self { source: source.to_owned(), list: vec![], by_id: HashMap::new() }
+    }
+
+    fn get(&mut self, id: String) -> &mut Conversation {
+        let next = self.list.len();
+        let at = *self.by_id.entry(id.clone()).or_insert(next);
+        if at == next {
+            self.list.push(Conversation::new(self.source.clone(), id));
+        }
+        &mut self.list[at]
+    }
+}
+
+impl Adapter for CustomSource {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn label(&self) -> &str {
+        self.config.name.as_deref().unwrap_or(&self.id)
+    }
+
+    fn default_roots(&self, _env: &Env) -> Vec<PathBuf> {
+        vec![]
+    }
+
+    fn files(&self) -> Vec<String> {
+        if !self.config.files.is_empty() {
+            return self.config.files.clone();
+        }
+        match self.config.kind {
+            Kind::Jsonl => ["**/*.jsonl", "**/*.jsonl.zst", "**/*.jsonl.gz"].map(String::from).to_vec(),
+            Kind::Sqlite => ["**/*.sqlite", "**/*.sqlite3", "**/*.db"].map(String::from).to_vec(),
+        }
+    }
+
+    fn archive_files(&self) -> Option<Vec<String>> {
+        (self.config.kind == Kind::Jsonl).then(|| self.files())
+    }
+
+    fn read(&self, unit: &Unit, _ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+        match self.config.kind {
+            Kind::Jsonl => self.read_jsonl(unit, ctx, sink),
+            Kind::Sqlite => self.read_sqlite(unit, ctx, sink),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::visible;
+    use super::super::{Place, unit_of};
+    use super::*;
+
+    fn run(config: &str, name: &str, make: impl FnOnce(&std::path::Path)) -> (Vec<Conversation>, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        make(&path);
+        let config: Custom = toml::from_str(config).unwrap();
+        assert_eq!(check(&config), []);
+        let ctx = Ctx::new(Env::default(), None);
+        let mut out = vec![];
+        CustomSource::new("notes", &config).read(
+            &unit_of(&path, dir.path(), Place::Extra).unwrap(),
+            &Ask::default(),
+            &ctx,
+            &mut |c| out.push(c),
+        );
+        (out, ctx.report.take().into_iter().map(|w| format!("{} {}", w.count, w.message)).collect())
+    }
+
+    #[test]
+    fn json_lines_by_field_path() {
+        let config = r#"
+            kind = "jsonl"
+            roots = ["/x"]
+            only = { "kind" = ["say"] }
+            roles = { user = ["me"], assistant = ["bot"] }
+            fields = { id = "chat.id", title = "chat.name", folder = "chat.dir", time = "at", role = "who", text = "body[].text" }
+        "#;
+        let lines = r#"{"kind":"say","chat":{"id":1,"name":"Cart","dir":"/w"},"at":1893456000,"who":"me","body":[{"text":"Why"},{"text":"empty?"}]}
+{"kind":"log","chat":{"id":1},"who":"me","body":[{"text":"noise"}]}
+{"kind":"say","chat":{"id":2},"who":"bot","body":[{"text":"Other"}]}
+{"kind":"say","chat":{"id":1},"who":"machine","body":[{"text":"hidden"}]}
+{"kind":"say","chat":{"id":1},"body":[{"text":"nobody"}]}
+broken
+"#;
+        let (all, warnings) = run(config, "a.jsonl", |p| std::fs::write(p, lines).unwrap());
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].id.as_str(), all[0].title.as_deref()), ("1", Some("Cart")));
+        assert_eq!(visible(&all[0]), ["User: Why\nempty?"]);
+        assert_eq!(all[0].messages[0].time, crate::time::parse("2030-01-01"));
+        assert_eq!(visible(&all[1]), ["Assistant: Other"]);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+    }
+
+    #[test]
+    fn a_database_by_query() {
+        let make = |p: &std::path::Path| {
+            rusqlite::Connection::open(p)
+                .unwrap()
+                .execute_batch("create table m(c, who, body, at); insert into m values('a','human','Why',1893456000000),('a','ai','Because','2030-01-01T00:00:01Z'),('a',null,'x',0)")
+                .unwrap();
+        };
+        let config = "kind = \"sqlite\"\nroots = [\"/x\"]\nquery = \"select c as id, who as role, body as text, at as time from m\"";
+        let (all, warnings) = run(config, "a.db", make);
+        assert_eq!(visible(&all[0]), ["User: Why", "Assistant: Because"]);
+        assert_eq!(all[0].messages[1].time.unwrap() - all[0].messages[0].time.unwrap(), 1000);
+        assert_eq!(warnings, ["1 rows have no id, role or text and were skipped"]);
+        let config = "kind = \"sqlite\"\nroots = [\"/x\"]\nquery = \"select c, who as role, body as text from m\"";
+        assert_eq!(run(config, "a.db", make).1, ["1 the query has no column named id"]);
+    }
+
+    #[test]
+    fn definitions_with_mistakes_are_refused() {
+        for (config, key) in [
+            ("kind = \"sqlite\"\nroots = [\"/x\"]", "query"),
+            ("kind = \"sqlite\"\nroots = [\"/x\"]\nquery = \"delete from m\"", "query"),
+            ("kind = \"sqlite\"\nroots = [\"/x\"]\nquery = \"attach 'x' as y\"", "query"),
+            ("kind = \"jsonl\"\nroots = [\"/x\"]\nfields = { role = \"r\" }", "fields.text"),
+            ("kind = \"jsonl\"\nroots = [\"/x\"]\nfields = { role = \"r\", text = \"a..b\" }", "fields.text"),
+        ] {
+            let found = check(&toml::from_str(config).unwrap());
+            assert_eq!(found.first().map(|f| f.0.as_str()), Some(key), "{config}");
+        }
+    }
+}
