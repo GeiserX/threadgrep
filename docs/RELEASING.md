@@ -1,0 +1,59 @@
+# Releasing threadgrep
+
+A version tag starts [the release workflow](../.github/workflows/release.yml). It checks the tag, builds and tests on each platform, and publishes a GitHub Release.
+
+## Before the tag
+
+1. Start the workflow by hand. It builds the three archives, keeps them for 7 days and publishes nothing:
+
+   ```sh
+   gh workflow run release.yml --ref main
+   ```
+
+2. Set the new version in `Cargo.toml` and run `cargo check`, which also updates `Cargo.lock`.
+3. In `CHANGELOG.md`, give the entry its version and date, for example `## [0.1.0] - 2030-01-02`. Remove the sentence that says the version is not released. Leave an empty `## [Unreleased]` above it.
+4. Check both:
+
+   ```sh
+   scripts/check-version.sh v0.1.0
+   scripts/release-notes.sh 0.1.0
+   ```
+
+5. Merge this in a pull request.
+
+## The tag
+
+```sh
+git switch main && git pull --ff-only
+git tag -a v0.1.0 -m "threadgrep 0.1.0"
+git push origin v0.1.0
+```
+
+The workflow stops before it publishes anything in these cases:
+
+- The version of the tag is not the one in `Cargo.toml` and `Cargo.lock`.
+- `CHANGELOG.md` has no dated entry with text for it.
+- The tag is not on `main`.
+- A test fails, or a program holds the home folder of its builder.
+
+A tag with a suffix, such as `v0.2.0-rc.1`, becomes a prerelease.
+
+## What it publishes
+
+| File | For |
+| --- | --- |
+| `threadgrep-v<version>-x86_64-unknown-linux-gnu.tar.gz` | Linux on Intel and AMD |
+| `threadgrep-v<version>-aarch64-unknown-linux-gnu.tar.gz` | Linux on ARM |
+| `threadgrep-v<version>-aarch64-apple-darwin.tar.gz` | macOS on Apple silicon |
+| `checksums.txt` | The SHA-256 of each archive |
+
+The programs for Linux are built on Ubuntu 24.04. An older distribution can have a C library that is too old for them. The program for macOS is not signed with a developer certificate.
+
+## After the release
+
+```sh
+gh release view v0.1.0
+gh release download v0.1.0 --dir check && cd check && shasum -a 256 -c checksums.txt
+```
+
+Unpack the archive for your computer and run `threadgrep --version`.
