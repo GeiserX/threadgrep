@@ -25,7 +25,6 @@ const TAGS: &[&str] = &[
     "skills_instructions",
     "plugins_instructions",
     "recommended_plugins",
-    "permissions",
     "collaboration_mode",
     "multi_agent_mode",
     "multi_agent_role",
@@ -45,7 +44,6 @@ const TAGS: &[&str] = &[
     "rollout_budget",
     "content_filter_guidance",
     "hook_prompt",
-    "skill",
     // Gemini CLI and its forks
     "session_context",
 ];
@@ -73,7 +71,10 @@ fn tag_name(text: &str) -> Option<&str> {
 pub fn is_injected(text: &str) -> bool {
     let text = text.trim_start();
     if let Some(name) = tag_name(text) {
-        return TAGS.contains(&name);
+        // These two are also names in other people's XML.
+        return TAGS.contains(&name)
+            || text.starts_with("<permissions instructions>")
+            || (name == "skill" && text.trim_end().ends_with("</skill>"));
     }
     if PREFIXES.iter().any(|p| text.starts_with(p)) {
         return true;
@@ -97,7 +98,9 @@ fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
 /// reduced to its name and arguments.
 pub fn typed(text: &str) -> Option<Cow<'_, str>> {
     let start = text.trim_start();
-    if start.starts_with("<command-name>") || start.starts_with("<command-message>") {
+    if (start.starts_with("<command-name>") || start.starts_with("<command-message>"))
+        && start.contains("</command-name>")
+    {
         let name = between(start, "<command-name>", "</command-name>").unwrap_or("");
         let args = between(start, "<command-args>", "</command-args>").unwrap_or("");
         let line = format!("{name} {args}").trim().to_owned();
@@ -141,6 +144,7 @@ mod tests {
             "[T3 Code: the agent in T3 thread \"x\" sent this message, not the user.]\n\nDo it",
             "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]",
             "<permissions instructions>x",
+            "<skill>\n<name>x</name>\n</skill>\n",
             "",
         ] {
             assert_eq!(typed(text), None, "{text}");
@@ -156,6 +160,9 @@ mod tests {
             "[T3 Code: a title] fix this",
             "<skillet> recipe",
             "< 5 items",
+            "<permissions>\n<allow/>\n</permissions>\nwhy is my manifest refused?",
+            "<skill name=\"x\"> what does this element do",
+            "<command-name> who writes this tag?",
             "<",
         ] {
             assert_eq!(typed(text).as_deref(), Some(text));

@@ -136,6 +136,50 @@ fn a_subagent_of_one_tool_is_a_subagent_in_the_other() {
 }
 
 #[test]
+fn a_thread_archived_in_one_tool_is_archived_in_the_other() {
+    let home = shop();
+    t3(&home, "human");
+    assert_eq!(home.run(&["--archived", "exclude", "cart"]).code, 0, "the control");
+    let db = rusqlite::Connection::open(home.path(".t3/userdata/statev2.sqlite")).unwrap();
+    db.execute_batch("update orchestration_v2_projection_threads set archived_at = '2030-01-03'").unwrap();
+    assert_eq!(home.run(&["--archived", "exclude", "cart"]).code, 1);
+}
+
+#[test]
+fn two_sources_can_read_the_same_file() {
+    let home = Home::new();
+    rusqlite::Connection::open(home.path("app.db"))
+        .unwrap()
+        .execute_batch("create table a(t); insert into a values('walrus in a'); create table b(t); insert into b values('walrus in b')")
+        .unwrap();
+    let source = |id: &str, table: &str| {
+        format!(
+            "[custom.{id}]\nkind = \"sqlite\"\nroots = [\"~/app.db\"]\n\
+             query = \"select 'x@y' id, 'user' role, t text from {table}\"\n"
+        )
+    };
+    home.config(&(source("one", "a") + &source("two", "b")));
+    let mut got = titles(&home.json(&["walrus"]));
+    got.sort();
+    assert_eq!(got, ["one:x@y", "two:x@y"]);
+    // An id with an @ opens with and without a message.
+    assert_eq!(home.run(&["show", "two:x@y"]).code, 0);
+    assert_eq!(home.run(&["show", "two:x@y@1"]).code, 0);
+}
+
+#[test]
+fn a_folder_can_be_relative() {
+    let home = Home::new();
+    let shop = home.dir.path().canonicalize().unwrap().join("shop");
+    std::fs::create_dir_all(shop.join("sub")).unwrap();
+    home.claude("s", shop.to_str().unwrap(), &["walrus"]);
+    let run = |dir: &str, folder: &str| {
+        home.command(&["walrus", "--folder", folder]).current_dir(home.path(dir)).output().unwrap().status.code()
+    };
+    assert_eq!([run("shop", "."), run("shop/sub", "../"), run("shop", "./sub")], [Some(0), Some(0), Some(1)]);
+}
+
+#[test]
 fn t3_code_messages_keep_their_author() {
     let home = Home::new();
     t3(&home, "human");
@@ -298,4 +342,142 @@ fn a_closed_pipe_is_not_an_error() {
         .env("PATH", "/usr/bin:/bin");
     let out = sh.output().unwrap();
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+}
+
+#[test]
+fn every_tool_names_the_conversation_it_runs_in() {
+    let home = shop();
+    let id = "00000000-0000-4000-8000-000000000001";
+    home.write(
+        &format!(".codex/sessions/2030/01/02/rollout-2030-01-02T10-00-00-{id}.jsonl"),
+        r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"zeppelin"}]}}"#,
+    );
+    let code =
+        |query: &str, var: &str, value: &str| home.command(&[query]).env(var, value).output().unwrap().status.code();
+    assert_eq!((code("zeppelin", "X", id), code("zeppelin", "CODEX_THREAD_ID", id)), (Some(0), Some(1)));
+    t3(&home, "human");
+    // The Claude session of the thread is the same conversation.
+    assert_eq!((code("cart", "X", "t1"), code("cart", "T3CODE_THREAD_ID", "t1")), (Some(0), Some(1)));
+}
+
+#[test]
+fn sources_and_files_can_be_switched_off() {
+    let home = shop();
+    home.config("[sources.claude]\nenabled = false\n");
+    assert_eq!(home.run(&["cart"]).code, 3);
+    home.config("[sources.claude]\nexclude_files = [\"projects/*/s1.jsonl\"]\n");
+    assert_eq!((home.run(&["cart"]).code, home.run(&["tomato"]).code), (1, 0));
+}
+
+#[test]
+fn days_count_back_from_now() {
+    let home = Home::new();
+    let old = claude("/w", &["cart"]);
+    home.write(".claude/projects/p/old.jsonl", old.replace("2030-01-02", "2020-01-02"));
+    home.write(".claude/projects/p/new.jsonl", old);
+    assert_eq!(home.json(&["cart"])["conversations"].as_array().unwrap().len(), 2);
+    assert_eq!(titles(&home.json(&["--days", "30", "cart"])), ["claude:new"]);
+}
+
+#[test]
+fn the_text_marks_what_is_special() {
+    let home = Home::new();
+    home.claude("s1", "/w", &["cart one", "cart two", "cart three", "cart four", "cart five"]);
+    home.write(
+        ".codex/archived_sessions/rollout-2030-01-05T10-00-00-c1.jsonl",
+        r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"old cart"}]}}"#,
+    );
+    let run = home.run(&["cart"]);
+    assert!(run.out.contains("+2 more matching messages") && run.out.contains("(archived)"), "{}", run.out);
+    assert!(!run.out.contains('\u{1b}'));
+    assert!(home.run(&["--color", "always", "cart"]).out.contains('\u{1b}'));
+    assert_eq!(home.json(&["cart"])["version"], 1);
+    assert_eq!(home.json(&["show", "claude:s1"])["version"], 1);
+}
+
+#[test]
+fn a_custom_source_in_two_folders_keeps_its_files_apart() {
+    let home = Home::new();
+    for part in ["red", "blue"] {
+        home.write(&format!("notes/{part}/log.jsonl"), format!(r#"{{"who":"user","text":"cart in {part}"}}"#));
+    }
+    home.config(
+        "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nfields = { role = \"who\", text = \"text\" }\n",
+    );
+    let mut found = titles(&home.json(&["cart"]));
+    found.sort();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(home.run(&["show", &found[0]]).out.contains("cart in blue"), "{found:?}");
+}
+
+#[test]
+fn a_damaged_thread_does_not_hide_the_others() {
+    let home = Home::new();
+    t3(&home, "human");
+    let db = rusqlite::Connection::open(home.path(".t3/userdata/statev2.sqlite")).unwrap();
+    db.execute_batch(
+        "insert into orchestration_v2_projection_threads values('t3', 7, x'ff00', null, null, 5);
+         insert into orchestration_v2_projection_messages values('m9', 't3', x'00', 12, x'ff');",
+    )
+    .unwrap();
+    let run = home.run(&["cart empty"]);
+    assert!(run.code == 0 && run.out.contains("t3code:t1"), "{run:?}");
+}
+
+#[test]
+fn the_same_counted_id_in_two_profiles_is_two_conversations() {
+    let home = Home::new();
+    for (root, said) in [(".config/goose", "cart in red"), ("work", "cart in blue")] {
+        home.write(
+            &format!("{root}/sessions/20300102_1.jsonl"),
+            format!(
+                "{{\"working_dir\":\"/w\",\"description\":\"\"}}\n{{\"role\":\"user\",\"created\":1893578400,\"content\":[{{\"type\":\"text\",\"text\":\"{said}\"}}]}}\n"
+            ),
+        );
+    }
+    home.config("[sources.goose]\nroots = [\"~/work\"]\n");
+    assert_eq!(titles(&home.json(&["cart"])), ["goose:20300102_1", "goose:20300102_1"]);
+}
+
+#[test]
+fn a_date_filter_looks_into_a_file_whose_times_are_beside_it() {
+    let home = Home::new();
+    let dir = ".kimi/sessions/00000000000000000000000000000000/s1";
+    let context = home.write(&format!("{dir}/context.jsonl"), "{\"role\":\"user\",\"content\":\"cart\"}\n");
+    let now = std::time::SystemTime::now();
+    let when = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    home.write(
+        &format!("{dir}/wire.jsonl"),
+        format!("{{\"timestamp\":{when}.0,\"message\":{{\"type\":\"TurnBegin\",\"payload\":{{\"user_input\":\"cart\"}}}}}}\n"),
+    );
+    let long_ago = now - std::time::Duration::from_secs(90 * 86_400);
+    std::fs::File::options().write(true).open(context).unwrap().set_modified(long_ago).unwrap();
+    assert_eq!(titles(&home.json(&["--days", "2", "cart"])), ["kimi:s1"]);
+}
+
+#[test]
+fn a_subagent_has_no_command_to_continue_it() {
+    let home = shop();
+    home.write(".claude/projects/p/s1/subagents/agent-x.jsonl", claude("/work/shop", &["submarine"]));
+    let v = home.json(&["--subagents", "submarine"]);
+    assert_eq!(
+        (&v["conversations"][0]["ref"], &v["conversations"][0]["resume"]),
+        (&json!("claude:agent-x"), &json!(null))
+    );
+}
+
+#[test]
+fn the_best_messages_are_kept_however_many_match() {
+    let home = Home::new();
+    let said: Vec<String> = (0..50).map(|i| format!("cart {}", "filler ".repeat(400 - 8 * i))).collect();
+    home.claude("s1", "/w", &said.iter().map(String::as_str).collect::<Vec<_>>());
+    let v = home.json(&["cart"]);
+    let hits = v["conversations"][0]["hits"].as_array().unwrap();
+    // The user speaks in every second message, and the last ones are the shortest.
+    assert_eq!(
+        hits.iter().map(|h| h["ref"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["claude:s1@49", "claude:s1@47", "claude:s1@45"]
+    );
+    assert!(hits.iter().all(|h| h["text"].as_str().unwrap().starts_with("cart")));
+    assert_eq!(v["conversations"][0]["more"], 47);
 }

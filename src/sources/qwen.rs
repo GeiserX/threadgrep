@@ -183,6 +183,7 @@ impl Adapter for Qwen {
         }
         let mut c = Conversation::new(ID, name);
         c.subagent = subagent;
+        c.no_resume = subagent;
         let folder = unit.path.parent();
         c.archived = folder.is_some_and(|f| f.ends_with("chats/archive"));
         let mut store = Store { folder: None, tried: false, missing: 0 };

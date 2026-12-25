@@ -22,6 +22,13 @@ pub struct Options {
 
 /// Always writes an answer. The exit code is 0 when the request was handled.
 pub fn run(loaded: Result<Loaded, String>, options: &Options, env: Env) -> u8 {
+    let seconds = loaded.as_ref().map_or(0, |l| l.settings.serve.max_seconds);
+    // The last resort, also when the caller does not read the answer.
+    let end = REQUEST_TIME + Duration::from_secs(seconds.saturating_add(5));
+    std::thread::spawn(move || {
+        std::thread::sleep(end);
+        std::process::exit(3);
+    });
     let response = match loaded {
         Ok(loaded) => match read_request(loaded.settings.serve.request_kb * 1024) {
             Ok(bytes) => answer(&bytes, &loaded.settings, options, env),
@@ -118,7 +125,7 @@ pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) ->
             }
             r.limit = r.limit.clamp(1, settings.serve.max_results);
             r.hits = r.hits.clamp(1, 50);
-            r.snippet_chars = r.snippet_chars.clamp(20, 10_000);
+            r.snippet_chars = r.snippet_chars.clamp(20, 2000);
             r.title_chars = r.title_chars.clamp(10, 1000);
             let ctx = context(r.seconds);
             match (Engine { settings, policy: &policy, ctx: &ctx }).search(&r) {

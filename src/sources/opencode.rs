@@ -608,7 +608,7 @@ fn file(path: &Path, ctx: &Ctx) -> Option<String> {
         std::fs::read(path)
     };
     match read() {
-        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Ok(bytes) => Some(json::text_of(bytes)),
         Err(e) => {
             ctx.report.warn(ID, format!("a file cannot be read: {}", e.kind()), Some(path));
             None

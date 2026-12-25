@@ -581,7 +581,15 @@ fn lines_of(text: &str) -> BTreeMap<String, usize> {
 /// environment of an ssh session can come from the caller.
 pub fn load(env: &Env, path: Option<&str>, flags: &[Override], use_env: bool) -> Result<Loaded, String> {
     let chosen = path.or_else(|| env.var("THREADGREP_CONFIG").filter(|_| use_env));
-    let file = chosen.map_or_else(|| default_path(env), |p| env.expand(p));
+    let file = chosen.map_or_else(
+        || {
+            // An ssh session can bring its own XDG_CONFIG_HOME. It must not lead
+            // `serve` away from the rules in the home folder.
+            let home = env.home.join(".config/threadgrep/config.toml");
+            if !use_env && home.exists() { home } else { default_path(env) }
+        },
+        |p| env.expand(p),
+    );
     let text = match std::fs::read_to_string(&file) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && chosen.is_none() => None,
@@ -675,15 +683,17 @@ impl Loaded {
             }
         };
         let is_source = |id: &str| known.contains(&id) || s.custom.contains_key(id);
-        // An empty name is a mistake, for example a variable that is not set.
-        if s.serve.exclude_file.trim().is_empty() && self.origins.contains_key("serve.exclude_file") {
-            bad("serve.exclude_file", "is empty. Name a file, or remove the setting".into());
+        // An empty flag is a mistake, for example a variable that is not set.
+        if s.serve.exclude_file.is_empty() && matches!(self.origins.get("serve.exclude_file"), Some(Origin::Flag(_))) {
+            bad("serve.exclude_file", "names no file".into());
         }
 
         for (key, value, low, high) in [
             ("search.limit", s.search.limit as f64, 1.0, 1000.0),
             ("search.hits", s.search.hits as f64, 1.0, 50.0),
             ("search.threads", s.search.threads as f64, 0.0, 256.0),
+            ("search.days", s.search.days as f64, 0.0, 100_000.0),
+            ("search.timeout_seconds", s.search.timeout_seconds as f64, 0.0, 86_400.0),
             ("scoring.min_share", s.scoring.min_share, 0.0, 1.0),
             ("scoring.phrase_boost", s.scoring.phrase_boost, 0.0, 100.0),
             ("scoring.user_boost", s.scoring.user_boost, 0.0, 100.0),
@@ -748,10 +758,14 @@ impl Loaded {
             .map(|(id, c)| (format!("sources.{id}"), (&c.link, &c.resume)))
             .chain(s.custom.iter().map(|(id, c)| (format!("custom.{id}"), (&c.link, &c.resume))))
         {
-            if let Some(Err(why)) = templates.0.as_ref().map(|t| crate::sources::template::check(t)) {
+            if let Some(Err(why)) =
+                templates.0.as_ref().filter(|t| !t.is_empty()).map(|t| crate::sources::template::check(t))
+            {
                 bad(&format!("{key}.link"), why);
             }
-            if let Some(Err(why)) = templates.1.as_ref().map(|t| crate::sources::template::words(t)) {
+            if let Some(Err(why)) =
+                templates.1.as_ref().filter(|t| !t.is_empty()).map(|t| crate::sources::template::words(t))
+            {
                 bad(&format!("{key}.resume"), why);
             }
         }
@@ -763,16 +777,21 @@ impl Loaded {
             if !names.insert(&h.name) {
                 bad(&format!("hosts[{i}].name"), format!("\"{}\" is listed twice", h.name));
             }
-            for alias in h.aliases().into_iter().chain(h.via.as_deref()) {
+            let names = h.aliases().into_iter().map(|a| ("ssh", a)).chain(h.via.as_deref().map(|v| ("via", v)));
+            for (key, alias) in names {
                 if alias.is_empty() || alias.starts_with('-') || alias.contains(char::is_whitespace) {
-                    bad(&format!("hosts[{i}].ssh"), format!("\"{alias}\" is not an ssh host name"));
+                    bad(&format!("hosts[{i}].{key}"), format!("\"{alias}\" is not an ssh host name"));
                 }
             }
             if h.command.trim().is_empty() {
                 bad(&format!("hosts[{i}].command"), "is empty".into());
             }
-            if h.timeout_seconds == Some(0) || h.connect_seconds == Some(0) {
-                bad(&format!("hosts[{i}].name"), "a time limit of 0 seconds leaves no time to answer".into());
+            for (key, value, high) in
+                [("connect_seconds", h.connect_seconds, 600), ("timeout_seconds", h.timeout_seconds, 3600)]
+            {
+                if let Some(value) = value.filter(|v| !(1..=high).contains(v)) {
+                    bad(&format!("hosts[{i}].{key}"), format!("{value} is out of range. Use 1 to {high}"));
+                }
             }
         }
         for (i, a) in s.archives.iter().enumerate() {
@@ -925,6 +944,10 @@ mod tests {
             ("[[archives]]\npath = \"/x\"\nsource = \"claude\"\nhost = \"b\"\n", vec!["line 4", "no host named"]),
             ("[[archives]]\npath = \"/x\"\nsource = \"t3code\"\n", vec!["line 3", "database"]),
             ("[sources.claude]\nresume = \"go {idd}\"\n", vec!["line 2", "{idd}"]),
+            ("[[hosts]]\nname = \"a\"\nvia = \"-x\"\n", vec!["line 3", "via"]),
+            ("[[hosts]]\nname = \"a\"\ntimeout_seconds = 9999999999999\n", vec!["line 3", "timeout_seconds", "3600"]),
+            ("[[hosts]]\nname = \"a\"\nconnect_seconds = 0\n", vec!["line 3", "connect_seconds"]),
+            ("[search]\ntimeout_seconds = 9999999999999\n", vec!["line 2", "out of range"]),
         ] {
             let error = merged(text, &[], &[]).unwrap_err();
             for want in wants {
@@ -969,6 +992,69 @@ mod tests {
         .unwrap();
         for key in source.as_table().unwrap().keys() {
             assert!(all.origins.keys().any(|k| k.starts_with("sources.") && k.ends_with(&format!(".{key}"))), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_example_names_every_key_of_a_list_or_a_custom_source() {
+        let some = || Some("x".to_owned());
+        let fields = Fields { id: some(), title: some(), folder: some(), time: some(), role: some(), text: some() };
+        let custom = Custom {
+            kind: Kind::Jsonl,
+            enabled: true,
+            name: some(),
+            roots: vec![],
+            files: vec!["x".into()],
+            exclude_files: vec!["x".into()],
+            link: some(),
+            resume: some(),
+            query: some(),
+            fields,
+            only: BTreeMap::from([("x".into(), vec![])]),
+            roles: Roles { user: vec![], assistant: vec![] },
+        };
+        let host = Host {
+            name: "x".into(),
+            ssh: OneOrMany::One("x".into()),
+            command: "x".into(),
+            via: some(),
+            enabled: true,
+            options: vec!["x".into()],
+            connect_seconds: Some(1),
+            timeout_seconds: Some(1),
+        };
+        let archive = Archive { path: "x".into(), source: "x".into(), files: vec!["x".into()], host: some() };
+        fn keys(v: &Value, out: &mut Vec<String>) {
+            for (k, v) in v.as_table().into_iter().flatten() {
+                out.push(k.clone());
+                keys(v, out);
+            }
+        }
+        for (start, value) in [
+            ("#: [custom.", Value::try_from(custom)),
+            ("#: [[hosts]]", Value::try_from(host)),
+            ("#: [[archives]]", Value::try_from(archive)),
+        ] {
+            let mut wanted = Vec::new();
+            keys(&value.unwrap(), &mut wanted);
+            // The sections with this heading, each up to the next empty line.
+            let text: String = EXAMPLE.split("\n\n").filter(|part| part.contains(start)).collect();
+            for key in wanted.iter().filter(|k| *k != "x") {
+                let named = [format!("#: {key} = "), format!(" {key} = ")].iter().any(|k| text.contains(k));
+                assert!(named, "{key} is not in a section {start}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_link_or_resume_switches_the_line_off() {
+        let file = "[sources.claude]\nresume = \"\"\n[custom.notes]\nkind = \"jsonl\"\nroots = [\"/n\"]\nlink = \"\"\nresume = \"\"\n\
+                    fields = { text = \"t\", role = \"r\" }\n";
+        let settings = merged(file, &[], &[]).unwrap().settings;
+        for source in crate::sources::configured(&settings, &env(&[])) {
+            if ["claude", "notes"].contains(&source.adapter.id()) {
+                assert_eq!((source.link, source.resume), (None, None));
+            }
         }
     }
 

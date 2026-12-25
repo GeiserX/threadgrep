@@ -58,11 +58,13 @@ struct Payload<'a> {
     summary: Raw<'a>,
 }
 
-/// `rollout-2030-01-02T10-00-00-<id>`: the id is the last 36 characters.
+/// `rollout-2030-01-02T10-00-00-<id>`. After a revert, `_` and the id of the
+/// rollout follow the id of the thread.
 fn id_of(unit: &Unit) -> String {
     let stem = stem(&unit.path);
-    let uuid = stem.len().checked_sub(36).and_then(|at| stem.get(at..));
-    uuid.filter(|u| u.bytes().filter(|b| *b == b'-').count() == 4).map(str::to_owned).unwrap_or(stem)
+    let name = stem.rsplit_once('_').map_or(stem.as_str(), |(name, _)| name);
+    let uuid = name.len().checked_sub(36).and_then(|at| name.get(at..));
+    uuid.filter(|u| u.bytes().filter(|b| *b == b'-').count() == 4).map(str::to_owned).unwrap_or_else(|| stem.clone())
 }
 
 impl Adapter for Codex {
@@ -95,6 +97,18 @@ impl Adapter for Codex {
         Some("CODEX_HOME")
     }
 
+    fn unreadable(&self, env: &Env) -> Vec<(PathBuf, String)> {
+        let old = |p: &PathBuf| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            name.starts_with("rollout-") && name.ends_with(".json")
+        };
+        self.default_roots(env)
+            .into_iter()
+            .filter_map(|r| std::fs::read_dir(r.join("sessions")).ok()?.flatten().map(|e| e.path()).find(old))
+            .map(|p| (p, "is from the first Codex CLI of 2025, whose format is not covered".into()))
+            .collect()
+    }
+
     fn id_in_name(&self, unit: &Unit) -> Option<String> {
         Some(id_of(unit))
     }
@@ -107,6 +121,7 @@ impl Adapter for Codex {
         // screen. The first kind is preferred; an event counts only when its
         // text is nowhere else.
         let mut events: Vec<(usize, Message)> = Vec::new();
+        let mut known: HashSet<String> = HashSet::new();
         let mut has_meta = false;
         records(ID, unit, ctx, |number, line| {
             let r: Record = serde_json::from_str(line).ok()?;
@@ -114,7 +129,7 @@ impl Adapter for Codex {
             let Some(payload) = r.payload else {
                 // Versions of early 2025 wrote the items without a wrapper.
                 let p: Payload = serde_json::from_str(line).ok()?;
-                item(&p, number, when, ask, &mut c.messages);
+                item(&p, number, when, ask, &mut c.messages, &mut known);
                 return Some(());
             };
             let kind = json::cow(r.kind)?;
@@ -127,9 +142,10 @@ impl Adapter for Codex {
                     let own = !has_meta || json::cow(p.id).is_some_and(|id| id == c.id);
                     if !has_meta {
                         has_meta = true;
-                        c.subagent = json::cow(p.thread_source).is_some_and(|s| s == "subagent")
+                        c.subagent = json::cow(p.thread_source)
+                            .is_some_and(|s| matches!(&*s, "subagent" | "guardian_review" | "memory_consolidation"))
                             // A headless run (`codex exec`) has no person in it.
-                            || p.source.is_some_and(|s| s.get().contains("subagent") || s.get() == "\"exec\"");
+                            || p.source.is_some_and(|s| s.get().contains("subagent") || s.get().contains("\"internal\"") || s.get() == "\"exec\"");
                         c.parent = parent(p.source);
                     }
                     if own && let Some(cwd) = json::cow(p.cwd) {
@@ -141,7 +157,8 @@ impl Adapter for Codex {
                         c.add_folder(&cwd);
                     }
                 }
-                "response_item" => item(&p, number, when, ask, &mut c.messages),
+                "response_item" => item(&p, number, when, ask, &mut c.messages, &mut known),
+                "realtime_item" => c.messages.extend(spoken(payload.get(), number, when)),
                 "event_msg" => {
                     if let Some(name) = json::string(p.thread_name) {
                         c.title = Some(name);
@@ -154,20 +171,55 @@ impl Adapter for Codex {
             }
             Some(())
         });
-        let known: HashSet<String> = c.messages.iter().map(|m| m.text.trim().to_owned()).collect();
-        for (at, mut m) in events.into_iter().rev() {
-            if m.role == Role::User {
-                match injected::typed(&m.text).map(|t| t.into_owned()) {
-                    Some(t) => m.text = t,
-                    None => continue,
-                }
+        let items = std::mem::take(&mut c.messages);
+        c.messages.reserve(items.len() + events.len());
+        let mut events = events.into_iter().peekable();
+        for (i, item) in items.into_iter().map(Some).chain([None]).enumerate() {
+            while let Some((_, m)) = events.next_if(|(at, _)| *at <= i) {
+                c.messages.extend(only_event(m, &known));
             }
-            if !known.contains(m.text.trim()) && !m.text.trim().is_empty() {
-                c.messages.insert(at, m);
-            }
+            c.messages.extend(item);
         }
         sink(c);
     }
+}
+
+/// An event whose text is not in the items, without what the tool added.
+fn only_event(mut m: Message, known: &HashSet<String>) -> Option<Message> {
+    if m.role == Role::User {
+        m.text = injected::typed(&m.text)?.into_owned();
+    }
+    (!m.text.trim().is_empty() && !known.contains(&plain(&m.text))).then_some(m)
+}
+
+/// A text without spacing, for comparing an item with its event.
+fn plain(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
+fn without(text: &str, open: &str, close: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(open)
+        && let Some(end) = rest[at..].find(close)
+    {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + end + close.len()..];
+    }
+    out + rest
+}
+
+/// What was said in a voice conversation (`codex-rs/protocol/src/realtime.rs`).
+fn spoken(payload: &str, number: u64, when: Option<i64>) -> Option<Message> {
+    let v: Value = serde_json::from_str(payload).ok()?;
+    let said = match v["type"].as_str()? {
+        "transcript_segment" => &v,
+        "frame" => &v["channels"]["voice_transcript"],
+        _ => return None,
+    };
+    let role = if said["role"] == "user" { Role::User } else { Role::Assistant };
+    let text = said["text"].as_str().filter(|t| !t.trim().is_empty())?;
+    Some(Message::new(number, when, role, text))
 }
 
 /// The user's name for a session is in an index file at the root. The last
@@ -204,7 +256,7 @@ fn text_of(content: Raw) -> Vec<String> {
         .collect()
 }
 
-fn item(p: &Payload, number: u64, when: Option<i64>, ask: &Ask, out: &mut Vec<Message>) {
+fn item(p: &Payload, number: u64, when: Option<i64>, ask: &Ask, out: &mut Vec<Message>, known: &mut HashSet<String>) {
     let mut hide = |role, text: String| {
         if ask.hidden && !text.trim().is_empty() {
             out.push(Message::new(number, when, role, text).hidden());
@@ -213,15 +265,23 @@ fn item(p: &Payload, number: u64, when: Option<i64>, ask: &Ask, out: &mut Vec<Me
     match json::cow(p.kind).as_deref() {
         Some("message") => match json::cow(p.role).as_deref() {
             Some("assistant") => {
-                let text = text_of(p.content).join("\n");
+                // The event leaves out the marks of sources and a proposed plan.
+                let text = without(&text_of(p.content).join("\n"), "<oai-mem-citation>", "</oai-mem-citation>");
+                known.insert(plain(&text));
+                known.insert(plain(&without(&text, "<proposed_plan>", "</proposed_plan>")));
                 if !text.trim().is_empty() {
                     out.push(Message::new(number, when, Role::Assistant, text));
                 }
             }
             Some("user") => {
-                for text in text_of(p.content) {
+                let parts = text_of(p.content);
+                known.extend(injected::typed(&parts.concat()).map(|t| plain(&t)));
+                for text in parts {
                     match injected::typed(&text) {
-                        Some(typed) => out.push(Message::new(number, when, Role::User, typed)),
+                        Some(typed) => {
+                            known.insert(plain(&typed));
+                            out.push(Message::new(number, when, Role::User, typed));
+                        }
                         None if ask.hidden && !text.trim().is_empty() => {
                             out.push(Message::new(number, when, Role::System, text).hidden());
                         }
@@ -320,6 +380,71 @@ mod tests {
         let (all, warnings) = read_files(&Codex, &[(NAME, old.as_bytes())], &Ask::default());
         assert_eq!(visible(&all[0]), ["User: hello there"]);
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_reverted_session_keeps_the_id_of_its_thread() {
+        let name = NAME.replace(".jsonl", "_00000000-0000-4000-8000-000000000002.jsonl");
+        let (all, _) = read_files(&Codex, &[(&name, SESSION.as_bytes())], &Ask::default());
+        assert_eq!(all[0].id, UUID);
+    }
+
+    #[test]
+    fn an_event_that_repeats_an_item_is_not_a_second_message() {
+        let said = |kind: &str, role: &str, text: &str| {
+            format!(
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"{role}\",\"content\":[{{\"type\":\"{kind}\",\"text\":\"{text}\"}}]}}}}\n"
+            )
+        };
+        let event = |kind: &str, text: &str| {
+            format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"{kind}\",\"message\":\"{text}\"}}}}\n")
+        };
+        let text = [
+            event("user_message", "Plan  it"),
+            said("input_text", "user", "Plan it"),
+            said("output_text", "assistant", "Done.<oai-mem-citation>note 4</oai-mem-citation>"),
+            event("agent_message", "Done."),
+            event("agent_message", "Only here."),
+            event("agent_message", "Only here."),
+        ]
+        .concat();
+        let (all, _) = read_files(&Codex, &[(NAME, text.as_bytes())], &Ask::default());
+        assert_eq!(visible(&all[0])[..2], ["User: Plan it", "Assistant: Done."]);
+        assert!(visible(&all[0])[2..].iter().all(|m| m == "Assistant: Only here."));
+    }
+
+    #[test]
+    fn a_voice_conversation_is_read() {
+        let text = r#"{"type":"realtime_item","payload":{"type":"transcript_segment","role":"user","text":"Water the beds"}}
+{"type":"realtime_item","payload":{"type":"frame","channels":{"voice_transcript":{"role":"assistant","text":"Every day"}}}}
+{"type":"realtime_item","payload":{"type":"frame","channels":{}}}"#;
+        let (all, _) = read_files(&Codex, &[(NAME, text.as_bytes())], &Ask::default());
+        assert_eq!(visible(&all[0]), ["User: Water the beds", "Assistant: Every day"]);
+    }
+
+    #[test]
+    fn a_long_session_of_events_is_read_in_one_pass() {
+        let line = |i: usize| {
+            format!("{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"agent_message\",\"message\":\"n{i}\"}}}}\n")
+        };
+        let text: String = (0..60_000).map(line).collect();
+        let start = std::time::Instant::now();
+        let (all, _) = read_files(&Codex, &[(NAME, text.as_bytes())], &Ask::default());
+        assert_eq!(all[0].messages.len(), 60_000);
+        // Comparing each with each takes minutes.
+        assert!(start.elapsed().as_secs() < 20);
+    }
+
+    #[test]
+    fn runs_without_a_person_are_recognized() {
+        for source in [
+            r#""source":{"internal":"memory_consolidation"}"#,
+            r#""source":"exec""#,
+            r#""thread_source":"guardian_review""#,
+        ] {
+            let meta = format!(r#"{{"type":"session_meta","payload":{{"id":"x","cwd":"/w",{source}}}}}"#);
+            assert!(read_files(&Codex, &[(NAME, meta.as_bytes())], &Ask::default()).0[0].subagent, "{source}");
+        }
     }
 
     #[test]

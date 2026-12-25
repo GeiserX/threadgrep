@@ -190,6 +190,10 @@ pub struct Found {
     pub score: f64,
     pub link: Option<String>,
     pub resume: Option<Resume>,
+    /// Marks the first message. Some tools give the same id to different
+    /// conversations, and this tells them apart.
+    #[serde(default)]
+    pub mark: String,
     /// The same conversation in other sources, as `source:id`.
     pub also: Vec<String>,
     pub hits: Vec<Hit>,

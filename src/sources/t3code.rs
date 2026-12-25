@@ -30,6 +30,18 @@ fn ours(driver: &str) -> Option<&'static str> {
     DRIVERS.iter().find(|(name, _)| *name == driver).map(|(_, id)| *id)
 }
 
+/// Where a thread runs: its worktree or the folder of its project. Without the
+/// table of projects the folder stays unknown.
+fn folder(db: &rusqlite::Connection) -> rusqlite::Result<String> {
+    let projects = db::has_columns(db, &[("projection_projects", &["project_id", "workspace_root"])])?;
+    let root = if projects {
+        "(select p.workspace_root from projection_projects p where p.project_id = t.project_id)"
+    } else {
+        "null"
+    };
+    Ok(format!("coalesce(json_extract(t.payload_json,'$.worktreePath'), {root})"))
+}
+
 impl Adapter for T3Code {
     fn id(&self) -> &str {
         ID
@@ -67,11 +79,14 @@ impl Adapter for T3Code {
     }
 
     fn links(&self, unit: &Unit, ctx: &Ctx) -> Vec<Link> {
-        let query = format!(
-            "select n.driver, json_extract(n.payload_json,'$.nativeThreadRef.nativeId'), t.thread_id, t.title, {SUBAGENT} \
+        let query = |folder: &str| {
+            format!(
+                "select n.driver, json_extract(n.payload_json,'$.nativeThreadRef.nativeId'), t.thread_id, t.title, {SUBAGENT}, \
+                    t.archived_at is not null, {folder} \
              from {NATIVE} n join {THREADS} t using(thread_id) \
              where t.deleted_at is null and json_valid(n.payload_json) and json_valid(t.payload_json)"
-        );
+            )
+        };
         let by_others = format!(
             "select t.thread_id, json_extract(m.payload_json,'$.text') from {THREADS} t cross join {MESSAGES} m using(thread_id) \
              where t.deleted_at is null and m.role = 'user' and json_valid(m.payload_json) and json_valid(t.payload_json) \
@@ -92,7 +107,7 @@ impl Adapter for T3Code {
             }
             let not_typed: HashMap<String, Arc<HashSet<u64>>> =
                 not_typed.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
-            let mut stmt = db.prepare(&query)?;
+            let mut stmt = db.prepare(&query(&folder(db)?))?;
             let mut rows = stmt.query([])?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
@@ -105,6 +120,8 @@ impl Adapter for T3Code {
                         outer: format!("{ID}:{thread}"),
                         title: row.get(3)?,
                         subagent: row.get(4)?,
+                        archived: row.get(5)?,
+                        folder: row.get(6).unwrap_or_default(),
                     });
                 }
             }
@@ -150,6 +167,14 @@ impl Adapter for T3Code {
     }
 }
 
+/// Half an emoji in the JSON makes a text that is not valid UTF-8.
+fn lossy(row: &rusqlite::Row, i: usize) -> rusqlite::Result<String> {
+    match row.get_ref(i)? {
+        rusqlite::types::ValueRef::Text(bytes) => Ok(String::from_utf8_lossy(bytes).into_owned()),
+        _ => row.get(i),
+    }
+}
+
 fn rows(
     db: &rusqlite::Connection,
     ask: &Ask,
@@ -164,18 +189,12 @@ fn rows(
     if !db::has_columns(db, &wanted)? {
         return Ok(false);
     }
-    // The project's folder. Without this table the folder stays unknown.
-    let projects = db::has_columns(db, &[("projection_projects", &["project_id", "workspace_root"])])?;
-    let folder = if projects {
-        "(select p.workspace_root from projection_projects p where p.project_id = t.project_id)"
-    } else {
-        "null"
-    };
+    let folder = folder(db)?;
     // The cross join reads threads first. Without subagents most messages are
     // then never touched, and they are most of the database.
     let query = format!(
         "select t.thread_id, t.title, t.archived_at is not null, {SUBAGENT}, \
-                coalesce(json_extract(t.payload_json,'$.worktreePath'), {folder}), \
+                {folder}, \
                 json_extract(t.payload_json,'$.lineage.parentThreadId'), \
                 m.message_id, m.role, m.created_at, \
                 coalesce(json_extract(m.payload_json,'$.createdBy'),'user'), json_extract(m.payload_json,'$.text') \
@@ -195,24 +214,23 @@ fn rows(
         if current.as_ref().is_none_or(|c| c.id != id) {
             current.take().into_iter().for_each(&mut *sink);
             let mut c = Conversation::new(ID, id);
-            c.title = row.get(1)?;
+            c.title = row.get(1).unwrap_or_default();
             c.archived = row.get(2)?;
             c.subagent = row.get(3)?;
-            if let Some(folder) = row.get::<_, Option<String>>(4)? {
+            if let Some(folder) = row.get::<_, Option<String>>(4).unwrap_or_default() {
                 c.add_folder(&folder);
             }
-            c.parent = row.get::<_, Option<String>>(5)?.map(|p| format!("{ID}:{p}"));
+            c.parent = row.get::<_, Option<String>>(5).unwrap_or_default().map(|p| format!("{ID}:{p}"));
             current = Some(c);
         }
         let Some(c) = current.as_mut() else { continue };
-        // `text` can have another type in a damaged row. That row is skipped.
-        let Ok(Some(text)) = row.get::<_, Option<String>>(10) else {
+        // A value can have another type in a damaged row. That row is skipped.
+        let text = |i: usize| row.get::<_, String>(i);
+        let (Ok(key), Ok(role), Ok(by), Ok(text)) = (text(6), text(7), text(9), lossy(row, 10)) else {
             ctx.report.warn(ID, "messages have no text and were skipped", Some(path));
             continue;
         };
-        let (role, by): (String, String) = (row.get(7)?, row.get(9)?);
-        let when = row.get::<_, Option<String>>(8)?.and_then(|t| time::parse(&t));
-        let key: String = row.get(6)?;
+        let when = row.get::<_, String>(8).ok().and_then(|t| time::parse(&t));
         c.messages.push(match role.as_str() {
             "assistant" => Message::new(key, when, Role::Assistant, text),
             "user" if by == "user" => Message::new(key, when, Role::User, text),

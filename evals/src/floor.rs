@@ -66,3 +66,42 @@ impl Floor {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::measure::{NoAnswer, Score};
+
+    fn outcome(top: f64, queries: usize, false_hits: f64) -> Outcome {
+        let score = Score { queries, top1: top, top3: top, top10: top, mrr: top, empty: 0.0 };
+        Outcome {
+            size: 1,
+            seed: 1,
+            split: Split::All,
+            topics: 1,
+            all_topics: 1,
+            sampled: false,
+            classes: CLASSES.iter().map(|c| (*c, score)).collect(),
+            overall: score,
+            none: NoAnswer { queries, false_hits, above_median: 0.0 },
+            seconds: 0.0,
+            misses: vec![],
+        }
+    }
+
+    #[test]
+    fn each_kind_of_loss_is_named() {
+        let lowest = || Lowest { top1: 0.5, top3: 0.6, top10: 0.7 };
+        let classes = CLASSES.iter().map(|c| (c.to_string(), lowest())).collect();
+        let floor = Floor { size: 1, split: Split::All, seed: 1, max_false_hits: 0.1, classes };
+        let n = CLASSES.len();
+        assert_eq!(floor.failures(&outcome(0.7, 9, 0.1)), [""; 0]);
+        assert_eq!(floor.failures(&outcome(0.65, 9, 0.0)).len(), n);
+        assert_eq!(floor.failures(&outcome(0.4, 9, 0.0)).len(), 3 * n);
+        assert_eq!(floor.failures(&outcome(0.7, 9, 0.2)).len(), 1);
+        assert_eq!(floor.failures(&outcome(0.7, 0, 0.0)).len(), n + 1);
+        let mut less = outcome(0.7, 9, 0.0);
+        less.classes.remove(CLASSES[0]);
+        assert_eq!(floor.failures(&less).len(), 1);
+    }
+}

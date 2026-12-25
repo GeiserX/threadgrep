@@ -34,9 +34,6 @@ pub fn check(c: &Custom) -> Vec<(String, String)> {
             if c.fields != crate::config::Fields::default() || !c.only.is_empty() {
                 bad("fields", "belongs to a jsonl source. Name the columns in the query instead");
             }
-            if c.files.is_empty() && c.roots.iter().any(|r| r.ends_with('/')) {
-                bad("files", "is missing. Say which files below the root are databases");
-            }
         }
         Kind::Jsonl => {
             if c.query.is_some() {
@@ -93,6 +90,14 @@ fn text_at(value: &Value, path: Option<&String>) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
+/// The path below the root, without the ending. The name alone is often the same
+/// in every folder, such as `messages.jsonl`.
+fn own_name(unit: &Unit) -> String {
+    let root = unit.root.canonicalize().unwrap_or_else(|_| unit.root.clone());
+    let below = unit.path.strip_prefix(root).ok().and_then(|p| p.parent()).unwrap_or(std::path::Path::new(""));
+    below.join(stem(&unit.path)).to_string_lossy().into_owned()
+}
+
 impl CustomSource {
     pub fn new(id: &str, config: &Custom) -> Self {
         Self { id: id.to_owned(), config: config.clone() }
@@ -123,7 +128,7 @@ impl CustomSource {
                     return Some(());
                 }
             }
-            let c = all.get(text_at(&v, f.id.as_ref()).unwrap_or_else(|| stem(&unit.path)));
+            let c = all.get(text_at(&v, f.id.as_ref()).unwrap_or_else(|| own_name(unit)));
             if let Some(title) = text_at(&v, f.title.as_ref()) {
                 c.title = Some(title);
             }
@@ -321,7 +326,7 @@ broken
         assert_eq!(visible(&all[0]), ["User: Why", "Assistant: Because"]);
         assert_eq!(all[0].messages[1].time.unwrap() - all[0].messages[0].time.unwrap(), 1000);
         assert_eq!(warnings, ["1 rows have no id, role or text and were skipped"]);
-        let config = "kind = \"sqlite\"\nroots = [\"/x\"]\nquery = \"select c, who as role, body as text from m\"";
+        let config = "kind = \"sqlite\"\nroots = [\"/x\"]\nquery = \"select *, who as role, body as text from m\"";
         assert_eq!(run(config, "a.db", make).1, ["1 the query has no column named id"]);
     }
 

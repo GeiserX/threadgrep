@@ -196,6 +196,9 @@ fn a_list_that_cannot_be_used_stops_every_request() {
             assert_eq!((code, v["error"]["code"].as_str()), (2, Some("broken")), "{name}: {v:#}");
             assert!(v["search"].is_null() && v["show"].is_null());
         }
+        if name.is_empty() {
+            continue; // In the config, an empty name is the default: no list.
+        }
         // The same from the config file. ssh hands stderr to the caller.
         home.config(&format!("[serve]\nexclude_file = \"{file}\"\n"));
         use std::io::Write;

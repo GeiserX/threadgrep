@@ -898,7 +898,7 @@ pub(super) fn load(source: &str, path: &Path, ctx: &Ctx) -> Option<String> {
         ctx.report.warn(source, "a file is larger than limits.line_mb and was skipped", Some(path));
         return None;
     }
-    Some(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    Some(json::text_of(bytes))
 }
 
 /// Path, size and time of the last change of a file, and what was made of it.

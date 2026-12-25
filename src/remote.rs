@@ -1,6 +1,8 @@
 //! Asks other computers over ssh.
 
 use crate::config::{Host, Settings};
+use crate::context::Warning;
+use crate::model::Resume;
 use crate::protocol::{ArchiveRoot, Code, Failure, Request, Response, VERSION};
 use crate::text;
 use serde_json::Value;
@@ -10,14 +12,12 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// The ssh command for one name of a host.
-fn command(settings: &Settings, host: &Host, alias: &str, own_archives: bool) -> Command {
+fn command(settings: &Settings, host: &Host, jump: Option<&str>, alias: &str, own_archives: bool) -> Command {
     let mut c = Command::new(&settings.ssh.program);
     let connect = host.connect_seconds.unwrap_or(settings.ssh.connect_seconds);
     c.args(["-T", "-o", "BatchMode=yes", "-o", &format!("ConnectTimeout={connect}")]);
     c.args(&settings.ssh.options).args(&host.options);
-    if let Some(via) = &host.via {
-        // The name of another entry stands for that entry's first ssh name.
-        let jump = settings.hosts.iter().find(|h| h.name == *via).map_or(via.as_str(), |h| h.aliases()[0]);
+    if let Some(jump) = jump {
         c.args(["-J", jump]);
     }
     c.arg("--").arg(alias);
@@ -47,15 +47,24 @@ pub fn ask(settings: &Settings, host: &Host, request: &Request) -> Result<Respon
     }
     let body = serde_json::to_vec(&request).map_err(|e| Failure::new(Code::Broken, e.to_string()))?;
     let mut why = String::from("no ssh name to try");
-    for alias in host.aliases() {
-        match exchange(command(settings, host, alias, own), &body, deadline, max) {
+    // The name of another entry stands for the ssh names of that entry.
+    let jumps: Vec<Option<&str>> = match host.via.as_deref() {
+        None => vec![None],
+        Some(via) => match settings.hosts.iter().find(|h| h.name == via) {
+            Some(entry) => entry.aliases().into_iter().map(Some).collect(),
+            None => vec![Some(via)],
+        },
+    };
+    let ways = jumps.iter().flat_map(|jump| host.aliases().into_iter().map(|alias| (*jump, alias)));
+    for (jump, alias) in ways {
+        match exchange(command(settings, host, jump, alias, own), &body, deadline, max) {
             Ok(response) => {
                 return match response.error {
                     Some(mut e) => {
                         e.message = text::shorten(&e.message, 300);
                         Err(e)
                     }
-                    None => Ok(response),
+                    None => Ok(cut(response, &request)),
                 };
             }
             Err(e) => why = e,
@@ -66,6 +75,50 @@ pub fn ask(settings: &Settings, host: &Host, request: &Request) -> Result<Respon
         }
     }
     Err(Failure::new(Code::Broken, text::shorten(&why, 300)))
+}
+
+/// Another computer is not trusted to keep to what was asked.
+fn cut(mut response: Response, request: &Request) -> Response {
+    const TEXT: usize = 500;
+    fn short(text: &mut String, max: usize) {
+        if let Some((at, _)) = text.char_indices().nth(max) {
+            text.truncate(at);
+        }
+    }
+    let name = |r: &mut Option<Resume>| {
+        if let Some(r) = r {
+            // Names that a shell would not accept, or would read as something else.
+            r.env.retain(|k, _| {
+                !k.starts_with(|c: char| c.is_ascii_digit())
+                    && !k.is_empty()
+                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+        }
+    };
+    let warn = |all: &mut Vec<Warning>| {
+        all.truncate(50);
+        all.iter_mut().for_each(|w| short(&mut w.message, TEXT));
+    };
+    if let (Some(answer), Some(asked)) = (&mut response.search, &request.search) {
+        answer.conversations.truncate(asked.limit);
+        for c in &mut answer.conversations {
+            // A real score is far below this.
+            c.score = if c.score.is_finite() { c.score.clamp(0.0, 100.0) } else { 0.0 };
+            short(&mut c.title, asked.title_chars + 1);
+            c.also.truncate(50);
+            c.hits.truncate(asked.hits);
+            c.hits.iter_mut().for_each(|h| short(&mut h.text, asked.snippet_chars + 2));
+            name(&mut c.resume);
+        }
+        answer.searched.sources.truncate(100);
+        warn(&mut answer.searched.warnings);
+    }
+    if let (Some(answer), Some(asked)) = (&mut response.show, &request.show) {
+        answer.messages.truncate(asked.before.saturating_add(asked.after).saturating_add(100));
+        name(&mut answer.resume);
+        warn(&mut answer.warnings);
+    }
+    response
 }
 
 /// Another computer is not trusted to have cleaned its texts.
@@ -172,7 +225,8 @@ pub fn ask_all(settings: &Settings, hosts: &[&Host], request: &Request) -> Vec<R
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     hosts.get(i).map(|h| (i, h))
                 } {
-                    let got = ask(settings, host, request);
+                    let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(settings, host, request)))
+                        .unwrap_or_else(|_| Err(Failure::new(Code::Broken, "threadgrep failed while asking it")));
                     done.lock().unwrap_or_else(|e| e.into_inner()).push((i, got));
                 }
             });

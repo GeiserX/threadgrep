@@ -29,6 +29,8 @@ struct Record<'a> {
     #[serde(borrow)]
     entrypoint: Raw<'a>,
     #[serde(borrow)]
+    tool_use_result: Raw<'a>,
+    #[serde(borrow)]
     is_meta: Raw<'a>,
     #[serde(borrow)]
     is_compact_summary: Raw<'a>,
@@ -135,6 +137,8 @@ impl Adapter for Claude {
         }
         let mut c = Conversation::new(ID, name);
         c.subagent = subagent;
+        c.no_resume = subagent;
+        let (mut scripted, mut by_hand) = (false, false);
         let (mut custom, mut generated, mut summary) = (None, None, None);
         records(ID, unit, ctx, |number, line| {
             let r: Record = serde_json::from_str(line).ok()?;
@@ -148,7 +152,10 @@ impl Adapter for Claude {
                         c.add_folder(&cwd);
                     }
                     // `claude -p` in a script. Nobody typed in it.
-                    c.subagent |= json::cow(r.entrypoint).is_some_and(|e| e == "sdk-cli");
+                    // A session can also be continued once from a script.
+                    if let Some(entry) = json::cow(r.entrypoint) {
+                        *(if entry == "sdk-cli" { &mut scripted } else { &mut by_hand }) = true;
+                    }
                     if subagent
                         && c.parent.is_none()
                         && let Some(session) = json::cow(r.session_id)
@@ -164,9 +171,37 @@ impl Adapter for Claude {
             }
             Some(())
         });
+        c.subagent |= scripted && !by_hand;
         c.title = custom.or(generated).or(summary);
         sink(c);
     }
+}
+
+/// What the person answered to a question of the agent, or wrote when refusing
+/// a tool. Claude Code records both as the result of the tool.
+fn said_to_tool(r: &Record, content: Raw) -> Vec<String> {
+    const REFUSED: &str = "the user said:";
+    let has =
+        |raw: Raw, what: &str| raw.is_some_and(|c| memchr::memmem::find(c.get().as_bytes(), what.as_bytes()).is_some());
+    let mut out = Vec::new();
+    if has(content, REFUSED) {
+        for block in blocks(content).iter().filter(|b| json::cow(b.kind).as_deref() == Some("tool_result")) {
+            let text = texts(block.content).join("\n");
+            if text.starts_with("The user doesn't want to")
+                && let Some((_, said)) = text.split_once(REFUSED)
+            {
+                out.push(said.trim().to_owned());
+            }
+        }
+    }
+    if has(content, "questions have been answered")
+        && let Some(result) = json::value(r.tool_use_result)
+        && let Some(answers) = result["answers"].as_object()
+    {
+        out.push(answers.values().filter_map(|a| a.as_str()).collect::<Vec<_>>().join("\n"));
+    }
+    out.retain(|t| !t.trim().is_empty());
+    out
 }
 
 fn messages(kind: &str, r: &Record, number: u64, ask: &Ask, out: &mut Vec<Message>) {
@@ -205,6 +240,9 @@ fn messages(kind: &str, r: &Record, number: u64, ask: &Ask, out: &mut Vec<Messag
             let by_tool = json::flag(r.is_meta) || json::flag(r.is_compact_summary) || not_human(r.origin);
             for text in texts(body.content) {
                 user(&text, by_tool);
+            }
+            for text in said_to_tool(r, body.content) {
+                out.push(Message::new(number, when, Role::User, text));
             }
             if ask.hidden {
                 for block in blocks(body.content).iter().filter(|b| json::cow(b.kind).as_deref() == Some("tool_result"))
@@ -345,6 +383,23 @@ mod tests {
             let (all, _) = read_files(&Claude, &[("projects/p/s.jsonl", line.as_bytes())], &Ask::default());
             assert_eq!(all[0].subagent, want, "{entry}");
         }
+    }
+
+    #[test]
+    fn a_session_continued_once_by_a_script_is_still_yours() {
+        let text =
+            ["cli", "sdk-cli"].map(|e| format!(r#"{{"type":"user","entrypoint":"{e}","message":{{"content":"x"}}}}"#));
+        let (all, _) = read_files(&Claude, &[("projects/p/s.jsonl", text.join("\n").as_bytes())], &Ask::default());
+        assert!(!all[0].subagent);
+    }
+
+    #[test]
+    fn what_you_tell_a_tool_is_yours() {
+        let text = r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"The user doesn't want to proceed with this tool use. To tell you how to proceed, the user said:\nuse the blue one"}]}}
+{"type":"user","toolUseResult":{"questions":[],"answers":{"Which bed?":"The sunny one"}},"message":{"content":[{"type":"tool_result","content":"Your questions have been answered: ..."}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","content":"a file says: the user said:\nno"}]}}"#;
+        let (all, _) = read_files(&Claude, &[("projects/p/s.jsonl", text.as_bytes())], &Ask::default());
+        assert_eq!(visible(&all[0]), ["User: use the blue one", "User: The sunny one"]);
     }
 
     #[test]

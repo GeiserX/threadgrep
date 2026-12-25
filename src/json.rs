@@ -21,7 +21,7 @@ pub fn cow(raw: Raw<'_>) -> Option<Cow<'_, str>> {
     {
         return Some(Cow::Borrowed(inner));
     }
-    serde_json::from_str::<String>(text).ok().map(Cow::Owned)
+    parse::<String>(text).map(Cow::Owned)
 }
 
 pub fn flag(raw: Raw) -> bool {
@@ -29,7 +29,43 @@ pub fn flag(raw: Raw) -> bool {
 }
 
 pub fn value(raw: Raw) -> Option<Value> {
-    serde_json::from_str(raw?.get()).ok()
+    parse(raw?.get())
+}
+
+fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
+    serde_json::from_str(text).ok().or_else(|| serde_json::from_str(&repaired(text)?).ok())
+}
+
+/// JavaScript writes half of an emoji as a lone `\ud83d` when it cuts a text
+/// there. serde_json refuses that, so the half becomes a replacement mark.
+/// `None` when there is nothing to repair.
+pub fn repaired(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    if memchr::memmem::find(bytes, b"\\ud").is_none() && memchr::memmem::find(bytes, b"\\uD").is_none() {
+        return None;
+    }
+    // The code of an escape such as \ud83d at this place.
+    let code = |at: usize| {
+        let hex = bytes.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    };
+    let mut out = String::new();
+    let (mut from, mut at) = (0, 0);
+    while let Some(next) = memchr::memchr(b'\\', &bytes[at..]) {
+        at += next;
+        match code(at) {
+            Some(0xd800..=0xdbff) if matches!(code(at + 6), Some(0xdc00..=0xdfff)) => at += 12,
+            Some(0xd800..=0xdfff) => {
+                out.push_str(&text[from..at]);
+                out.push_str("\\ufffd");
+                at += 6;
+                from = at;
+            }
+            // The character after the backslash can be a backslash too.
+            _ => at = (at + 2).min(bytes.len()),
+        }
+    }
+    (from > 0).then(|| out + &text[from..])
 }
 
 pub fn list(raw: Raw<'_>) -> Vec<&RawValue> {
@@ -56,15 +92,36 @@ pub fn value_time(value: Option<&Value>) -> Option<i64> {
 
 /// Parses one record. Bytes that are not UTF-8 are replaced, not refused.
 pub fn with_record<T>(bytes: &[u8], read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => read(text),
-        Err(_) => read(&String::from_utf8_lossy(bytes)),
+    let text = String::from_utf8_lossy(bytes);
+    match repaired(&text) {
+        Some(text) => read(&text),
+        None => read(&text),
     }
+}
+
+/// A whole file as text, with everything replaced that JSON cannot hold.
+pub fn text_of(bytes: Vec<u8>) -> String {
+    let text = String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    repaired(&text).unwrap_or(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_an_emoji_does_not_lose_the_text() {
+        let raw = |text: &'static str| cow(Some(serde_json::from_str(text).unwrap())).unwrap().into_owned();
+        assert_eq!(raw(r#""a \ud83d""#), "a \u{fffd}");
+        assert_eq!(raw(r#""\udE00 b\n""#), "\u{fffd} b\n");
+        assert_eq!(raw(r#""\ud83d\ud83d\ude00""#), "\u{fffd}😀");
+        assert_eq!(raw(r#""\ud83d\ude00 \\ud83d""#), "😀 \\ud83d");
+        assert_eq!(repaired(r#""\\ud83d \ud83d\ude00""#), None);
+        assert_eq!(
+            with_record(br#"["\ud83dx"]"#, |t| serde_json::from_str::<Value>(t).ok()),
+            Some(serde_json::json!(["\u{fffd}x"]))
+        );
+    }
 
     #[test]
     fn wrong_types_read_as_missing() {

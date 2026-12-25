@@ -76,7 +76,11 @@ fn explain(e: rusqlite::Error) -> String {
         Some(DatabaseCorrupt) => "is damaged".into(),
         Some(OperationInterrupted) => "was not read to the end: the time limit passed".into(),
         Some(NotADatabase) => "is not a SQLite database".into(),
-        _ => format!("cannot be read: {e}"),
+        _ => match e {
+            // Without the query, which can be long and private.
+            rusqlite::Error::SqlInputError { msg, .. } => format!("cannot be read: {msg}"),
+            other => format!("cannot be read: {other}"),
+        },
     }
 }
 
@@ -124,12 +128,50 @@ fn guard(db: &mut Connection) -> rusqlite::Result<()> {
     }))
 }
 
+/// The number of statements. A `;` in a text, a name or a comment ends none.
+fn statements(query: &str) -> usize {
+    let (mut count, mut inside) = (0, false);
+    let mut rest = query;
+    while let Some(c) = rest.chars().next() {
+        let end = match c {
+            _ if rest.starts_with("--") => rest.find('\n').unwrap_or(rest.len()),
+            _ if rest.starts_with("/*") => rest[2..].find("*/").map_or(rest.len(), |i| i + 4),
+            '\'' | '"' | '`' | '[' => {
+                inside = true;
+                let close = if c == '[' { ']' } else { c };
+                rest[1..].find(close).map_or(rest.len(), |i| i + 2)
+            }
+            ';' => {
+                count += usize::from(inside);
+                inside = false;
+                1
+            }
+            _ => {
+                inside |= !c.is_whitespace();
+                c.len_utf8()
+            }
+        };
+        rest = &rest[end..];
+    }
+    count + usize::from(inside)
+}
+
 /// Compiles a config query against an empty database. This finds a statement
 /// that is not a plain `select`; a missing table is not an error here.
 pub fn check_query(query: &str) -> Result<(), String> {
     let first = query.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
     if !matches!(first.as_str(), "select" | "with") {
         return Err("may only read. Write one select statement".into());
+    }
+    if statements(query) > 1 {
+        return Err("must be one statement".into());
+    }
+    let has =
+        |word: &str| query.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.eq_ignore_ascii_case(word));
+    if !query.contains('*')
+        && let Some(name) = ["id", "role", "text"].into_iter().find(|n| !has(n))
+    {
+        return Err(format!("has no column named {name}. Write `... as {name}`"));
     }
     let mut db = Connection::open_in_memory().map_err(explain)?;
     guard(&mut db).map_err(explain)?;
@@ -246,7 +288,14 @@ mod tests {
             assert!(run(&bad).is_err(), "{bad}");
             assert!(check_query(&bad).is_err(), "{bad}");
         }
-        assert_eq!(check_query("select id from missing"), Ok(()));
+        assert_eq!(check_query("select id, role, 'a;b' as text /* ; */ from missing; -- the end;\n"), Ok(()));
+        assert_eq!(check_query("select * from missing"), Ok(()));
+        for (bad, why) in [
+            ("select id, role, text from missing; select 1", "one statement"),
+            ("select id, role, body from missing", "no column named text"),
+        ] {
+            assert!(check_query(bad).unwrap_err().contains(why), "{bad}");
+        }
         assert_eq!(listing(dir.path()), before);
     }
 

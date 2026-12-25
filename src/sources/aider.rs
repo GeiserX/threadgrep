@@ -20,11 +20,14 @@ const ID: &str = "aider";
 const FILE: &str = ".aider.chat.history.md";
 const HEADING: &str = "# aider chat started at ";
 
-/// The name of the folder that holds the file. It is part of each id, because
-/// a session has no id of its own and two projects can start in one second.
+/// The name of the folder that holds the file and a mark of its path. They are
+/// part of each id, because a session has no id of its own, and two projects can
+/// have the same name or start in one second.
 fn project(unit: &Unit) -> String {
     let folder = unit.path.parent().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy();
-    folder.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect()
+    let name: String = folder.chars().map(|c| if c.is_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
+    let path = unit.path.parent().unwrap_or(&unit.path).to_string_lossy();
+    format!("{name}-{:06x}", super::fnv(path.chars()) & 0xff_ffff)
 }
 
 /// `2030-01-02 10:00:00`, if the line is the heading of a session.
@@ -253,11 +256,18 @@ mod tests {
             .0
     }
 
+    /// An id without the six characters that tell two folders of one name apart.
+    fn unmarked(id: &str) -> String {
+        let mut parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(parts.remove(1).len(), 6, "{id}");
+        parts.join("-")
+    }
+
     #[test]
     fn splits_sessions_and_speakers() {
         let (all, warnings) = read_files(&Aider, &[(NAME, talk().as_bytes())], &Ask::default());
         assert!(warnings.is_empty(), "{warnings:?}");
-        let ids: Vec<_> = all.iter().map(|c| c.id.as_str()).collect();
+        let ids: Vec<_> = all.iter().map(|c| unmarked(&c.id)).collect();
         assert_eq!(ids, ["shop-2030-01-02T10-00-00", "shop-2030-01-04T09-00-00"]);
         assert_eq!(
             visible(&all[0]),
@@ -310,7 +320,7 @@ mod tests {
     fn a_file_without_trailing_spaces_or_headings_is_read() {
         let text = "#### Plan the beds\n#### and paths\n\nTwo beds.\n\n> Tokens: 1k sent\n\n#### Thanks\n";
         let (all, _) = read_files(&Aider, &[(NAME, text.as_bytes())], &Ask::default());
-        assert_eq!(all[0].id, "shop-start");
+        assert_eq!(unmarked(&all[0].id), "shop-start");
         assert_eq!(visible(&all[0]), ["User: Plan the beds\nand paths", "Assistant: Two beds.", "User: Thanks"]);
         assert_eq!(all[0].messages[0].time, None);
         let windows = talk().replace('\n', "\r\n");
@@ -328,7 +338,7 @@ mod tests {
             .agent("# aider chat started at noon")
             .0;
         let (all, _) = read_files(&Aider, &[("a b@c/.aider.chat.history.md", text.as_bytes())], &Ask::default());
-        let ids: Vec<_> = all.iter().map(|c| c.id.as_str()).collect();
+        let ids: Vec<_> = all.iter().map(|c| unmarked(&c.id)).collect();
         assert_eq!(ids, ["a_b_c-2030-01-02T10-00-00", "a_b_c-2030-01-02T10-00-00-2"]);
         assert_eq!(visible(&all[1]), ["User: two", "Assistant: # aider chat started at noon"]);
         let unit = Unit {
@@ -338,7 +348,8 @@ mod tests {
             size: 0,
             modified: 0,
         };
-        assert!(Aider.may_hold(&unit, ids[1]) && !Aider.may_hold(&unit, "shop-2030-01-02T10-00-00"));
+        assert!(Aider.may_hold(&unit, &format!("{}-start", project(&unit))));
+        assert!(!Aider.may_hold(&unit, "shop-2030-01-02T10-00-00"));
     }
 
     #[test]

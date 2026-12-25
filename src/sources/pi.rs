@@ -404,7 +404,7 @@ mod tests {
                 2,
             ),
             ("<file name=\"x\"> is what I see".into(), Some("<file name=\"x\"> is what I see"), 0),
-            ("<skill name=\"x\"> never closed".into(), None, 1),
+            ("<skill name=\"x\"> never closed".into(), Some("<skill name=\"x\"> never closed"), 0),
         ] {
             let (got, parts) = split(&text);
             assert_eq!((got.as_deref(), parts.len()), (typed, added), "{text}");

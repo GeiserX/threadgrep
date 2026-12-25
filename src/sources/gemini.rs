@@ -551,10 +551,16 @@ fn typed(text: &str) -> Option<String> {
     const FILES_END: &str = "--- End of content ---";
     let mut text = text.to_owned();
     for (open, close) in [("<hook_context>", "</hook_context>"), ("<system_note>", "</system_note>")] {
-        while let Some(at) = text.find(open)
-            && let Some(end) = text[at..].find(close)
+        let mut out = String::new();
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(open)
+            && let Some(end) = rest[at..].find(close)
         {
-            text.replace_range(at..at + end + close.len(), "");
+            out.push_str(&rest[..at]);
+            rest = &rest[at + end + close.len()..];
+        }
+        if rest.len() < text.len() {
+            text = out + rest;
         }
     }
     if let Some(at) = text.find(FILES) {
@@ -602,6 +608,7 @@ fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversati
         let mut c = Conversation::new(family.id, id);
         folder.iter().for_each(|f| c.add_folder(f));
         c.messages = messages;
+        c.no_resume = true;
         sink(c);
     }
 }
@@ -626,6 +633,8 @@ fn checkpoint(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn
     let project = folder.as_deref().map(sha256).or(project).unwrap_or_default().replace('@', "_");
     let mut c = Conversation::new(family.id, format!("{}-{project}", name.replace('@', "_")));
     c.title = name.strip_prefix("checkpoint-").map(str::to_owned);
+    // `/chat resume <name>` opens it, inside the tool.
+    c.no_resume = true;
     folder.iter().for_each(|f| c.add_folder(f));
     let mut bad = 0;
     for (i, turn) in turns.into_iter().enumerate() {
@@ -676,7 +685,7 @@ fn whole(source: &str, unit: &Unit, ctx: &Ctx) -> Option<String> {
 }
 
 pub(super) fn text_of(bytes: Vec<u8>) -> String {
-    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    json::text_of(bytes)
 }
 
 /// `None` when the file is larger than the cap.

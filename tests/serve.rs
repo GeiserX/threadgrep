@@ -1,7 +1,7 @@
 //! `threadgrep serve` against a caller who wants more than it may have.
 
 mod common;
-use common::{Home, claude, snapshot};
+use common::{Home, claude, snapshot, t3};
 use serde_json::{Value, json};
 use std::os::unix::fs::symlink;
 
@@ -57,6 +57,95 @@ fn without_rules_everything_is_there() {
     let s = site();
     let (v, code) = s.home.serve(&[], &ask(&["harbour"]));
     assert_eq!((code, refs(&v).len()), (0, 10), "{v:#}");
+}
+
+/// A thread of T3 Code can drive a session that the caller may see.
+#[test]
+fn a_link_does_not_name_a_thread_that_is_not_allowed() {
+    for archived in [false, true] {
+        let home = Home::new();
+        let open = home.dir.path().canonicalize().unwrap().display().to_string();
+        home.claude("s1", &open, &["the harbour plan"]);
+        t3(&home, "human");
+        if archived {
+            let db = rusqlite::Connection::open(home.path(".t3/userdata/statev2.sqlite")).unwrap();
+            db.execute_batch("update orchestration_v2_projection_threads set archived_at = '2030-01-03'").unwrap();
+        }
+        let control = home.serve(&[], &ask(&["harbour"])).0;
+        assert!(control.to_string().contains("t3code:t1"), "{control:#}");
+        let args = ["--only-under", open.as_str()];
+        let (v, _) = home.serve(if archived { &["--no-archive"] } else { &args }, &ask(&["harbour"]));
+        assert!(!v.to_string().contains("t1") && !v.to_string().contains("Cart bug"), "{v:#}");
+        assert_eq!(refs(&v).len(), usize::from(!archived), "an archived thread archives its session");
+    }
+}
+
+#[test]
+fn a_restricted_caller_learns_nothing_from_dates_warnings_or_queries() {
+    let s = site();
+    let bad = claude(&s.secret, &["the harbour"]) + "damaged\ndamaged\n";
+    s.home.write(".claude/projects/p/bad.jsonl", bad);
+    s.home.write("x.db", "");
+    let db = rusqlite::Connection::open(s.home.path("x.db")).unwrap();
+    db.execute_batch("create table t(a)").unwrap();
+    s.home.config(
+        "[custom.x]\nkind = \"sqlite\"\nroots = [\"~/x.db\"]\n\
+         query = \"select id, role, text from t where a <> 'PRIVATE'\"\n",
+    );
+    let args = ["--only-under", s.open.as_str()];
+    let of = |since: i64| {
+        let r = json!({"version": 1, "search": {"queries": ["harbour"], "subagents": true, "since": since}});
+        s.home.serve(&args, r.to_string().as_bytes()).0["search"]["searched"].clone()
+    };
+    let (old, new) = (of(0), of(threadgrep::time::now() - 1000));
+    assert_eq!(old["outside_folder"], new["outside_folder"]);
+    let warnings = old["warnings"].to_string();
+    assert!(!warnings.contains("PRIVATE") && !warnings.contains("valid records"), "{warnings}");
+    assert!(old["warnings"].as_array().unwrap().iter().all(|w| w["count"] == 1), "{warnings}");
+}
+
+/// The time limit must not cut a conversation before the folder that forbids it.
+#[test]
+fn half_a_conversation_is_not_judged() {
+    use threadgrep::context::{Ctx, Env};
+    use threadgrep::protocol::SearchRequest;
+    use threadgrep::{config::Settings, engine::Engine, policy::Policy};
+    let s = site();
+    // Long enough to pass the limit in the middle.
+    let mut text = claude(&s.open, &["the harbour CONFIDENTIAL"]);
+    text.push_str(&"{\"type\":\"assistant\",\"message\":{\"content\":\"x\"}}\n".repeat(200_000));
+    text.push_str(&claude(&s.secret, &["the end"]));
+    s.home.write(".claude/projects/p/long.jsonl", text);
+    let env = Env { home: s.home.dir.path().into(), ..Env::default() };
+    let mut settings = Settings::default();
+    settings.serve.only_under = vec![s.open.clone()];
+    let policy = Policy::new(&settings.serve, &env).unwrap();
+    let mut early = 0;
+    for ms in [2, 5, 10, 20, 40, 80, 10_000] {
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        let ctx = Ctx::new(env.clone(), Some(end));
+        let request = SearchRequest { queries: vec!["confidential".into()], ..SearchRequest::default() };
+        if let Ok(v) = (Engine { settings: &settings, policy: &policy, ctx: &ctx }).search(&request) {
+            assert!(v.conversations.is_empty(), "{ms} ms: {v:?}");
+            early += u32::from(v.searched.incomplete);
+        }
+    }
+    assert!(early > 0, "no limit passed in the middle, so this showed nothing");
+}
+
+#[test]
+fn a_home_config_wins_over_one_that_the_session_names() {
+    let s = site();
+    s.home.config(&format!("[serve]\nonly_under = [\"{}\"]\n", s.open));
+    s.home.write("loose/threadgrep/config.toml", "");
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut c = s.home.command(&["serve"]);
+    c.env("XDG_CONFIG_HOME", s.home.path("loose")).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&ask(&["harbour"])).unwrap();
+    let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    assert!(out.contains("claude:ok") && !out.contains("secret"), "{out}");
 }
 
 #[test]

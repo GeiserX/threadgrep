@@ -68,8 +68,11 @@ pub struct Link {
     /// The other tool's conversation, as `source:id`.
     pub inner: String,
     /// The conversation of this tool, as `source:id`.
+    /// Empty when the policy hides that conversation.
     pub outer: String,
     pub title: Option<String>,
+    pub folder: Option<String>,
+    pub archived: bool,
     pub subagent: bool,
     /// Marks of the user turns that no person typed. The inner tool cannot
     /// know this: to it, they came from the user.
@@ -79,10 +82,12 @@ pub struct Link {
 /// A mark for comparing one message in two records, which can differ in
 /// spacing and in what follows a long text.
 pub fn mark(text: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::hash::DefaultHasher::new();
-    text.chars().filter(|c| c.is_alphanumeric()).take(200).for_each(|c| c.hash(&mut hasher));
-    hasher.finish()
+    fnv(text.chars().filter(|c| c.is_alphanumeric()).take(200))
+}
+
+/// FNV-1a. Two computers compare these, so it must be the same in every build.
+fn fnv(text: impl Iterator<Item = char>) -> u64 {
+    text.fold(0xcbf2_9ce4_8422_2325, |hash, c| (hash ^ u64::from(u32::from(c))).wrapping_mul(0x0100_0000_01b3))
 }
 
 pub trait Adapter: Send + Sync {
@@ -117,6 +122,12 @@ pub trait Adapter: Send + Sync {
     /// A file that a filter would drop is then never opened.
     fn id_in_name(&self, _unit: &Unit) -> Option<String> {
         None
+    }
+
+    /// False when a message can be newer than its file, because the time of
+    /// another file counts.
+    fn dated_by_file(&self) -> bool {
+        self.archive_files().is_some()
     }
 
     /// False when the unit certainly does not hold this conversation.
@@ -234,8 +245,8 @@ pub fn configured(settings: &Settings, env: &Env) -> Vec<Configured> {
             roots: custom.roots.iter().map(|r| (env.expand(r), Place::Extra)).collect(),
             files: adapter.files(),
             exclude: custom.exclude_files.clone(),
-            link: custom.link.clone(),
-            resume: custom.resume.clone(),
+            link: custom.link.clone().filter(|t| !t.is_empty()),
+            resume: custom.resume.clone().filter(|t| !t.is_empty()),
             adapter,
         });
     }

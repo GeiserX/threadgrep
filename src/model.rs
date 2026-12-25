@@ -65,6 +65,8 @@ pub struct Conversation {
     pub parent: Option<String>,
     /// Other names of the same conversation, as `source:id`.
     pub aliases: Vec<String>,
+    /// The tool cannot continue this one by its id.
+    pub no_resume: bool,
     /// More values for the link and resume templates.
     pub vars: BTreeMap<&'static str, String>,
     pub messages: Vec<Message>,

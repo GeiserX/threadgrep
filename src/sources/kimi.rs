@@ -240,6 +240,11 @@ impl Adapter for Kimi {
         if newer.is_dir() { vec![(newer, why.into())] } else { vec![] }
     }
 
+    /// The times are in `wire.jsonl`, beside the file that is listed.
+    fn dated_by_file(&self) -> bool {
+        false
+    }
+
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let Some(place) = place(&unit.path) else { return };
         let file = stem(&unit.path);

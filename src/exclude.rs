@@ -47,7 +47,7 @@ struct TermsSection {
 /// Only letters and digits, in lower case and without accents.
 pub fn squeeze(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    for c in text::compose(text).chars() {
         if c.is_ascii() {
             if c.is_ascii_alphanumeric() {
                 out.push(c.to_ascii_lowercase());
@@ -91,7 +91,7 @@ impl Term {
         let mut low = String::with_capacity(text.len());
         // Places in `low` where the original has something between the letters.
         let mut gaps = vec![0];
-        for c in text.chars() {
+        for c in text::compose(text).chars() {
             let before = low.len();
             low.push_str(&squeeze(c.encode_utf8(&mut [0; 4])));
             let joins = low.len() > before || ('\u{300}'..='\u{36f}').contains(&c);

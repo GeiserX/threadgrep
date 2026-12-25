@@ -173,3 +173,50 @@ fn what_a_host_sends_cannot_drive_the_terminal() {
     assert!(out.contains("cd '/w; reboot' && claude '$(reboot)'"), "{out}");
     assert!(out.contains(r"show --host desktop 'claude:a@1'\''; reboot'"), "{out}");
 }
+
+#[test]
+fn a_host_gets_no_more_room_than_was_asked_for() {
+    let (me, _desktop) = fleet(DESKTOP);
+    let hit = serde_json::json!({"ref": "claude:a@1", "time": null, "role": "user", "text": "y".repeat(9000)});
+    let found: Vec<Value> = (0..40)
+        .map(|i| {
+            serde_json::json!({
+                "ref": format!("claude:x{i}"), "source": "claude", "title": "t".repeat(9000), "folder": null,
+                "archived": false, "subagent": false, "score": 1e300, "link": null, "also": [], "more": 0,
+                "hits": vec![hit.clone(); 30],
+                "resume": {"folder": null, "argv": ["claude"], "env": {"A\nB": "1", "": "2", "GOOD": "3"}},
+            })
+        })
+        .collect();
+    let answer = serde_json::json!({"version": 1, "tool": "x", "search": {"conversations": found, "searched": {
+        "conversations": 40, "messages": 40, "sources": [], "incomplete": true, "outside_folder": 2,
+        "unknown_folder": 1, "excluded": 4,
+        "warnings": vec![serde_json::json!({"source": "x", "message": "m".repeat(9000), "count": 1}); 90],
+    }}});
+    me.write("answer", format!("{answer}\n"));
+    ssh(&me, &format!("cat '{}'", me.path("answer").display()));
+    let v = me.json(&["cart"]);
+    let all = v["conversations"].as_array().unwrap();
+    assert_eq!(all.len(), 10);
+    let far = all.iter().find(|c| c["host"] == "desktop").unwrap();
+    assert!(far["score"].as_f64().unwrap() <= 100.0);
+    assert_eq!(far["hits"].as_array().unwrap().len(), 3);
+    assert_eq!(far["resume"]["env"], serde_json::json!({"GOOD": "3"}));
+    assert!(v.to_string().len() < 100_000, "{}", v.to_string().len());
+    let out = me.run(&["cart"]).out;
+    for want in ["INCOMPLETE: desktop", "LEFT OUT: desktop: its folder rule excludes 2", "its rules exclude 4"] {
+        assert!(out.contains(want), "no {want:?} in {out}");
+    }
+}
+
+#[test]
+fn every_way_through_another_computer_is_tried() {
+    let (me, desktop) = fleet(
+        "[[hosts]]\nname = \"gate\"\nenabled = false\nssh = [\"gate-lan\", \"gate-vpn\"]\n[[hosts]]\nname = \"desktop\"\nvia = \"gate\"\n",
+    );
+    let serve =
+        format!("exec env HOME='{}' '{}' serve", desktop.dir.path().display(), env!("CARGO_BIN_EXE_threadgrep"));
+    ssh(&me, &format!("case \"$*\" in *gate-lan*) echo 'no route' >&2; exit 255;; esac\n{serve}"));
+    assert_eq!(host(&me.json(&["cart"]), "desktop")["ok"], true);
+    assert!(std::fs::read_to_string(me.path("log")).unwrap().contains("-J gate-vpn -- desktop"));
+}

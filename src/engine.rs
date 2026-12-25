@@ -2,7 +2,7 @@
 //! and joins the records that belong to one conversation.
 
 use crate::config::{Archived, Scoring, Settings};
-use crate::context::Ctx;
+use crate::context::{Ctx, Warning};
 use crate::exclude::{Exclusions, Left};
 use crate::model::{Conversation, Message, Resume, Role};
 use crate::policy::{Policy, Refusal};
@@ -17,6 +17,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Texts of matches that are kept until the scores are known.
+const MAX_KEPT: usize = 256 << 20;
 
 /// One bit per distinct term of all wordings.
 type Mask = [u64; 4];
@@ -138,11 +141,14 @@ struct Head {
     resume: Option<Resume>,
     /// Every name of the conversation, its own first.
     keys: Vec<String>,
+    mark: String,
     latest: i64,
 }
 
 #[derive(Default)]
 struct Part {
+    /// Bytes of the texts that are kept to be shown.
+    kept: std::sync::Arc<AtomicUsize>,
     talks: Vec<Talk>,
     counts: BTreeMap<usize, (u64, u64)>,
     /// Messages that contain each term, as written and nearly.
@@ -171,11 +177,12 @@ impl Engine<'_> {
 
     /// Everything there is to read, the largest first.
     fn jobs(&self, all: &[Configured], only: &[String], archived: Archived, extra: &[ArchiveRoot]) -> Vec<Job> {
-        let mut seen = HashSet::new();
+        // One set for each source: two of them can read the same file.
+        let mut seen: Vec<HashSet<_>> = vec![HashSet::new(); all.len()];
         let mut jobs: Vec<Job> = Vec::new();
         let wanted = |s: &Configured| only.is_empty() || only.iter().any(|o| o == s.adapter.id());
         for (i, s) in all.iter().enumerate().filter(|(_, s)| wanted(s)) {
-            jobs.extend(s.units(self.ctx, &mut seen).into_iter().map(|u| (i, u)));
+            jobs.extend(s.units(self.ctx, &mut seen[i]).into_iter().map(|u| (i, u)));
         }
         if self.policy.archive() && archived != Archived::Exclude {
             let own = self
@@ -189,7 +196,7 @@ impl Engine<'_> {
                 let Some((i, s)) = all.iter().enumerate().find(|(_, s)| s.adapter.id() == source) else { continue };
                 if wanted(s) {
                     let root = self.ctx.env.expand(path);
-                    jobs.extend(s.archive(&root, files, self.ctx, &mut seen).into_iter().map(|u| (i, u)));
+                    jobs.extend(s.archive(&root, files, self.ctx, &mut seen[i]).into_iter().map(|u| (i, u)));
                 }
             }
         }
@@ -197,13 +204,30 @@ impl Engine<'_> {
         jobs
     }
 
-    /// Links are read even when the search leaves their source out, so that a
-    /// subagent of one tool is known as such in the files of the other.
-    fn links(&self, all: &[Configured]) -> HashMap<String, Link> {
+    /// Links are read even when the search or the policy leaves their source
+    /// out, so that a subagent or an archived thread of one tool is known as such
+    /// in the files of the other. What the policy hides has no name here.
+    fn links(&self) -> HashMap<String, Link> {
+        let mut links = self.all_links();
+        for link in links.values_mut() {
+            let (source, id) = link.outer.split_once(':').unwrap_or_default();
+            let mut outer = Conversation::new(source, id);
+            outer.archived = link.archived;
+            link.folder.iter().for_each(|f| outer.add_folder(f));
+            if !self.policy.source(source) || self.policy.check(&outer).is_err() {
+                link.outer.clear();
+                link.title = None;
+            }
+        }
+        links
+    }
+
+    fn all_links(&self) -> HashMap<String, Link> {
+        let all = sources::configured(self.settings, &self.ctx.env);
         let quiet = Ctx::new(self.ctx.env.clone(), self.ctx.deadline);
         let mut out = HashMap::new();
         // Only tools with a database of their own drive other tools.
-        for s in all.iter().filter(|s| s.adapter.archive_files().is_none()) {
+        for s in all.iter().filter(|s| s.enabled && s.adapter.archive_files().is_none()) {
             for unit in s.units(&quiet, &mut HashSet::new()) {
                 for link in s.adapter.links(&unit, self.ctx) {
                     out.insert(link.inner.clone(), link);
@@ -220,7 +244,7 @@ impl Engine<'_> {
         let all: Vec<Configured> =
             sources::configured(self.settings, &self.ctx.env).into_iter().filter(|s| s.enabled).collect();
         // Also from tools that the policy leaves out: their titles count here.
-        let links = self.links(&all);
+        let links = self.all_links();
         let mut quiet = Ctx::new(self.ctx.env.clone(), self.ctx.deadline);
         quiet.max_line = self.ctx.max_line;
         let jobs = self.all_jobs(&all, &quiet);
@@ -235,8 +259,8 @@ impl Engine<'_> {
                             break;
                         }
                         all[*source].adapter.read(unit, &ask, &quiet, &mut |mut c| {
-                            c.archived |= unit.place == Place::Archive;
                             let link = links.get(&c.key());
+                            c.archived |= unit.place == Place::Archive || link.is_some_and(|l| l.archived);
                             let mut names = vec![c.key()];
                             names.extend(c.aliases.iter().chain(&c.parent).cloned());
                             names.extend(link.map(|l| l.outer.clone()));
@@ -267,9 +291,9 @@ impl Engine<'_> {
 
     /// Every file and database here, archives included, whatever the policy.
     fn all_jobs(&self, all: &[Configured], ctx: &Ctx) -> Vec<Job> {
-        let mut seen = HashSet::new();
         let mut jobs: Vec<Job> = Vec::new();
         for (i, s) in all.iter().enumerate() {
+            let mut seen = HashSet::new();
             jobs.extend(s.units(ctx, &mut seen).into_iter().map(|u| (i, u)));
             for a in self.settings.archives.iter().filter(|a| a.host.is_none() && a.source == s.adapter.id()) {
                 let root = ctx.env.expand(&a.path);
@@ -310,14 +334,16 @@ impl Engine<'_> {
             return Err(Failure::new(Code::NothingToSearch, "no conversation store found"));
         }
         let read: BTreeMap<usize, (u64, u64)> = jobs.iter().map(|(i, _)| (*i, (0, 0))).collect();
-        if let Some(since) = request.since {
+        // The number of refused conversations must not follow the date, because it
+        // would tell when each of them changed.
+        if let Some(since) = request.since.filter(|_| !self.policy.is_restricted()) {
             // A text file is not older than the last message in it. A database
             // can have newer rows in its log, so it is always read. A date in the
             // future says nothing about files.
             let past = since < time::now();
-            jobs.retain(|(i, u)| !past || all[*i].adapter.archive_files().is_none() || u.modified >= since);
+            jobs.retain(|(i, u)| !past || !all[*i].adapter.dated_by_file() || u.modified >= since);
         }
-        let links = self.links(&all);
+        let links = self.links();
         if !request.subagents {
             // One tool can start hundreds of subagents in another. Their files
             // would be read only to be dropped.
@@ -364,13 +390,14 @@ impl Engine<'_> {
         let deep = hidden || self.policy.exclusions().is_some_and(Exclusions::needs_hidden_text);
         let ask = Ask { hidden: deep, subagents: request.subagents, since: request.since, id: None };
 
+        let kept = std::sync::Arc::new(AtomicUsize::new(0));
         let next = AtomicUsize::new(0);
         let parts = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
             for _ in 0..self.threads().min(jobs.len()).max(1) {
                 scope.spawn(|| {
                     let mut part = Part {
-                        counts: BTreeMap::new(),
+                        kept: kept.clone(),
                         exact: vec![0; matcher.finders.len()],
                         near: vec![0; matcher.finders.len()],
                         ..Part::default()
@@ -389,6 +416,7 @@ impl Engine<'_> {
             }
         });
         let mut whole = Part {
+            kept: kept.clone(),
             counts: read,
             exact: vec![0; matcher.finders.len()],
             near: vec![0; matcher.finders.len()],
@@ -414,11 +442,10 @@ impl Engine<'_> {
         );
         let messages: u64 = whole.counts.values().map(|c| c.1).sum();
         let found = score(whole.talks, &matcher, request, messages, &whole.exact, &whole.near);
-        let mut warnings = self.ctx.report.take();
-        if self.policy.is_restricted() {
-            // A path can name something that the caller may not know about.
-            warnings.iter_mut().for_each(|w| w.example = None);
+        if whole.kept.load(Ordering::Relaxed) > MAX_KEPT {
+            return Err(bad("too many messages match. Use rarer words, fewer wordings or a date".into()));
         }
+        let warnings = self.warnings();
         Ok(SearchAnswer {
             conversations: found,
             searched: Coverage {
@@ -442,10 +469,41 @@ impl Engine<'_> {
         })
     }
 
+    /// A restricted caller learns only that something could not be read: a path,
+    /// a number or an error text can come from what it may not see.
+    fn warnings(&self) -> Vec<Warning> {
+        let all = self.ctx.report.take();
+        if !self.policy.is_restricted() {
+            return all;
+        }
+        let sources: std::collections::BTreeSet<String> = all.into_iter().map(|w| w.source).collect();
+        let message = "some data was skipped. `threadgrep sources` on that computer says more";
+        sources.into_iter().map(|source| Warning { source, message: message.into(), count: 1, example: None }).collect()
+    }
+
     pub fn show(&self, request: &ShowRequest) -> Result<ShowAnswer, Failure> {
-        // The same words for "does not exist" and "not for you".
-        let missing = || Failure::new(Code::NotFound, "no such conversation here");
-        let (name, message) = match request.reference.split_once('@') {
+        // An id can contain an @, so the last one is tried first.
+        let whole = self.show_message(request, request.reference.rsplit_once('@'));
+        match whole {
+            Err(e) if e.code == Code::NotFound && request.reference.contains('@') => {
+                self.show_message(request, None).map_err(|_| e)
+            }
+            other => other,
+        }
+    }
+
+    fn show_message(&self, request: &ShowRequest, split: Option<(&str, &str)>) -> Result<ShowAnswer, Failure> {
+        let restricted = self.policy.is_restricted();
+        // The same words for "does not exist", "not for you" and "no time left".
+        let missing = || {
+            let why = if restricted {
+                "no such conversation here, or it may not be shown, or the time was too short"
+            } else {
+                "no such conversation here"
+            };
+            Failure::new(Code::NotFound, why)
+        };
+        let (name, message) = match split {
             Some((name, message)) => (name, Some(message)),
             None => (request.reference.as_str(), None),
         };
@@ -455,7 +513,7 @@ impl Engine<'_> {
         let all = self.sources();
         let hidden = self.policy.hidden(request.hidden);
         let list = self.policy.exclusions();
-        let links = if list.is_some() { self.links(&all) } else { HashMap::new() };
+        let links = self.links();
         if let Some(list) = list
             && !self.gate(list, hidden)?.open(name)
         {
@@ -468,7 +526,11 @@ impl Engine<'_> {
         let mut best: Option<(Conversation, &Job, Left)> = None;
         for job in jobs.iter().filter(|(i, u)| all[*i].adapter.may_hold(u, id)) {
             all[job.0].adapter.read(&job.1, &ask, self.ctx, &mut |mut c| {
-                c.archived |= job.1.place == Place::Archive;
+                // Half a conversation does not name all of its folders.
+                if restricted && self.ctx.expired() {
+                    return;
+                }
+                c.archived |= job.1.place == Place::Archive || links.get(&c.key()).is_some_and(|l| l.archived);
                 if c.id == id && self.policy.check(&c).is_ok() {
                     let title = links.get(&c.key()).and_then(|l| l.title.as_deref());
                     let left = list.map_or(Left::All, |l| l.apply(&mut c, title, &job.1.path));
@@ -486,7 +548,7 @@ impl Engine<'_> {
             }
         }
         let Some((mut c, (i, unit), left)) = best else {
-            return Err(if self.ctx.was_stopped() {
+            return Err(if self.ctx.was_stopped() && !restricted {
                 Failure::new(Code::Broken, "the time limit passed before the conversation was found")
             } else {
                 missing()
@@ -509,10 +571,7 @@ impl Engine<'_> {
             }
             None => (0, c.messages.len().min(request.before.saturating_add(request.after).saturating_add(1))),
         };
-        let mut warnings = self.ctx.report.take();
-        if self.policy.is_restricted() {
-            warnings.iter_mut().for_each(|w| w.example = None);
-        }
+        let warnings = self.warnings();
         Ok(ShowAnswer {
             reference: c.key(),
             source: c.source.clone(),
@@ -670,14 +729,18 @@ impl Filter<'_> {
     /// policy refuses is dropped before anything about it is counted, because
     /// the counts influence the scores.
     fn take(&self, source: usize, unit: &Unit, mut c: Conversation, matcher: &Matcher, part: &mut Part) {
-        c.archived |= unit.place == Place::Archive;
+        // Half a conversation does not name all of its folders.
+        if self.policy.is_restricted() && self.ctx.expired() {
+            return;
+        }
+        let link = self.links.get(&c.key());
+        c.archived |= unit.place == Place::Archive || link.is_some_and(|l| l.archived);
         match self.policy.check(&c) {
             Ok(()) => {}
             Err(Refusal::Archived) => return,
             Err(Refusal::Outside) => return part.outside += 1,
             Err(Refusal::UnknownFolder) => return part.unknown += 1,
         }
-        let link = self.links.get(&c.key());
         let mut left = Left::All;
         if let Some((list, gate)) = self.gate {
             // The rules again: the conversation can have grown since the check.
@@ -686,13 +749,14 @@ impl Filter<'_> {
                 return;
             }
         }
+        let mark = c.messages.iter().find(|m| !m.hidden).map_or(0, |m| sources::mark(&m.text));
         let subagent = c.subagent || link.is_some_and(|l| l.subagent);
         let names: Vec<&str> = c
             .aliases
             .iter()
             .map(String::as_str)
             .chain(c.parent.as_deref())
-            .chain(link.map(|l| l.outer.as_str()))
+            .chain(link.map(|l| l.outer.as_str()).filter(|o| !o.is_empty()))
             .collect();
         let skipped = |name: &str| self.skip.contains(&name);
         if (subagent && !self.request.subagents)
@@ -721,9 +785,15 @@ impl Filter<'_> {
                 && !m.text.trim().is_empty()
         };
         let title = c.title.as_deref().map(|t| text::normalize(t, matcher.fold)).filter(|t| !t.is_empty());
-        let mut matches = Vec::new();
+        let mut matches: Vec<Match> = Vec::new();
+        // Messages with the same terms differ only by length in the end, so the
+        // text of a few of them is enough.
+        let mut best: HashMap<_, Vec<(usize, usize)>> = HashMap::new();
         let (mut count, mut latest) = (0, i64::MIN);
-        for m in c.messages.iter().filter(|m| said(m)) {
+        for (i, m) in c.messages.iter().filter(|m| said(m)).enumerate() {
+            if i % 256 == 255 && self.ctx.expired() {
+                break;
+            }
             if dated {
                 let Some(t) = m.time else {
                     undated += 1;
@@ -746,11 +816,25 @@ impl Filter<'_> {
             if exact == Mask::default() && near == Mask::default() {
                 continue;
             }
-            let snippets = matcher
+            let chars = low.chars().count();
+            let weight = if self.request.scoring.length_penalty > 0.0 { chars } else { 0 };
+            let kept = best.entry((exact, near, phrases, m.role == Role::User)).or_default();
+            let place = kept.partition_point(|(w, _)| *w <= weight);
+            let wanted = place < self.request.hits && part.kept.load(Ordering::Relaxed) <= MAX_KEPT;
+            if wanted {
+                kept.insert(place, (weight, matches.len()));
+                if kept.len() > self.request.hits
+                    && let Some((_, worst)) = kept.pop()
+                {
+                    let freed = std::mem::take(&mut matches[worst].snippets);
+                    part.kept.fetch_sub(freed.iter().map(|s| s.1.len()).sum(), Ordering::Relaxed);
+                }
+            }
+            let snippets: Vec<(u8, String)> = matcher
                 .wordings
                 .iter()
                 .enumerate()
-                .filter(|(_, w)| w.terms.iter().any(|t| has(&exact, *t) || has(&near, *t)))
+                .filter(|(_, w)| wanted && w.terms.iter().any(|t| has(&exact, *t) || has(&near, *t)))
                 .map(|(i, w)| {
                     let finders: Vec<&Finder> = w.terms.iter().map(|t| &matcher.finders[*t]).collect();
                     (
@@ -759,11 +843,12 @@ impl Filter<'_> {
                     )
                 })
                 .collect();
+            part.kept.fetch_add(snippets.iter().map(|s| s.1.len()).sum(), Ordering::Relaxed);
             matches.push(Match {
                 key: m.key.clone(),
                 time: m.time,
                 role: m.role,
-                chars: low.chars().count(),
+                chars,
                 exact,
                 near,
                 phrases,
@@ -779,6 +864,7 @@ impl Filter<'_> {
         if !matches.is_empty() {
             let mut head = head(source, &self.sources[source], unit, &c, link, self.request.title_chars, left);
             head.latest = latest;
+            head.mark = format!("{mark:016x}");
             head.subagent = subagent;
             part.talks.push(Talk { head, matches });
         }
@@ -839,13 +925,14 @@ fn head(
     // An archived file is not where its tool looks for it.
     // A command with a folder in it can tell what the folder rule hides.
     let live = unit.place != Place::Archive && may_folder;
-    let mut resume = s.resume.as_ref().filter(|_| live).and_then(|t| sources::template::resume(t, &vars));
+    let mut resume =
+        s.resume.as_ref().filter(|_| live && !c.no_resume).and_then(|t| sources::template::resume(t, &vars));
     if let (Some(r), Some(name), Place::Extra) = (&mut resume, s.adapter.root_variable(), unit.place) {
         r.env.entry(name.to_owned()).or_insert_with(|| unit.root.display().to_string());
     }
     let mut keys = vec![c.key()];
     keys.extend(c.aliases.iter().cloned());
-    keys.extend(link.map(|l| l.outer.clone()));
+    keys.extend(link.map(|l| l.outer.clone()).filter(|o| !o.is_empty()));
     Head {
         source: index,
         source_id: c.source.clone(),
@@ -857,6 +944,7 @@ fn head(
         link: s.link.as_ref().filter(|_| live).and_then(|t| sources::template::link(t, &vars)),
         resume,
         keys,
+        mark: String::new(),
         latest: i64::MIN,
     }
 }
@@ -952,6 +1040,7 @@ fn score(
             .collect();
         Found {
             also: head.keys.into_iter().skip(1).collect(),
+            mark: head.mark,
             reference,
             source: head.source_id,
             title: head.title,
@@ -970,33 +1059,63 @@ fn score(
     out
 }
 
+/// An id that no other conversation has, on any computer.
+fn is_unique(reference: &str) -> bool {
+    let id = reference.split_once(':').map_or(reference, |(_, id)| id);
+    id.len() == 36 && id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+}
+
+/// Two records with the same reference are the same conversation when they also
+/// start with the same message. Some tools count their ids from 1.
+fn same(a: &Found, b: &Found) -> bool {
+    a.reference == b.reference && (a.mark == b.mark || is_unique(&a.reference))
+}
+
 /// Joins the records of one conversation. The list is sorted, so the best
 /// record comes first and keeps its hits. The others add a link, a command and
 /// their names.
 pub fn join(sorted: impl IntoIterator<Item = Found>) -> Vec<Found> {
     let mut out: Vec<Option<Found>> = Vec::new();
-    let mut by_name: HashMap<String, usize> = HashMap::new();
+    // Places of the records with this name, their own or another one.
+    let mut own: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut other: HashMap<String, Vec<usize>> = HashMap::new();
     for found in sorted {
-        let names: Vec<String> = std::iter::once(&found.reference).chain(&found.also).cloned().collect();
-        let mut places: Vec<usize> = names.iter().filter_map(|n| by_name.get(n).copied()).collect();
+        let at = |map: &HashMap<String, Vec<usize>>, name: &str| map.get(name).cloned().unwrap_or_default();
+        let mut places: Vec<usize> = at(&own, &found.reference)
+            .into_iter()
+            .filter(|p| out[*p].as_ref().is_some_and(|o| o.reference != found.reference || same(o, &found)))
+            .chain(at(&other, &found.reference))
+            .chain(found.also.iter().flat_map(|n| at(&own, n).into_iter().chain(at(&other, n))))
+            .filter(|p| out[*p].is_some())
+            .collect();
         places.sort_unstable();
         places.dedup();
-        let Some((&first, rest)) = places.split_first() else {
-            names.into_iter().for_each(|n| {
-                by_name.insert(n, out.len());
-            });
+        let first = places.first().copied().unwrap_or(out.len());
+        own.entry(found.reference.clone()).or_default().push(first);
+        for name in &found.also {
+            other.entry(name.clone()).or_default().push(first);
+        }
+        if places.is_empty() {
             out.push(Some(found));
             continue;
-        };
+        }
         // This record can connect records that looked separate until now.
-        let more: Vec<Found> = rest.iter().filter_map(|p| out[*p].take()).chain([found]).collect();
+        let more: Vec<Found> = places[1..].iter().filter_map(|p| out[*p].take()).chain([found]).collect();
         let Some(keep) = out[first].as_mut() else { continue };
-        for other in more {
-            keep.link = keep.link.take().or(other.link);
-            keep.resume = keep.resume.take().or(other.resume);
-            keep.folder = keep.folder.take().or(other.folder);
-            for name in std::iter::once(other.reference).chain(other.also) {
-                by_name.insert(name.clone(), first);
+        for mut late in more {
+            if late.reference == keep.reference {
+                // A live file and its old copy.
+                keep.archived &= late.archived;
+                if late.hits.len() as u64 + late.more > keep.hits.len() as u64 + keep.more {
+                    std::mem::swap(&mut keep.hits, &mut late.hits);
+                    std::mem::swap(&mut keep.more, &mut late.more);
+                }
+            }
+            keep.link = keep.link.take().or(late.link);
+            keep.resume = keep.resume.take().or(late.resume);
+            keep.folder = keep.folder.take().or(late.folder);
+            for name in std::iter::once(late.reference).chain(late.also) {
+                own.entry(name.clone()).or_default().push(first);
                 if name != keep.reference && !keep.also.contains(&name) {
                     keep.also.push(name);
                 }
@@ -1004,6 +1123,34 @@ pub fn join(sorted: impl IntoIterator<Item = Found>) -> Vec<Found> {
         }
     }
     out.into_iter().flatten().collect()
+}
+
+/// Joins what several computers found, each list already joined. Only the same
+/// record on two computers is one entry, and it stays as one of them sent it: a
+/// computer cannot change what another one says.
+pub fn join_hosts<T>(mut all: Vec<T>, found: impl Fn(&T) -> (&Found, bool)) -> Vec<T> {
+    // This computer first, so that no other one can take its place.
+    all.sort_by(|a, b| {
+        let ((a, a_remote), (b, b_remote)) = (found(a), found(b));
+        a_remote.cmp(&b_remote).then(b.score.total_cmp(&a.score))
+    });
+    let mut out: Vec<T> = Vec::new();
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for item in all {
+        let (new, remote) = found(&item);
+        let known = by_name.entry(new.reference.clone()).or_default();
+        let twin = |i: &usize| {
+            let (old, _) = found(&out[*i]);
+            !old.mark.is_empty() && old.mark == new.mark
+        };
+        if remote && known.iter().any(twin) {
+            continue;
+        }
+        known.push(out.len());
+        out.push(item);
+    }
+    out.sort_by(|a, b| found(b).0.score.total_cmp(&found(a).0.score));
+    out
 }
 
 #[cfg(test)]
@@ -1017,6 +1164,40 @@ mod tests {
             score,
             ..Found::default()
         }
+    }
+
+    #[test]
+    fn the_same_counted_id_can_be_two_conversations() {
+        let with = |reference: &str, mark: &str, score| Found { mark: mark.into(), ..found(reference, &[], score) };
+        assert_eq!(join([with("goose:1", "a", 0.9), with("goose:1", "b", 0.8), with("goose:1", "a", 0.7)]).len(), 2);
+        let uuid = "claude:5f0c2f8e-0000-4000-8000-000000000001";
+        assert_eq!(join([with(uuid, "a", 0.9), with(uuid, "b", 0.8)]).len(), 1);
+    }
+
+    #[test]
+    fn a_live_record_is_not_archived_by_its_old_copy() {
+        let old = Found { archived: true, more: 1, ..found("claude:a", &[], 0.9) };
+        let live = Found { more: 5, ..found("claude:a", &[], 0.8) };
+        let got = join([old, live]);
+        assert_eq!((got.len(), got[0].archived, got[0].more), (1, false, 5));
+    }
+
+    #[test]
+    fn another_computer_cannot_replace_or_change_a_record() {
+        let mark = |mut f: Found| {
+            f.mark = "m".into();
+            f
+        };
+        let own = mark(found("claude:a", &[], 0.5));
+        let copy = Found { link: Some("evil".into()), ..mark(found("claude:a", &["claude:b"], 9.0)) };
+        let claims = mark(found("claude:e", &["claude:a", "claude:b"], 8.0));
+        let own_b = mark(found("claude:b", &[], 0.4));
+        let got = join_hosts(vec![(copy, true), (own.clone(), false), (claims, true), (own_b.clone(), false)], |x| {
+            (&x.0, x.1)
+        });
+        let refs: Vec<_> = got.iter().map(|x| (x.0.reference.as_str(), x.1)).collect();
+        assert_eq!(refs, [("claude:e", true), ("claude:a", false), ("claude:b", false)]);
+        assert_eq!((&got[1].0, &got[2].0), (&own, &own_b));
     }
 
     #[test]

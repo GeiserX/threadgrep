@@ -2,7 +2,7 @@
 
 use crate::config::{self, Archived, Color, Format, Host, Loaded, Override, RoleFilter, Settings};
 use crate::context::{Ctx, Env};
-use crate::engine::{Engine, join};
+use crate::engine::{Engine, join_hosts};
 use crate::exclude::Exclusions;
 use crate::output::{self, HostReport, JSON_VERSION, Placed, Results, Survey};
 use crate::policy::Policy;
@@ -264,8 +264,8 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             flags.on(a.local, "search.local", true, "--local");
             flags.word(a.days.map(i64::from), "search.days", "--days");
             flags.list(&a.source, "search.only_sources", "--source");
-            flags.list(&a.folder, "search.folders", "--folder");
-            flags.list(&a.exclude_folder, "search.exclude_folders", "--exclude-folder");
+            flags.list(&whole_paths(&a.folder)?, "search.folders", "--folder");
+            flags.list(&whole_paths(&a.exclude_folder)?, "search.exclude_folders", "--exclude-folder");
             flags.word(a.role, "search.role", "--role");
             flags.word(a.archived, "search.archived", "--archived");
             flags.on(a.subagents, "search.subagents", true, "--subagents");
@@ -322,6 +322,19 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             Ok((serve::run(loaded, &options, env), String::new()))
         }
     }
+}
+
+/// Makes `.` and paths such as `../shop` absolute. `shop` stays a bare name.
+fn whole_paths(folders: &[String]) -> Result<Vec<String>, String> {
+    let whole = |f: &String| {
+        if !matches!(f.split('/').next(), Some("." | "..")) {
+            return Ok(f.clone());
+        }
+        let here = std::env::current_dir().map_err(|e| format!("{f}: {e}"))?;
+        let full = crate::policy::resolve(&here.join(f)).ok_or_else(|| format!("{f}: there is no such folder"))?;
+        Ok(full.to_string_lossy().into_owned())
+    };
+    folders.iter().map(whole).collect()
 }
 
 fn context(settings: &Settings, env: &Env) -> Ctx {
@@ -399,7 +412,9 @@ fn search(a: &SearchArgs, settings: &Settings, env: &Env) -> Result<(u8, String)
             let ctx = context(settings, env);
             Engine { settings, policy: &Policy::default(), ctx: &ctx }.search(&request)
         });
-        (own, others.join().unwrap_or_default())
+        let failed =
+            |_| hosts.iter().map(|_| Err(Failure::new(Code::Broken, "threadgrep failed while asking it"))).collect();
+        (own, others.join().unwrap_or_else(failed))
     });
     let mut reports = Vec::new();
     let mut all: Vec<Placed> = Vec::new();
@@ -429,7 +444,8 @@ fn search(a: &SearchArgs, settings: &Settings, env: &Env) -> Result<(u8, String)
             }),
         }
     }
-    let found = join_hosts(all, s.limit);
+    let mut found = join_hosts(all, |p: &Placed| (&p.found, p.remote));
+    found.truncate(s.limit);
     let code = if !reports.iter().any(|r| r.ok) {
         NOTHING
     } else if found.is_empty() {
@@ -443,25 +459,6 @@ fn search(a: &SearchArgs, settings: &Settings, env: &Env) -> Result<(u8, String)
 
 fn empty() -> Failure {
     Failure::new(Code::Broken, "the answer has no result in it")
-}
-
-/// Sorts what all computers found and joins copies of one conversation.
-fn join_hosts(mut all: Vec<Placed>, limit: usize) -> Vec<Placed> {
-    all.sort_by(|a, b| b.found.score.total_cmp(&a.found.score).then(a.remote.cmp(&b.remote)));
-    // The first computer with a record is the one that the joined record names.
-    let mut place = std::collections::HashMap::new();
-    for p in &all {
-        place.entry(p.found.reference.clone()).or_insert((p.host.clone(), p.remote));
-    }
-    let mut out: Vec<Placed> = join(all.into_iter().map(|p| p.found))
-        .into_iter()
-        .filter_map(|found| {
-            let (host, remote) = place.get(&found.reference)?.clone();
-            Some(Placed { host, remote, found })
-        })
-        .collect();
-    out.truncate(limit);
-    out
 }
 
 fn show(a: &ShowArgs, settings: &Settings, env: &Env) -> Result<(u8, String), String> {

@@ -1,7 +1,9 @@
 //! Splitting a wording into search terms, finding them, and showing the result.
 
 use crate::config::{Language, Scoring};
+use std::borrow::Cow;
 use unicode_normalization::char::{decompose_canonical, is_combining_mark};
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 /// Words too common to say anything about a topic. A list leaves out words that
 /// mean something else in English or in code, such as Spanish "todo" and "son".
@@ -75,13 +77,23 @@ pub(crate) fn normal_char(c: char, fold: bool, out: &mut impl FnMut(char)) {
     }
 }
 
+/// Letters and their marks as one character. macOS likes to store them apart.
+pub fn compose(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() || is_nfc_quick(text.chars()) == IsNormalized::Yes {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.nfc().collect())
+    }
+}
+
 /// The form in which wordings and messages are compared.
 pub fn normalize(text: &str, fold: bool) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
     }
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+    let text = compose(text);
+    let mut rest: &str = &text;
     // Most text is long runs of ASCII with a few other characters between.
     while !rest.is_empty() {
         let ascii = rest.bytes().position(|b| !b.is_ascii()).unwrap_or(rest.len());
@@ -335,7 +347,7 @@ const WINDOW: usize = 200;
 pub fn snippet(text: &str, finders: &[&Finder], slips: Option<&Slips>, fold: bool, shown: usize) -> String {
     let piece = best_piece(text, finders, fold);
     let cut = piece.as_ptr() != text.as_ptr();
-    let flat = clean_line(piece);
+    let flat = compose(&clean_line(piece)).into_owned();
     // Normalizing can change the length, so every byte remembers its character.
     let mut low = String::with_capacity(flat.len());
     let mut origin = Vec::with_capacity(flat.len());
@@ -511,6 +523,9 @@ mod tests {
     fn accents_match_with_and_without() {
         assert_eq!(normalize("CANCIÓN cancio\u{301}n Ñandú", true), "cancion cancion nandu");
         assert_eq!(normalize("Canción", false), "canción");
+        for word in ["Йод", "プログラム", "한국어"] {
+            assert_eq!(normalize(&word.nfd().collect::<String>(), true), normalize(word, true));
+        }
         assert_eq!(normalize("한국어 Йод が", true), "한국어 йод が");
     }
 

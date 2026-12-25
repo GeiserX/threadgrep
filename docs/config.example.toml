@@ -146,9 +146,11 @@
 #: enabled = true
 #: roots = ["~/.notes"]
 #: files = ["**/*.jsonl"]
+#: exclude_files = ["old/**"]
 #: fields = { id = "chat.id", title = "chat.name", folder = "chat.dir", time = "at", role = "who", text = "body[].text" }
 #: only = { "kind" = ["message"] }
 #: roles = { user = ["user", "human"], assistant = ["assistant", "bot"] }
+#: link = "notes://{id}"
 #: resume = "notes open {id}"
 
 # The same for a SQLite database. The query must be one select. It names its
