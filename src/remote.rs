@@ -65,7 +65,7 @@ pub fn ask(settings: &Settings, host: &Host, request: &Request) -> Result<Respon
                         limit(&mut e.warnings);
                         Err(e)
                     }
-                    None => Ok(cut(response, &request)),
+                    None => Ok(only_known_links(cut(response, &request), settings)),
                 };
             }
             Err(e) => why = e,
@@ -217,6 +217,28 @@ fn exchange(mut command: Command, body: &[u8], deadline: Instant, max: usize) ->
 }
 
 /// Asks all hosts at once, at most `ssh.parallel` at a time. Keeps the order.
+/// Takes out a link that would open something else than a web page or a program
+/// for which this side has a link itself. Whoever controls the other computer
+/// chooses the link, and a person clicks on it here.
+fn only_known_links(mut response: Response, settings: &Settings) -> Response {
+    let known = |link: &String| {
+        let scheme = |link: &str| link.split_once(':').map(|(scheme, _)| scheme.trim().to_ascii_lowercase());
+        let templates = settings.sources.values().map(|s| &s.link).chain(settings.custom.values().map(|c| &c.link));
+        let own: Vec<String> = templates.flatten().filter_map(|t| scheme(t)).collect();
+        let builtin = crate::sources::builtin();
+        scheme(link).is_some_and(|s| {
+            matches!(s.as_str(), "http" | "https")
+                || own.contains(&s)
+                || builtin.iter().filter_map(|a| scheme(a.link()?)).any(|b| b == s)
+        })
+    };
+    let found = response.search.iter_mut().flat_map(|s| &mut s.conversations).map(|c| &mut c.link);
+    for link in found.chain(response.show.iter_mut().map(|s| &mut s.link)) {
+        *link = link.take().filter(known);
+    }
+    response
+}
+
 pub fn ask_all(settings: &Settings, hosts: &[&Host], request: &Request) -> Vec<Result<Response, Failure>> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::new());

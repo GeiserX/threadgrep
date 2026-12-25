@@ -125,6 +125,17 @@ impl Adapter for Claude {
         Some(stem(&unit.path))
     }
 
+    fn owners(&self, unit: &Unit) -> Option<Vec<String>> {
+        let name = stem(&unit.path);
+        let own = format!("{ID}:{name}");
+        if !name.starts_with("agent-") {
+            return Some(vec![own]);
+        }
+        // `<session>/subagents/agent-1.jsonl`
+        let folder = unit.path.ancestors().find(|a| a.ends_with("subagents"))?.parent()?;
+        Some(vec![own, format!("{ID}:{}", folder.file_name()?.to_string_lossy())])
+    }
+
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let name = stem(&unit.path);
         // A workflow keeps its bookkeeping beside the agents' files.
@@ -140,13 +151,18 @@ impl Adapter for Claude {
         c.no_resume = subagent;
         let (mut scripted, mut by_hand) = (false, false);
         let (mut custom, mut generated, mut summary) = (None, None, None);
+        let mut titles: Vec<String> = Vec::new();
         records(ID, unit, ctx, |number, line| {
             let r: Record = serde_json::from_str(line).ok()?;
             let kind = json::cow(r.kind)?;
             match &*kind {
-                "custom-title" => custom = json::string(r.custom_title).or(custom.take()),
-                "ai-title" => generated = json::string(r.ai_title).or(generated.take()),
-                "summary" => summary = json::string(r.summary).or(summary.take()),
+                "custom-title" => {
+                    custom = json::string(r.custom_title).or(custom.take()).inspect(|t| titles.push(t.clone()))
+                }
+                "ai-title" => {
+                    generated = json::string(r.ai_title).or(generated.take()).inspect(|t| titles.push(t.clone()))
+                }
+                "summary" => summary = json::string(r.summary).or(summary.take()).inspect(|t| titles.push(t.clone())),
                 "user" | "assistant" | "attachment" | "system" => {
                     if let Some(cwd) = json::cow(r.cwd) {
                         c.add_folder(&cwd);
@@ -173,6 +189,7 @@ impl Adapter for Claude {
         });
         c.subagent |= scripted && !by_hand;
         c.title = custom.or(generated).or(summary);
+        c.titles = titles;
         sink(c);
     }
 }

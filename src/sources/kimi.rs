@@ -13,7 +13,7 @@
 //! `notifications/llm.py`, `subagents/git_context.py`, `utils/export.py` and
 //! `web/runner/process.py` (what is put into a user's message).
 
-use super::{Adapter, Ask, Unit, records, stem};
+use super::{Adapter, Ask, Unit, names_in, records, side_file, stem};
 use crate::context::{Ctx, Env};
 use crate::injected;
 use crate::json::{self, Raw};
@@ -158,25 +158,31 @@ fn beside(folder: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// The older contexts of a context file, the oldest one first.
-fn older(path: &Path) -> Vec<PathBuf> {
+fn older(path: &Path, ctx: &Ctx) -> Vec<PathBuf> {
     let start = format!("{}_", stem(path));
-    let Some(entries) = path.parent().and_then(|p| p.read_dir().ok()) else { return vec![] };
-    let mut out: Vec<(u64, PathBuf)> = entries
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().contains(".jsonl"))
-        .filter_map(|e| Some((stem(&e.path()).strip_prefix(&start)?.parse().ok()?, e.path())))
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let mut out: Vec<(u64, PathBuf)> = names_in(ID, folder, ctx)
+        .into_iter()
+        .filter(|name| name.contains(".jsonl"))
+        .map(|name| folder.join(name))
+        .filter_map(|path| Some((stem(&path).strip_prefix(&start)?.parse().ok()?, path)))
         .collect();
     out.sort();
     out.into_iter().map(|(_, path)| path).collect()
 }
 
-/// A small JSON file. That it does not exist is normal.
-fn side_file(path: &Path, ctx: &Ctx) -> Option<Value> {
-    let bytes = std::fs::read(path).ok()?;
+/// A small JSON file of one session. That it does not exist is normal.
+fn own_file(path: &Path, ctx: &Ctx) -> Option<Value> {
+    ctx.hear(&crate::json::text_of(side_file(ID, path, ctx)?));
+    object(path, ctx)
+}
+
+fn object(path: &Path, ctx: &Ctx) -> Option<Value> {
+    let bytes = side_file(ID, path, ctx)?;
     let value = serde_json::from_slice(&bytes).ok().filter(Value::is_object);
     if value.is_none() {
         let what = "files with titles or folders are not valid JSON, so these may be missing";
-        ctx.report.warn(ID, what, Some(path));
+        ctx.warn(ID, what, Some(path));
     }
     value
 }
@@ -187,7 +193,7 @@ fn folder_of(project: &Path, ctx: &Ctx) -> Option<String> {
     let name = name_of(project)?;
     // A folder on another computer has the name of the connection in front.
     let hash = name.rsplit('_').next()?;
-    let known = side_file(&sessions.parent()?.join("kimi.json"), ctx)?;
+    let known = object(&sessions.parent()?.join("kimi.json"), ctx)?;
     let mut paths = known.get("work_dirs")?.as_array()?.iter().filter_map(|d| d.get("path")?.as_str());
     paths.find(|p| md5(p.as_bytes()) == hash).map(str::to_owned)
 }
@@ -230,6 +236,11 @@ impl Adapter for Kimi {
         Some("KIMI_SHARE_DIR")
     }
 
+    fn owners(&self, unit: &Unit) -> Option<Vec<String>> {
+        let place = place(&unit.path)?;
+        Some([Some(place.id), place.parent].into_iter().flatten().map(|id| format!("{ID}:{id}")).collect())
+    }
+
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
         place(&unit.path).is_some_and(|p| p.id == id)
     }
@@ -266,7 +277,7 @@ impl Adapter for Kimi {
         let mut before = Vec::new();
         if file != "wire" {
             // In the oldest layout every file counts as a session of its own.
-            let files = if place.session.is_some() { older(&unit.path) } else { vec![] };
+            let files = if place.session.is_some() { older(&unit.path, ctx) } else { vec![] };
             for path in files.into_iter().chain([unit.path.clone()]) {
                 add_context(&mut before, context(&at(path), ask, ctx));
             }
@@ -280,16 +291,17 @@ impl Adapter for Kimi {
 
 /// Title, further folders and archive mark of a session.
 fn describe(c: &mut Conversation, session: &Path, own: &Path, ctx: &Ctx) {
-    let state = side_file(&session.join("state.json"), ctx).unwrap_or_default();
+    let state = own_file(&session.join("state.json"), ctx).unwrap_or_default();
     // Before version 1.29 the web interface kept its marks here.
-    let old = side_file(&session.join("metadata.json"), ctx).unwrap_or_default();
+    let old = own_file(&session.join("metadata.json"), ctx).unwrap_or_default();
     let text = |v: &Value| v.as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned);
     c.archived = state["archived"] == true || old["archived"] == true;
     for folder in state["additional_dirs"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         c.add_folder(folder);
     }
+    c.titles = [&state["custom_title"], &old["title"]].into_iter().filter_map(text).collect();
     c.title = if c.subagent {
-        side_file(&own.join("meta.json"), ctx).and_then(|m| text(&m["description"]))
+        own_file(&own.join("meta.json"), ctx).and_then(|m| text(&m["description"]))
     } else {
         text(&state["custom_title"]).or_else(|| text(&old["title"]).filter(|t| t != "Untitled"))
     };

@@ -93,6 +93,9 @@
 [limits]
 # A longer line in a text file is skipped with a warning.
 #: line_mb = 64
+# A compressed file that unpacks to more than this is read up to there, with a
+# warning.
+#: unpacked_mb = 4096
 # The largest answer to accept from another computer.
 #: answer_mb = 16
 
@@ -116,6 +119,10 @@
 # What no caller may see. docs/security.md describes the file. When it is
 # missing or not valid, every request is refused.
 #: exclude_file = "~/.config/threadgrep/exclude.toml"
+# `serve` ignores the variables of the tools, such as CODEX_HOME, because an ssh
+# session can bring its own. Name the ones that count here. Better, write the
+# folders under `roots` below.
+#: variables = []
 #: max_seconds = 50
 #: max_results = 100
 #: request_kb = 64

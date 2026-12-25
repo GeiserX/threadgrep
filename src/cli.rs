@@ -10,6 +10,7 @@ use crate::protocol::{Code, Failure, Request, SearchRequest, ShowRequest, VERSIO
 use crate::{remote, serve, sources, time};
 use clap::{Args, Parser, Subcommand};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use toml::Value;
@@ -145,6 +146,14 @@ struct ShowArgs {
 
 #[derive(Args)]
 struct ServeArgs {
+    /// The home folder to read. The default is that of the account, whatever
+    /// the variable HOME says
+    #[arg(long, value_name = "FOLDER")]
+    home: Option<PathBuf>,
+    /// Let this variable of a tool count, such as CODEX_HOME. Can be repeated.
+    /// Without it, `serve` ignores all variables
+    #[arg(long, value_name = "NAME")]
+    variable: Vec<String>,
     /// Answer only about conversations in this folder. Can be repeated
     #[arg(long, value_name = "FOLDER")]
     only_under: Vec<String>,
@@ -307,7 +316,15 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             flags.on(a.no_hidden, "serve.hidden", false, "--no-hidden");
             flags.word(a.exclude_file.as_ref(), "serve.exclude_file", "--exclude-file");
             flags.word(a.max_seconds.map(|n| n as i64), "serve.max_seconds", "--max-seconds");
-            let loaded = config::load(&env, path, &flags.0, false);
+            flags.list(&a.variable, "serve.variables", "--variable");
+            // From here on, nothing that the caller can set decides where to look.
+            let account = Env::of_account(a.home);
+            let loaded = account.clone().ok_or_else(|| "the home folder of this account is not known".to_owned());
+            let loaded = loaded.and_then(|own| config::load(&own, path, &flags.0, false));
+            let mut own = account.unwrap_or_default();
+            if let Ok(l) = &loaded {
+                own.keep(&l.settings.serve.variables, &env);
+            }
             if let Ok(l) = &loaded
                 && a.allow_caller_roots
                 && !(l.settings.serve.only_under.is_empty()
@@ -319,7 +336,7 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
                 return Err("--allow-caller-roots cannot be used together with a restriction".into());
             }
             let options = serve::Options { allow_caller_roots: a.allow_caller_roots };
-            Ok((serve::run(loaded, &options, env), String::new()))
+            Ok((serve::run(loaded, &options, own), String::new()))
         }
     }
 }
@@ -342,6 +359,7 @@ fn context(settings: &Settings, env: &Env) -> Ctx {
     let deadline = (limit > 0).then(|| Instant::now() + Duration::from_secs(limit));
     let mut ctx = Ctx::new(env.clone(), deadline);
     ctx.max_line = settings.limits.line_mb << 20;
+    ctx.max_unpacked = settings.limits.unpacked_mb << 20;
     ctx
 }
 
@@ -521,7 +539,7 @@ fn survey(settings: &Settings, env: &Env) -> (u8, String) {
         version: JSON_VERSION,
         sources: found,
         unreadable,
-        warnings: ctx.report.take(),
+        warnings: ctx.warnings(),
         hosts: settings.hosts.iter().filter(|h| h.name != settings.name).map(|h| h.name.clone()).collect(),
     };
     (code, output::survey(&survey, settings))

@@ -247,8 +247,8 @@ impl From<&Item<'_>> for About {
     }
 }
 
-/// What the tool's list says about each task. `None` when it is damaged.
-static LISTS: Memo<Option<HashMap<String, About>>> = Memo::new();
+/// What the tool's list says about each task, and whether all of it was valid.
+static LISTS: Memo<(HashMap<String, About>, bool)> = Memo::new();
 
 impl Adapter for Cline {
     fn id(&self) -> &str {
@@ -390,8 +390,9 @@ fn task(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
         return None;
     }
     c.messages = task_messages(folder, ask, ctx);
+    c.titles.extend(about.title.clone());
     c.title = given(about.title, &c.messages);
-    if let Some(folder) = about.folder.or_else(|| first_folder(&folder.join(API))) {
+    if let Some(folder) = about.folder.or_else(|| first_folder(&folder.join(API), ctx)) {
         c.add_folder(&folder);
     }
     Some(c)
@@ -400,37 +401,52 @@ fn task(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
 fn about(folder: &Path, id: &str, ctx: &Ctx) -> About {
     let own = folder.join("history_item.json");
     if own.is_file() {
-        let text = load(ID, &own, ctx);
+        let text = load_own(ID, &own, ctx);
         let item = text.as_deref().and_then(object::<Item>);
+        if item.is_none() {
+            // It also tells which task started this one.
+            ctx.lose_source(ID);
+        }
         if text.is_some() && item.is_none() {
-            ctx.report.warn(ID, "a task's history_item.json is damaged, so its folder may be missing", Some(&own));
+            ctx.warn(ID, "a task's history_item.json is damaged, so its folder may be missing", Some(&own));
         }
         return item.as_ref().map(About::from).unwrap_or_default();
     }
     let Some(list) = folder.ancestors().nth(2).map(|h| h.join("state/taskHistory.json")) else {
         return About::default();
     };
-    let known = LISTS.get(&list, || {
-        let text = load(ID, &list, ctx)?;
-        let items: Vec<&RawValue> = serde_json::from_str(&text).ok()?;
-        let items = items.into_iter().filter_map(|i| object::<Item>(i.get()));
-        Some(items.filter_map(|i| Some((json::string(i.id)?, About::from(&i)))).collect())
-    });
-    match known.as_deref() {
-        Some(Some(known)) => known.get(id).cloned().unwrap_or_default(),
-        Some(None) => {
-            ctx.report.warn(ID, "taskHistory.json is damaged, so the folders of tasks may be missing", Some(&list));
-            About::default()
+    let known = LISTS.get(ID, &list, ctx, || {
+        let mut known = HashMap::new();
+        let text = load(ID, &list, ctx);
+        let items = text.as_deref().and_then(|t| serde_json::from_str::<Vec<&RawValue>>(t).ok());
+        let mut whole = items.is_some();
+        for raw in items.unwrap_or_default() {
+            let item = object::<Item>(raw.get());
+            match item.and_then(|i| Some((json::string(i.id)?, About::from(&i)))) {
+                Some((id, about)) => _ = known.insert(id, about),
+                None => whole = false,
+            }
         }
-        None => About::default(),
+        (known, whole)
+    });
+    let Some((known, whole)) = known.as_deref() else { return About::default() };
+    if !whole && !known.contains_key(id) {
+        ctx.warn(ID, "taskHistory.json is damaged, so the folders of tasks may be missing", Some(&list));
     }
+    known.get(id).cloned().unwrap_or_default()
 }
 
 /// The folder as the first request told it to the model. Versions that kept the
 /// list of tasks inside the editor's own database leave no other trace of it.
-fn first_folder(path: &Path) -> Option<String> {
+fn first_folder(path: &Path, ctx: &Ctx) -> Option<String> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path).ok()?.take(4 << 20).read_to_end(&mut bytes).ok()?;
+    let read = crate::lines::open(path, ctx.guard()).and_then(|f| f.take(4 << 20).read_to_end(&mut bytes));
+    if let Err(e) = read {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            ctx.warn(ID, format!("a file cannot be read: {}", crate::lines::why(&e)), Some(path));
+        }
+        return None;
+    }
     let text = String::from_utf8_lossy(&bytes);
     let places = ["# Current Working Directory (", "# Current Workspace Directory ("];
     let start = places.iter().filter_map(|p| Some(text.find(p)? + p.len())).min()?;
@@ -450,7 +466,7 @@ fn task_messages(folder: &Path, ask: &Ask, ctx: &Ctx) -> Vec<Message> {
             continue;
         }
         from = name;
-        if let Some(text) = load(ID, &path, ctx)
+        if let Some(text) = load_own(ID, &path, ctx)
             && let Some(records) = array(&text, &path, ctx)
         {
             talk.read(&records, 0, true, &path, ctx);
@@ -463,7 +479,7 @@ fn task_messages(folder: &Path, ask: &Ask, ctx: &Ctx) -> Vec<Message> {
     let api = folder.join(API);
     if ask.hidden && from != API && api.is_file() {
         // The first file leaves out most of what the tools returned.
-        if let Some(text) = load(ID, &api, ctx)
+        if let Some(text) = load_own(ID, &api, ctx)
             && let Some(records) = array(&text, &api, ctx)
         {
             let mut more = Talk { ask, messages: Vec::new() };
@@ -478,7 +494,7 @@ fn task_messages(folder: &Path, ask: &Ask, ctx: &Ctx) -> Vec<Message> {
 fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     let folder = unit.path.parent()?;
     let root = folder.file_name()?.to_str()?;
-    let text = load(ID, &unit.path, ctx);
+    let text = load_own(ID, &unit.path, ctx);
     let mut c = Conversation::new(ID, if stem == root { stem.to_owned() } else { format!("{root}__{stem}") });
     let mut records = None;
     if let Some(text) = &text {
@@ -495,11 +511,15 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
             c.parent = origin.and_then(|o| json::string(o.parent)).filter(|p| !p.is_empty());
             records = file.messages.and_then(|m| serde_json::from_str(m.get()).ok());
             if records.is_none() || file.version.is_some_and(|v| v.get() != "1") {
-                ctx.report.warn(ID, "a session has an unknown layout, probably from another version", Some(&unit.path));
+                ctx.warn(ID, "a session has an unknown layout, probably from another version", Some(&unit.path));
             }
         } else {
-            ctx.report.warn(ID, "a file is damaged and was skipped", Some(&unit.path));
+            ctx.warn(ID, "a file is damaged and was skipped", Some(&unit.path));
         }
+    }
+    if records.is_none() {
+        // The file also tells which session started this one.
+        ctx.lose_source(ID);
     }
     if c.subagent {
         if !ask.subagents {
@@ -529,21 +549,19 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
     // A subagent has no manifest and works in the folder of its session.
     let manifest = folder.join(format!("{root}.json"));
     if manifest.is_file() {
-        let text = load(ID, &manifest, ctx);
+        let text = load_own(ID, &manifest, ctx);
         if let Some(m) = text.as_deref().and_then(object::<Manifest>) {
             for folder in [m.cwd, m.workspace_root].into_iter().filter_map(json::cow) {
                 c.add_folder(&folder);
             }
             if !c.subagent {
                 let titled = m.metadata.and_then(|m| object::<Titled>(m.get()));
-                c.title = given(titled.and_then(|t| json::string(t.title)), &c.messages);
+                let named = titled.and_then(|t| json::string(t.title));
+                c.titles.extend(named.clone());
+                c.title = given(named, &c.messages);
             }
         } else if text.is_some() {
-            ctx.report.warn(
-                ID,
-                "a session's manifest is damaged, so its title and folder are missing",
-                Some(&manifest),
-            );
+            ctx.warn(ID, "a session's manifest is damaged, so its title and folder are missing", Some(&manifest));
         }
     }
     if !c.subagent && folder.parent().and_then(Path::file_name).is_some_and(|n| n == "sessions") {
@@ -569,7 +587,7 @@ fn object<'a, T: Deserialize<'a>>(text: &'a str) -> Option<T> {
 fn array<'a>(text: &'a str, path: &Path, ctx: &Ctx) -> Option<Vec<&'a RawValue>> {
     let records = serde_json::from_str(text).ok();
     if records.is_none() {
-        ctx.report.warn(ID, "a file is damaged and was skipped", Some(path));
+        ctx.warn(ID, "a file is damaged and was skipped", Some(path));
     }
     records
 }
@@ -594,7 +612,7 @@ impl Talk<'_> {
                 .and_then(|r| if r.role.is_some() { self.sent(&r, number, classic) } else { self.shown(&r, number) });
             bad += u64::from(known.is_none());
         }
-        ctx.report.warn_many(ID, "messages are not valid records and were skipped", Some(path), bad);
+        ctx.warn_many(ID, "messages are not valid records and were skipped", Some(path), bad);
     }
 
     fn say(&mut self, key: &str, when: Option<i64>, role: Role, text: impl Into<String>) {
@@ -889,16 +907,22 @@ fn texts(content: Raw) -> Vec<String> {
 pub(super) fn load(source: &str, path: &Path, ctx: &Ctx) -> Option<String> {
     let mut bytes = Vec::new();
     let limit = ctx.max_line as u64;
-    let read = crate::lines::open(path).and_then(|f| f.take(limit.saturating_add(1)).read_to_end(&mut bytes));
+    let read =
+        crate::lines::open(path, ctx.guard()).and_then(|f| f.take(limit.saturating_add(1)).read_to_end(&mut bytes));
     if let Err(e) = read {
-        ctx.report.warn(source, format!("a file cannot be read: {}", e.kind()), Some(path));
+        ctx.warn(source, format!("a file cannot be read: {}", crate::lines::why(&e)), Some(path));
         return None;
     }
     if bytes.len() as u64 > limit {
-        ctx.report.warn(source, "a file is larger than limits.line_mb and was skipped", Some(path));
+        ctx.warn(source, "a file is larger than limits.line_mb and was skipped", Some(path));
         return None;
     }
     Some(json::text_of(bytes))
+}
+
+/// The same for a file that belongs to one conversation.
+pub(super) fn load_own(source: &str, path: &Path, ctx: &Ctx) -> Option<String> {
+    load(source, path, ctx).inspect(|text| ctx.hear(text))
 }
 
 /// Path, size and time of the last change of a file, and what was made of it.
@@ -913,9 +937,18 @@ impl<T> Memo<T> {
         Self(Mutex::new(Vec::new()))
     }
 
-    /// `None` when there is no such file.
-    pub(super) fn get(&self, path: &Path, read: impl FnOnce() -> T) -> Option<Arc<T>> {
-        let meta = path.metadata().ok().filter(std::fs::Metadata::is_file)?;
+    /// `None` when there is no such file. What `read` could not read must be a
+    /// part of `T`, because only the first caller runs it.
+    pub(super) fn get(&self, source: &str, path: &Path, ctx: &Ctx, read: impl FnOnce() -> T) -> Option<Arc<T>> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        let meta = match path.metadata() {
+            Ok(meta) => Some(meta).filter(std::fs::Metadata::is_file)?,
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return None,
+            Err(e) => {
+                ctx.warn(source, format!("a file cannot be read: {}", e.kind()), Some(path));
+                return None;
+            }
+        };
         let (size, changed) = (meta.len(), meta.modified().ok());
         // Held while reading, so that the other threads wait for the result.
         let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -937,7 +970,7 @@ mod tests {
     use super::super::testing::*;
     use super::*;
 
-    const ALL: Ask = Ask { hidden: true, subagents: true, since: None, id: None };
+    const ALL: Ask = Ask { hidden: true, subagents: true, since: None, id: None, old_titles: false };
 
     const SESSION_FILE: &str = r#"{"version":1,"updated_at":"2030-01-02T10:01:00.000Z","agent":"lead","sessionId":"1893578400000_abcde",
 "origin":{"source":"cli","mode":"user","sessionId":"1893578400000_abcde"},"messages":[

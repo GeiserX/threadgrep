@@ -7,9 +7,11 @@
 use crate::context::Env;
 use crate::model::{Conversation, Role};
 use crate::policy::resolve;
-use crate::{glob, text};
+use crate::squeeze::{is_accent, may_have, squeeze};
+use crate::{glob, json, text};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -44,23 +46,120 @@ struct TermsSection {
     except_folders: Vec<String>,
 }
 
-/// Only letters and digits, in lower case and without accents.
-pub fn squeeze(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text::compose(text).chars() {
-        if c.is_ascii() {
-            if c.is_ascii_alphanumeric() {
-                out.push(c.to_ascii_lowercase());
+/// The rules that have a word in some text of a conversation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Heard(BTreeSet<usize>);
+
+impl Heard {
+    pub fn add(&mut self, other: &Heard) {
+        self.0.extend(&other.0);
+    }
+}
+
+/// The character that an HTML entity stands for, without `&` and `;`. A letter
+/// with an accent gives the letter, and other names give a space.
+fn entity(name: &str) -> Option<char> {
+    if let Some(number) = name.strip_prefix('#') {
+        let hex = number.strip_prefix(['x', 'X']);
+        return char::from_u32(hex.map_or_else(|| number.parse().ok(), |h| u32::from_str_radix(h, 16).ok())?);
+    }
+    const ACCENTS: [&str; 13] =
+        ["acute", "grave", "circ", "uml", "tilde", "cedil", "ring", "caron", "slash", "breve", "macr", "ogon", "strok"];
+    let mut letters = name.chars();
+    let first = letters.next().filter(char::is_ascii_alphabetic)?;
+    match name {
+        "amp" | "AMP" => Some('&'),
+        "szlig" => Some('ß'),
+        "aelig" | "AElig" => Some('æ'),
+        "oelig" | "OElig" => Some('œ'),
+        _ if ACCENTS.contains(&letters.as_str()) => Some(first),
+        _ => name.bytes().all(|b| b.is_ascii_alphanumeric()).then_some(' '),
+    }
+}
+
+/// The text with its escapes resolved: HTML entities, `%20` and the escapes of
+/// JSON inside a text. `None` when there are none.
+fn unescaped(text: &str) -> Option<String> {
+    let hex = |digits: Option<&str>| u32::from_str_radix(digits?, 16).ok();
+    let mut out = String::new();
+    let (mut from, mut at) = (0, 0);
+    while let Some(next) = memchr::memchr3(b'&', b'%', b'\\', &text.as_bytes()[at..]) {
+        at += next;
+        let rest = &text[at + 1..];
+        let found: Option<(usize, char)> = match text.as_bytes()[at] {
+            b'&' => {
+                let end = rest.bytes().take(12).position(|b| b == b';');
+                end.and_then(|end| Some((end + 2, entity(&rest[..end])?)))
             }
-        } else {
-            text::normal_char(c, true, &mut |n| {
-                if n.is_alphanumeric() {
-                    out.push(n);
+            b'%' => hex(rest.get(..2)).and_then(|code| {
+                // Letters outside ASCII take several of these.
+                let (mut bytes, mut len) = (vec![code as u8], 3);
+                while std::str::from_utf8(&bytes).is_err() && bytes.len() < 4 {
+                    bytes.push(hex(text[at + len..].strip_prefix('%')?.get(..2))? as u8);
+                    len += 3;
                 }
-            });
+                Some((len, std::str::from_utf8(&bytes).ok()?.chars().next()?))
+            }),
+            _ => match rest.as_bytes().first() {
+                Some(b'n' | b't' | b'r' | b'b' | b'f') => Some((2, ' ')),
+                Some(b'u') => hex(rest.get(1..5)).and_then(char::from_u32).map(|c| (6, c)),
+                Some(b'x') => hex(rest.get(1..3)).and_then(char::from_u32).map(|c| (4, c)),
+                _ => None,
+            },
+        };
+        match found {
+            Some((len, c)) => {
+                out.push_str(&text[from..at]);
+                out.push(c);
+                at += len;
+                from = at;
+            }
+            None => at += 1,
         }
     }
+    (from > 0).then(|| out + &text[from..])
+}
+
+/// A text as it is, and with its escapes resolved. An entity can be escaped
+/// once more, so this is repeated a few times.
+fn readings(text: &str) -> Vec<Cow<'_, str>> {
+    let mut out = vec![Cow::Borrowed(text)];
+    while out.len() < 4
+        && let Some(next) = unescaped(&out[out.len() - 1])
+    {
+        out.push(Cow::Owned(next));
+    }
     out
+}
+
+/// An id or encoded data, in which a short word can appear by chance.
+fn is_code(text: &str) -> bool {
+    let text = match text.strip_prefix("data:").and_then(|t| t.split_once(',')) {
+        Some((_, data)) => data,
+        None => text,
+    };
+    let encoded = |b: u8| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b);
+    if text.len() >= 200 {
+        return text.bytes().all(encoded);
+    }
+    let uuid = text.len() == 36 && text.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    let id = ["toolu_", "srvtoolu_", "msg_", "req_", "call_", "resp_", "rs_", "fc_"].iter().any(|p| {
+        text.strip_prefix(p).is_some_and(|t| {
+            t.len() >= 16 && t.bytes().all(|b| b.is_ascii_alphanumeric()) && t.bytes().any(|b| b.is_ascii_digit())
+        })
+    });
+    uuid || id
+}
+
+/// Every reading of a text, each with its squeezed form.
+fn squeezed(text: &str) -> Vec<(Cow<'_, str>, String)> {
+    readings(text)
+        .into_iter()
+        .map(|t| {
+            let low = squeeze(&t);
+            (t, low)
+        })
+        .collect()
 }
 
 struct Term {
@@ -91,10 +190,10 @@ impl Term {
         let mut low = String::with_capacity(text.len());
         // Places in `low` where the original has something between the letters.
         let mut gaps = vec![0];
-        for c in text::compose(text).chars() {
+        for c in text.chars() {
             let before = low.len();
             low.push_str(&squeeze(c.encode_utf8(&mut [0; 4])));
-            let joins = low.len() > before || ('\u{300}'..='\u{36f}').contains(&c);
+            let joins = low.len() > before || is_accent(c);
             if !joins && gaps.last() != Some(&before) {
                 gaps.push(before);
             }
@@ -193,8 +292,8 @@ impl TermRule {
         self.only.as_ref().is_none_or(|f| places.iter().any(|p| f.has(p))) && !places.iter().all(|p| self.except.has(p))
     }
 
-    fn is_in(&self, text: &str, low: &str) -> bool {
-        self.terms.iter().any(|t| t.is_in(text, low))
+    fn is_in(&self, readings: &[(Cow<str>, String)]) -> bool {
+        readings.iter().any(|(text, low)| self.terms.iter().any(|t| t.is_in(text, low)))
     }
 }
 
@@ -283,6 +382,11 @@ impl Exclusions {
     }
 
     /// True when tool text, thinking and injected text must be read to decide.
+    /// True when a title that a conversation had before can matter.
+    pub fn needs_old_titles(&self) -> bool {
+        !self.titles.is_empty() || !self.rules.is_empty()
+    }
+
     pub fn needs_hidden_text(&self) -> bool {
         self.hidden_text && self.rules.iter().any(|r| r.hide == Hide::Conversation)
     }
@@ -301,23 +405,67 @@ impl Exclusions {
         place
     }
 
-    /// Removes what the rules hide. `title` is a title from another record, and
-    /// `file` is where the conversation is stored.
-    pub fn apply(&self, c: &mut Conversation, title: Option<&str>, file: &Path) -> Left {
-        let places: Places =
-            if c.folders.is_empty() { None } else { c.folders.iter().map(|f| self.place(f)).collect() };
+    /// Looks for the words in a record as a tool stored it.
+    pub fn listen(&self, record: &str, heard: &mut Heard) {
+        let mut open: Vec<usize> = (0..self.rules.len())
+            .filter(|i| self.hidden_text && self.rules[*i].hide == Hide::Conversation && !heard.0.contains(i))
+            .collect();
+        let words: Vec<_> = open.iter().flat_map(|i| &self.rules[*i].terms).map(|t| &t.find).collect();
+        // Most records end here. Everything after this is exact and slow.
+        if open.is_empty() || !may_have(record, json::is_json(record), &words) {
+            return;
+        }
+        let mut hear = |text: &str| {
+            if text.len() < 2 || open.is_empty() || is_code(text) {
+                return;
+            }
+            let readings = squeezed(text);
+            open.retain(|i| {
+                let found = self.rules[*i].is_in(&readings);
+                if found {
+                    heard.0.insert(*i);
+                }
+                !found
+            });
+        };
+        if !json::texts(record, &mut hear) {
+            hear(record);
+        }
+    }
+
+    fn places(&self, folders: &[String]) -> Places {
+        if folders.is_empty() { None } else { folders.iter().map(|f| self.place(f)).collect() }
+    }
+
+    /// True when what [`Exclusions::listen`] heard hides a conversation that ran
+    /// in these folders.
+    pub fn hides(&self, folders: &[String], heard: &Heard) -> bool {
+        !heard.0.is_empty() && {
+            let places = self.places(folders);
+            heard.0.iter().any(|i| self.rules[*i].applies(&places))
+        }
+    }
+
+    /// Removes what the rules hide. `titles` are titles from other records,
+    /// and `files` is every path that leads to the file.
+    pub fn apply(&self, c: &mut Conversation, titles: &[&str], files: &[PathBuf]) -> Left {
+        let places = self.places(&c.folders);
         if !self.folders.0.is_empty() && places.as_ref().is_none_or(|p| p.iter().any(|p| self.folders.has(p))) {
             return Left::Nothing;
         }
-        if !self.roots.0.is_empty() && self.place(&file.to_string_lossy()).is_none_or(|p| self.roots.has(&p)) {
+        let in_root = |file: &PathBuf| self.place(&file.to_string_lossy()).is_none_or(|p| self.roots.has(&p));
+        if !self.roots.0.is_empty() && files.iter().any(in_root) {
             return Left::Nothing;
         }
         // Without a title, the first message is shown as one.
         let first = |typed: bool| c.messages.iter().find(|m| !m.hidden && (!typed || m.role == Role::User));
         let first = first(true).or_else(|| first(false)).map(|m| text::shorten(&m.text, 1000));
-        let titles: Vec<String> =
-            c.title.iter().cloned().chain(title.map(str::to_owned)).chain(first).map(|t| squeeze(&t)).collect();
-        if titles.iter().any(|t| self.titles.iter().any(|p| glob::matches(p, t))) {
+        let names: Vec<&str> =
+            c.title.iter().chain(&c.titles).map(String::as_str).chain(titles.iter().copied()).collect();
+        let hidden = |title: &str| {
+            squeezed(title).iter().any(|(_, low)| self.titles.iter().any(|pattern| glob::matches(pattern, low)))
+        };
+        if !self.titles.is_empty() && names.iter().copied().chain(first.as_deref()).any(hidden) {
             return Left::Nothing;
         }
 
@@ -325,13 +473,16 @@ impl Exclusions {
         if rules.is_empty() {
             return Left::All;
         }
+        let words: Vec<_> = rules.iter().flat_map(|r| &r.terms).map(|t| &t.find).collect();
         let hit = |hide: Hide, text: &str| {
-            let low = squeeze(text);
-            rules.iter().any(|r| r.hide == hide && r.is_in(text, &low))
+            if !may_have(text, false, &words) {
+                return false;
+            }
+            let readings = squeezed(text);
+            rules.iter().any(|r| r.hide == hide && r.is_in(&readings))
         };
-        let names: Vec<&str> = c.title.as_deref().into_iter().chain(title).collect();
-        let file = file.to_string_lossy();
-        let folders = || c.folders.iter().map(String::as_str).chain([file.as_ref()]);
+        let files: Vec<Cow<str>> = files.iter().map(|f| f.to_string_lossy()).collect();
+        let folders = || c.folders.iter().map(String::as_str).chain(files.iter().map(AsRef::as_ref));
         if names.iter().copied().chain(folders()).any(|t| hit(Hide::Conversation, t))
             || hit(Hide::Conversation, &c.id)
             || hit(Hide::Messages, &c.id)
@@ -346,9 +497,12 @@ impl Exclusions {
             if whole {
                 return true;
             }
-            let low = squeeze(&m.text);
+            if !may_have(&m.text, false, &words) {
+                return true;
+            }
+            let readings = squeezed(&m.text);
             let mut keep = true;
-            for rule in rules.iter().filter(|r| r.is_in(&m.text, &low)) {
+            for rule in rules.iter().filter(|r| r.is_in(&readings)) {
                 whole |= rule.hide == Hide::Conversation;
                 keep = false;
             }
@@ -392,7 +546,7 @@ mod tests {
     }
 
     fn left(rules: &str, c: &Conversation) -> Left {
-        list(rules).apply(&mut c.clone(), None, Path::new("/store/1.jsonl"))
+        list(rules).apply(&mut c.clone(), &[], &["/store/1.jsonl".into()])
     }
 
     const SOME: Left = Left::Some { title: true, folder: true };
@@ -407,10 +561,80 @@ mod tests {
             "Juniper\n  Bay",
             "j.u.n.i.p.e.r b a y",
             "Júniper\u{200b}Bay",
+            "Juniper&nbsp;Bay",
+            "J&#117;niper&#x20;Bay",
+            "J&uacute;niper Bay",
+            "Juniper&amp;nbsp;Bay",
+            "Juniper%20Bay",
+            "J%C3%BAniper+Bay",
+            r#"{\"note\":\"Juniper\nBay\"}"#,
+            r"\u004auniper\tBay",
+            "\u{ff2a}\u{ff55}\u{ff4e}\u{ff49}\u{ff50}\u{ff45}\u{ff52} \u{ff22}\u{ff41}\u{ff59}",
+            "Ⓙⓤⓝⓘⓟⓔⓡ 𝐁𝐚𝐲",
         ] {
             assert_eq!(left(rules, &talk("/w", &["fine", text])), Left::Nothing, "{text}");
         }
         assert_eq!(left(rules, &talk("/w", &["juniper", "bay"])), Left::All);
+    }
+
+    #[test]
+    fn a_word_is_heard_anywhere_in_a_record() {
+        let list = list("[[terms]]\nwords = [\"Juniper Bay\", \"face\"]");
+        let heard = |record: &str| {
+            let mut heard = Heard::default();
+            list.listen(record, &mut heard);
+            heard != Heard::default()
+        };
+        for record in [
+            r#"{"type":"new","deep":[{"x":{"y":"to juniper bay"}}]}"#,
+            r#"{"a":"\u004auniper\nBay"}"#,
+            r#"{"Juniper Bay":1}"#,
+            r#""juniper-bay""#,
+            "plain Juniper Bay",
+            "[note] for Juniper Bay",
+            "{Juniper Bay} and \"more\"",
+            r#"{"cut off":"Juniper Bay"#,
+        ] {
+            assert!(heard(record), "{record}");
+        }
+        let image = "aFaCe".repeat(60);
+        for record in [
+            r#"{"type":"juniper","next":"bay"}"#.to_owned(),
+            // The names of fields, ids and encoded data are no text.
+            r#"{"face":1,"id":"0face000-0000-4000-8000-000000000001","call":"toolu_01face0000000000000000"}"#.into(),
+            format!(r#"{{"image":"data:image/png;base64,{image}","signature":"{image}"}}"#),
+        ] {
+            assert!(!heard(&record), "{record}");
+        }
+    }
+
+    proptest::proptest! {
+        /// The quick look may only skip what the exact comparison cannot find.
+        #[test]
+        fn the_quick_look_misses_nothing(
+            parts in proptest::collection::vec(proptest::sample::select(vec![
+                "ju", "n", "iper", "Bay", "juniper", "bay", " ", "-", "\n", "\\", "\\n", "\\\\n", "\\t", "\\u006e", "\\u000a",
+                "\\u0026", "nbsp;", "&nbsp;", "&#110;", "&", "&&", "%20", "%6e", "%", "\\x6e", "\\x1b", "\"", "ú", "u\u{301}",
+                "\u{ff4e}", "ⓝ", "𝐧", "\u{200b}", "é", "/", "u", "0", "006e", "[", "{", ":", "true ",
+            ]), 1..14),
+            depth in 0..3,
+        ) {
+            let list = list("[[terms]]\nwords = [\"Juniper Bay\", \"nbay\", \"utrue\"]");
+            let words: Vec<_> = list.rules[0].terms.iter().map(|t| &t.find).collect();
+            let mut record = parts.concat();
+            for _ in 0..depth {
+                record = serde_json::json!({"a": ["x", record], "b": 1}).to_string();
+            }
+            let mut exact = false;
+            let mut hear = |text: &str| exact |= list.rules[0].is_in(&squeezed(text));
+            if !json::texts(&record, &mut hear) {
+                hear(&record);
+            }
+            proptest::prop_assert!(!exact || may_have(&record, json::is_json(&record), &words), "{record}");
+            let mut plain = false;
+            plain |= list.rules[0].is_in(&squeezed(&record));
+            proptest::prop_assert!(!plain || may_have(&record, false, &words), "{record}");
+        }
     }
 
     #[test]
@@ -430,7 +654,7 @@ mod tests {
                      [[terms]]\nwords = [\"juniper\"]\nhide = \"messages\"\nfolders = [\"/w/shop\"]";
         let said = ["one", "about Juniper", "two"];
         let mut c = talk("/w/shop/api", &said);
-        assert_eq!(list(rules).apply(&mut c, None, Path::new("/s/1")), SOME);
+        assert_eq!(list(rules).apply(&mut c, &[], &["/s/1".into()]), SOME);
         assert_eq!(c.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["one", "two"]);
         assert_eq!(left(rules, &talk("/w/other", &said)), Left::Nothing);
         // One folder outside the exception, or no known folder: the strict rule.
@@ -447,7 +671,7 @@ mod tests {
         let mut c = talk("/w/juniper", &["fine"]);
         c.title = Some("Juniper".into());
         let mut cut = c.clone();
-        assert_eq!(list(messages).apply(&mut cut, None, Path::new("/s/1")), Left::Some { title: false, folder: false });
+        assert_eq!(list(messages).apply(&mut cut, &[], &["/s/1".into()]), Left::Some { title: false, folder: false });
         assert!(cut.title.is_none() && cut.folders.is_empty());
         assert_eq!(left("[[terms]]\nwords = [\"juniper\"]", &c), Left::Nothing);
         c.id = "juniper-1".into();
@@ -501,11 +725,10 @@ mod tests {
         assert_eq!(left("titles = [\"payroll\"]", &c), Left::Nothing);
         assert_eq!(left("titles = [\"pay*2031\"]", &c), Left::All);
         assert_eq!(
-            list("titles = [\"payroll\"]").apply(&mut talk("/w", &["x"]), Some("Payroll"), Path::new("/s")),
+            list("titles = [\"payroll\"]").apply(&mut talk("/w", &["x"]), &["Payroll"], &["/s".into()]),
             Left::Nothing
         );
-        let at =
-            |file: &str| list("roots = [\"~/.claude-work\"]").apply(&mut talk("/w", &["x"]), None, Path::new(file));
+        let at = |file: &str| list("roots = [\"~/.claude-work\"]").apply(&mut talk("/w", &["x"]), &[], &[file.into()]);
         assert_eq!(at("/home/me/.claude-work/projects/p/1.jsonl"), Left::Nothing);
         assert_eq!(at("/home/me/.claude/projects/p/1.jsonl"), Left::All);
     }

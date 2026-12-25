@@ -4,7 +4,7 @@
 use crate::config::Settings;
 use crate::context::{Ctx, Env};
 use crate::glob;
-use crate::lines::{Line, Lines};
+use crate::lines::{self, Line, Lines};
 use crate::model::Conversation;
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
@@ -38,6 +38,8 @@ pub struct Ask {
     pub since: Option<i64>,
     /// Only the conversation with this id.
     pub id: Option<String>,
+    /// Also fill [`Conversation::titles`] when that takes more reading.
+    pub old_titles: bool,
 }
 
 /// One file or database to read.
@@ -75,6 +77,9 @@ pub struct Link {
     pub folder: Option<String>,
     pub archived: bool,
     pub subagent: bool,
+    /// The conversation of this tool was deleted. Only its title still counts,
+    /// for the exclusion list.
+    pub deleted: bool,
     /// Marks of the user turns that no person typed. The inner tool cannot
     /// know this: to it, they came from the user.
     pub not_typed: std::sync::Arc<HashSet<u64>>,
@@ -104,8 +109,10 @@ pub trait Adapter: Send + Sync {
     /// Patterns for the files to read, relative to a root.
     fn files(&self) -> Vec<String>;
 
-    /// Reads one unit and passes on each conversation. Problems go to
-    /// `ctx.report`. An adapter never panics and never stops at a bad record.
+    /// Reads one unit and passes on each conversation. Problems go to `ctx.warn`.
+    /// Every record goes to `ctx.hear` as it was stored: [`records`] and
+    /// [`whole`] do that. An adapter never panics and never stops at a bad
+    /// record.
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation));
 
     /// Patterns for an archive folder. `None` means that this tool's data
@@ -114,9 +121,24 @@ pub trait Adapter: Send + Sync {
         Some(["**/*.jsonl", "**/*.jsonl.zst", "**/*.jsonl.gz"].map(String::from).to_vec())
     }
 
+    /// True when this tool starts conversations of other tools. Only then is
+    /// `links` asked. Without this tool's data, nobody can know which of the
+    /// other conversations the exclusion list hides.
+    fn drives_others(&self) -> bool {
+        false
+    }
+
     /// Conversations of other tools that this tool started.
     fn links(&self, _unit: &Unit, _ctx: &Ctx) -> Vec<Link> {
         vec![]
+    }
+
+    /// Every conversation, as `source:id`, that a unit can be a part of: those in
+    /// it and the one that started them. `None` when the path does not tell all
+    /// of them. If such a file cannot be read, the exclusion list hides the
+    /// whole source.
+    fn owners(&self, _unit: &Unit) -> Option<Vec<String>> {
+        None
     }
 
     /// The id of the only conversation in a unit, when the file name tells it.
@@ -259,6 +281,35 @@ impl Configured {
         self.roots.iter().map(|(p, place)| (p.as_path(), *place))
     }
 
+    /// `None` for something that is not a regular file, such as a pipe.
+    fn unit(&self, path: &Path, root: &Path, place: Place, ctx: &Ctx) -> Option<Unit> {
+        let meta = match path.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.missed(path, root, place, &format!("a file cannot be read: {}", e.kind()), ctx);
+                return None;
+            }
+        };
+        // Not the time of modification: a copy or a restored file can have an
+        // old one, and any program can set it. Nobody can set this one.
+        let changed = meta.ctime().saturating_mul(1000);
+        let unit = Unit { path: path.to_owned(), root: root.to_owned(), place, size: meta.len(), changed };
+        meta.is_file().then_some(unit)
+    }
+
+    /// Reports a file that cannot be opened at all. Its name can still tell to
+    /// which conversations it belongs.
+    fn missed(&self, path: &Path, root: &Path, place: Place, what: &str, ctx: &Ctx) {
+        let unit = Unit { path: path.to_owned(), root: root.to_owned(), place, size: 0, changed: 0 };
+        match self.adapter.owners(&unit) {
+            Some(names) => {
+                names.into_iter().for_each(|name| ctx.lose(name));
+                ctx.note(self.adapter.id(), what, Some(path), 1);
+            }
+            None => ctx.warn(self.adapter.id(), what, Some(path)),
+        }
+    }
+
     /// The files of all roots, each once, however many roots lead to it.
     pub fn units(&self, ctx: &Ctx, seen: &mut HashSet<PathBuf>) -> Vec<Unit> {
         let mut out = Vec::new();
@@ -291,11 +342,14 @@ impl Configured {
             // Most people do not have most tools. A root from the config is
             // different: somebody expects it to be there.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && place == Place::Default => return,
-            Err(e) => return ctx.report.warn(id, format!("a root cannot be read: {}", e.kind()), Some(root)),
+            Err(e) => return ctx.warn(id, format!("a root cannot be read: {}", e.kind()), Some(root)),
         };
+        if top != root {
+            ctx.follow(root.to_owned(), top.clone());
+        }
         if top.is_file() {
             // A root may name one file.
-            let unit = unit_of(&top, root, place);
+            let unit = self.unit(&top, root, place, ctx);
             return out.extend(unit.filter(|_| seen.insert(top)));
         }
         let mut folders = HashSet::from([top.clone()]);
@@ -307,43 +361,101 @@ impl Configured {
             let entries = match std::fs::read_dir(&folder) {
                 Ok(entries) => entries,
                 Err(e) => {
-                    ctx.report.warn(id, format!("a folder cannot be read: {}", e.kind()), Some(&folder));
+                    ctx.warn(id, format!("a folder cannot be read: {}", e.kind()), Some(&folder));
                     continue;
                 }
             };
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        ctx.warn(id, format!("a folder cannot be read: {}", e.kind()), Some(&folder));
+                        break;
+                    }
+                };
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 let rel = if below.is_empty() { name.into_owned() } else { format!("{below}/{name}") };
                 if self.exclude.iter().any(|p| glob::matches(p, &rel)) {
                     continue;
                 }
-                let Ok(kind) = entry.file_type() else { continue };
-                let mut path = entry.path();
-                let mut is_dir = kind.is_dir();
-                if kind.is_symlink() {
-                    let Ok(real) = path.canonicalize() else { continue };
-                    is_dir = real.is_dir();
-                    path = real;
+                let is_file = files.iter().any(|p| glob::matches(p, &rel));
+                let may_contain = files.iter().any(|p| glob::may_contain(p, &rel));
+                if !is_file && !may_contain {
+                    continue;
                 }
-                if is_dir {
-                    if files.iter().any(|p| glob::may_contain(p, &rel)) && folders.insert(path.clone()) {
-                        todo.push((path, rel));
+                let mut path = entry.path();
+                let kind = entry.file_type().and_then(|kind| {
+                    if !kind.is_symlink() {
+                        return Ok(kind);
                     }
-                } else if files.iter().any(|p| glob::matches(p, &rel)) && seen.insert(path.clone()) {
-                    out.extend(unit_of(&path, root, place));
+                    let real = path.canonicalize()?;
+                    ctx.follow(root.join(&rel), real.clone());
+                    let link = std::mem::replace(&mut path, real.clone());
+                    ctx.follow(link, real);
+                    Ok(path.metadata()?.file_type())
+                });
+                match kind {
+                    Ok(kind) if kind.is_dir() => {
+                        if may_contain && folders.insert(path.clone()) {
+                            todo.push((path, rel));
+                        }
+                    }
+                    Ok(_) if !is_file => {}
+                    Ok(_) => {
+                        if seen.insert(path.clone()) {
+                            out.extend(self.unit(&path, root, place, ctx));
+                        }
+                    }
+                    Err(e) => {
+                        let what = format!("a link or a file cannot be followed: {}", e.kind());
+                        if is_file {
+                            self.missed(&path, root, place, &what, ctx);
+                        } else {
+                            // It can be a folder with any number of files.
+                            ctx.warn(id, what, Some(&path));
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-fn unit_of(path: &Path, root: &Path, place: Place) -> Option<Unit> {
-    let meta = path.metadata().ok().filter(std::fs::Metadata::is_file)?;
-    // Not the time of modification: a copy or a restored file can have an old
-    // one, and any program can set it. Nobody can set this one.
-    let changed = meta.ctime().saturating_mul(1000);
-    Some(Unit { path: path.to_owned(), root: root.to_owned(), place, size: meta.len(), changed })
+/// Reads a small file beside the conversations, such as a list of titles. That
+/// it does not exist is normal.
+pub fn side_file(source: &str, path: &Path, ctx: &Ctx) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let limit = ctx.max_line as u64;
+    match lines::open(path, ctx.guard()).and_then(|f| f.take(limit + 1).read_to_end(&mut bytes)) {
+        Ok(_) if bytes.len() as u64 <= limit => Some(bytes),
+        Ok(_) => {
+            ctx.warn(source, "a file is larger than limits.line_mb and was skipped", Some(path));
+            None
+        }
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => None,
+        Err(e) => {
+            ctx.warn(source, format!("a file cannot be read: {}", lines::why(&e)), Some(path));
+            None
+        }
+    }
+}
+
+/// The names in a folder. That it does not exist is normal.
+pub fn names_in(source: &str, folder: &Path, ctx: &Ctx) -> Vec<String> {
+    let read = || -> std::io::Result<Vec<String>> {
+        std::fs::read_dir(folder)?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect()
+    };
+    match read() {
+        Ok(names) => names,
+        Err(e) => {
+            if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
+                ctx.warn(source, format!("a folder cannot be read: {}", e.kind()), Some(folder));
+            }
+            vec![]
+        }
+    }
 }
 
 /// The file name without its folder and its known endings.
@@ -357,11 +469,20 @@ pub fn stem(path: &Path) -> String {
 /// Calls `each` with every line of a text file and its number. `each` returns
 /// `None` for a line it cannot read. Such lines are counted and reported.
 pub fn records(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &str) -> Option<()>) {
+    records_of_many(source, unit, ctx, |number, line| {
+        ctx.hear(line);
+        each(number, line)
+    });
+}
+
+/// The same for a file that holds several conversations. Here, `each` has to
+/// pass every line to `ctx.hear_about`, with the id of its conversation.
+pub fn records_of_many(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &str) -> Option<()>) {
     let path = Some(unit.path.as_path());
-    let mut lines = match Lines::open(&unit.path, ctx.max_line) {
+    let mut lines = match Lines::open(&unit.path, ctx.max_line, ctx.guard()) {
         Ok(lines) => lines,
         Err(e) => {
-            return ctx.report.warn(source, format!("a file cannot be read: {}", e.kind()), path);
+            return ctx.warn(source, format!("a file cannot be read: {}", lines::why(&e)), path);
         }
     };
     let (mut bad, mut long, mut half) = (0, 0, 0);
@@ -378,20 +499,24 @@ pub fn records(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
                 }
             }
             Err(e) => {
-                ctx.report.warn(source, format!("a file is cut off or damaged, read up to there: {}", e.kind()), path);
+                let why = lines::why(&e);
+                ctx.warn(source, format!("a file is cut off or damaged, read up to there: {why}"), path);
                 break;
             }
         }
     }
-    ctx.report.warn_many(source, "lines are not valid records and were skipped", path, bad);
-    ctx.report.warn_many(source, "lines are longer than limits.line_mb and were skipped", path, long);
-    ctx.report.warn_many(source, "last lines are unfinished, probably still being written", path, half);
+    ctx.warn_many(source, "lines are not valid records and were skipped", path, bad);
+    ctx.warn_many(source, "lines are longer than limits.line_mb and were skipped", path, long);
+    ctx.warn_many(source, "last lines are unfinished, probably still being written", path, half);
 }
 
 #[cfg(test)]
 pub mod testing {
     //! Helpers for adapter tests.
     use super::*;
+    use crate::context::Lost;
+    use crate::exclude::Exclusions;
+    use std::sync::Arc;
 
     /// Writes files into a new folder and reads them all with one adapter.
     pub fn read_files(adapter: &dyn Adapter, files: &[(&str, &[u8])], ask: &Ask) -> (Vec<Conversation>, Vec<String>) {
@@ -402,6 +527,11 @@ pub mod testing {
             std::fs::write(path, bytes).unwrap();
         }
         read_root(adapter, dir.path(), ask)
+    }
+
+    pub fn unit_at(path: &Path, root: &Path) -> Unit {
+        let size = path.metadata().unwrap().len();
+        Unit { path: path.to_owned(), root: root.to_owned(), place: Place::Extra, size, changed: 0 }
     }
 
     /// Reads one root with one adapter. The conversations are sorted by id.
@@ -416,7 +546,35 @@ pub mod testing {
             adapter.read(&unit, ask, &ctx, &mut |c| out.push(c));
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
-        (out, ctx.report.take().into_iter().map(|w| format!("{} {}", w.count, w.message)).collect())
+        (out, ctx.warnings().into_iter().map(|w| format!("{} {}", w.count, w.message)).collect())
+    }
+
+    /// Reads one root as the exclusion list does. Returns the conversations in
+    /// which the word "Juniper Bay" was heard, and what was lost.
+    pub fn listen_to(adapter: &dyn Adapter, root: &Path) -> (Vec<String>, Lost) {
+        let env = Env { home: "/home/me".into(), ..Env::default() };
+        let list = root.join("exclude.toml");
+        std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]").unwrap();
+        let list = Arc::new(Exclusions::load(list.to_str().unwrap(), &env).unwrap());
+        let ctx = Ctx::new(env, None).quiet(Some(list.clone()));
+        let mut source = configured(&Settings::default(), &ctx.env)
+            .into_iter()
+            .find(|c| c.adapter.id() == adapter.id())
+            .expect("the adapter is in builtin()");
+        source.roots = vec![(root.to_owned(), Place::Default)];
+        let (mut heard, mut lost) = (Vec::new(), Lost::default());
+        for unit in source.units(&ctx, &mut HashSet::new()) {
+            let ctx = ctx.one();
+            let mut ids = Vec::new();
+            let ask = Ask { hidden: true, subagents: true, old_titles: true, ..Ask::default() };
+            adapter.read(&unit, &ask, &ctx, &mut |c| ids.push((c.id, c.folders)));
+            heard.extend(ids.into_iter().filter(|(id, f)| list.hides(f, &ctx.heard(id))).map(|(id, _)| id));
+            lost.unit |= ctx.lost().unit;
+            lost.add(ctx.lost());
+        }
+        heard.sort();
+        heard.dedup();
+        (heard, lost)
     }
 
     /// The visible messages as `role: text`.
@@ -471,6 +629,132 @@ pub mod testing {
             std::fs::write(&path, bytes).unwrap();
             read_root(adapter, dir.path(), &Ask { hidden: true, subagents: true, ..Ask::default() });
         }
+    }
+
+    /// The exclusion list has to see what a tool recorded, also where the
+    /// adapter does not look. Each file here has the word in a field that no
+    /// adapter knows. The databases have the same test in their own modules.
+    #[test]
+    fn every_text_format_is_heard_whole_and_says_what_it_lost() {
+        const ODD: &str = r#""odd":{"deep":["for Juniper Bay"]}"#;
+        let jsonl = |lines: &[&str]| format!("{}\n", lines.join("\n"));
+        let claude = r#"{"type":"user","cwd":"/w","message":{"role":"user","content":"hello there"},ODD}"#;
+        let codex = [
+            r#"{"type":"session_meta","payload":{"id":"s1","cwd":"/w"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello there"}]},ODD}"#,
+        ];
+        let gemini =
+            r#"{"sessionId":"s1","projectHash":"x","messages":[{"id":"1","type":"user","content":"hello there",ODD}]}"#;
+        let logs = r#"[{"sessionId":"s1","messageId":0,"type":"user","message":"hello there",ODD},
+            {"sessionId":"s2","messageId":0,"type":"user","message":"hello again"}]"#;
+        let checkpoint = r#"[{"role":"user","parts":[{"text":"hello there"}],ODD}]"#;
+        let qwen = r#"{"sessionId":"s1","type":"user","cwd":"/w","message":{"role":"user","parts":[{"text":"hello there"}]},ODD}"#;
+        let goose = [
+            r#"{"working_dir":"/w","description":"x",ODD}"#,
+            r#"{"role":"user","created":1,"content":[{"type":"text","text":"hello there"}]}"#,
+        ];
+        let cline = r#"[{"ts":1,"type":"say","say":"text","text":"hello there",ODD}]"#;
+        let item = r#"{"id":"s1","task":"hello there","workspace":"/w",ODD}"#;
+        let session =
+            r#"{"version":1,"agent":"lead","sessionId":"s1","messages":[{"role":"user","content":"hello there"}],ODD}"#;
+        let dev = r#"{"sessionId":"s1","title":"x","workspaceDirectory":"/w","history":[{"message":{"role":"user","content":"hello there"}}],ODD}"#;
+        let pi = [
+            r#"{"type":"session","id":"s1","cwd":"/w"}"#,
+            r#"{"type":"message","message":{"role":"user","content":"hello there"},ODD}"#,
+        ];
+        let kimi = r#"{"role":"user","content":"hello there",ODD}"#;
+        let state = "{ODD}";
+        let info = r#"{"id":"s1","directory":"/w","title":"x",ODD}"#;
+        // The adapter, the file with the word, the text of it, and what else is
+        // there. The last column is the conversation.
+        type Row<'a> = (&'a str, &'a str, String, Vec<(&'a str, &'a str)>, &'a str);
+        let rows: Vec<Row> = vec![
+            ("claude", "projects/p/s1.jsonl", jsonl(&[claude]), vec![], "s1"),
+            ("codex", "sessions/rollout-1.jsonl", jsonl(&codex), vec![], "rollout-1"),
+            ("gemini", "tmp/x/chats/session-1.json", gemini.into(), vec![], "s1"),
+            ("gemini", "tmp/x/chats/session-1.jsonl", jsonl(&[gemini]), vec![], "s1"),
+            ("gemini", "tmp/x/logs.json", logs.into(), vec![], "s1"),
+            ("gemini", "tmp/x/checkpoint-a.json", checkpoint.into(), vec![], "checkpoint-a-x"),
+            ("qwen", "projects/w/chats/s1.jsonl", jsonl(&[qwen]), vec![], "s1"),
+            ("goose", "sessions/s1.jsonl", jsonl(&goose), vec![], "s1"),
+            ("cline", "tasks/s1/ui_messages.json", cline.into(), vec![], "s1"),
+            ("cline", "tasks/s1/history_item.json", item.into(), vec![("tasks/s1/ui_messages.json", "[]")], "s1"),
+            ("cline", "sessions/s1/s1.messages.json", session.into(), vec![], "s1"),
+            ("continue", "sessions/s1.json", dev.into(), vec![], "s1"),
+            ("pi", "sessions/w/s1.jsonl", jsonl(&pi), vec![], "s1"),
+            ("kimi", "sessions/w/s1/context.jsonl", jsonl(&[kimi]), vec![], "s1"),
+            ("kimi", "sessions/w/s1/state.json", state.into(), vec![("sessions/w/s1/context.jsonl", "")], "s1"),
+            ("opencode", "storage/session/p/s1.json", info.into(), vec![], "s1"),
+        ];
+        let is_file = |s: &dyn Adapter| s.archive_files().is_some();
+        for adapter in builtin().iter().filter(|a| is_file(&***a) && a.id() != "aider") {
+            assert!(rows.iter().any(|r| r.0 == adapter.id()), "{} has no row here", adapter.id());
+        }
+        for (id, name, text, more, conversation) in rows {
+            let adapter = builtin().into_iter().find(|a| a.id() == id).unwrap();
+            let run = |text: &str| {
+                let dir = tempfile::tempdir().unwrap();
+                for (name, text) in more.iter().copied().chain([(name, text)]) {
+                    let path = dir.path().join(name);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, text).unwrap();
+                }
+                listen_to(&*adapter, dir.path())
+            };
+            let (heard, lost) = run(&text.replace("ODD", ODD));
+            assert_eq!(lost, Lost::default(), "{name}");
+            assert_eq!(heard.len(), 1, "{name}: {heard:?}");
+            assert!(heard[0].starts_with(conversation), "{name}: {heard:?}");
+            assert!(run(&text.replace("ODD", r#""odd":1"#)).0.is_empty(), "the control: {name}");
+            // The same file, cut off in the middle.
+            let (_, lost) = run(&text[..text.len() * 2 / 3]);
+            assert!(lost.unit, "{name}: {lost:?}");
+        }
+        // Aider writes plain text, and one file has many conversations.
+        let text = "\n# aider chat started at 2030-01-02 10:00:00\n\n#### hello  \n\n> for Juniper Bay  \n\
+                    \n# aider chat started at 2030-01-03 10:00:00\n\n#### hello  \n";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("shop")).unwrap();
+        std::fs::write(dir.path().join("shop/.aider.chat.history.md"), text).unwrap();
+        let aider = builtin().into_iter().find(|a| a.id() == "aider").unwrap();
+        let (heard, lost) = listen_to(&*aider, dir.path());
+        assert!(heard.len() == 1 && heard[0].ends_with("2030-01-02T10-00-00"), "{heard:?}");
+        assert_eq!(lost, Lost::default());
+    }
+
+    /// A read whose error disappears would open the exclusion list. The readers
+    /// in this module report it, so an adapter opens nothing itself.
+    #[test]
+    fn no_adapter_opens_a_file_past_the_report() {
+        // Where the error is reported in another way, or hides nothing.
+        let known = [
+            ("codex.rs", 1, "looks for an old format, for `sources`"),
+            ("crush.rs", 1, "the registry is read again as a unit, with a report"),
+            ("gemini.rs", 1, "`names` tells its caller"),
+            ("pi.rs", 1, "the settings only add a root"),
+            ("t3code.rs", 1, "the name is only for a link"),
+            ("zed.rs", 1, "looks for old formats, for `sources`"),
+        ];
+        let mut seen = 0;
+        for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sources")).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if name == "mod.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let code = text.split("#[cfg(test)]").next().unwrap();
+            let count: usize = ["fs::read", "read_dir(", "File::open", "read_to_string("]
+                .iter()
+                .map(|call| code.matches(call).count())
+                .sum::<usize>()
+                - code.matches("fs::read_dir(").count()
+                - code.matches("fs::read_to_string(").count();
+            let allowed = known.iter().find(|k| k.0 == name).map_or(0, |k| k.1);
+            assert_eq!(count, allowed, "{name}: use `side_file` or `names_in`, which report what is lost");
+            seen += count;
+        }
+        assert_eq!(seen, 6, "the search finds the known ones");
     }
 
     /// docs/archives.md says for every tool whether an archive folder works.

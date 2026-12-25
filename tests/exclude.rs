@@ -2,7 +2,7 @@
 //! what it hides. All names are invented.
 
 mod common;
-use common::{Home, claude, t3};
+use common::{Home, claude, whole_t3};
 use serde_json::{Value, json};
 
 const LIST: &str = r#"
@@ -171,7 +171,14 @@ fn a_caller_cannot_loosen_it() {
     let (v, _) =
         home.serve(&["--exclude-file", &file], &search(json!({"archives": [{"path": "~/attic", "source": "claude"}]})));
     assert_eq!(v["error"]["code"], "refused");
-    let run = home.run(&["serve", "--exclude-file", &file, "--allow-caller-roots"]);
+    let run = home.run(&[
+        "serve",
+        "--home",
+        home.dir.path().to_str().unwrap(),
+        "--exclude-file",
+        &file,
+        "--allow-caller-roots",
+    ]);
     assert_eq!(run.code, 2, "{run:?}");
 }
 
@@ -203,7 +210,7 @@ fn a_list_that_cannot_be_used_stops_every_request() {
         home.config(&format!("[serve]\nexclude_file = \"{file}\"\n"));
         use std::io::Write;
         let mut child = home
-            .command(&["serve"])
+            .serve_command(&[])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -225,7 +232,7 @@ fn a_list_that_cannot_be_used_stops_every_request() {
 fn a_hidden_title_also_hides_the_copy_in_another_tool() {
     let home = Home::new();
     home.claude("s1", "/w/shop", &["Why is the cart empty after login?"]);
-    t3(&home, "human");
+    whole_t3(&home, "human");
     home.write("exclude.toml", "titles = [\"Cart BUG\"]");
     let request = search(json!({"queries": ["cart empty"]}));
     let (v, _) = home.serve(&[], &request);
@@ -247,7 +254,7 @@ fn a_hidden_title_also_hides_the_copy_in_another_tool() {
 fn a_hidden_native_record_also_hides_the_thread_that_drives_it() {
     let home = Home::new();
     home.claude("s1", "/w/shop", &["Why is the cart empty after login?", "it is for Juniper Bay"]);
-    t3(&home, "human");
+    whole_t3(&home, "human");
     home.write("exclude.toml", "[[terms]]\nwords = [\"juniper bay\"]");
     let request = search(json!({"queries": ["cart empty"]}));
     assert_eq!(refs(&home.serve(&["--only-source", "t3code"], &request).0), ["t3code:t1"], "the control");

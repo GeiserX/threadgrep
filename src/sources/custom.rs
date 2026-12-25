@@ -1,7 +1,7 @@
 //! A source that exists only in the config: JSON lines with field paths, or a
 //! SQLite database with one read-only query.
 
-use super::{Adapter, Ask, Unit, records, stem};
+use super::{Adapter, Ask, Unit, records_of_many, stem};
 use crate::config::{Custom, Kind};
 use crate::context::{Ctx, Env};
 use crate::db;
@@ -121,16 +121,18 @@ impl CustomSource {
         let f = &self.config.fields;
         let mut all = Gathered::new(&self.id);
         let mut without_role = 0;
-        records(&self.id, unit, ctx, |number, line| {
+        records_of_many(&self.id, unit, ctx, |number, line| {
             let v: Value = serde_json::from_str(line).ok()?;
+            let id = text_at(&v, f.id.as_ref()).unwrap_or_else(|| own_name(unit));
+            ctx.hear_about(&id, line);
             for (path, wanted) in &self.config.only {
                 if !text_at(&v, Some(path)).is_some_and(|got| wanted.contains(&got)) {
                     return Some(());
                 }
             }
-            let c = all.get(text_at(&v, f.id.as_ref()).unwrap_or_else(|| own_name(unit)));
+            let c = all.get(id);
             if let Some(title) = text_at(&v, f.title.as_ref()) {
-                c.title = Some(title);
+                c.retitle(Some(title));
             }
             if let Some(folder) = text_at(&v, f.folder.as_ref()) {
                 c.add_folder(&folder);
@@ -145,12 +147,11 @@ impl CustomSource {
             }
             Some(())
         });
-        ctx.report.warn_many(
-            &self.id,
-            "records have a text and no role, and were skipped",
-            Some(&unit.path),
-            without_role,
-        );
+        ctx.warn_many(&self.id, "records have a text and no role, and were skipped", Some(&unit.path), without_role);
+        if f.id.is_some() && ctx.lost().unit {
+            // A line that cannot be read does not say to which one it belongs.
+            ctx.lose_source(&self.id);
+        }
         all.list.into_iter().for_each(sink);
     }
 
@@ -158,7 +159,7 @@ impl CustomSource {
         use rusqlite::types::ValueRef;
         let Some(query) = &self.config.query else { return };
         let mut all = Gathered::new(&self.id);
-        let (mut skipped, mut number) = (0, 0u64);
+        let (mut nameless, mut skipped, mut number) = (0, 0, 0u64);
         let mut missing: Option<&str> = None;
         let result = db::read_guarded(&unit.path, query, ctx.deadline, |row| {
             let stmt = row.as_ref();
@@ -176,13 +177,23 @@ impl CustomSource {
                 return Ok(false);
             }
             number += 1;
-            let (Some(id), Some(role), Some(text)) = (string("id"), string("role"), string("text")) else {
+            let Some(id) = string("id") else {
+                nameless += 1;
+                return Ok(true);
+            };
+            for i in (0..stmt.column_count()).filter(|_| ctx.listens()) {
+                if let ValueRef::Text(t) | ValueRef::Blob(t) = row.get_ref(i)? {
+                    ctx.hear_about(&id, &String::from_utf8_lossy(t));
+                }
+            }
+            let (Some(role), Some(text)) = (string("role"), string("text")) else {
+                ctx.lose(format!("{}:{id}", self.id));
                 skipped += 1;
                 return Ok(true);
             };
             let c = all.get(id);
-            if let Some(title) = string("title") {
-                c.title = Some(title);
+            if let Some(title) = string("title").filter(|t| c.title.as_ref() != Some(t)) {
+                c.retitle(Some(title));
             }
             if let Some(folder) = string("folder") {
                 c.add_folder(&folder);
@@ -198,12 +209,13 @@ impl CustomSource {
         });
         let path = Some(unit.path.as_path());
         if let Err(why) = result {
-            ctx.report.warn(&self.id, format!("the database {why}"), path);
+            ctx.warn(&self.id, format!("the database {why}"), path);
         }
         if let Some(name) = missing {
-            ctx.report.warn(&self.id, format!("the query has no column named {name}"), path);
+            ctx.warn(&self.id, format!("the query has no column named {name}"), path);
         }
-        ctx.report.warn_many(&self.id, "rows have no id, role or text and were skipped", path, skipped);
+        ctx.warn_many(&self.id, "rows have no id and were skipped", path, nameless);
+        ctx.note(&self.id, "rows have no role or text and were skipped", path, skipped);
         all.list.into_iter().for_each(sink);
     }
 }
@@ -267,8 +279,8 @@ impl Adapter for CustomSource {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::unit_at;
     use super::super::testing::visible;
-    use super::super::{Place, unit_of};
     use super::*;
 
     fn run(config: &str, name: &str, make: impl FnOnce(&std::path::Path)) -> (Vec<Conversation>, Vec<String>) {
@@ -279,13 +291,9 @@ mod tests {
         assert_eq!(check(&config), []);
         let ctx = Ctx::new(Env::default(), None);
         let mut out = vec![];
-        CustomSource::new("notes", &config).read(
-            &unit_of(&path, dir.path(), Place::Extra).unwrap(),
-            &Ask::default(),
-            &ctx,
-            &mut |c| out.push(c),
-        );
-        (out, ctx.report.take().into_iter().map(|w| format!("{} {}", w.count, w.message)).collect())
+        CustomSource::new("notes", &config)
+            .read(&unit_at(&path, dir.path()), &Ask::default(), &ctx, &mut |c| out.push(c));
+        (out, ctx.warnings().into_iter().map(|w| format!("{} {}", w.count, w.message)).collect())
     }
 
     #[test]
@@ -325,7 +333,7 @@ broken
         let (all, warnings) = run(config, "a.db", make);
         assert_eq!(visible(&all[0]), ["User: Why", "Assistant: Because"]);
         assert_eq!(all[0].messages[1].time.unwrap() - all[0].messages[0].time.unwrap(), 1000);
-        assert_eq!(warnings, ["1 rows have no id, role or text and were skipped"]);
+        assert_eq!(warnings, ["1 rows have no role or text and were skipped"]);
         let config = "kind = \"sqlite\"\nroots = [\"/x\"]\nquery = \"select *, who as role, body as text from m\"";
         assert_eq!(run(config, "a.db", make).1, ["1 the query has no column named id"]);
     }

@@ -196,12 +196,14 @@ impl Default for Output {
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
     pub line_mb: usize,
+    /// What one compressed file may unpack to.
+    pub unpacked_mb: u64,
     pub answer_mb: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { line_mb: 64, answer_mb: 16 }
+        Self { line_mb: 64, unpacked_mb: crate::lines::MAX_UNPACKED >> 20, answer_mb: 16 }
     }
 }
 
@@ -231,6 +233,8 @@ pub struct Serve {
     pub hidden: bool,
     /// A file with what no caller may see. Empty means none.
     pub exclude_file: String,
+    /// Variables of the tools, such as `CODEX_HOME`, that count for the caller.
+    pub variables: Vec<String>,
     pub max_seconds: u64,
     pub max_results: usize,
     pub request_kb: usize,
@@ -244,6 +248,7 @@ impl Default for Serve {
             archive: true,
             hidden: true,
             exclude_file: String::new(),
+            variables: vec![],
             max_seconds: 50,
             max_results: 100,
             request_kb: 64,
@@ -578,18 +583,11 @@ fn lines_of(text: &str) -> BTreeMap<String, usize> {
 }
 
 /// Loads and merges all layers. `use_env` is false for `serve`, because the
-/// environment of an ssh session can come from the caller.
+/// environment of an ssh session can come from the caller. Its `env` is
+/// [`Env::of_account`], so the config is in the home folder of the account.
 pub fn load(env: &Env, path: Option<&str>, flags: &[Override], use_env: bool) -> Result<Loaded, String> {
     let chosen = path.or_else(|| env.var("THREADGREP_CONFIG").filter(|_| use_env));
-    let file = chosen.map_or_else(
-        || {
-            // An ssh session can bring its own XDG_CONFIG_HOME. It must not lead
-            // `serve` away from the rules in the home folder.
-            let home = env.home.join(".config/threadgrep/config.toml");
-            if !use_env && home.exists() { home } else { default_path(env) }
-        },
-        |p| env.expand(p),
-    );
+    let file = chosen.map_or_else(|| default_path(env), |p| env.expand(p));
     let text = match std::fs::read_to_string(&file) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && chosen.is_none() => None,
@@ -706,6 +704,7 @@ impl Loaded {
             ("output.title_chars", s.output.title_chars as f64, 10.0, 1000.0),
             ("output.context", s.output.context as f64, 0.0, 1000.0),
             ("limits.line_mb", s.limits.line_mb as f64, 1.0, 1024.0),
+            ("limits.unpacked_mb", s.limits.unpacked_mb as f64, 1.0, 1_048_576.0),
             ("limits.answer_mb", s.limits.answer_mb as f64, 1.0, 1024.0),
             ("ssh.connect_seconds", s.ssh.connect_seconds as f64, 1.0, 600.0),
             ("ssh.timeout_seconds", s.ssh.timeout_seconds as f64, 1.0, 3600.0),
@@ -727,6 +726,13 @@ impl Loaded {
                     "language.languages",
                     format!("there is no word list \"{lang}\". Known: auto, {}", crate::text::LANGUAGES.join(", ")),
                 );
+            }
+        }
+        for name in &s.serve.variables {
+            if name == "HOME" {
+                bad("serve.variables", "use --home for the home folder".into());
+            } else if name.is_empty() || name.starts_with("THREADGREP_") {
+                bad("serve.variables", format!("\"{name}\" is not a variable of a tool"));
             }
         }
         for (key, ids) in [("search.only_sources", &s.search.only_sources), ("serve.sources", &s.serve.sources)] {

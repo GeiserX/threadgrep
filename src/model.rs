@@ -57,6 +57,9 @@ pub struct Conversation {
     /// A title the tool or its user gave. Leave it empty when there is none:
     /// the first message is then shown as the title, and is not searched twice.
     pub title: Option<String>,
+    /// Titles that it had before, and those that are not shown. The exclusion
+    /// list of `serve` looks at them.
+    pub titles: Vec<String>,
     /// Every working folder the conversation recorded, the first one first.
     pub folders: Vec<String>,
     pub archived: bool,
@@ -79,6 +82,11 @@ impl Conversation {
 
     pub fn key(&self) -> String {
         format!("{}:{}", self.source, self.id)
+    }
+
+    /// Gives it another title and remembers the one before.
+    pub fn retitle(&mut self, title: Option<String>) {
+        self.titles.extend(std::mem::replace(&mut self.title, title));
     }
 
     /// Records a working folder once.

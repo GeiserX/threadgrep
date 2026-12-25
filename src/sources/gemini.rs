@@ -15,11 +15,11 @@
 //! Qwen Code began as a fork and wrote the same files, so `qwen.rs` uses the
 //! readers here too.
 
-use super::{Adapter, Ask, Place, Unit, records, stem};
+use super::{Adapter, Ask, Place, Unit, names_in, records, stem};
 use crate::context::{Ctx, Env};
 use crate::injected;
 use crate::json::{self, Raw};
-use crate::lines;
+use crate::lines::{self, Guard};
 use crate::model::{Conversation, Message, Role};
 use serde::Deserialize;
 use serde_json::Value;
@@ -40,7 +40,7 @@ pub(super) struct Family {
     /// Further places to look for the names of working folders.
     pub homes: Vec<PathBuf>,
     /// Working folders that only this tool knows of.
-    pub folders: fn(&Path) -> Vec<String>,
+    pub folders: fn(&Path, &mut bool) -> Vec<String>,
     /// True when the session has a file elsewhere, so that the bare list of
     /// typed messages is not needed.
     pub recorded: fn(home: &Path, folder: Option<&str>, id: &str) -> bool,
@@ -192,7 +192,7 @@ impl Adapter for Gemini {
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let family =
-            Family { id: ID, homes: self.default_roots(&ctx.env), folders: |_| vec![], recorded: |_, _, _| false };
+            Family { id: ID, homes: self.default_roots(&ctx.env), folders: |_, _| vec![], recorded: |_, _, _| false };
         read(&family, unit, ask, ctx, sink);
     }
 }
@@ -245,6 +245,7 @@ struct Session {
     id: Option<String>,
     hash: Option<String>,
     title: Option<String>,
+    titles: Vec<String>,
     directories: Vec<String>,
     subagent: bool,
     parent: Option<String>,
@@ -269,11 +270,12 @@ fn session(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn Fn
     let mut s = Session::default();
     if is_json(&unit.path) {
         let Some(text) = whole(family.id, unit, ctx) else { return };
+        ctx.hear(&text);
         let Ok(r) = serde_json::from_str::<Record>(&text) else {
-            return ctx.report.warn(family.id, "a file is not valid JSON and was skipped", Some(&unit.path));
+            return ctx.warn(family.id, "a file is not valid JSON and was skipped", Some(&unit.path));
         };
         if r.session_id.is_none() || r.messages.is_none() {
-            return ctx.report.warn(family.id, "a file has an unknown shape and was skipped", Some(&unit.path));
+            return ctx.warn(family.id, "a file has an unknown shape and was skipped", Some(&unit.path));
         }
         s.apply(&r, 1, ask);
     } else {
@@ -281,6 +283,10 @@ fn session(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn Fn
             s.apply(&serde_json::from_str(line).ok()?, number, ask);
             Some(())
         });
+    }
+    if s.id.is_none() && ctx.lost().unit {
+        // The first line also tells which session started this one.
+        ctx.lose_source(family.id);
     }
     let name = stem(&unit.path);
     // A subagent lies in a folder named after the session that started it.
@@ -299,9 +305,10 @@ fn session(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn Fn
     };
     let mut c = Conversation::new(family.id, id);
     c.title = s.title;
+    c.titles = s.titles;
     c.subagent = subagent;
     c.parent = parent.map(|p| format!("{}:{p}", family.id));
-    if let Some(folder) = project(unit).and_then(|p| folder(family, p, s.hash.as_deref())) {
+    if let Some(folder) = project(unit).and_then(|p| folder(family, p, s.hash.as_deref(), ctx)) {
         c.add_folder(&folder);
     }
     s.directories.iter().for_each(|d| c.add_folder(d));
@@ -335,7 +342,9 @@ impl Session {
     fn about(&mut self, r: &Record, number: u64, ask: &Ask) {
         self.id = json::string(r.session_id).filter(|i| !i.is_empty()).or(self.id.take());
         self.hash = json::string(r.project_hash).or(self.hash.take());
-        self.title = json::string(r.summary).filter(|t| !t.trim().is_empty()).or(self.title.take());
+        if let Some(title) = json::string(r.summary).filter(|t| !t.trim().is_empty()) {
+            self.titles.extend(self.title.replace(title));
+        }
         self.directories.extend(json::list(r.directories).into_iter().filter_map(|d| json::string(Some(d))));
         self.subagent |= json::cow(r.kind).is_some_and(|k| k == "subagent");
         if let Some(meta) = r.subagent_metadata.and_then(|m| serde_json::from_str::<Record>(m.get()).ok()) {
@@ -578,7 +587,7 @@ fn typed(text: &str) -> Option<String> {
 fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
     let Some(text) = whole(family.id, unit, ctx) else { return };
     let Ok(list) = serde_json::from_str::<Vec<&RawValue>>(&text) else {
-        return ctx.report.warn(family.id, "a file is not valid JSON and was skipped", Some(&unit.path));
+        return ctx.warn(family.id, "a file is not valid JSON and was skipped", Some(&unit.path));
     };
     let mut sessions: BTreeMap<String, Vec<Message>> = BTreeMap::new();
     let mut bad = 0;
@@ -588,6 +597,7 @@ fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversati
             bad += 1;
             continue;
         };
+        ctx.hear_about(&id, list[i].get());
         if json::cow(e.speaker).is_some_and(|s| s == "user")
             && let Some(text) = json::cow(e.message).and_then(|t| typed(&t))
         {
@@ -595,16 +605,21 @@ fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversati
             sessions.entry(id).or_default().push(Message::new(key, json::time(e.timestamp), Role::User, text));
         }
     }
-    ctx.report.warn_many(family.id, "entries are not valid records and were skipped", Some(&unit.path), bad);
+    ctx.warn_many(family.id, "entries are not valid records and were skipped", Some(&unit.path), bad);
+    if bad > 0 {
+        // They do not say to which session they belong.
+        ctx.lose_source(family.id);
+    }
     let Some(project) = unit.path.parent() else { return };
-    let files: Vec<String> = names(&project.join("chats"));
-    let folder = folder(family, project, None);
+    let files: Vec<String> = names_in(family.id, &project.join("chats"), ctx);
+    let folder = folder(family, project, None, ctx);
     for (id, messages) in sessions {
         let ending = format!("{}.json", short_ending(&file_part(&id)));
         let home = home_of(project);
-        if files.iter().any(|f| f.starts_with("session-") && f.contains(&ending))
-            || home.is_some_and(|h| (family.recorded)(h, folder.as_deref(), &id))
-        {
+        let twice = files.iter().any(|f| f.starts_with("session-") && f.contains(&ending))
+            || home.is_some_and(|h| (family.recorded)(h, folder.as_deref(), &id));
+        // What only this list has still counts for the exclusion list.
+        if twice && !ctx.listens() {
             continue;
         }
         let mut c = Conversation::new(family.id, id);
@@ -618,17 +633,18 @@ fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversati
 /// A conversation saved under a name with `/chat save`.
 fn checkpoint(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
     let Some(text) = whole(family.id, unit, ctx) else { return };
+    ctx.hear(&text);
     let turns = match serde_json::from_str::<&RawValue>(&text) {
         // At first the file was only the list.
         Ok(raw) if raw.get().starts_with('[') => json::list(Some(raw)),
         Ok(raw) => match serde_json::from_str::<Turn>(raw.get()) {
             Ok(Turn { history: Some(h), .. }) if h.get().starts_with('[') => json::list(Some(h)),
-            _ => return ctx.report.warn(family.id, "a file has an unknown shape and was skipped", Some(&unit.path)),
+            _ => return ctx.warn(family.id, "a file has an unknown shape and was skipped", Some(&unit.path)),
         },
-        Err(_) => return ctx.report.warn(family.id, "a file is not valid JSON and was skipped", Some(&unit.path)),
+        Err(_) => return ctx.warn(family.id, "a file is not valid JSON and was skipped", Some(&unit.path)),
     };
     let name = stem(&unit.path);
-    let folder = unit.path.parent().and_then(|p| folder(family, p, None));
+    let folder = unit.path.parent().and_then(|p| folder(family, p, None, ctx));
     // The same name can be used in every project. A project that got a short
     // name keeps a copy below its hash, so both get the hash.
     let project = unit.path.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
@@ -661,7 +677,7 @@ fn checkpoint(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn
             c.messages.extend(thoughts.chain(tools).map(|(role, t)| Message::new(&key, None, role, t).hidden()));
         }
     }
-    ctx.report.warn_many(family.id, "entries are not valid records and were skipped", Some(&unit.path), bad);
+    ctx.warn_many(family.id, "entries are not valid records and were skipped", Some(&unit.path), bad);
     sink(c);
 }
 
@@ -673,14 +689,14 @@ pub(super) fn is_json(path: &Path) -> bool {
 
 /// Reads a file that has to be parsed in one piece.
 fn whole(source: &str, unit: &Unit, ctx: &Ctx) -> Option<String> {
-    match read_capped(&unit.path, ctx.max_line) {
+    match read_capped(&unit.path, ctx.max_line, ctx.guard()) {
         Ok(Some(bytes)) => Some(text_of(bytes)),
         Ok(None) => {
-            ctx.report.warn(source, "a file is larger than limits.line_mb and was skipped", Some(&unit.path));
+            ctx.warn(source, "a file is larger than limits.line_mb and was skipped", Some(&unit.path));
             None
         }
         Err(e) => {
-            ctx.report.warn(source, format!("a file cannot be read: {}", e.kind()), Some(&unit.path));
+            ctx.warn(source, format!("a file cannot be read: {}", lines::why(&e)), Some(&unit.path));
             None
         }
     }
@@ -691,17 +707,37 @@ pub(super) fn text_of(bytes: Vec<u8>) -> String {
 }
 
 /// `None` when the file is larger than the cap.
-pub(super) fn read_capped(path: &Path, max: usize) -> std::io::Result<Option<Vec<u8>>> {
+pub(super) fn read_capped(path: &Path, max: usize, guard: Guard) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
-    lines::open(path)?.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    lines::open(path, guard)?.take(max as u64 + 1).read_to_end(&mut bytes)?;
     Ok((bytes.len() <= max).then_some(bytes))
 }
 
-/// The names in a folder, or none when it cannot be read.
-pub(super) fn names(folder: &Path) -> Vec<String> {
-    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-    entries.map(|e| e.file_name().to_string_lossy().into_owned()).collect()
+/// The names in a folder. `whole` becomes false when some cannot be read.
+pub(super) fn names(folder: &Path, whole: &mut bool) -> Vec<String> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) => {
+            *whole &= is_missing(&e);
+            return vec![];
+        }
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => out.push(entry.file_name().to_string_lossy().into_owned()),
+            Err(_) => *whole = false,
+        }
+    }
+    out
 }
+
+pub(super) fn is_missing(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+}
+
+/// What the small files beside the sessions may cost.
+pub(super) const SMALL: Guard = Guard { deadline: None, max_unpacked: 1 << 30 };
 
 /// `tmp/<project>` of a session file.
 fn project(unit: &Unit) -> Option<&Path> {
@@ -721,56 +757,89 @@ struct Known {
     folder: String,
 }
 
+/// All of them, and whether every place for them could be read.
+type Folders = (Vec<Known>, bool);
+
 /// The tool and its folder.
 type Home = (&'static str, PathBuf);
 
 thread_local! {
     /// Many session files share a home, and finding its folders takes many reads.
-    static KNOWN: RefCell<HashMap<Home, Rc<Vec<Known>>>> = RefCell::default();
+    static KNOWN: RefCell<HashMap<Home, Rc<Folders>>> = RefCell::default();
 }
 
 /// The working folder behind `tmp/<name>`. A hash cannot be turned back, so it
 /// is compared with the hashes of all folders that the tool wrote down.
-fn folder(family: &Family, project: &Path, hash: Option<&str>) -> Option<String> {
-    let name = project.file_name()?.to_string_lossy();
-    let home = home_of(project)?;
-    let near = known(family, home);
-    if let Some(k) = near.iter().find(|k| k.name.as_deref() == Some(&*name)) {
-        return Some(k.folder.clone());
+fn folder(family: &Family, project: &Path, hash: Option<&str>, ctx: &Ctx) -> Option<String> {
+    let found = look_up(family, project, hash);
+    if found.is_err() {
+        ctx.warn(family.id, "a list of working folders cannot be read, so a folder is missing", Some(project));
     }
-    std::iter::once(home).chain(family.homes.iter().map(PathBuf::as_path)).find_map(|h| {
-        let all = known(family, h);
-        all.iter().find(|k| k.hash == name || hash == Some(&*k.hash)).map(|k| k.folder.clone())
-    })
+    found.unwrap_or_default()
 }
 
-fn known(family: &Family, home: &Path) -> Rc<Vec<Known>> {
+/// An error when it is not found and something could not be read.
+fn look_up(family: &Family, project: &Path, hash: Option<&str>) -> Result<Option<String>, ()> {
+    let (Some(name), Some(home)) = (project.file_name(), home_of(project)) else { return Ok(None) };
+    let name = name.to_string_lossy();
+    let near = known(family, home);
+    if let Some(k) = near.0.iter().find(|k| k.name.as_deref() == Some(&*name)) {
+        return Ok(Some(k.folder.clone()));
+    }
+    let mut whole = near.1;
+    for home in std::iter::once(home).chain(family.homes.iter().map(PathBuf::as_path)) {
+        let all = known(family, home);
+        if let Some(k) = all.0.iter().find(|k| k.hash == name || hash == Some(&*k.hash)) {
+            return Ok(Some(k.folder.clone()));
+        }
+        whole &= all.1;
+    }
+    if whole { Ok(None) } else { Err(()) }
+}
+
+fn known(family: &Family, home: &Path) -> Rc<Folders> {
     let key = (family.id, home.to_owned());
     if let Some(found) = KNOWN.with_borrow(|k| k.get(&key).cloned()) {
         return found;
     }
-    let small = |path: PathBuf| read_capped(&path, 4 << 20).ok().flatten().map(text_of);
-    let object = |path: PathBuf| match serde_json::from_str(&small(path)?) {
+    let mut whole = true;
+    let small = |path: PathBuf, whole: &mut bool| match read_capped(&path, 4 << 20, SMALL) {
+        Ok(Some(bytes)) => Some(text_of(bytes)),
+        Ok(None) => {
+            *whole = false;
+            None
+        }
+        Err(e) => {
+            *whole &= is_missing(&e);
+            None
+        }
+    };
+    let object = |path: PathBuf, whole: &mut bool| match serde_json::from_str(&small(path, whole)?) {
         Ok(Value::Object(map)) => Some(map),
-        _ => None,
+        _ => {
+            *whole = false;
+            None
+        }
     };
     let mut found: Vec<(Option<String>, String)> = Vec::new();
     for place in ["tmp", "history"] {
-        for name in names(&home.join(place)) {
-            if let Some(folder) = small(home.join(place).join(&name).join(".project_root")) {
+        for name in names(&home.join(place), &mut whole) {
+            if let Some(folder) = small(home.join(place).join(&name).join(".project_root"), &mut whole) {
                 found.push((Some(name), folder.trim().to_owned()));
             }
         }
     }
-    if let Some(Value::Object(map)) = object(home.join("projects.json")).and_then(|mut o| o.remove("projects")) {
+    if let Some(Value::Object(map)) =
+        object(home.join("projects.json"), &mut whole).and_then(|mut o| o.remove("projects"))
+    {
         found.extend(map.into_iter().map(|(folder, name)| (name.as_str().map(str::to_owned), folder)));
     }
-    let trusted = object(home.join("trustedFolders.json")).unwrap_or_default();
+    let trusted = object(home.join("trustedFolders.json"), &mut whole).unwrap_or_default();
     found.extend(trusted.into_iter().map(|(folder, _)| (None, folder)));
-    found.extend((family.folders)(home).into_iter().map(|f| (None, f)));
+    found.extend((family.folders)(home, &mut whole).into_iter().map(|f| (None, f)));
     found.retain(|(_, folder)| !folder.is_empty());
     let all = found.into_iter().map(|(name, folder)| Known { name, hash: sha256(&folder), folder });
-    let all = Rc::new(all.collect::<Vec<_>>());
+    let all = Rc::new((all.collect::<Vec<_>>(), whole));
     KNOWN.with_borrow_mut(|k| k.insert(key, all.clone()));
     all
 }

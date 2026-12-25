@@ -97,6 +97,7 @@ impl Adapter for Zed {
         let sidebar = sidebar(&unit.path, ctx);
         let mut all: Vec<Conversation> = Vec::new();
         let mut trouble = Trouble::default();
+        db::listen(ID, &unit.path, &OWNERS, ctx);
         let result = db::read(&unit.path, ctx.deadline, |db| {
             all.clear();
             trouble = Trouble::default();
@@ -105,29 +106,28 @@ impl Adapter for Zed {
         match result {
             Ok(true) => {}
             Ok(false) => {
-                ctx.report.warn(ID, "the database has an unknown layout, probably from another version", path);
+                ctx.warn(ID, "the database has an unknown layout, probably from another version", path);
             }
-            Err(why) => ctx.report.warn(ID, format!("the database {why}"), path),
+            Err(why) => ctx.warn(ID, format!("the database {why}"), path),
         }
-        ctx.report.warn_many(ID, "threads are damaged and were skipped", path, trouble.threads);
-        ctx.report.warn_many(ID, "threads are larger than 512 MB and were skipped", path, trouble.large);
-        ctx.report.warn_many(
-            ID,
-            "threads have an unknown version, so something in them may be missing",
-            path,
-            trouble.versions,
-        );
-        ctx.report.warn_many(ID, "messages are not in a known form and were skipped", path, trouble.messages);
+        ctx.warn_many(ID, "threads have no id and were skipped", path, trouble.nameless);
+        ctx.note(ID, "threads are damaged and were skipped", path, trouble.threads);
+        ctx.note(ID, "threads are larger than 512 MB and were skipped", path, trouble.large);
+        ctx.note(ID, "threads have an unknown version, so something in them may be missing", path, trouble.versions);
+        ctx.note(ID, "messages are not in a known form and were skipped", path, trouble.messages);
         for mut c in all {
             if let Some(entry) = sidebar.get(&c.id) {
                 c.archived = entry.archived;
-                c.title = title(entry.title.clone()).or(c.title);
+                c.titles.extend(entry.titles.iter().chain(&c.title).cloned());
+                c.title = title(entry.titles.first().cloned()).or(c.title);
                 entry.folders.iter().for_each(|f| c.add_folder(f));
             }
             sink(c);
         }
     }
 }
+
+const OWNERS: db::Owners = db::Owners { main: &[("threads", "id")], columns: &[], through: &[] };
 
 /// The older chat of Zed, one file per conversation. It is another format.
 fn text_threads(folder: PathBuf) -> Option<(PathBuf, String)> {
@@ -138,6 +138,7 @@ fn text_threads(folder: PathBuf) -> Option<(PathBuf, String)> {
 
 #[derive(Default)]
 struct Trouble {
+    nameless: u64,
     threads: u64,
     large: u64,
     versions: u64,
@@ -146,7 +147,8 @@ struct Trouble {
 
 struct Entry {
     archived: bool,
-    title: Option<String>,
+    /// One for each release channel that has one.
+    titles: Vec<String>,
     folders: Vec<String>,
 }
 
@@ -162,7 +164,7 @@ fn sidebar(threads: &Path, ctx: &Ctx) -> HashMap<String, Entry> {
     let Some(data) = threads.parent().and_then(Path::parent) else { return out };
     for channel in ["stable", "preview", "nightly", "dev"] {
         let path = data.join(format!("db/0-{channel}/db.sqlite"));
-        if !path.is_file() {
+        if matches!(path.try_exists(), Ok(false)) {
             continue;
         }
         let read = db::read(&path, ctx.deadline, |db| {
@@ -181,20 +183,23 @@ fn sidebar(threads: &Path, ctx: &Ctx) -> HashMap<String, Entry> {
             let found = stmt.query_map([], |r| {
                 let (paths, order) = (text(r, 3).unwrap_or_default(), text(r, 4).unwrap_or_default());
                 let folders = in_order(&paths, &order).into_iter().map(str::to_owned).collect();
-                Ok((r.get::<_, String>(0)?, Entry { archived: r.get(1)?, title: text(r, 2), folders }))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    Entry { archived: r.get(1)?, titles: text(r, 2).into_iter().collect(), folders },
+                ))
             })?;
-            Ok(found.flatten().collect())
+            found.collect()
         });
         match read {
             Ok(found) => {
                 for (id, new) in found {
-                    let entry = out.entry(id).or_insert(Entry { archived: true, title: None, folders: vec![] });
+                    let entry = out.entry(id).or_insert(Entry { archived: true, titles: vec![], folders: vec![] });
                     entry.archived &= new.archived;
-                    entry.title = entry.title.take().or(new.title);
+                    entry.titles.extend(new.titles);
                     entry.folders.extend(new.folders);
                 }
             }
-            Err(why) => ctx.report.warn(
+            Err(why) => ctx.warn(
                 ID,
                 format!("which threads are archived is not known: the sidebar database {why}"),
                 Some(&path),
@@ -235,12 +240,13 @@ fn rows(
             break;
         }
         let Some(id) = text(row, 0) else {
-            trouble.threads += 1;
+            trouble.nameless += 1;
             continue;
         };
         let when = text(row, 2).and_then(|t| time::parse(&t));
         let wanted = ask.subagents || ask.id.is_some();
         let mut c = Conversation::new(ID, id);
+        c.titles.extend(text(row, 1));
         c.title = title(text(row, 1));
         c.parent = text(row, 3).filter(|p| !p.is_empty());
         // Most of the work is in the document, so look at the columns first.
@@ -250,26 +256,32 @@ fn rows(
         for folder in in_order(&text(row, 4).unwrap_or_default(), &text(row, 5).unwrap_or_default()) {
             c.add_folder(folder);
         }
-        let json = match document(text(row, 6).as_deref(), row.get_ref(7)?) {
+        let json = match document(text(row, 6).as_deref(), row.get_ref(7)?, ctx) {
             Ok(Some(json)) => json,
             Ok(None) => {
+                ctx.lose(c.key());
                 trouble.large += 1;
                 continue;
             }
             Err(()) => {
+                ctx.lose(c.key());
                 trouble.threads += 1;
                 continue;
             }
         };
+        ctx.hear_about(&c.id, &json);
         let Ok(thread) = serde_json::from_str::<Thread>(&json) else {
+            ctx.lose(c.key());
             trouble.threads += 1;
             continue;
         };
         if thread.messages.is_none_or(|m| !m.get().starts_with('[')) {
+            ctx.lose(c.key());
             trouble.threads += 1;
             continue;
         }
         if thread.version.is_some_and(|v| !matches!(v.get(), "\"0.1.0\"" | "\"0.2.0\"" | "\"0.3.0\"" | "null")) {
+            ctx.lose(c.key());
             trouble.versions += 1;
         }
         if c.parent.is_none() {
@@ -297,6 +309,7 @@ fn rows(
                 .and_then(|m| if m.get("role").is_some() { old(&m, &mut out) } else { new(&m, &mut out) })
                 .is_none()
             {
+                ctx.lose(format!("{ID}:{}", c.id));
                 trouble.messages += 1;
             }
         }
@@ -318,14 +331,14 @@ fn in_order<'a>(paths: &'a str, order: &str) -> Vec<&'a str> {
 }
 
 /// The JSON text of a thread, `None` when it is too large.
-fn document<'a>(kind: Option<&str>, data: ValueRef<'a>) -> Result<Option<Cow<'a, str>>, ()> {
+fn document<'a>(kind: Option<&str>, data: ValueRef<'a>, ctx: &Ctx) -> Result<Option<Cow<'a, str>>, ()> {
     let (ValueRef::Blob(bytes) | ValueRef::Text(bytes)) = data else { return Err(()) };
     match kind {
         Some("json") => Ok(Some(String::from_utf8_lossy(bytes))),
         Some("zstd") => {
             let mut out = Vec::new();
             let reader = zstd::stream::read::Decoder::new(bytes).map_err(|_| ())?;
-            reader.take(MAX_THREAD + 1).read_to_end(&mut out).map_err(|_| ())?;
+            crate::lines::unpacked(reader, ctx.guard()).take(MAX_THREAD + 1).read_to_end(&mut out).map_err(|_| ())?;
             if out.len() as u64 > MAX_THREAD {
                 return Ok(None);
             }
@@ -768,5 +781,20 @@ mod tests {
             let (all, warnings) = store.read(&ask);
             assert!(!all.is_empty() && !warnings.is_empty());
         }
+    }
+
+    #[test]
+    fn the_exclusion_list_hears_every_column() {
+        let store = Store::new(&format!("{FIRST}{LATER}"));
+        store.add("a", "zstd", &zstd(&NOW.replacen('{', "{\"odd\":\"Juniper Bay\",", 1)));
+        store.add("b", "json", NOW.as_bytes());
+        store.add("c", "zstd", b"no zstd");
+        let (heard, lost) = listen_to(&Zed, store.0.path());
+        assert_eq!(heard, ["a"]);
+        assert!(!lost.unit && lost.names.iter().eq(["zed:c"]), "{lost:?}");
+        // The sidebar has folders and titles, so without it nothing is sure.
+        store.sidebar("stable", "create table t(x)");
+        std::fs::write(store.0.path().join("db/0-stable/db.sqlite"), "no database, whatever the name says").unwrap();
+        assert!(listen_to(&Zed, store.0.path()).1.unit);
     }
 }

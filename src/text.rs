@@ -443,7 +443,13 @@ pub fn clean(text: &str) -> String {
                 }
             }
             c if c.is_control() => {}
-            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}' => {}
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{2028}'
+            | '\u{2029}' => {}
             c => out.push(c),
         }
     }
@@ -621,6 +627,7 @@ mod tests {
         assert_eq!(clean("a\u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{1b}\\b"), "alinkb");
         assert_eq!(clean("a\u{1b}]52;c;unfinished\nnext"), "a\nnext");
         assert_eq!(clean("a\u{9b}2Jb\rc\u{8}\u{7f}\u{202e}d"), "abcd");
+        assert_eq!(clean("a\u{61c}b\u{200f}c"), "abc");
         assert_eq!(clean("tab\tand 👩‍💻"), "tab\tand 👩‍💻");
     }
 

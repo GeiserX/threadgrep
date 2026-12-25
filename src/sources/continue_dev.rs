@@ -7,7 +7,7 @@
 //! `extensions/cli/src/session.ts`, `extensions/cli/src/compaction.ts`; for
 //! older versions the first three at tags v0.8.20-vscode and v0.9.200-vscode.
 
-use super::cline::{Memo, load};
+use super::cline::{Memo, load, load_own};
 use super::{Adapter, Ask, Unit, stem};
 use crate::context::{Ctx, Env};
 use crate::injected;
@@ -44,6 +44,8 @@ struct Listed<'a> {
     session_id: Raw<'a>,
     #[serde(borrow)]
     date_created: Raw<'a>,
+    #[serde(borrow)]
+    title: Raw<'a>,
 }
 
 #[derive(Deserialize)]
@@ -109,8 +111,11 @@ struct Reasoning<'a> {
     end_at: Raw<'a>,
 }
 
-/// When each session was created. `None` when the list is damaged.
-static LISTS: Memo<Option<HashMap<String, i64>>> = Memo::new();
+/// When a session was created, and its title in the list.
+type Entry = (Option<i64>, Option<String>);
+
+/// The list of all sessions, and whether all of it was valid.
+static LISTS: Memo<(HashMap<String, Entry>, bool)> = Memo::new();
 
 impl Adapter for Continue {
     fn id(&self) -> &str {
@@ -144,6 +149,10 @@ impl Adapter for Continue {
         Some("CONTINUE_GLOBAL_DIR")
     }
 
+    fn owners(&self, unit: &Unit) -> Option<Vec<String>> {
+        Some(vec![format!("{ID}:{}", stem(&unit.path))])
+    }
+
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
         stem(&unit.path) == id
     }
@@ -154,15 +163,15 @@ impl Adapter for Continue {
         if id == "sessions" {
             return;
         }
-        let Some(text) = load(ID, &unit.path, ctx) else { return };
+        let Some(text) = load_own(ID, &unit.path, ctx) else { return };
         let path = Some(unit.path.as_path());
         if serde_json::from_str::<&RawValue>(&text).is_err() {
-            return ctx.report.warn(ID, "a file is damaged and was skipped", path);
+            return ctx.warn(ID, "a file is damaged and was skipped", path);
         }
         let session = object::<Session>(&text);
         let history = session.as_ref().and_then(|s| serde_json::from_str::<Vec<&RawValue>>(s.history?.get()).ok());
         let (Some(session), Some(history)) = (session, history) else {
-            return ctx.report.warn(ID, "a session has an unknown layout, probably from another version", path);
+            return ctx.warn(ID, "a session has an unknown layout, probably from another version", path);
         };
         let mut c = Conversation::new(ID, id);
         if let Some(folder) = json::cow(session.workspace_directory) {
@@ -170,7 +179,9 @@ impl Adapter for Continue {
         }
         // Messages have no time of their own. The best known time is that of
         // the last reasoning before them, or else the start of the session.
-        let mut when = created(&unit.path, &c.id, ctx);
+        let (mut when, listed) = in_list(&unit.path, &c.id, ctx);
+        c.titles.extend(listed);
+        c.titles.extend(json::string(session.title));
         let mut bad = 0;
         for (i, raw) in history.iter().enumerate() {
             if ctx.expired() {
@@ -178,7 +189,7 @@ impl Adapter for Continue {
             }
             bad += u64::from(item(raw.get(), i + 1, &mut when, ask, &mut c.messages).is_none());
         }
-        ctx.report.warn_many(ID, "messages are not valid records and were skipped", path, bad);
+        ctx.warn_many(ID, "messages are not valid records and were skipped", path, bad);
         c.title = json::string(session.title).filter(|t| {
             // Without a model for titles, the first message is the title.
             let start = t.trim().trim_end_matches("...").trim_end();
@@ -189,23 +200,34 @@ impl Adapter for Continue {
     }
 }
 
-fn created(path: &Path, id: &str, ctx: &Ctx) -> Option<i64> {
-    let folder = path.parent()?;
-    let list = ["", ".zst", ".gz"].map(|end| folder.join(format!("sessions.json{end}")));
-    let list = list.into_iter().find(|p| p.is_file())?;
-    let known = LISTS.get(&list, || {
-        let text = load(ID, &list, ctx)?;
-        if text.trim().is_empty() {
-            return Some(HashMap::new());
+fn in_list(path: &Path, id: &str, ctx: &Ctx) -> Entry {
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let lists = ["", ".zst", ".gz"].map(|end| folder.join(format!("sessions.json{end}")));
+    for list in lists {
+        let known = LISTS.get(ID, &list, ctx, || {
+            let mut known = HashMap::new();
+            let text = load(ID, &list, ctx);
+            if text.as_ref().is_some_and(|t| t.trim().is_empty()) {
+                return (known, true);
+            }
+            let entries = text.as_deref().and_then(|t| serde_json::from_str::<Vec<&RawValue>>(t).ok());
+            let mut whole = entries.is_some();
+            for raw in entries.unwrap_or_default() {
+                let entry = object::<Listed>(raw.get());
+                match entry.and_then(|e| Some((json::string(e.session_id)?, e))) {
+                    Some((id, e)) => _ = known.insert(id, (date(e.date_created), json::string(e.title))),
+                    None => whole = false,
+                }
+            }
+            (known, whole)
+        });
+        let Some((known, whole)) = known.as_deref() else { continue };
+        if !whole && !known.contains_key(id) {
+            ctx.warn(ID, "sessions.json is damaged, so messages may have no time", Some(&list));
         }
-        let entries: Vec<&RawValue> = serde_json::from_str(&text).ok()?;
-        let entries = entries.into_iter().filter_map(|e| object::<Listed>(e.get()));
-        Some(entries.filter_map(|e| Some((json::string(e.session_id)?, date(e.date_created)?))).collect())
-    })?;
-    if known.is_none() {
-        ctx.report.warn(ID, "sessions.json is damaged, so messages may have no time", Some(&list));
+        return known.get(id).cloned().unwrap_or_default();
     }
-    known.as_ref().as_ref()?.get(id).copied()
+    Entry::default()
 }
 
 /// Milliseconds since 1970, written as a string.

@@ -124,7 +124,8 @@ pub fn command(resume: &Resume) -> String {
     }
     for (name, value) in &resume.env {
         // A name from another computer is not trusted to be only a name.
-        if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        let may_start = |c: char| c.is_ascii_alphabetic() || c == '_';
+        if name.starts_with(may_start) && name.chars().all(|c| may_start(c) || c.is_ascii_digit()) {
             let _ = write!(out, "{name}={} ", quote(value));
         }
     }
@@ -323,7 +324,13 @@ mod tests {
     fn a_command_from_elsewhere_stays_one_command() {
         let resume = Resume {
             folder: Some("/w/$(touch x)\n; reboot".into()),
-            env: [("A".into(), "b c".into()), ("X;reboot;".into(), "1".into())].into(),
+            env: [
+                ("A".into(), "b c".into()),
+                ("X;reboot;".into(), "1".into()),
+                ("".into(), "2".into()),
+                ("1BAD".into(), "3".into()),
+            ]
+            .into(),
             argv: vec!["claude".into(), "--resume".into(), "`x`\u{1b}[2J".into()],
         };
         assert_eq!(command(&resume), "cd '/w/$(touch x) ; reboot' && A='b c' claude --resume '`x`'");

@@ -21,5 +21,6 @@ pub mod protocol;
 pub mod remote;
 pub mod serve;
 pub mod sources;
+mod squeeze;
 pub mod text;
 pub mod time;

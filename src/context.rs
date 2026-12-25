@@ -1,10 +1,12 @@
 //! What a search run shares: where it may look, how long, and what went wrong.
 
+use crate::exclude::{Exclusions, Heard};
+use crate::lines::Guard;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 /// The environment, passed in so that tests can replace it.
@@ -19,6 +21,19 @@ impl Env {
         let vars: BTreeMap<_, _> =
             std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
         Self { home: vars.get("HOME").map(PathBuf::from).unwrap_or_default(), vars }
+    }
+
+    /// The environment of `serve`. An ssh server can accept variables from the
+    /// caller, so the home folder comes from the account, and a variable counts
+    /// only after [`Env::keep`] was told its name by the serving side.
+    pub fn of_account(home: Option<PathBuf>) -> Option<Self> {
+        let account = || Some(nix::unistd::User::from_uid(nix::unistd::getuid()).ok()??.dir);
+        Some(Self { home: home.or_else(account).filter(|h| h.is_absolute())?, vars: BTreeMap::new() })
+    }
+
+    /// Takes over the variables with these names.
+    pub fn keep(&mut self, names: &[String], from: &Env) {
+        self.vars = from.vars.iter().filter(|(k, _)| names.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     }
 
     pub fn var(&self, name: &str) -> Option<&str> {
@@ -57,19 +72,12 @@ type Warnings = BTreeMap<(String, String), (u64, Option<String>)>;
 
 /// Collects problems from all threads and joins the ones that are alike.
 #[derive(Default)]
-pub struct Report {
+struct Report {
     warnings: Mutex<Warnings>,
 }
 
 impl Report {
-    pub fn warn(&self, source: &str, message: impl Into<String>, path: Option<&Path>) {
-        self.warn_many(source, message, path, 1);
-    }
-
-    pub fn warn_many(&self, source: &str, message: impl Into<String>, path: Option<&Path>, count: u64) {
-        if count == 0 {
-            return;
-        }
+    fn add(&self, source: &str, message: impl Into<String>, path: Option<&Path>, count: u64) {
         let mut all = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
         let entry = all.entry((source.to_owned(), message.into())).or_default();
         entry.0 += count;
@@ -78,7 +86,7 @@ impl Report {
         }
     }
 
-    pub fn take(&self) -> Vec<Warning> {
+    fn take(&self) -> Vec<Warning> {
         let mut all = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *all)
             .into_iter()
@@ -87,25 +95,180 @@ impl Report {
     }
 }
 
+/// What could not be read. The exclusion list hides everything that it could
+/// belong to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lost {
+    /// Something in the file or folder that is being read.
+    pub unit: bool,
+    /// Something that can belong to any conversation of these sources.
+    pub sources: BTreeSet<String>,
+    /// Something of these conversations, as `source:id`.
+    pub names: BTreeSet<String>,
+}
+
+impl Lost {
+    /// Not `unit`: that one is about another file or folder.
+    pub fn add(&mut self, other: Lost) {
+        self.sources.extend(other.sources);
+        self.names.extend(other.names);
+    }
+}
+
+/// What one reading of a file learned beside the conversations in it.
+#[derive(Default)]
+struct Notes {
+    lost: Lost,
+    /// The rules with a word somewhere in the file.
+    heard: Heard,
+    /// The same for one conversation of a file that holds several, by its id.
+    heard_by_id: HashMap<String, Heard>,
+    /// Links that were followed: where each stood and where it led.
+    followed: Vec<(PathBuf, PathBuf)>,
+}
+
 /// Passed to every adapter call.
+///
+/// There are two ways to report a problem, and the exclusion list of `serve`
+/// depends on the difference. After [`Ctx::warn`], everything that the file
+/// could belong to is hidden. [`Ctx::note`] is only for a problem that hides no
+/// text, title or folder, or whose conversation was named with [`Ctx::lose`].
+/// When in doubt, use `warn`.
 pub struct Ctx {
-    pub env: Env,
-    pub report: Report,
+    pub env: Arc<Env>,
     pub deadline: Option<Instant>,
     /// A longer line in a text file is skipped with a warning.
     pub max_line: usize,
-    stopped: AtomicBool,
+    /// A compressed file is read up to this size.
+    pub max_unpacked: u64,
+    /// For an adapter that can divide its work.
+    pub threads: usize,
+    report: Arc<Report>,
+    stopped: Arc<AtomicBool>,
+    list: Option<Arc<Exclusions>>,
+    notes: Mutex<Notes>,
 }
 
 impl Ctx {
-    pub fn new(env: Env, deadline: Option<Instant>) -> Self {
+    pub fn new(env: impl Into<Arc<Env>>, deadline: Option<Instant>) -> Self {
         Self {
-            env,
-            report: Report::default(),
+            env: env.into(),
             deadline,
             max_line: crate::lines::MAX_LINE,
-            stopped: AtomicBool::new(false),
+            max_unpacked: crate::lines::MAX_UNPACKED,
+            threads: 1,
+            report: Arc::default(),
+            stopped: Arc::default(),
+            list: None,
+            notes: Mutex::default(),
         }
+    }
+
+    /// For one file or folder: the same limits and warnings, and its own notes.
+    pub fn one(&self) -> Self {
+        Self {
+            env: self.env.clone(),
+            deadline: self.deadline,
+            max_line: self.max_line,
+            max_unpacked: self.max_unpacked,
+            threads: self.threads,
+            report: self.report.clone(),
+            stopped: self.stopped.clone(),
+            list: self.list.clone(),
+            notes: Mutex::default(),
+        }
+    }
+
+    /// The same limits with warnings of its own, which nobody sees. With a list,
+    /// it listens for the words in it.
+    pub fn quiet(&self, list: Option<Arc<Exclusions>>) -> Self {
+        Self { report: Arc::default(), stopped: Arc::default(), list, ..self.one() }
+    }
+
+    pub fn guard(&self) -> Guard {
+        Guard { deadline: self.deadline, max_unpacked: self.max_unpacked }
+    }
+
+    fn notes(&self) -> MutexGuard<'_, Notes> {
+        self.notes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Something was not read.
+    pub fn warn(&self, source: &str, message: impl Into<String>, path: Option<&Path>) {
+        self.warn_many(source, message, path, 1);
+    }
+
+    pub fn warn_many(&self, source: &str, message: impl Into<String>, path: Option<&Path>, count: u64) {
+        if count > 0 {
+            self.notes().lost.unit = true;
+            self.report.add(source, message, path, count);
+        }
+    }
+
+    /// A problem that leaves nothing out, or only what [`Ctx::lose`] named.
+    pub fn note(&self, source: &str, message: impl Into<String>, path: Option<&Path>, count: u64) {
+        if count > 0 {
+            self.report.add(source, message, path, count);
+        }
+    }
+
+    /// A part of this conversation, `source:id`, was not read.
+    pub fn lose(&self, name: impl Into<String>) {
+        self.notes().lost.names.insert(name.into());
+    }
+
+    /// Something was not read, and it can belong to any conversation of a source.
+    pub fn lose_source(&self, source: &str) {
+        self.notes().lost.sources.insert(source.to_owned());
+    }
+
+    pub fn lost(&self) -> Lost {
+        self.notes().lost.clone()
+    }
+
+    pub fn warnings(&self) -> Vec<Warning> {
+        self.report.take()
+    }
+
+    /// True when the words of an exclusion list are looked for in all that a
+    /// tool recorded. An adapter that reads more than it needs asks this first.
+    pub fn listens(&self) -> bool {
+        self.list.is_some()
+    }
+
+    /// Takes a record as it was stored, before anything is left out of it. It
+    /// counts for every conversation in the file.
+    pub fn hear(&self, record: &str) {
+        if let Some(list) = &self.list {
+            list.listen(record, &mut self.notes().heard);
+        }
+    }
+
+    /// The same for one conversation in a file that holds several.
+    pub fn hear_about(&self, id: &str, record: &str) {
+        let Some(list) = &self.list else { return };
+        // Threads listen at the same time, so this is not done under the lock.
+        let before = self.notes().heard_by_id.get(id).cloned().unwrap_or_default();
+        let mut heard = before.clone();
+        list.listen(record, &mut heard);
+        if heard != before {
+            self.notes().heard_by_id.entry(id.to_owned()).or_default().add(&heard);
+        }
+    }
+
+    pub fn heard(&self, id: &str) -> Heard {
+        let notes = self.notes();
+        let mut all = notes.heard.clone();
+        notes.heard_by_id.get(id).into_iter().for_each(|h| all.add(h));
+        all
+    }
+
+    pub fn follow(&self, from: PathBuf, to: PathBuf) {
+        self.notes().followed.push((from, to));
+    }
+
+    pub fn followed(&self) -> Vec<(PathBuf, PathBuf)> {
+        std::mem::take(&mut self.notes().followed)
     }
 
     /// True once the time limit has passed. An adapter that gets `true` stops

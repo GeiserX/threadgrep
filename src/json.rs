@@ -90,6 +90,67 @@ pub fn value_time(value: Option<&Value>) -> Option<i64> {
     }
 }
 
+/// Calls `each` with the place of every string in a JSON document, quotes
+/// included, and with whether it is a field name and whether it has escapes.
+/// False when this is not JSON. `each` may have been called by then.
+fn strings(json: &str, each: &mut dyn FnMut(std::ops::Range<usize>, bool, bool)) -> bool {
+    /// Only punctuation, numbers and the three words can be outside a string. A
+    /// plain text can start with a bracket too.
+    fn is_outside(text: &[u8]) -> bool {
+        text.split(|b| b.is_ascii_whitespace() || b"{}[],:".contains(b)).all(|word| {
+            matches!(word, b"" | b"true" | b"false" | b"null")
+                || matches!(word[0], b'-' | b'0'..=b'9') && word.iter().all(|b| b"+-.eE0123456789".contains(b))
+        })
+    }
+    let bytes = json.as_bytes();
+    if !matches!(json.trim_start().as_bytes().first(), Some(b'{' | b'[' | b'"')) {
+        return false;
+    }
+    let mut at = 0;
+    while let Some(start) = memchr::memchr(b'"', &bytes[at..]).map(|i| at + i) {
+        if !is_outside(&bytes[at..start]) {
+            return false;
+        }
+        let mut end = start + 1;
+        let mut escapes = false;
+        loop {
+            match memchr::memchr2(b'"', b'\\', &bytes[end..]).map(|i| end + i) {
+                Some(i) if bytes[i] == b'"' => {
+                    end = i + 1;
+                    break;
+                }
+                // The character after the backslash can be a quote.
+                Some(i) if i + 2 <= bytes.len() => (end, escapes) = (i + 2, true),
+                _ => return false,
+            }
+        }
+        at = end;
+        let is_name = bytes[at..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b':');
+        each(start..end, is_name, escapes);
+    }
+    is_outside(&bytes[at..])
+}
+
+/// True when the texts in it are all inside its strings.
+pub fn is_json(text: &str) -> bool {
+    strings(text, &mut |_, _, _| {})
+}
+
+/// Passes on every text in a JSON document, at any depth. A field name counts
+/// when it is more than a name. False when this is not JSON.
+pub fn texts(json: &str, each: &mut dyn FnMut(&str)) -> bool {
+    strings(json, &mut |place, is_name, escapes| {
+        let inner = &json[place.start + 1..place.end - 1];
+        if is_name && inner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return;
+        }
+        match escapes.then(|| parse::<String>(&json[place])).flatten() {
+            Some(text) => each(&text),
+            None => each(inner),
+        }
+    })
+}
+
 /// Parses one record. Bytes that are not UTF-8 are replaced, not refused.
 pub fn with_record<T>(bytes: &[u8], read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
     let text = String::from_utf8_lossy(bytes);
