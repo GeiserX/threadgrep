@@ -26,7 +26,7 @@ A change to scoring or to the splitting of words also needs the evaluation. [doc
 | `src/engine.rs` | Reads in parallel, scores, and joins the records of one conversation |
 | `src/text.rs` | Splits a wording into terms, finds them, and cleans text for the terminal |
 | `src/injected.rs` | Tells typed text from text that a tool added |
-| `src/policy.rs` | The restrictions of `threadgrep serve` |
+| `src/policy.rs`, `src/exclude.rs` | The restrictions of `threadgrep serve` |
 | `src/protocol.rs`, `src/serve.rs`, `src/remote.rs` | The request, the answering side and the asking side |
 | `src/config.rs` | Settings, their defaults and their checks |
 | `src/db.rs` | Opens SQLite databases without changing them |

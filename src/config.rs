@@ -106,6 +106,7 @@ pub struct Scoring {
     pub length_penalty: f64,
     pub length_unit: f64,
     pub whole_word_below: usize,
+    pub word_forms: bool,
     pub typos: bool,
     pub typo_min_length: usize,
     pub typo_weight: f64,
@@ -121,9 +122,10 @@ impl Default for Scoring {
             length_penalty: 0.08,
             length_unit: 500.0,
             whole_word_below: 4,
+            word_forms: true,
             typos: true,
             typo_min_length: 5,
-            typo_weight: 0.7,
+            typo_weight: 0.85,
             fold_accents: true,
         }
     }
@@ -227,6 +229,8 @@ pub struct Serve {
     pub sources: Vec<String>,
     pub archive: bool,
     pub hidden: bool,
+    /// A file with what no caller may see. Empty means none.
+    pub exclude_file: String,
     pub max_seconds: u64,
     pub max_results: usize,
     pub request_kb: usize,
@@ -239,6 +243,7 @@ impl Default for Serve {
             sources: vec![],
             archive: true,
             hidden: true,
+            exclude_file: String::new(),
             max_seconds: 50,
             max_results: 100,
             request_kb: 64,
@@ -670,6 +675,10 @@ impl Loaded {
             }
         };
         let is_source = |id: &str| known.contains(&id) || s.custom.contains_key(id);
+        // An empty name is a mistake, for example a variable that is not set.
+        if s.serve.exclude_file.trim().is_empty() && self.origins.contains_key("serve.exclude_file") {
+            bad("serve.exclude_file", "is empty. Name a file, or remove the setting".into());
+        }
 
         for (key, value, low, high) in [
             ("search.limit", s.search.limit as f64, 1.0, 1000.0),
@@ -799,6 +808,9 @@ impl Loaded {
         }
         for a in s.archives.iter().filter(|a| a.host.is_none()) {
             folder("archives.path".into(), &a.path);
+        }
+        if !s.serve.exclude_file.is_empty() {
+            folder("serve.exclude_file".into(), &s.serve.exclude_file);
         }
         s.serve.only_under.iter().for_each(|r| folder("serve.only_under".into(), r));
         out

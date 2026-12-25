@@ -49,6 +49,7 @@ The serving side sets these, with flags or in the `[serve]` section of its own c
 | `--only-source NAME` | `sources` | Only this tool. Can be repeated |
 | `--no-archive` | `archive = false` | No archived conversations and no archive folders |
 | `--no-hidden` | `hidden = false` | Never return injected instructions, thinking or tool text |
+| `--exclude-file FILE` | `exclude_file` | Leave out what an [exclusion list](#exclusion-list) names |
 | `--max-seconds N` | `max_seconds` | End every request after this time. The default is 50 |
 | | `max_results` | Most conversations in one answer. The default is 100 |
 | | `request_kb` | Largest request. The default is 64 KB |
@@ -65,7 +66,66 @@ The caller controls the bytes on standard input. threadgrep treats them as data:
 - When a restriction is set, warnings do not contain paths.
 - The config of the serving side can name archive folders. A caller can name some only when `serve` runs with `--allow-caller-roots`, and that flag cannot be combined with a restriction.
 - A request must arrive within 10 seconds.
-- If the config is not valid, or if a folder in a rule does not exist, `serve` refuses every request.
+- If the config is not valid, or if a folder in a rule does not exist, `serve` refuses every request. The answer does not say why, because the reason can quote the config. Run `threadgrep config check` on that computer to see it.
+
+## Exclusion list
+
+A folder rule says what a caller may see. An exclusion list says what no caller may see, wherever it is. It is a file of its own:
+
+```toml
+# ~/.config/threadgrep/exclude.toml
+
+# Conversations that ran in these folders. A path covers everything below it.
+# A name matches a folder with that name anywhere. * stands for any letters
+# inside a name, and ** for any number of folders.
+folders = ["~/clients/quarry", "juniper-*"]
+
+# Conversations with these words in the title. * stands for any text.
+titles = ["pay roll", "salary*2030"]
+
+# Conversations that are stored below these folders, such as the profile of
+# another account.
+roots = ["~/.claude-work"]
+
+# Conversations that contain one of these words, except in one folder.
+[[terms]]
+words = ["Juniper Bay"]
+except_folders = ["~/projects/shop"]
+
+# In that folder, only the messages that contain them are hidden.
+[[terms]]
+words = ["Juniper Bay"]
+hide = "messages"
+folders = ["~/projects/shop"]
+
+# A short word must stand alone, so that "JB" is not found in "objb".
+[[terms]]
+words = ["JB"]
+whole_words = true
+```
+
+Name the file with `--exclude-file` in the forced command, or with `exclude_file` in the `[serve]` section. Then run `threadgrep config check --set serve.exclude_file='"~/.config/threadgrep/exclude.toml"'` to see whether it is valid.
+
+- Matching ignores case, accents, spacing and punctuation. `Juniper Bay` also finds `juniper-bay`, `JUNIPERBAY` and `juniper_bay_api`. The same goes for titles and folder names.
+- When two sections apply to a conversation, the stricter one counts.
+- The list applies to every source, to subagents, to archives and to `show`. `show` answers for a hidden conversation as if it did not exist.
+- If one record of a conversation is hidden, its copies in other tools, its subagents and the conversation that started it are hidden too.
+- A word is also looked for in thinking, tool text and injected text, although the caller does not get them. This reads much more. `hidden_text = false` at the top of the file switches it off for speed.
+- With a folder rule, a conversation without a known folder is hidden. A git worktree counts as part of its repository, as long as it still exists.
+- The answer holds one number: how many conversations were left out, wholly or in part. It is the same for every request, so a caller cannot use it to test for a word. Subagents and copies are counted separately.
+
+`serve` refuses every request, without a search, in these cases:
+
+- The file is missing, cannot be read, has a mistake or has no rule.
+- The time limit passes before all conversations are checked.
+- A conversation database cannot be read, because a title in it could hide a conversation in another tool.
+
+The list has limits:
+
+- It compares letters. A nickname, a translation, a misspelling, or a letter from another alphabet that looks the same is not found. Neither is a word inside an image.
+- It checks the text that threadgrep reads from each tool. A damaged line is skipped, and so is its content.
+- A conversation that a hidden one only mentions stays visible.
+- Someone with two copies of an answer, from before and after a change, can see that something changed. The time that an answer takes can also differ.
 
 ## How the folder rule decides
 

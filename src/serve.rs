@@ -27,11 +27,9 @@ pub fn run(loaded: Result<Loaded, String>, options: &Options, env: Env) -> u8 {
             Ok(bytes) => answer(&bytes, &loaded.settings, options, env),
             Err(why) => Response::failure(Code::BadRequest, why),
         },
-        // The details stay here: they can quote the config.
-        Err(why) => {
-            eprintln!("threadgrep: {why}");
-            Response::failure(Code::Broken, "the config of the serving side is not valid")
-        }
+        // The caller also gets what is written to stderr, and the reason can
+        // quote the config. `threadgrep config check` shows it over there.
+        Err(_) => Response::failure(Code::Broken, "the config of the serving side is not valid"),
     };
     let failed = response.error.is_some();
     let mut out = serde_json::to_vec(&response).unwrap_or_default();
@@ -91,9 +89,11 @@ pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) ->
     };
     let policy = match Policy::new(&settings.serve, &env) {
         Ok(policy) => policy,
-        Err(why) => {
-            eprintln!("threadgrep: {why}");
-            return Response::failure(Code::Broken, "a folder rule of the serving side is not valid");
+        Err(_) => {
+            return Response::failure(
+                Code::Broken,
+                "a folder rule or the exclusion list of the serving side is not valid",
+            );
         }
     };
     let deadline = |asked: Option<u64>| {

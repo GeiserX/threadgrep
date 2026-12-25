@@ -61,11 +61,14 @@
 # A search word with fewer letters must be a whole word, so that "mit" does not
 # match "commit". Longer words also match inside other words.
 #: whole_word_below = 4
+# Let "failing" also find "fails", "failed" and "fail". It covers the endings
+# -s, -es, -ed, -ing and -ies.
+#: word_forms = true
 # When a search word appears nowhere, accept words that are one slip away, and
 # count them at this weight. Shorter words are never treated as misspelled.
 #: typos = true
 #: typo_min_length = 5
-#: typo_weight = 0.7
+#: typo_weight = 0.85
 # Let "cancion" match "canción", in both directions.
 #: fold_accents = true
 
@@ -110,6 +113,9 @@
 #: sources = ["claude", "codex"]
 #: archive = true
 #: hidden = true
+# What no caller may see. docs/security.md describes the file. When it is
+# missing or not valid, every request is refused.
+#: exclude_file = "~/.config/threadgrep/exclude.toml"
 #: max_seconds = 50
 #: max_results = 100
 #: request_kb = 64

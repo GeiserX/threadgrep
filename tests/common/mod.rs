@@ -113,3 +113,25 @@ pub fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     out.sort();
     out
 }
+
+/// A T3 Code database with one thread that drives the Claude session s1.
+pub fn t3(home: &Home, relation: &str) {
+    std::fs::create_dir_all(home.path(".t3/userdata")).unwrap();
+    home.write(".t3/userdata/environment-id", "env-1\n");
+    let db = rusqlite::Connection::open(home.path(".t3/userdata/statev2.sqlite")).unwrap();
+    db.execute_batch(&format!(
+        r#"create table orchestration_v2_projection_threads(thread_id text primary key, project_id text, title text, archived_at text, deleted_at text, payload_json text);
+        create table orchestration_v2_projection_messages(message_id text primary key, thread_id text, role text, created_at text, payload_json text);
+        create table orchestration_v2_projection_provider_threads(provider_thread_id text, thread_id text, driver text, payload_json text);
+        create table projection_projects(project_id text, workspace_root text);
+        insert into projection_projects values('p1', '/work/shop');
+        insert into orchestration_v2_projection_threads values('t1','p1','Cart bug',null,null,'{{"lineage":{{"relationshipToParent":"{relation}"}}}}');
+        insert into orchestration_v2_projection_threads values('t2','p1','Gone',null,'2030-01-01','{{}}');
+        insert into orchestration_v2_projection_messages values('m1','t1','user','2030-01-02T10:00:00.000Z','{{"text":"Why is the cart empty after login?","createdBy":"user"}}');
+        insert into orchestration_v2_projection_messages values('m2','t1','user','2030-01-02T10:01:00.000Z','{{"text":"Submarine from another agent","createdBy":"agent"}}');
+        insert into orchestration_v2_projection_messages values('m3','t2','user','2030-01-02T10:01:00.000Z','{{"text":"deleted zeppelin"}}');
+        insert into orchestration_v2_projection_messages values('m4','t1','user','2030-01-02T10:01:00.000Z','not json');
+        insert into orchestration_v2_projection_provider_threads values('x','t1','claudeAgent','{{"nativeThreadRef":{{"nativeId":"s1"}}}}');"#
+    ))
+    .unwrap();
+}

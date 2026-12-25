@@ -5,10 +5,11 @@
 
 use crate::config::Serve;
 use crate::context::Env;
+use crate::exclude::Exclusions;
 use crate::model::Conversation;
 use std::path::{Component, Path, PathBuf};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Policy {
     /// Resolved folders. Empty means any folder.
     under: Vec<PathBuf>,
@@ -16,6 +17,7 @@ pub struct Policy {
     sources: Vec<String>,
     no_archive: bool,
     no_hidden: bool,
+    exclusions: Option<Exclusions>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,11 +40,26 @@ impl Policy {
                 if real.is_dir() { Ok(real) } else { Err(format!("only-under {p}: not a folder")) }
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self { under, sources: serve.sources.clone(), no_archive: !serve.archive, no_hidden: !serve.hidden })
+        let list = Some(&serve.exclude_file).filter(|f| !f.is_empty());
+        Ok(Self {
+            under,
+            sources: serve.sources.clone(),
+            no_archive: !serve.archive,
+            no_hidden: !serve.hidden,
+            exclusions: list.map(|f| Exclusions::load(f, env)).transpose()?,
+        })
     }
 
     pub fn is_restricted(&self) -> bool {
-        !self.under.is_empty() || !self.sources.is_empty() || self.no_archive || self.no_hidden
+        !self.under.is_empty()
+            || !self.sources.is_empty()
+            || self.no_archive
+            || self.no_hidden
+            || self.exclusions.is_some()
+    }
+
+    pub fn exclusions(&self) -> Option<&Exclusions> {
+        self.exclusions.as_ref()
     }
 
     pub fn source(&self, id: &str) -> bool {

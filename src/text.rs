@@ -52,7 +52,7 @@ fn word_char(c: char) -> bool {
 }
 
 /// Lower case and, when `fold` is set, Latin letters without their accents.
-fn normal_char(c: char, fold: bool, out: &mut impl FnMut(char)) {
+pub(crate) fn normal_char(c: char, fold: bool, out: &mut impl FnMut(char)) {
     for l in c.to_lowercase() {
         if !fold || l.is_ascii() {
             out(l);
@@ -185,33 +185,94 @@ pub fn distance(a: &str, b: &str, max: usize) -> Option<usize> {
     row.last().copied().filter(|d| *d <= max)
 }
 
+/// What the forms of a word have in common: "fail" for "fails", "failed" and
+/// "failing". The root is the start of the word, except that "y" stands for the
+/// "ies" of "queries". `None` for words that have no such forms.
+fn root(word: &str) -> Option<(&str, bool)> {
+    let vowel = |w: &str| w.bytes().any(|b| b"aeiouy".contains(&b));
+    if word.len() < 3 || !word.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    if let Some(short) = word.strip_suffix("ies").or_else(|| word.strip_suffix("ied"))
+        && short.len() > 2
+    {
+        return Some((short, true));
+    }
+    let mut left = word;
+    if let Some(one) = left.strip_suffix('s')
+        && one.len() > 2
+        && !one.ends_with(['s', 'u', 'i'])
+    {
+        left = one;
+    }
+    if let Some(short) = left.strip_suffix("ing").or_else(|| left.strip_suffix("ed"))
+        && short.len() > 2
+        && vowel(short)
+    {
+        left = short;
+    } else if let Some(short) = left.strip_suffix('y')
+        && short.len() > 2
+    {
+        return Some((short, true));
+    }
+    if let Some(short) = left.strip_suffix('e')
+        && short.len() > 3
+    {
+        left = short;
+    }
+    // "stopped" and "stop", "installs" and "installed".
+    if let [.., a, b] = left.as_bytes()
+        && a == b
+        && left.len() > 3
+    {
+        left = &left[..left.len() - 1];
+    }
+    Some((left, false))
+}
+
 /// Finds one term in normalized text. A short term must be a whole word ("mit"
-/// is not in "commit"); a longer one also matches inside a word.
+/// is not in "commit"); a longer one also matches inside a word. With `forms`,
+/// other forms of the term match as whole words.
 pub struct Finder {
+    term: String,
+    /// Finds the term, or the root when other forms count too.
     find: memchr::memmem::Finder<'static>,
+    root: Option<(String, bool)>,
     whole: bool,
 }
 
 impl Finder {
-    pub fn new(term: &str, whole_word_below: usize) -> Self {
+    pub fn new(term: &str, whole_word_below: usize, forms: bool) -> Self {
+        let root = root(term).filter(|_| forms).map(|(r, y)| (r.to_owned(), y));
+        let needle = root.as_ref().map_or(term, |r| &r.0);
         Self {
-            find: memchr::memmem::Finder::new(term.as_bytes()).into_owned(),
+            term: term.to_owned(),
+            find: memchr::memmem::Finder::new(needle.as_bytes()).into_owned(),
             whole: term.chars().count() < whole_word_below,
+            root,
         }
     }
 
     pub fn find(&self, low: &str) -> Option<usize> {
-        let len = self.find.needle().len();
         let mut from = 0;
         loop {
             let at = from + self.find.find(&low.as_bytes()[from..])?;
-            if !self.whole
-                || !(low[..at].chars().next_back().is_some_and(word_char)
-                    || low[at + len..].chars().next().is_some_and(word_char))
+            let rest = &low[at..];
+            let starts = !low[..at].chars().next_back().is_some_and(word_char);
+            if let Some(after) = rest.strip_prefix(self.term.as_str())
+                && (!self.whole || (starts && !after.chars().next().is_some_and(word_char)))
             {
                 return Some(at);
             }
-            from = at + low[at..].chars().next().map_or(1, char::len_utf8);
+            if let Some((own, y)) = &self.root
+                && starts
+            {
+                let end = rest.find(|c| !word_char(c)).unwrap_or(rest.len());
+                if root(&rest[..end]).is_some_and(|r| r == (own.as_str(), *y)) {
+                    return Some(at);
+                }
+            }
+            from = at + rest.chars().next().map_or(1, char::len_utf8);
         }
     }
 }
@@ -407,7 +468,7 @@ mod tests {
     use proptest::prelude::*;
 
     fn found(term: &str, text: &str) -> bool {
-        Finder::new(term, 4).find(text).is_some()
+        Finder::new(term, 4, false).find(text).is_some()
     }
 
     fn terms(query: &str) -> Vec<String> {
@@ -487,9 +548,45 @@ mod tests {
     }
 
     #[test]
+    fn forms_of_a_word_match_each_other_and_nothing_else() {
+        let forms = |term: &str, text: &str| Finder::new(term, 4, true).find(text).is_some();
+        for family in [
+            "fail fails failed failing",
+            "stop stops stopped stopping",
+            "install installs installed installing",
+            "query queries queried",
+            "cache caches cached caching",
+            "process processes processed processing",
+            "log logs logged logging",
+            "error errors errores",
+            "factura facturas",
+        ] {
+            for a in family.split(' ') {
+                for b in family.split(' ') {
+                    assert!(forms(a, &format!("so {b}.")), "{a} {b}");
+                }
+            }
+        }
+        for (term, text) in [
+            ("testing", "the latest"),
+            ("testing", "testament"),
+            ("parties", "part"),
+            ("string", "str"),
+            ("status", "statue"),
+            ("notes", "not"),
+            ("news", "newton"),
+            ("fails", "fail_over"),
+            ("bus", "bu"),
+        ] {
+            assert!(!forms(term, text), "{term} {text}");
+        }
+        assert!(!found("failing", "it fails"));
+    }
+
+    #[test]
     fn snippet_starts_where_most_terms_meet() {
         let text = format!("blue {} blue green red {}", "x ".repeat(300), "y ".repeat(300));
-        let finders = [Finder::new("green", 4), Finder::new("red", 4)];
+        let finders = [Finder::new("green", 4, true), Finder::new("red", 4, true)];
         let shown = snippet(&text, &finders.iter().collect::<Vec<_>>(), None, true, 260);
         assert!(shown.contains("green red") && shown.starts_with('…') && shown.ends_with('…'), "{shown}");
         assert_eq!(snippet("İİİ green", &[&finders[0]], None, true, 260), "İİİ green");
@@ -498,7 +595,7 @@ mod tests {
     #[test]
     fn a_huge_message_still_shows_the_right_place() {
         let text = format!("{}é green red {}", "é ".repeat(200_000), "y ".repeat(200_000));
-        let shown = snippet(&text, &[&Finder::new("green", 4)], None, true, 100);
+        let shown = snippet(&text, &[&Finder::new("green", 4, true)], None, true, 100);
         assert!(shown.contains("green red") && shown.starts_with('…'), "{shown}");
     }
 
@@ -528,13 +625,13 @@ mod tests {
         #[test]
         fn a_term_is_found_in_its_own_wording(s in "[a-zA-Z0-9é_./ -]{1,40}") {
             for term in terms(&s) {
-                prop_assert!(Finder::new(&term, 0).find(&normalize(&s, true)).is_some());
+                prop_assert!(Finder::new(&term, 0, true).find(&normalize(&s, true)).is_some());
             }
         }
 
         #[test]
         fn snippets_never_panic_and_stay_short(s in any::<String>(), q in "\\PC{1,8}") {
-            let finder = Finder::new(&normalize(&q, true), 4);
+            let finder = Finder::new(&normalize(&q, true), 4, true);
             let slips = Slips::new(&["abcde".into()], &Scoring::default());
             prop_assert!(snippet(&s, &[&finder], Some(&slips), true, 80).chars().count() <= 82);
         }

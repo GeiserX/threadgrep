@@ -3,6 +3,7 @@
 use crate::config::{self, Archived, Color, Format, Host, Loaded, Override, RoleFilter, Settings};
 use crate::context::{Ctx, Env};
 use crate::engine::{Engine, join};
+use crate::exclude::Exclusions;
 use crate::output::{self, HostReport, JSON_VERSION, Placed, Results, Survey};
 use crate::policy::Policy;
 use crate::protocol::{Code, Failure, Request, SearchRequest, ShowRequest, VERSION};
@@ -156,6 +157,9 @@ struct ServeArgs {
     /// Never return injected instructions, thinking or tool text
     #[arg(long)]
     no_hidden: bool,
+    /// Leave out what this exclusion list names. See docs/security.md
+    #[arg(long, value_name = "FILE")]
+    exclude_file: Option<String>,
     /// End every request after this time
     #[arg(long, value_name = "N")]
     max_seconds: Option<u64>,
@@ -282,6 +286,9 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             ConfigAction::Check => {
                 let loaded = config::load(&env, path, &flags.0, true)?;
                 let mut out = String::new();
+                if !loaded.settings.serve.exclude_file.is_empty() {
+                    Exclusions::load(&loaded.settings.serve.exclude_file, &env)?;
+                }
                 for doubt in loaded.doubts(&env) {
                     out.push_str(&format!("NOTE: {doubt}\n"));
                 }
@@ -298,6 +305,7 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             flags.list(&a.only_source, "serve.sources", "--only-source");
             flags.on(a.no_archive, "serve.archive", false, "--no-archive");
             flags.on(a.no_hidden, "serve.hidden", false, "--no-hidden");
+            flags.word(a.exclude_file.as_ref(), "serve.exclude_file", "--exclude-file");
             flags.word(a.max_seconds.map(|n| n as i64), "serve.max_seconds", "--max-seconds");
             let loaded = config::load(&env, path, &flags.0, false);
             if let Ok(l) = &loaded
@@ -305,7 +313,8 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
                 && !(l.settings.serve.only_under.is_empty()
                     && l.settings.serve.sources.is_empty()
                     && l.settings.serve.archive
-                    && l.settings.serve.hidden)
+                    && l.settings.serve.hidden
+                    && l.settings.serve.exclude_file.is_empty())
             {
                 return Err("--allow-caller-roots cannot be used together with a restriction".into());
             }

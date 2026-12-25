@@ -17,7 +17,7 @@ threadgrep --json "cart empty after login" "session cookie expired" "basket lost
 
 The search compares words, not meaning, so different wordings help more than a longer one. The current conversation is left out.
 
-Narrow the search only when the user gave you a reason: `--days 14`, `--since 2030-01-01`, `--folder shop`, `--source codex`, `--role user`. If nothing fits, search again with other wordings, and then with `--subagents` or `--include-hidden`.
+Narrow the search only when the user gave you a reason: `--days 14`, `--since 2030-01-01`, `--folder shop`, `--source codex`, `--role user`. If nothing fits, search again with other wordings. Then try `--set scoring.min_share=0.25`, which accepts messages with fewer of the words, or `--subagents` or `--include-hidden`.
 
 ## 2. Check what was searched
 

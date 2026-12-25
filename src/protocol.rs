@@ -162,6 +162,11 @@ pub struct Coverage {
     /// Left out by a folder rule of the serving side.
     pub outside_folder: u64,
     pub unknown_folder: u64,
+    /// With an exclusion list: all conversations that were left out, wholly or
+    /// in part. The two numbers above are then 0. It is the same for every
+    /// request, because a number that follows the query would tell what is hidden.
+    #[serde(default)]
+    pub excluded: u64,
     pub warnings: Vec<Warning>,
 }
 

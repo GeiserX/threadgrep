@@ -1,0 +1,17 @@
+[package]
+name = "threadgrep-evals"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Measures how well threadgrep finds conversations"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+threadgrep = { path = ".." }
+toml = "1.2.3"

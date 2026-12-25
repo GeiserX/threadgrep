@@ -1,0 +1,226 @@
+//! Runs every query through the search engine and counts where the answer is.
+
+use crate::corpus::Corpus;
+use crate::topics::{CLASSES, Split, Suite};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::time::Instant;
+use threadgrep::config::Settings;
+use threadgrep::context::{Ctx, Env};
+use threadgrep::engine::Engine;
+use threadgrep::policy::Policy;
+use threadgrep::protocol::SearchRequest;
+
+const LIMIT: usize = 10;
+/// Above this size only a part of the queries runs.
+const FULL_SIZE: usize = 1000;
+const SAMPLE: usize = 16;
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Score {
+    pub queries: usize,
+    /// Shares of the queries whose conversation is among the first results.
+    pub top1: f64,
+    pub top3: f64,
+    pub top10: f64,
+    /// Mean of 1 / rank. A conversation that is not in the top 10 counts as 0.
+    pub mrr: f64,
+    /// The share of queries that returned nothing at all.
+    pub empty: f64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct NoAnswer {
+    pub queries: usize,
+    /// The share of queries that returned anything at all.
+    pub false_hits: f64,
+    /// The share whose best score is above the median best score of the other
+    /// classes. Those look as good as a real answer.
+    pub above_median: f64,
+}
+
+#[derive(Serialize)]
+pub struct Miss {
+    pub class: &'static str,
+    pub topic: String,
+    pub query: String,
+    /// `None`: not in the top 10.
+    pub rank: Option<usize>,
+    /// How many conversations came back, at most 10.
+    pub returned: usize,
+}
+
+#[derive(Serialize)]
+pub struct Outcome {
+    pub size: usize,
+    pub seed: u64,
+    pub split: Split,
+    pub topics: usize,
+    pub all_topics: usize,
+    /// True when only an even sample of the queries ran.
+    pub sampled: bool,
+    pub classes: BTreeMap<&'static str, Score>,
+    pub overall: Score,
+    pub none: NoAnswer,
+    pub seconds: f64,
+    /// The queries whose conversation is not the first result.
+    pub misses: Vec<Miss>,
+}
+
+/// Every k-th item, so that at most `most` are left, from all parts of the list.
+fn evenly<T>(all: Vec<T>, most: usize) -> Vec<T> {
+    let n = all.len();
+    let take = most.min(n);
+    all.into_iter().enumerate().filter(|(i, _)| i * take / n != (i + 1) * take / n).map(|(_, x)| x).collect()
+}
+
+fn share(part: usize, all: usize) -> f64 {
+    if all == 0 { 0.0 } else { part as f64 / all as f64 }
+}
+
+/// Each result is the rank of the conversation and the number of all results.
+fn score(results: &[(Option<usize>, usize)]) -> Score {
+    let ranks = || results.iter().filter_map(|(rank, _)| *rank);
+    let within = |n: usize| share(ranks().filter(|r| *r <= n).count(), results.len());
+    let mrr = ranks().fold(0.0, |sum, r| sum + 1.0 / r as f64) / results.len().max(1) as f64;
+    let empty = share(results.iter().filter(|(_, n)| *n == 0).count(), results.len());
+    Score { queries: results.len(), top1: within(1), top3: within(3), top10: within(LIMIT), mrr, empty }
+}
+
+pub fn run(suite: &Suite, corpus: &Corpus, settings: &Settings, split: Split, seed: u64) -> Result<Outcome, String> {
+    let start = Instant::now();
+    let env = Env { home: corpus.home.clone(), vars: BTreeMap::new() };
+    // The references and the best score of one search.
+    let search = |query: &str| -> Result<(Vec<String>, Option<f64>), String> {
+        let ctx = Ctx::new(env.clone(), None);
+        let request = SearchRequest {
+            queries: vec![query.to_owned()],
+            role: settings.search.role,
+            archived: settings.search.archived,
+            subagents: settings.search.subagents,
+            hidden: settings.search.hidden,
+            limit: LIMIT,
+            scoring: settings.scoring.clone(),
+            language: settings.language.clone(),
+            ..SearchRequest::default()
+        };
+        let engine = Engine { settings, policy: &Policy::default(), ctx: &ctx };
+        let answer = engine.search(&request).map_err(|e| format!("{query}: {}", e.message))?;
+        let seen = answer.searched.conversations;
+        if let Some(w) = answer.searched.warnings.first() {
+            return Err(format!("the engine could not read the corpus: {}", w.message));
+        }
+        if seen != corpus.conversations as u64 {
+            return Err(format!("the engine saw {seen} of {} conversations", corpus.conversations));
+        }
+        let best = answer.conversations.first().map(|c| c.score);
+        Ok((answer.conversations.into_iter().map(|c| c.reference).collect(), best))
+    };
+    let targets: Vec<_> = corpus.targets.iter().filter(|(i, _)| split.admits(suite.topics[*i].split)).collect();
+    let sampled = corpus.conversations > FULL_SIZE;
+    let (mut classes, mut every) = (BTreeMap::new(), Vec::new());
+    let (mut best_scores, mut misses) = (Vec::new(), Vec::new());
+    for (at, class) in CLASSES.into_iter().enumerate() {
+        let mine = if sampled { evenly(targets.clone(), SAMPLE) } else { targets.clone() };
+        let mut results = Vec::with_capacity(mine.len());
+        for (i, reference) in mine {
+            let topic = &suite.topics[*i];
+            let query = topic.queries.all()[at];
+            let (found, best) = search(query)?;
+            let rank = found.iter().position(|f| f == reference).map(|p| p + 1);
+            best_scores.extend(best);
+            if rank != Some(1) {
+                misses.push(Miss { class, topic: topic.id.clone(), query: query.into(), rank, returned: found.len() });
+            }
+            results.push((rank, found.len()));
+        }
+        classes.insert(class, score(&results));
+        every.extend(results);
+    }
+    best_scores.sort_by(f64::total_cmp);
+    let median = best_scores.get(best_scores.len() / 2).copied().unwrap_or(f64::INFINITY);
+    let mut none: Vec<_> = suite.none.iter().filter(|q| split.admits(q.split)).collect();
+    if sampled {
+        none = evenly(none, SAMPLE);
+    }
+    let (mut hits, mut above) = (0, 0);
+    for query in &none {
+        let (_, best) = search(&query.text)?;
+        hits += usize::from(best.is_some());
+        above += usize::from(best.is_some_and(|b| b > median));
+    }
+    Ok(Outcome {
+        size: corpus.conversations,
+        seed,
+        split,
+        topics: targets.len(),
+        all_topics: suite.topics.iter().filter(|t| split.admits(t.split)).count(),
+        sampled,
+        classes,
+        overall: score(&every),
+        none: NoAnswer {
+            queries: none.len(),
+            false_hits: share(hits, none.len()),
+            above_median: share(above, none.len()),
+        },
+        seconds: start.elapsed().as_secs_f64(),
+        misses,
+    })
+}
+
+impl Outcome {
+    pub fn table(&self) -> String {
+        let split = serde_json::to_value(self.split).ok().and_then(|v| v.as_str().map(str::to_owned));
+        let mut out = format!(
+            "{} conversations, seed {}, split {}, {} of {} topics\n",
+            self.size,
+            self.seed,
+            split.unwrap_or_default(),
+            self.topics,
+            self.all_topics
+        );
+        if self.topics < self.all_topics {
+            out.push_str("The corpus is too small for all topics, so an even part of them is in it.\n");
+        }
+        if self.sampled {
+            out.push_str(&format!("Sampled: at most {SAMPLE} queries of each class ran, taken evenly.\n"));
+        }
+        out.push_str(&format!(
+            "\n{:<9}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}\n",
+            "class", "queries", "top1", "top3", "top10", "MRR", "empty"
+        ));
+        let mut row = |name: &str, s: &Score| {
+            out.push_str(&format!(
+                "{name:<9}{:>8}{:>8.2}{:>8.2}{:>8.2}{:>8.2}{:>8.2}\n",
+                s.queries, s.top1, s.top3, s.top10, s.mrr, s.empty
+            ));
+        };
+        CLASSES.iter().for_each(|c| row(c, &self.classes[c]));
+        row("all", &self.overall);
+        out.push_str(&format!(
+            "\nnone: {} queries without an answer, {:.2} returned something, {:.2} scored above the median answer\n",
+            self.none.queries, self.none.false_hits, self.none.above_median
+        ));
+        out.push_str(&format!("{:.1} s\n", self.seconds));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranks_become_shares() {
+        let s = score(&[(Some(1), 3), (Some(2), 10), (Some(10), 10), (None, 0)]);
+        assert_eq!((s.top1, s.top3, s.top10, s.mrr, s.empty), (0.25, 0.5, 0.75, 0.4, 0.25));
+        assert_eq!(score(&[]).mrr, 0.0);
+    }
+
+    #[test]
+    fn a_sample_is_even() {
+        assert_eq!(evenly((0..10).collect(), 5), [1, 3, 5, 7, 9]);
+        assert_eq!(evenly((0..3).collect(), 5), [0, 1, 2]);
+        assert!(evenly(Vec::<u8>::new(), 5).is_empty());
+    }
+}

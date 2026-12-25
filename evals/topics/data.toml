@@ -1,0 +1,119 @@
+[[topic]]
+id = "pandas-merge-duplicates"
+split = "tune"
+language = "en"
+title = "Pandas merge doubles the sales figures"
+messages = [
+  "After I merge sales with stores in pandas, the total goes from 1.2 million to 2.1 million. Why?",
+  "`stores.csv` has two rows for each store that moved, one with the old address and one with the new. Each sale is matched with both.",
+  "How do I find that earlier?",
+  "Pass `validate='many_to_one'`. Pandas then raises a MergeError in place of quietly multiplying rows. I keep the row with the newest `valid_from`.",
+  "The total fits now. Which stores were it?",
+  "37 stores, almost all of them in the north region. That is why the north looked so good in the last quarterly report.",
+]
+[topic.sibling]
+title = "Pandas merge loses sales"
+messages = [
+  "After I merge sales with stores in pandas, the total goes from 1.2 million down to 900,000.",
+  "Store numbers are text in one file and have lost their leading zeros in the other. '0042' and 42 do not match, so those sales drop out.",
+  "Read both as text?",
+  "Yes, `dtype={'store': str}` plus `zfill(4)`. The total is right again, and `indicator=True` shows zero rows without a partner.",
+]
+[topic.queries]
+exact = "pandas merge validate many_to_one stores sales"
+phrase = "quietly multiplying rows"
+vague = "joining two spreadsheets in python inflated the totals"
+typo = "panda merg dupplicates"
+order = "multiplied rows when merging, stores that moved have two addresses"
+cross = "al unir las ventas con las tiendas en pandas el total se duplica"
+sibling = "pandas sales stores newest valid_from north region"
+
+[[topic]]
+id = "model-leakage-churn"
+split = "held-out"
+language = "en"
+title = "Churn model is too good to be true"
+messages = [
+  "My churn model has an AUC of 0.99 on the test set. In production it is no better than guessing.",
+  "The feature `last_invoice_status` contains 'closed' only for customers who have already left. The model learned the answer, not the reason. That is target leakage.",
+  "How do I find all of those?",
+  "Build every feature as it was 30 days before the date you predict. I rebuilt the table that way, and three more columns turned out to be filled in later.",
+  "The AUC is 0.74 now. Disappointing.",
+  "But it is real. In a trial over four weeks the top 10% of the list contained 41% of the people who quit.",
+]
+[topic.sibling]
+title = "Churn model gets worse every month"
+messages = [
+  "My churn model had an AUC of 0.74 in January. In June it is 0.61 with the same code.",
+  "The prices changed in March, and the feature `discount_share` now means something else. The model was trained before that.",
+  "Train again each month?",
+  "Yes, on the last twelve months, and a job compares the distribution of each feature with the training data. It would have warned in the second week of March.",
+]
+[topic.queries]
+exact = "churn model AUC leakage feature production"
+phrase = "learned the answer, not the reason"
+vague = "prediction of customers leaving looked perfect in testing but was useless live"
+typo = "chrun modle target lekage"
+order = "columns filled in later, features built 30 days before predicting"
+cross = "el modelo de abandono de clientes acertaba demasiado en las pruebas"
+sibling = "churn AUC last_invoice_status closed"
+
+[[topic]]
+id = "airflow-backfill"
+split = "tune"
+language = "en"
+title = "Backfill sent 90 old emails to every customer"
+messages = [
+  "I started an Airflow backfill for the last 90 days, and customers got 90 summary emails each. Please help me stop this!",
+  "Pause the DAG first: `airflow dags pause daily_summary`. Then clear the queue, because 1,400 emails are still waiting there.",
+  "Stopped. How do we prevent that?",
+  "The task that sends mail now checks whether the run is for yesterday. If it is older, it is skipped with a line in the log. Computing and sending are separate tasks.",
+  "Should we apologise?",
+  "Yes, short and honest. A draft is in `comms/backfill-apology.md`: what happened, that no data was exposed, and that nothing needs to be done.",
+]
+[topic.sibling]
+title = "Backfill is slower than real time"
+messages = [
+  "The Airflow backfill for the last 90 days needs more than a day for one day of data. It will never finish.",
+  "`max_active_runs` is 1, so the days run one after another, and each run scans the whole table.",
+  "Make it parallel.",
+  "Eight runs at once now, and the query reads only its own partition. The backfill was done in three hours.",
+]
+[topic.queries]
+exact = "Airflow backfill emails customers pause DAG"
+phrase = "Computing and sending are separate tasks"
+vague = "we accidentally spammed clients with three months of digests"
+typo = "airfow backfil emials"
+order = "customers getting summaries for old days, pausing and clearing the queue"
+cross = "enviamos por error noventa correos antiguos a cada cliente"
+sibling = "Airflow backfill 90 days apology draft"
+
+[[topic]]
+id = "ocr-receipts"
+split = "held-out"
+language = "en"
+title = "Reading totals from photographed receipts"
+messages = [
+  "I want to read the total from photos of receipts. Tesseract gets about 55% right.",
+  "Most mistakes come from crooked photos and faded thermal paper. I straighten the picture first and raise the contrast in small areas (CLAHE). That gives 81% on your 300 examples.",
+  "What about the rest?",
+  "The word 'total' appears more than once on many receipts, as subtotal or total before tax. I now take the amount that equals the sum of the lines, if one does. 93%.",
+  "Good enough. What happens with the other 7%?",
+  "They are marked as unsure, and the person sees the photo next to an empty field. The app never guesses silently.",
+]
+[topic.sibling]
+title = "Reading dates from photographed receipts"
+messages = [
+  "The app reads the date on receipts wrong: 03/04 becomes March 4, but the shop is in Lisbon.",
+  "The parser always takes the month first. The receipt itself says nothing about the order.",
+  "Can we guess from the country?",
+  "The tax number shows the country, so day first for all of Europe. If the date is in the future after that, the photo is marked as unsure.",
+]
+[topic.queries]
+exact = "receipts Tesseract total contrast CLAHE crooked"
+phrase = "The app never guesses silently"
+vague = "scanning shop slips to get the amount paid from a picture"
+typo = "reciepts tesseract totall"
+order = "straightening crooked photos, reading totals, faded paper"
+cross = "leer el importe total de fotos de tickets de compra"
+sibling = "receipts sum of the lines subtotal before tax"

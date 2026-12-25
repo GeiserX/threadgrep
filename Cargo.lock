@@ -708,6 +708,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "threadgrep-evals"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "threadgrep",
+ "toml",
+]
+
+[[package]]
 name = "tinyvec"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

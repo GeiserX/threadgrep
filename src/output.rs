@@ -197,6 +197,9 @@ fn coverage(hosts: &[HostReport], paint: &Paint) -> String {
                 h.host, c.outside_folder, c.unknown_folder
             ));
         }
+        if c.excluded > 0 {
+            loud(format!("LEFT OUT: {}: its rules exclude {} conversations, wholly or in part", h.host, c.excluded));
+        }
         for w in &c.warnings {
             loud(warning(&h.host, w));
         }

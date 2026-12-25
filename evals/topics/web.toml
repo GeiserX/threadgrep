@@ -1,0 +1,181 @@
+# Messages alternate: the user speaks first, then the assistant.
+
+[[topic]]
+id = "cart-double-charge"
+split = "tune"
+language = "en"
+title = "Checkout charges twice on slow phones"
+messages = [
+  "Two customers wrote that they were billed twice for one order. Both were on a slow phone. The checkout page is `CheckoutForm.tsx`.",
+  "The submit handler has no guard, so a second tap sends the payment request again. The gateway sees two different requests, because we create a new idempotency key on every tap.",
+  "So disable the button?",
+  "Disabling the button helps, but a retry after a timeout would still charge twice. I moved the key: it is now created once when the cart is opened and kept in sessionStorage, so every retry carries the same one.",
+  "And the two people who already paid?",
+  "Order 1 of each pair is kept and the later charge is refunded. I wrote `scripts/refund-duplicates.ts`, which lists them first and only refunds with `--apply`.",
+]
+[topic.sibling]
+title = "Checkout charges the wrong currency"
+messages = [
+  "A customer in Norway was billed in euros on the checkout page, `CheckoutForm.tsx`, although the cart showed kroner.",
+  "The payment request takes the currency from the shop default and not from the cart. The gateway then converts nothing and charges the number as euros.",
+  "How many orders are hit?",
+  "Eleven orders since the last release. The request now sends `cart.currency`, and a test pays one order in NOK. The difference can be refunded by hand.",
+]
+[topic.queries]
+exact = "idempotency key sessionStorage checkout retry"
+phrase = "after a timeout would still charge twice"
+vague = "people got billed two times when they pressed pay again on a bad connection"
+typo = "idempotncy key chekout"
+order = "charging twice when retries time out, tapping the button second time"
+cross = "a los clientes se les cobraba dos veces el mismo pedido"
+sibling = "checkout second tap billed twice refund duplicates script"
+
+[[topic]]
+id = "cors-preflight-cache"
+split = "held-out"
+language = "en"
+title = "CORS preflight on every request"
+messages = [
+  "The dashboard makes an OPTIONS request before each API call, and that doubles the latency for users in Australia. Can we avoid it?",
+  "The preflight is needed because we send an `X-Workspace` header. The server never sends `Access-Control-Max-Age`, so the browser asks again after five seconds.",
+  "What is the longest we can set?",
+  "Chrome caps it at 7200 seconds and Firefox at 86400. I set 7200 in `middleware/cors.go`. The first call still pays for the preflight, the following ones do not.",
+  "Numbers?",
+  "Median page load from Sydney went from 2.9 s to 1.6 s.",
+]
+[topic.sibling]
+title = "CORS error only on failed requests"
+messages = [
+  "The dashboard shows a CORS error in the browser, but only when the API answers with a 500. Successful calls are fine.",
+  "The error path in `middleware/cors.go` returns before the headers are written, so the browser hides the real status behind a CORS message.",
+  "Then fix the order.",
+  "Done. The CORS headers are now written before the handler runs, so a 500 is visible as a 500. The real bug was a nil workspace.",
+]
+[topic.queries]
+exact = "preflight Access-Control-Max-Age 7200 Chrome Firefox"
+phrase = "the browser asks again after five seconds"
+vague = "extra round trip before each call made the app slow for far away users"
+typo = "CORS prefligth cashing max age"
+order = "latency doubled in Australia by OPTIONS requests on the dashboard"
+cross = "el navegador hace una petición OPTIONS antes de cada llamada a la API"
+sibling = "CORS dashboard Sydney page load went down"
+
+[[topic]]
+id = "dark-mode-flash"
+split = "tune"
+language = "en"
+title = "White flash before dark mode loads"
+messages = [
+  "When I reload the blog in dark mode there is a white flash for a split second. It's a static site built with Astro.",
+  "The theme class is added by a deferred script, so the first paint happens without it. The fix is a tiny inline script in the `<head>` that reads localStorage and sets `data-theme` before the body is parsed.",
+  "Our CSP forbids inline scripts.",
+  "Then we allow exactly that one by hash. I added the sha256 of the script to the policy in `public/_headers` and a build step that fails if the hash no longer fits.",
+  "Works. The flash is gone in Safari too.",
+  "Good. I also set `color-scheme` on the root, which stops the white scrollbar.",
+]
+[topic.sibling]
+title = "Dark mode resets after every reload"
+messages = [
+  "The blog forgets dark mode when I reload the page. It is the Astro site.",
+  "The toggle writes the theme to localStorage under `theme`, but the script reads `color-theme`. So it always falls back to the system setting.",
+  "Which name do we keep?",
+  "I kept `theme` and removed the other one. Reloading now keeps the choice, also in Safari.",
+]
+[topic.queries]
+exact = "white flash dark mode inline script hash"
+phrase = "the first paint happens without it"
+vague = "screen blinks bright for a moment when opening the site at night"
+typo = "wite flash drak mode reload"
+order = "hashing the inline script so that the policy allows it, theme flashes"
+cross = "destello blanco al recargar la página con el tema oscuro"
+sibling = "dark mode blog CSP sha256 in _headers"
+
+[[topic]]
+id = "infinite-scroll-memory"
+split = "held-out"
+language = "en"
+title = "Photo feed gets slower while scrolling"
+messages = [
+  "The photo feed stutters after about 400 pictures. On my laptop the tab uses 1.8 GB by then.",
+  "Every card stays in the DOM with its full-size image. I replaced the list with a virtual one: only the cards near the viewport exist, everything else is an empty box with the right height.",
+  "The heights are not known before the image loads.",
+  "The API already returns width and height, so the box can be computed from the aspect ratio. Without that the scroll position jumped when I scrolled up.",
+  "How does it look now?",
+  "After 2000 pictures the tab stays at 310 MB and frames take under 9 ms. Ctrl+F no longer finds captions that are off screen, that is the price.",
+]
+[topic.sibling]
+title = "Photo feed shows the same pictures again"
+messages = [
+  "While scrolling the photo feed, some pictures show up two times, mostly when somebody uploads at the same moment.",
+  "The API pages by offset. A new upload moves everything by one, so the last card of page 1 is also the first of page 2.",
+  "Use the date then?",
+  "Two uploads can share a date, so the cursor is `(created_at, id)`. The list no longer repeats a card, and I kept the old offset parameter for the mobile app.",
+]
+[topic.queries]
+exact = "virtual list viewport aspect ratio photo feed"
+phrase = "position jumped when I scrolled up"
+vague = "page with endless images eats all the RAM and becomes laggy"
+typo = "infinte photo fead stuters"
+order = "scrolling pictures stutters, cards staying in the DOM"
+cross = "la galería de fotos consume mucha memoria al bajar"
+sibling = "photo feed only cards near the viewport exist"
+
+[[topic]]
+id = "email-login-link-scanner"
+split = "tune"
+language = "en"
+title = "Magic links already used when people click them"
+messages = [
+  "Users at one company say that the login link in our email is always expired. For everyone else it works.",
+  "Their mail filter opens every link to check it for malware. That GET request consumes the one-time token before the person clicks.",
+  "Can we detect the scanner?",
+  "Not reliably. Instead the link now opens a page with a single Continue button, and only the POST from that button spends the token. Scanners do not press buttons.",
+  "One more click for all users is a pity.",
+  "It is skipped when the link is opened in the same browser that asked for it, because a cookie proves that. So most people never see the page.",
+]
+[topic.sibling]
+title = "Magic links expire too early"
+messages = [
+  "Users say the login link in our email is expired when they click it, even after a minute.",
+  "The one-time token lives for 10 minutes, but the mail queue was stuck, and some emails left 15 minutes after they were created.",
+  "So start the clock later?",
+  "Yes. The token is now created by the worker that sends the email, not by the request. The queue delay no longer eats the lifetime.",
+]
+[topic.queries]
+exact = "login link malware token Continue button POST"
+phrase = "Scanners do not press buttons"
+vague = "corporate antivirus opened the sign-in mail before the employee did"
+typo = "magic lnik expierd scanner"
+order = "tokens consumed by the filter that opens links in mail"
+cross = "el enlace de acceso del correo ya estaba usado cuando el usuario hacía clic"
+sibling = "one-time token spent only by the button, cookie proves same browser"
+
+[[topic]]
+id = "websocket-reconnect-storm"
+split = "held-out"
+language = "en"
+title = "Chat servers fall over after each deploy"
+messages = [
+  "After every deploy the chat servers go to 100% CPU for about three minutes, and people see 'reconnecting'.",
+  "All 40,000 clients lose their WebSocket at the same moment and reconnect after exactly one second. Each reconnect also loads the last 50 messages, so the storm hits the database too.",
+  "What do you suggest?",
+  "Two things. Clients wait a random time between 0 and 30 seconds, doubling after a failure. And the server drains: it closes 2% of its connections per second instead of all of them.",
+  "Does the drain fit in the Kubernetes grace period?",
+  "Not in the default 30 seconds. I set `terminationGracePeriodSeconds: 90` for the chat pods. The last deploy peaked at 35% CPU.",
+]
+[topic.sibling]
+title = "Chat clients disconnect every minute"
+messages = [
+  "People in the chat see 'reconnecting' about once a minute, all day and not only after a deploy.",
+  "The load balancer closes a WebSocket after 60 seconds without traffic. A quiet chat room sends nothing for that long.",
+  "Raise the timeout?",
+  "I would rather send a ping every 25 seconds, since proxies on the client side have limits as well. The clients stay connected now, and CPU on the servers did not change.",
+]
+[topic.queries]
+exact = "reconnect storm random deploy WebSocket drain"
+phrase = "closes 2% of its connections per second"
+vague = "everyone comes back at once after we release and the backend melts"
+typo = "websoket reconect strom"
+order = "draining connections of chat pods, reconnecting clients, deploying"
+cross = "todos los clientes se vuelven a conectar a la vez después de cada despliegue"
+sibling = "chat WebSocket terminationGracePeriodSeconds 90"
