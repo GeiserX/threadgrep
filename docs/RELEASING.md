@@ -57,3 +57,8 @@ gh release download v0.1.0 --dir check && cd check && shasum -a 256 -c checksums
 ```
 
 Unpack the archive for your computer and run `threadgrep --version`.
+
+Then update the two packages by hand, with the version and the checksums of the release:
+
+- `Formula/threadgrep.rb` in [homebrew-threadgrep](https://github.com/GeiserX/homebrew-threadgrep).
+- `PKGBUILD` and `.SRCINFO` of [`threadgrep-bin`](https://aur.archlinux.org/packages/threadgrep-bin) in the AUR.

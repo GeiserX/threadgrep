@@ -36,15 +36,14 @@ NOT SEARCHED: workshop: ssh: connect to host workshop port 22: Operation timed o
 
 ## Quick start
 
-[Download the program](https://github.com/GeiserX/threadgrep/releases/latest) for macOS on Apple silicon or for Linux, or build it with [Rust](https://rustup.rs) 1.92 or newer, a C compiler and `bash`:
+With [Homebrew](https://brew.sh), on macOS with Apple silicon or on 64-bit Linux:
 
 ```sh
-git clone https://github.com/GeiserX/threadgrep && cd threadgrep
-cargo install --locked --path .
+brew install GeiserX/threadgrep/threadgrep
 threadgrep "cart empty after login" "session cookie expired"
 ```
 
-[Getting started](docs/getting-started.md) explains the first search. Results can show passwords and private data from your conversations, so look at them before you share them.
+[Getting started](docs/getting-started.md) has the package for Arch Linux, the downloads and the build from source, and explains the first search. Results can show passwords and private data from your conversations, so look at them before you share them.
 
 ## Status
 
