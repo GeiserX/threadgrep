@@ -293,7 +293,10 @@ fn system(p: &Payload, subtype: &str, key: &str, when: Option<i64>, ask: &Ask, c
                 c.retitle(Some(title));
             }
         }
-        "parent_session" => c.parent = json::cow(p.parent_session_id).map(|s| format!("{ID}:{s}")).or(c.parent.take()),
+        "parent_session" => {
+            let parent = json::cow(p.parent_session_id).filter(|p| !p.trim().is_empty());
+            c.parent = parent.map(|s| format!("{ID}:{s}")).or(c.parent.take());
+        }
         // The task of a subagent that starts with a copy of its parent's history.
         "agent_launch_prompt" => {
             gemini::user(key, when, &Said::new(p.display_text, true), None, ask, &mut c.messages);

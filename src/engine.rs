@@ -859,7 +859,8 @@ struct Gate {
 impl Gate {
     /// Records with a common name belong together: copies of a conversation in
     /// several tools, and its subagents. One hidden record hides them all. So
-    /// does something lost that can belong to one of them.
+    /// does something lost that can belong to one of them. A name without an id
+    /// names nothing, so it joins nothing.
     fn new(judged: Vec<Judged>, pairs: &[[String; 2]], lost: &Lost) -> Self {
         fn find(up: &mut [usize], mut i: usize) -> usize {
             while up[i] != i {
@@ -870,9 +871,12 @@ impl Gate {
         }
         let mut number: HashMap<&str, usize> = HashMap::new();
         let mut up: Vec<usize> = Vec::new();
-        for names in judged.iter().map(|j| j.names.as_slice()).chain(pairs.iter().map(<[_; 2]>::as_slice)) {
+        let is_real = |name: &&String| name.split_once(':').is_some_and(|(_, id)| !id.trim().is_empty());
+        // The own name of a record always counts: `open` is asked for it.
+        let records = judged.iter().map(|j| j.names.split_at(1));
+        for (own, others) in records.chain(pairs.iter().map(|pair| (&[][..], &pair[..]))) {
             let mut first = None;
-            for name in names {
+            for name in own.iter().chain(others.iter().filter(is_real)) {
                 let i = *number.entry(name).or_insert_with(|| {
                     up.push(up.len());
                     up.len() - 1
@@ -1388,6 +1392,29 @@ pub fn join_hosts<T>(mut all: Vec<T>, found: impl Fn(&T) -> (&Found, bool)) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_name_with_an_id_joins_records() {
+        let judged = |names: &[&str], left| Judged {
+            names: names.iter().map(|n| n.to_string()).collect(),
+            left,
+            refused: false,
+            gone: false,
+        };
+        let records = vec![
+            judged(&["a:1", "a:", "a: "], Left::Nothing),
+            judged(&["a:2", "a:", "a: "], Left::All),
+            judged(&["a:3", "a:x:y"], Left::Nothing),
+            judged(&["a:4", "a:x:y"], Left::All),
+            // Both answer to the same name, so one of them hides the other.
+            judged(&["b:"], Left::Nothing),
+            judged(&["b:"], Left::All),
+        ];
+        let pairs = [["c:", "a:1"], ["c:", "a:2"]].map(|pair| pair.map(String::from));
+        let gate = Gate::new(records, &pairs, &Lost::default());
+        let open = |name: &str| gate.open(name);
+        assert_eq!(["a:1", "a:2", "a:3", "a:4", "b:"].map(open), [false, true, false, false, false]);
+    }
 
     fn found(reference: &str, also: &[&str], score: f64) -> Found {
         Found {

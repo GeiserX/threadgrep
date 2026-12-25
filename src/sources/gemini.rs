@@ -350,7 +350,8 @@ impl Session {
         self.directories.extend(json::list(r.directories).into_iter().filter_map(|d| json::string(Some(d))));
         self.subagent |= json::cow(r.kind).is_some_and(|k| k == "subagent");
         if let Some(meta) = r.subagent_metadata.and_then(|m| serde_json::from_str::<Record>(m.get()).ok()) {
-            self.parent = json::string(meta.parent_session_id).or(self.parent.take());
+            let parent = json::string(meta.parent_session_id).filter(|p| !p.trim().is_empty());
+            self.parent = parent.or(self.parent.take());
         }
         for (i, m) in json::list(r.messages).into_iter().enumerate() {
             if let Ok(m) = serde_json::from_str::<Record>(m.get()) {
