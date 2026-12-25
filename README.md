@@ -26,7 +26,7 @@ NOT SEARCHED: workshop: ssh: connect to host workshop port 22: Operation timed o
 
 ## Install
 
-You need [Rust](https://rustup.rs) 1.92 or newer and a C compiler, on macOS or Linux.
+You need [Rust](https://rustup.rs) 1.92 or newer, a C compiler and `bash`, on macOS or Linux.
 
 ```sh
 git clone https://github.com/GeiserX/threadgrep

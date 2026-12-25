@@ -6,7 +6,8 @@ use std::process::Command;
 
 fn script(name: &str, home: &str, args: &[&str]) -> (i32, String) {
     let path = format!("{}/scripts/{name}", env!("CARGO_MANIFEST_DIR"));
-    let out = Command::new(path).args(args).env("HOME", home).output().unwrap();
+    // Cargo sets variables with such names too. Some shells drop them.
+    let out = Command::new(path).args(args).env("HOME", home).env("A_NAME-WITH-HYPHENS", "kept").output().unwrap();
     (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
 }
 
@@ -27,7 +28,7 @@ fn the_check_finds_the_home_folder_in_a_program() {
 fn builds_in_this_folder_leave_the_home_folder_out() {
     let home = Home::new();
     let root = home.dir.path().canonicalize().unwrap();
-    let source = home.write("dep/main.rs", "fn main() { println!(\"{}\", file!()) }");
+    let source = home.write("dep/main.rs", "fn main() { println!(\"{} {}\", file!(), env!(\"A_NAME-WITH-HYPHENS\")) }");
     let source = root.join(source.strip_prefix(home.dir.path()).unwrap()).display().to_string();
     // The one in PATH can be rustup's, which looks for its data in HOME.
     let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output().unwrap().stdout;
@@ -36,7 +37,7 @@ fn builds_in_this_folder_leave_the_home_folder_out() {
     let args = [rustc.as_str(), &source, "-o", &program];
     assert_eq!(script("rustc.sh", home.dir.path().to_str().unwrap(), &args).0, 0);
     let said = Command::new(&program).output().unwrap();
-    assert_eq!(String::from_utf8(said.stdout).unwrap(), "/build/dep/main.rs\n");
+    assert_eq!(String::from_utf8(said.stdout).unwrap(), "/build/dep/main.rs kept\n");
     let config = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/.cargo/config.toml")).unwrap();
     assert!(config.contains("rustc-wrapper = \"scripts/rustc.sh\""));
 }
