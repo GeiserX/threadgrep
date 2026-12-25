@@ -38,6 +38,8 @@ jobs:
       - run: cargo test --locked --workspace
       - name: Search quality must not fall below the floor
         run: cargo run --locked --release -p threadgrep-evals -- --size 1000 --split held-out --check evals/floor.toml
+      - name: The program must not tell who built it
+        run: cargo build --locked --release && scripts/check-binary.sh target/release/threadgrep
 
   # While the repository is private, macOS minutes cost ten times as much.
   # Start this job by hand before a release.
