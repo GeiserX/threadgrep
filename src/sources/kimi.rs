@@ -15,6 +15,7 @@
 
 use super::{Adapter, Ask, Unit, names_in, records, side_file, stem};
 use crate::context::{Ctx, Env};
+use crate::exclude::Spot;
 use crate::injected;
 use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
@@ -173,7 +174,7 @@ fn older(path: &Path, ctx: &Ctx) -> Vec<PathBuf> {
 
 /// A small JSON file of one session. That it does not exist is normal.
 fn own_file(path: &Path, ctx: &Ctx) -> Option<Value> {
-    ctx.hear(&crate::json::text_of(side_file(ID, path, ctx)?));
+    ctx.hear(&crate::json::text_of(side_file(ID, path, ctx)?), Spot::Whole);
     object(path, ctx)
 }
 

@@ -2,8 +2,9 @@
 //! and joins the records that belong to one conversation.
 
 use crate::config::{Archived, Scoring, Settings};
-use crate::context::{Ctx, Lost, Warning};
-use crate::exclude::{Exclusions, Left};
+use crate::context::{Ctx, Warning};
+use crate::exclude::Left;
+use crate::gate::Gate;
 use crate::model::{Conversation, Message, Resume, Role};
 use crate::policy::{Policy, Refusal};
 use crate::protocol::{
@@ -14,15 +15,20 @@ use crate::sources::{self, Adapter, Ask, Configured, Link, Place, Unit};
 use crate::text::{self, Finder, Seen, Slips};
 use crate::time;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Texts of matches that are kept until the scores are known.
 const MAX_KEPT: usize = 256 << 20;
+/// Stands for the number of messages here where the real one could tell something
+/// about hidden conversations. It decides how much more a rare word counts.
+const USUAL_SIZE: u64 = 20_000;
+const TOO_MANY: &str = "too many messages match. Use rarer words, fewer wordings or a date";
+const UNDATED: &str = "messages have no date, so the date filter left them out";
 
 /// Does not say how many or which: that can come from what the caller may not see.
-const UNCHECKED: &str = "some data could not be read to check the exclusion list, so every conversation that it can \
+pub const UNCHECKED: &str = "some data could not be read to check the exclusion list, so every conversation that it can \
                          belong to was left out. `threadgrep sources` on that computer names it";
 
 /// One bit per distinct term of all wordings.
@@ -142,6 +148,7 @@ struct Match {
 struct Talk {
     head: Head,
     matches: Vec<Match>,
+    undated: u64,
 }
 
 struct Head {
@@ -182,8 +189,79 @@ pub struct Engine<'a> {
     pub ctx: &'a Ctx,
 }
 
+impl Part {
+    fn new(matcher: &Matcher, kept: Arc<AtomicUsize>) -> Self {
+        let terms = matcher.finders.len();
+        Self { kept, exact: vec![0; terms], near: vec![0; terms], ..Self::default() }
+    }
+}
+
+/// Gives a longer name to each conversation whose id another one has too.
+fn name_apart(found: &mut [Found], marks: &HashMap<String, HashSet<u64>>) {
+    for f in found {
+        if marks.get(&f.reference).is_some_and(|marks| marks.len() > 1) {
+            let own = marked(&f.reference, u64::from_str_radix(&f.mark, 16).unwrap_or_default());
+            for hit in &mut f.hits {
+                hit.reference.replace_range(..f.reference.len(), &own);
+            }
+            f.reference = own;
+        }
+    }
+}
+
+/// A place in the order in which conversations are checked.
+struct Next {
+    score: f64,
+    latest: i64,
+    /// Source and id.
+    name: (usize, String),
+    what: Candidate,
+}
+
+enum Candidate {
+    /// It matches, and its family is not checked yet.
+    Family(usize),
+    Checked(Box<Talk>),
+}
+
+impl Next {
+    fn new(talk: Talk, family: Option<usize>, matcher: &Matcher, s: &Scoring) -> Option<Self> {
+        // Without the numbers of other conversations, every term counts the same.
+        let weights = vec![(1.0, s.typo_weight); matcher.finders.len()];
+        let score = score_talk(&talk, matcher, &weights, &Scoring { min_share: 0.0, ..s.clone() })?.score;
+        let (latest, name) = (talk.head.latest, (talk.head.source, talk.head.id.clone()));
+        Some(Self {
+            score,
+            latest,
+            name,
+            what: family.map_or_else(|| Candidate::Checked(Box::new(talk)), Candidate::Family),
+        })
+    }
+}
+
+impl Ord for Next {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let by_score = self.score.total_cmp(&other.score).then(self.latest.cmp(&other.latest));
+        by_score.then_with(|| other.name.cmp(&self.name))
+    }
+}
+
+impl PartialOrd for Next {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Next {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Next {}
+
 /// A unit with the index of its source.
-type Job = (usize, Unit);
+pub type Job = (usize, Unit);
 
 impl Engine<'_> {
     fn sources(&self) -> Vec<Configured> {
@@ -225,7 +303,10 @@ impl Engine<'_> {
     /// out, so that a subagent or an archived thread of one tool is known as such
     /// in the files of the other. What the policy hides has no name here.
     fn links(&self) -> HashMap<String, Link> {
-        let mut links = self.all_links();
+        self.allowed(self.all_links())
+    }
+
+    fn allowed(&self, mut links: HashMap<String, Link>) -> HashMap<String, Link> {
         for link in links.values_mut() {
             let (source, id) = link.outer.split_once(':').unwrap_or_default();
             let mut outer = Conversation::new(source, id);
@@ -252,165 +333,8 @@ impl Engine<'_> {
         out
     }
 
-    /// Finds out which conversations a restricted caller may see, whatever the
-    /// request asks for, so that the answer and the time say nothing about the
-    /// others.
-    ///
-    /// With an exclusion list, everything that is stored here is read. A rule can
-    /// match only one record of a conversation, such as the title in one tool,
-    /// and must hide the other records too. What cannot be read hides every
-    /// conversation that it can belong to. Without a list, only the folders
-    /// count, and `only` names the source to read.
-    fn gate(&self, list: Option<&Arc<Exclusions>>, only: Option<&str>, hidden: bool) -> Result<Gate, Failure> {
-        let unknown = || {
-            Failure::new(
-                Code::Broken,
-                "a conversation store could not be read to check the exclusion list, so nothing was searched",
-            )
-        };
-        let mut all = sources::configured(self.settings, &self.ctx.env);
-        // With a list, also what the policy leaves out: its titles count here.
-        all.retain(|s| {
-            let id = s.adapter.id();
-            s.enabled && (list.is_some() || self.policy.source(id) && only.is_none_or(|o| o == id))
-        });
-        let deep = list.filter(|l| l.needs_hidden_text());
-        let mut quiet = self.ctx.quiet(deep.cloned());
-        quiet.threads = self.threads();
-        let mut lost = Lost::default();
-        let mut holes = false;
-        let mut links: HashMap<String, Vec<Link>> = HashMap::new();
-        let mut jobs: Vec<Job> = Vec::new();
-        // For each source, where links lead to, with the places of these links.
-        let mut aliases: Vec<HashMap<PathBuf, Vec<PathBuf>>> = Vec::new();
-        for (i, s) in all.iter().enumerate() {
-            let ctx = quiet.one();
-            let mut seen = HashSet::new();
-            let mut units = s.units(&ctx, &mut seen);
-            if self.policy.archive() || list.is_some() {
-                for a in self.settings.archives.iter().filter(|a| a.host.is_none() && a.source == s.adapter.id()) {
-                    units.extend(s.archive(&ctx.env.expand(&a.path), &a.files, &ctx, &mut seen));
-                }
-            }
-            if s.adapter.drives_others() {
-                for link in units.iter().flat_map(|u| s.adapter.links(u, &ctx)) {
-                    links.entry(link.inner.clone()).or_default().push(link);
-                }
-            }
-            let missed = ctx.lost();
-            if missed.unit {
-                holes = true;
-                if s.adapter.drives_others() && list.is_some() {
-                    return Err(unknown());
-                }
-                lost.sources.insert(s.adapter.id().to_owned());
-            }
-            lost.add(missed);
-            let mut led: HashMap<_, Vec<_>> = HashMap::new();
-            for (from, to) in ctx.followed() {
-                led.entry(to).or_default().push(from);
-            }
-            aliases.push(led);
-            jobs.extend(units.into_iter().map(|u| (i, u)));
-        }
-        jobs.sort_by_key(|(_, u)| std::cmp::Reverse(u.size));
-
-        let ask = Ask {
-            hidden: hidden || deep.is_some(),
-            subagents: true,
-            old_titles: list.is_some_and(|l| l.needs_old_titles()),
-            every: list.is_some(),
-            ..Ask::default()
-        };
-        let next = AtomicUsize::new(0);
-        let results = Mutex::new((Vec::new(), lost, holes));
-        std::thread::scope(|scope| {
-            for _ in 0..self.threads().min(jobs.len()).max(1) {
-                scope.spawn(|| {
-                    while let Some((source, unit)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        if quiet.expired() {
-                            break;
-                        }
-                        let ctx = quiet.one();
-                        let adapter = &all[*source].adapter;
-                        let files = ways_to(&unit.path, &aliases[*source]);
-                        let mut judged = Vec::new();
-                        adapter.read(unit, &ask, &ctx, &mut |mut c| {
-                            let known = links.get(&c.key()).map_or(&[][..], Vec::as_slice);
-                            c.archived |=
-                                unit.place == Place::Archive || known.iter().any(|l| l.archived && !l.deleted);
-                            let mut names = vec![c.key()];
-                            names.extend(c.aliases.iter().chain(&c.parent).chain(&c.family).cloned());
-                            let refused = self.policy.check(&c).is_err();
-                            let titles: Vec<&str> = known.iter().filter_map(|l| l.title.as_deref()).collect();
-                            let (id, folders, gone) = (c.id.clone(), c.folders.clone(), c.gone);
-                            let left = list.map_or(Left::All, |l| l.apply(&mut c, &titles, &files));
-                            judged.push((Judged { names, left, refused, gone }, id, folders));
-                        });
-                        // Only now everything in the file is known.
-                        let mut missed = ctx.lost();
-                        if missed.unit {
-                            match adapter.owners(unit) {
-                                Some(names) => missed.names.extend(names),
-                                // A file of one conversation has just told its names.
-                                None if !judged.is_empty() && adapter.archive_files().is_some() => {}
-                                None => ctx.lose_source(adapter.id()),
-                            }
-                            missed.sources = ctx.lost().sources;
-                        }
-                        for (j, id, folders) in &mut judged {
-                            if missed.unit || list.is_some_and(|l| l.hides(folders, &ctx.heard(id))) {
-                                j.left = Left::Nothing;
-                            }
-                        }
-                        // The adapter can know nothing of a conversation that the
-                        // tool still has something about. Its folder is not known.
-                        let mut closed = ctx.heard_ids();
-                        let known: HashSet<&str> = judged.iter().map(|(_, id, _)| id.as_str()).collect();
-                        closed.retain(|heard| {
-                            !known.contains(heard.as_str()) && list.is_some_and(|l| l.hides(&[], &ctx.heard(heard)))
-                        });
-                        let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
-                        results.0.extend(judged.into_iter().map(|(j, ..)| j));
-                        results.2 |= missed != Lost::default();
-                        if missed.unit && adapter.drives_others() {
-                            results.1.unit = true;
-                        }
-                        results.1.add(missed);
-                        results.1.names.extend(closed.iter().map(|id| format!("{}:{id}", adapter.id())));
-                    }
-                });
-            }
-        });
-        // Half a check would let through what the other half hides.
-        if quiet.expired() {
-            return Err(Failure::new(
-                Code::Broken,
-                "the time limit passed before it was checked what may be shown, so nothing was searched",
-            ));
-        }
-        let (judged, lost, holes) = results.into_inner().unwrap_or_else(|e| e.into_inner());
-        if list.is_none() {
-            // Folders are recorded in the conversation, so nothing else counts.
-            let judged = judged.into_iter().map(|j| Judged { left: Left::All, ..j }).collect();
-            return Ok(Gate::new(judged, &[], &Lost::default()));
-        }
-        if lost.unit {
-            return Err(unknown());
-        }
-        if holes {
-            self.ctx.note("search", UNCHECKED, None, 1);
-        }
-        let pairs: Vec<_> = links.into_values().flatten().map(|l| [l.inner, l.outer]).collect();
-        Ok(Gate::new(judged, &pairs, &lost))
-    }
-
-    fn threads(&self) -> usize {
-        match self.settings.search.threads {
-            // Half of the processors, so that the computer stays usable.
-            0 => std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)).min(16),
-            n => n,
-        }
+    pub fn threads(&self) -> usize {
+        self.settings.search.workers()
     }
 
     pub fn search(&self, request: &SearchRequest) -> Result<SearchAnswer, Failure> {
@@ -447,6 +371,9 @@ impl Engine<'_> {
             warnings.extend(absent);
             return Err(Failure { warnings, ..Failure::new(Code::NothingToSearch, "no conversation store found") });
         }
+        if self.policy.exclusions().is_some() {
+            return self.search_checked(request, &matcher, absent);
+        }
         let read: BTreeMap<usize, (u64, u64)> = jobs.iter().map(|(i, _)| (*i, (0, 0))).collect();
         // The number of refused conversations must not follow the date, because it
         // would tell when each of them changed.
@@ -467,41 +394,8 @@ impl Engine<'_> {
             });
         }
         let hidden = self.policy.hidden(request.hidden);
-        let gate = self.policy.exclusions().map(|l| self.gate(Some(l), None, hidden).map(|g| (&**l, g))).transpose()?;
-        if let Some((_, gate)) = &gate {
-            jobs.retain(|(i, u)| {
-                let s = &all[*i].adapter;
-                s.id_in_name(u).is_none_or(|id| gate.open(&format!("{}:{id}", s.id())))
-            });
-        }
-        let filter = Filter {
-            request,
-            gate: gate.as_ref(),
-            policy: self.policy,
-            archived,
-            hidden,
-            links: &links,
-            sources: &all,
-            exclude: self
-                .settings
-                .search
-                .exclude_folders
-                .iter()
-                .chain(&request.exclude_folders)
-                .map(String::as_str)
-                .collect(),
-            skip: self
-                .settings
-                .search
-                .exclude_conversations
-                .iter()
-                .chain(&request.exclude_conversations)
-                .map(String::as_str)
-                .collect(),
-            ctx: self.ctx,
-        };
-        let deep = hidden || self.policy.exclusions().is_some_and(|l| l.needs_hidden_text());
-        let ask = Ask { hidden: deep, subagents: request.subagents, since: request.since, ..Ask::default() };
+        let filter = self.filter(request, &links, &all, false);
+        let ask = Ask { hidden, subagents: request.subagents, since: request.since, ..Ask::default() };
 
         let kept = std::sync::Arc::new(AtomicUsize::new(0));
         let next = AtomicUsize::new(0);
@@ -509,32 +403,21 @@ impl Engine<'_> {
         std::thread::scope(|scope| {
             for _ in 0..self.threads().min(jobs.len()).max(1) {
                 scope.spawn(|| {
-                    let mut part = Part {
-                        kept: kept.clone(),
-                        exact: vec![0; matcher.finders.len()],
-                        near: vec![0; matcher.finders.len()],
-                        ..Part::default()
-                    };
+                    let mut part = Part::new(&matcher, kept.clone());
                     while let Some((source, unit)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if self.ctx.expired() {
                             break;
                         }
                         let adapter = &all[*source].adapter;
                         adapter.read(unit, &ask, self.ctx, &mut |c| {
-                            filter.take(*source, unit, c, &matcher, &mut part);
+                            filter.take(*source, unit, c, Left::All, &matcher, &mut part);
                         });
                     }
                     parts.lock().unwrap_or_else(|e| e.into_inner()).push(part);
                 });
             }
         });
-        let mut whole = Part {
-            kept: kept.clone(),
-            counts: read,
-            exact: vec![0; matcher.finders.len()],
-            near: vec![0; matcher.finders.len()],
-            ..Part::default()
-        };
+        let mut whole = Part { counts: read, ..Part::new(&matcher, kept.clone()) };
         for part in parts.into_inner().unwrap_or_else(|e| e.into_inner()) {
             whole.talks.extend(part.talks);
             for (source, (c, m)) in part.counts {
@@ -550,20 +433,12 @@ impl Engine<'_> {
                 whole.marks.entry(name).or_default().extend(marks);
             }
         }
-        self.ctx.note("search", "messages have no date, so the date filter left them out", None, whole.undated);
+        self.ctx.note("search", UNDATED, None, whole.undated);
         let messages: u64 = whole.counts.values().map(|c| c.1).sum();
         let mut found = score(whole.talks, &matcher, request, messages, &whole.exact, &whole.near);
-        for f in &mut found {
-            if whole.marks.get(&f.reference).is_some_and(|marks| marks.len() > 1) {
-                let own = marked(&f.reference, u64::from_str_radix(&f.mark, 16).unwrap_or_default());
-                for hit in &mut f.hits {
-                    hit.reference.replace_range(..f.reference.len(), &own);
-                }
-                f.reference = own;
-            }
-        }
+        name_apart(&mut found, &whole.marks);
         if whole.kept.load(Ordering::Relaxed) > MAX_KEPT {
-            return Err(bad("too many messages match. Use rarer words, fewer wordings or a date".into()));
+            return Err(bad(TOO_MANY.into()));
         }
         let mut warnings = self.warnings();
         warnings.extend(absent);
@@ -582,10 +457,163 @@ impl Engine<'_> {
                     })
                     .collect(),
                 incomplete: self.ctx.was_stopped(),
-                outside_folder: if gate.is_some() { 0 } else { whole.outside },
-                unknown_folder: if gate.is_some() { 0 } else { whole.unknown },
-                excluded: gate.as_ref().map_or(0, |(_, g)| g.count),
+                outside_folder: whole.outside,
+                unknown_folder: whole.unknown,
+                excluded: 0,
                 warnings,
+            },
+        })
+    }
+
+    fn filter<'b>(
+        &'b self,
+        request: &'b SearchRequest,
+        links: &'b HashMap<String, Link>,
+        sources: &'b [Configured],
+        is_first: bool,
+    ) -> Filter<'b> {
+        let search = &self.settings.search;
+        let all = |own: &'b [String], more: &'b [String]| own.iter().chain(more).map(String::as_str).collect();
+        Filter {
+            request,
+            policy: self.policy,
+            archived: request.archived,
+            hidden: self.policy.hidden(request.hidden),
+            links,
+            sources,
+            exclude: all(&search.exclude_folders, &request.exclude_folders),
+            skip: all(&search.exclude_conversations, &request.exclude_conversations),
+            is_first,
+            ctx: self.ctx,
+        }
+    }
+
+    /// The search with an exclusion list. Every conversation is ranked by its own
+    /// text alone, and then checked from the best one down, until enough of them
+    /// passed. The final order and the scores come from those that passed. So the
+    /// answer is the same as if the hidden ones did not exist.
+    fn search_checked(
+        &self,
+        request: &SearchRequest,
+        matcher: &Matcher,
+        absent: Vec<Warning>,
+    ) -> Result<SearchAnswer, Failure> {
+        let mut gate = Gate::new(self, None)?;
+        let links = self.allowed(gate.live_links());
+        let all = gate.all.clone();
+        let kept = || Arc::new(AtomicUsize::new(0));
+        let first = self.filter(request, &links, &all, true);
+        let parts = gate.survey(
+            first.hidden,
+            || Part::new(matcher, kept()),
+            |(source, unit), c, left, part| first.take(*source, unit, c, left, matcher, part),
+        )?;
+        if gate.has_holes {
+            self.ctx.note("search", UNCHECKED, None, 1);
+        }
+        let second = self.filter(request, &links, &all, false);
+        let scoring = &request.scoring;
+        let mut marks: HashMap<String, HashSet<u64>> = HashMap::new();
+        let mut heap = std::collections::BinaryHeap::new();
+        for part in parts {
+            for (name, more) in part.marks {
+                marks.entry(name).or_default().extend(more);
+            }
+            for talk in part.talks {
+                let key = &talk.head.keys[0];
+                if gate.is_open(key) {
+                    let family = gate.family(key);
+                    heap.extend(Next::new(talk, family, matcher, scoring));
+                }
+            }
+        }
+        // More than asked for, so that the final order has something to choose from.
+        let enough = (3 * request.limit).max(30);
+        let mut done: HashSet<usize> = HashSet::new();
+        let mut names: HashSet<String> = HashSet::new();
+        let mut passed: Vec<Talk> = Vec::new();
+        let mut count = 0;
+        while count < enough
+            && let Some(next) = heap.pop()
+        {
+            let family = match next.what {
+                Candidate::Checked(talk) => {
+                    // The records of one conversation in two tools count once.
+                    count += usize::from(!talk.head.keys.iter().any(|k| names.contains(k)));
+                    names.extend(talk.head.keys.iter().cloned());
+                    passed.push(*talk);
+                    continue;
+                }
+                Candidate::Family(family) if done.contains(&family) => continue,
+                Candidate::Family(family) => family,
+            };
+            // The next ones are checked at the same time, to use every thread.
+            let (mut families, mut back) = (vec![family], Vec::new());
+            while families.len() < self.threads() && back.len() < 4 * enough {
+                let Some(next) = heap.pop() else { break };
+                match next.what {
+                    Candidate::Family(f) if done.contains(&f) || families.contains(&f) => {}
+                    Candidate::Family(f) => families.push(f),
+                    Candidate::Checked(_) => back.push(next),
+                }
+            }
+            heap.extend(back);
+            let checked = gate.check(
+                &families,
+                || Part::new(matcher, kept()),
+                |(source, unit), c, left, part| second.take(*source, unit, c, left, matcher, part),
+            );
+            if gate.was_stopped() {
+                break;
+            }
+            done.extend(families);
+            for talk in checked.into_iter().flatten().flatten().flat_map(|part| part.talks) {
+                heap.extend(Next::new(talk, None, matcher, scoring));
+            }
+        }
+        // The other records of these conversations add a link or a command.
+        passed.extend(heap.into_iter().filter_map(|next| match next.what {
+            Candidate::Checked(talk) if talk.head.keys.iter().any(|k| names.contains(k)) => Some(*talk),
+            _ => None,
+        }));
+        let (mut exact, mut near) = (vec![0; matcher.finders.len()], vec![0; matcher.finders.len()]);
+        let (mut undated, mut size) = (0, 0);
+        for talk in &passed {
+            undated += talk.undated;
+            for m in &talk.matches {
+                size += m.snippets.iter().map(|s| s.1.len()).sum::<usize>();
+                for i in 0..matcher.finders.len() {
+                    exact[i] += u64::from(has(&m.terms.exact, i));
+                    near[i] += u64::from(has(&m.terms.exact, i) || has(&m.terms.near, i));
+                }
+            }
+        }
+        if size > MAX_KEPT {
+            return Err(Failure::new(Code::BadRequest, TOO_MANY));
+        }
+        self.ctx.note("search", UNDATED, None, undated);
+        let mut found = score(passed, matcher, request, USUAL_SIZE, &exact, &near);
+        name_apart(&mut found, &marks);
+        let mut warnings = self.warnings();
+        warnings.extend(absent);
+        let searched = gate.jobs.iter().map(|(i, _)| *i).collect::<std::collections::BTreeSet<_>>();
+        let searched = searched.into_iter().filter(|i| second.wants(*i));
+        let sources: Vec<SourceCount> = searched
+            .map(|i| {
+                let (conversations, messages) = gate.counts.get(&i).copied().unwrap_or_default();
+                SourceCount { source: all[i].adapter.id().to_owned(), conversations, messages }
+            })
+            .collect();
+        Ok(SearchAnswer {
+            conversations: found,
+            searched: Coverage {
+                conversations: sources.iter().map(|s| s.conversations).sum(),
+                messages: sources.iter().map(|s| s.messages).sum(),
+                sources,
+                incomplete: gate.was_stopped(),
+                excluded: gate.excluded,
+                warnings,
+                ..Coverage::default()
             },
         })
     }
@@ -614,7 +642,14 @@ impl Engine<'_> {
         // the same time as one that does not exist.
         let gate = source
             .filter(|_| self.policy.is_restricted())
-            .map(|s| self.gate(self.policy.exclusions(), Some(s), self.policy.hidden(request.hidden)))
+            .map(|s| {
+                let mut gate = Gate::new(self, Some(s))?;
+                gate.survey(self.policy.hidden(request.hidden), || (), |_, _, _, _| ())?;
+                if gate.has_holes {
+                    self.ctx.note("search", UNCHECKED, None, 1);
+                }
+                Ok(gate)
+            })
             .transpose()?;
         let mut first = None;
         for (name, message) in split.into_iter().chain([(whole, None)]) {
@@ -650,47 +685,59 @@ impl Engine<'_> {
         let (source, id) = name.split_once(':').filter(|(s, i)| !s.is_empty() && !i.is_empty()).ok_or_else(|| {
             Failure::new(Code::BadRequest, "write the conversation as source:id or source:id@message")
         })?;
-        if gate.is_some_and(|g| !g.open(name)) {
+        if gate.is_some_and(|g| !g.is_open(name)) {
             return Err(missing());
         }
-        let all = self.sources();
+        let checked = gate.filter(|_| self.policy.exclusions().is_some());
+        let own = self.sources();
+        let all = checked.map_or(&own, |g| &*g.all);
         let hidden = self.policy.hidden(request.hidden);
-        let list = self.policy.exclusions();
-        let links = self.links();
-        // The rules can need text that the caller does not get.
-        let deep = hidden || list.is_some_and(|l| l.needs_hidden_text());
-        let ask = Ask { hidden: deep, subagents: true, id: Some(id.to_owned()), ..Ask::default() };
-        let jobs = self.jobs(&all, &[source.to_owned()], Archived::Include, &request.archives);
+        // The list has seen the links already.
+        let links = match checked {
+            Some(gate) => self.allowed(gate.live_links()),
+            None => self.links(),
+        };
         // More than one when several conversations have this id.
-        let mut found: Vec<(Conversation, &Job, Left, u64)> = Vec::new();
-        for job in jobs.iter().filter(|(i, u)| all[*i].adapter.may_hold(u, id)) {
-            all[job.0].adapter.read(&job.1, &ask, self.ctx, &mut |mut c| {
-                // Half a conversation does not name all of its folders.
-                if restricted && self.ctx.expired() {
-                    return;
-                }
-                c.archived |= job.1.place == Place::Archive || links.get(&c.key()).is_some_and(|l| l.archived);
-                if c.id == id && self.policy.check(&c).is_ok() {
-                    let title = links.get(&c.key()).and_then(|l| l.title.as_deref());
-                    let left = list
-                        .map_or(Left::All, |l| l.apply(&mut c, title.as_slice(), std::slice::from_ref(&job.1.path)));
-                    if left == Left::Nothing {
-                        return;
-                    }
-                    let own = mark_of(&c);
-                    if mark.is_some_and(|m| !marked("", own).ends_with(m)) {
-                        return;
-                    }
-                    match found.iter_mut().find(|f| f.3 == own || is_unique(name)) {
-                        // A live file and its archived copy: take the longer one.
-                        Some(same) if same.0.messages.len() < c.messages.len() => *same = (c, job, left, own),
-                        Some(_) => {}
-                        None => found.push((c, job, left, own)),
-                    }
+        let mut found: Vec<(Conversation, Job, Left, u64)> = Vec::new();
+        let mut take = |mut c: Conversation, job: &Job, left: Left| {
+            c.archived |= job.1.place == Place::Archive || links.get(&c.key()).is_some_and(|l| l.archived);
+            if c.id != id || self.policy.check(&c).is_err() {
+                return;
+            }
+            let own = mark_of(&c);
+            if mark.is_some_and(|m| !marked("", own).ends_with(m)) {
+                return;
+            }
+            match found.iter_mut().find(|f| f.3 == own || is_unique(name)) {
+                // A live file and its archived copy: take the longer one.
+                Some(same) if same.0.messages.len() < c.messages.len() => *same = (c, job.clone(), left, own),
+                Some(_) => {}
+                None => found.push((c, job.clone(), left, own)),
+            }
+        };
+        if let Some(gate) = checked {
+            let family = gate.family(name).ok_or_else(missing)?;
+            let own = gate.check(&[family], Vec::new, |job, c, left, own| {
+                if c.key() == name && self.policy.source(source) {
+                    own.push((c, job.clone(), left));
                 }
             });
-            if self.ctx.expired() {
-                break;
+            let mut own: Vec<_> = own.into_iter().flatten().flatten().flatten().collect();
+            own.sort_by(|a, b| (a.1.0, &a.1.1.path).cmp(&(b.1.0, &b.1.1.path)));
+            own.into_iter().for_each(|(c, job, left)| take(c, &job, left));
+        } else {
+            let ask = Ask { hidden, subagents: true, id: Some(id.to_owned()), ..Ask::default() };
+            let jobs = self.jobs(all, &[source.to_owned()], Archived::Include, &request.archives);
+            for job in jobs.iter().filter(|(i, u)| all[*i].adapter.may_hold(u, id)) {
+                all[job.0].adapter.read(&job.1, &ask, self.ctx, &mut |c| {
+                    // Half a conversation does not name all of its folders.
+                    if !restricted || !self.ctx.expired() {
+                        take(c, job, Left::All);
+                    }
+                });
+                if self.ctx.expired() {
+                    break;
+                }
             }
         }
         if self.ctx.was_stopped() && mark.is_none() && !is_unique(name) {
@@ -711,7 +758,7 @@ impl Engine<'_> {
             });
         };
         c.messages.retain(|m| hidden || !m.hidden);
-        let head = head(*i, &all[*i], unit, &c, links.get(&c.key()), 200, left);
+        let head = head(i, &all[i], &unit, &c, links.get(&c.key()), 200, left);
         // Several messages can share one line of a file.
         let first = message.and_then(|key| c.messages.iter().position(|m| m.key == key));
         if message.is_some() && first.is_none() {
@@ -816,109 +863,8 @@ impl Engine<'_> {
     }
 }
 
-/// Every path that leads to a file, with the links on the way.
-fn ways_to(file: &Path, led: &HashMap<PathBuf, Vec<PathBuf>>) -> Vec<PathBuf> {
-    let mut out = vec![file.to_owned()];
-    let mut at = 0;
-    // A loop of links ends, because each path is taken once. The limit is for
-    // links that contain each other.
-    while at < out.len() && out.len() < 1000 {
-        let path = out[at].clone();
-        for to in path.ancestors() {
-            for from in led.get(to).into_iter().flatten() {
-                let way = path.strip_prefix(to).ok().filter(|r| !r.as_os_str().is_empty());
-                let way = way.map_or_else(|| from.clone(), |rest| from.join(rest));
-                if !out.contains(&way) {
-                    out.push(way);
-                }
-            }
-        }
-        at += 1;
-    }
-    out
-}
-
-/// What the rules say about one record of a conversation.
-struct Judged {
-    /// Its own name first.
-    names: Vec<String>,
-    left: Left,
-    /// Outside the allowed folders, or archived.
-    refused: bool,
-    /// Never shown, so it does not count as left out.
-    gone: bool,
-}
-
-/// The names of the conversations that a restricted caller may see.
-struct Gate {
-    open: HashSet<String>,
-    /// Conversations left out by any rule, wholly or in part.
-    count: u64,
-}
-
-impl Gate {
-    /// Records with a common name belong together: copies of a conversation in
-    /// several tools, and its subagents. One hidden record hides them all. So
-    /// does something lost that can belong to one of them. A name without an id
-    /// names nothing, so it joins nothing.
-    fn new(judged: Vec<Judged>, pairs: &[[String; 2]], lost: &Lost) -> Self {
-        fn find(up: &mut [usize], mut i: usize) -> usize {
-            while up[i] != i {
-                up[i] = up[up[i]];
-                i = up[i];
-            }
-            i
-        }
-        let mut number: HashMap<&str, usize> = HashMap::new();
-        let mut up: Vec<usize> = Vec::new();
-        let is_real = |name: &&String| name.split_once(':').is_some_and(|(_, id)| !id.trim().is_empty());
-        // The own name of a record always counts: `open` is asked for it.
-        let records = judged.iter().map(|j| j.names.split_at(1));
-        for (own, others) in records.chain(pairs.iter().map(|pair| (&[][..], &pair[..]))) {
-            let mut first = None;
-            for name in own.iter().chain(others.iter().filter(is_real)) {
-                let i = *number.entry(name).or_insert_with(|| {
-                    up.push(up.len());
-                    up.len() - 1
-                });
-                let (a, b) = (find(&mut up, i), find(&mut up, *first.get_or_insert(i)));
-                up[a] = b;
-            }
-        }
-        let mut closed = HashSet::new();
-        for j in judged.iter().filter(|j| j.left == Left::Nothing) {
-            closed.insert(find(&mut up, number[j.names[0].as_str()]));
-        }
-        for (name, i) in &number {
-            let source = name.split_once(':').map_or("", |(source, _)| source);
-            if lost.names.contains(*name) || lost.sources.contains(source) {
-                closed.insert(find(&mut up, *i));
-            }
-        }
-        let (mut open, mut out) = (HashSet::new(), HashSet::new());
-        for j in &judged {
-            let name = j.names[0].as_str();
-            let hidden = closed.contains(&find(&mut up, number[name]));
-            if !j.gone && (hidden || j.refused || j.left != Left::All) {
-                out.insert(name);
-            }
-            // An archived copy that is refused does not close the live record.
-            if !hidden && !j.refused && !j.gone {
-                open.insert(name.to_owned());
-            }
-        }
-        Self { count: out.len() as u64, open }
-    }
-
-    /// False as well for a conversation that appeared after the check.
-    fn open(&self, key: &str) -> bool {
-        self.open.contains(key)
-    }
-}
-
 struct Filter<'a> {
     request: &'a SearchRequest,
-    gate: Option<&'a (&'a Exclusions, Gate)>,
     policy: &'a Policy,
     archived: Archived,
     hidden: bool,
@@ -926,6 +872,9 @@ struct Filter<'a> {
     sources: &'a [Configured],
     exclude: Vec<&'a str>,
     skip: Vec<&'a str>,
+    /// With an exclusion list, everything is matched twice. The first time only
+    /// ranks: its text is not checked yet, so none of it is kept.
+    is_first: bool,
     ctx: &'a Ctx,
 }
 
@@ -933,7 +882,10 @@ impl Filter<'_> {
     /// Checks one conversation, then counts and matches its messages. What the
     /// policy refuses is dropped before anything about it is counted, because
     /// the counts influence the scores.
-    fn take(&self, source: usize, unit: &Unit, mut c: Conversation, matcher: &Matcher, part: &mut Part) {
+    fn take(&self, source: usize, unit: &Unit, mut c: Conversation, left: Left, matcher: &Matcher, part: &mut Part) {
+        if !self.wants(source) {
+            return;
+        }
         // Half a conversation does not name all of its folders.
         if self.policy.is_restricted() && self.ctx.expired() {
             return;
@@ -945,15 +897,6 @@ impl Filter<'_> {
             Err(Refusal::Archived) => return,
             Err(Refusal::Outside) => return part.outside += 1,
             Err(Refusal::UnknownFolder) => return part.unknown += 1,
-        }
-        let mut left = Left::All;
-        if let Some((list, gate)) = self.gate {
-            // The rules again: the conversation can have grown since the check.
-            left =
-                list.apply(&mut c, link.and_then(|l| l.title.as_deref()).as_slice(), std::slice::from_ref(&unit.path));
-            if left == Left::Nothing || !gate.open(&c.key()) {
-                return;
-            }
         }
         let mark = mark_of(&c);
         if !is_unique(&c.key()) {
@@ -1031,7 +974,7 @@ impl Filter<'_> {
             let weight = if self.request.scoring.length_penalty > 0.0 { chars } else { 0 };
             let kept = best.entry((terms, phrases, m.role == Role::User)).or_default();
             let place = kept.partition_point(|(w, _)| *w <= weight);
-            let wanted = place < self.request.hits && part.kept.load(Ordering::Relaxed) <= MAX_KEPT;
+            let wanted = !self.is_first && place < self.request.hits && part.kept.load(Ordering::Relaxed) <= MAX_KEPT;
             if wanted {
                 kept.insert(place, (weight, matches.len()));
                 if kept.len() > self.request.hits
@@ -1068,8 +1011,14 @@ impl Filter<'_> {
             head.latest = latest;
             head.mark = format!("{mark:016x}");
             head.subagent = subagent;
-            part.talks.push(Talk { head, matches });
+            part.talks.push(Talk { head, matches, undated });
         }
+    }
+
+    /// The caller asked for this source and may have it.
+    fn wants(&self, source: usize) -> bool {
+        let id = self.sources[source].adapter.id();
+        self.policy.source(id) && (self.request.sources.is_empty() || self.request.sources.iter().any(|s| s == id))
     }
 
     fn folder(&self, c: &Conversation) -> bool {
@@ -1229,7 +1178,7 @@ fn score(
             .then_with(|| a.head.id.cmp(&b.head.id))
     });
     let found = scored.into_iter().map(|(talk, scored)| {
-        let Talk { head, mut matches } = talk;
+        let Talk { head, mut matches, .. } = talk;
         let reference = format!("{}:{}", head.source_id, head.id);
         let hits: Vec<Hit> = scored
             .hits
@@ -1392,29 +1341,6 @@ pub fn join_hosts<T>(mut all: Vec<T>, found: impl Fn(&T) -> (&Found, bool)) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_a_name_with_an_id_joins_records() {
-        let judged = |names: &[&str], left| Judged {
-            names: names.iter().map(|n| n.to_string()).collect(),
-            left,
-            refused: false,
-            gone: false,
-        };
-        let records = vec![
-            judged(&["a:1", "a:", "a: "], Left::Nothing),
-            judged(&["a:2", "a:", "a: "], Left::All),
-            judged(&["a:3", "a:x:y"], Left::Nothing),
-            judged(&["a:4", "a:x:y"], Left::All),
-            // Both answer to the same name, so one of them hides the other.
-            judged(&["b:"], Left::Nothing),
-            judged(&["b:"], Left::All),
-        ];
-        let pairs = [["c:", "a:1"], ["c:", "a:2"]].map(|pair| pair.map(String::from));
-        let gate = Gate::new(records, &pairs, &Lost::default());
-        let open = |name: &str| gate.open(name);
-        assert_eq!(["a:1", "a:2", "a:3", "a:4", "b:"].map(open), [false, true, false, false, false]);
-    }
 
     fn found(reference: &str, also: &[&str], score: f64) -> Found {
         Found {

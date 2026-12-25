@@ -3,6 +3,7 @@
 
 use super::{Adapter, Ask, Unit, records, stem};
 use crate::context::{Ctx, Env};
+use crate::exclude::Spot;
 use crate::injected;
 use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
@@ -198,6 +199,8 @@ impl Adapter for Claude {
                     let side = !subagent && json::flag(r.is_sidechain);
                     c.messages[first..].iter_mut().for_each(|m| m.sidechain = side);
                 }
+                // It says what the whole session is about, not one message.
+                "pr-link" => ctx.hear(line, Spot::Whole),
                 _ => {}
             }
             Some(())

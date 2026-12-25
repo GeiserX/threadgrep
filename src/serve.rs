@@ -111,6 +111,7 @@ pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) ->
         let mut ctx = Ctx::new(env.clone(), deadline(asked));
         ctx.max_line = settings.limits.line_mb << 20;
         ctx.max_unpacked = settings.limits.unpacked_mb << 20;
+        ctx.threads = settings.search.workers();
         ctx
     };
     let roots_refused =

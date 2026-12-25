@@ -749,3 +749,163 @@ fn an_id_can_have_colons() {
         assert_eq!(found(&home, TERM), ["claude:ok"], "{origin}");
     }
 }
+
+fn answer(home: &Home, rules: &str, more: Value) -> Value {
+    let list = home.write("exclude.toml", rules).display().to_string();
+    let mut search = json!({"queries": ["lantern harbour", "copper kettle"], "limit": 5, "subagents": true});
+    search.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    let request = json!({"version": 1, "search": search}).to_string().into_bytes();
+    home.serve(&["--exclude-file", &list], &request).0
+}
+
+/// The whole answer, scores and order included, is the one of a computer that
+/// never had the hidden conversations. Only the numbers that are the same for
+/// every request may differ.
+#[test]
+fn the_answer_is_the_same_as_if_the_hidden_ones_did_not_exist() {
+    const RULES: &str = "[[terms]]\nwords = [\"Juniper Bay\"]\nexcept_folders = [\"/w/shop\"]\n\
+        [[terms]]\nwords = [\"Juniper Bay\"]\nhide = \"messages\"\nfolders = [\"/w/shop\"]\n";
+    let words = ["lantern", "harbour", "copper", "kettle", "window", "ladder", "garden", "bridge"];
+    let store = |hidden: bool| {
+        let home = Home::new();
+        let mut seed = 11u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % n
+        };
+        for i in 0..60 {
+            let said: Vec<String> = (0..1 + next(6))
+                .map(|_| (0..2 + next(9)).map(|_| words[next(words.len())]).collect::<Vec<_>>().join(" "))
+                .collect();
+            let said: Vec<&str> = said.iter().map(String::as_str).collect();
+            home.claude(&format!("open-{i}"), if i % 2 == 0 { "/w/shop" } else { "/w/other" }, &said);
+        }
+        if hidden {
+            // Better matches than all others. Only the tool text has the word.
+            let tool = json!({"type": "user", "cwd": "/w/other", "timestamp": "2030-01-02T11:00:00.000Z",
+                "message": {"role": "user", "content": [{"type": "tool_result", "content": "for juniper bay"}]}});
+            for i in 0..45 {
+                let text = claude("/w/other", &["lantern harbour", "copper kettle"]);
+                home.write(&format!(".claude/projects/p/hidden-{i}.jsonl"), text + &format!("{tool}\n"));
+            }
+            // A message in the other folder is hidden for what is attached to it.
+            let file = json!({"type": "attachment", "cwd": "/w/shop", "attachment": {"type": "file", "path": "Juniper Bay.pdf"}});
+            home.write(".claude/projects/p/part.jsonl", claude("/w/shop", &["lantern harbour"]) + &format!("{file}\n"));
+        }
+        home
+    };
+    let (with, without) = (store(true), store(false));
+    let control = answer(&with, "titles = [\"no such title\"]", json!({}));
+    assert!(refs(&control)[0].starts_with("claude:hidden"), "the control: {control:#}");
+    for more in [
+        json!({}),
+        json!({"limit": 1}),
+        json!({"limit": 100, "hits": 50}),
+        json!({"hidden": true}),
+        json!({"queries": ["lanterm"]}),
+        json!({"queries": ["juniper"]}),
+        json!({"folders": ["/w/other"]}),
+        json!({"since": 4_000_000_000_000_i64}),
+        json!({"role": "assistant"}),
+    ] {
+        let (mut a, mut b) = (answer(&with, RULES, more.clone()), answer(&without, RULES, more.clone()));
+        for v in [&mut a, &mut b] {
+            for key in ["excluded", "conversations", "messages", "sources"] {
+                v["search"]["searched"][key].take();
+            }
+        }
+        assert_eq!(a, b, "{more}");
+    }
+    let numbers = |v: &mut Value| v["search"]["searched"].take();
+    assert_eq!(
+        numbers(&mut answer(&with, RULES, json!({}))),
+        numbers(&mut answer(&with, RULES, json!({"queries": ["juniper bay"], "limit": 1, "hidden": true}))),
+    );
+}
+
+/// Nobody knows what the missing half of a record said.
+#[test]
+fn a_damaged_tool_record_hides_its_thread() {
+    let home = site();
+    let items = |payload: &str| {
+        format!(
+            "drop table if exists orchestration_v2_projection_turn_items;
+             create table orchestration_v2_projection_turn_items(turn_item_id text primary key, thread_id text, payload_json text);
+             insert into orchestration_v2_projection_turn_items values('i1','t1','{payload}');"
+        )
+    };
+    let other = TERM.replace("Juniper", "Maple");
+    threads(&home, &items(r#"{"output":"all is well"}"#));
+    assert_eq!(found(&home, &other), ["claude:far", "claude:other", "codex:rollout-1", "t3code:t1"], "the control");
+    threads(&home, &items(r#"{"output":"it was for Mapl"#));
+    assert_eq!(found(&home, &other), ["claude:far", "claude:other", "codex:rollout-1"]);
+    threads(&home, &items(r#"{"output":"it was for Maple Bay"}"#));
+    assert_eq!(found(&home, &other), ["claude:far", "claude:other", "codex:rollout-1"]);
+}
+
+/// With `hide = "messages"`, a name can stand beside the text of a message.
+#[test]
+fn a_message_is_hidden_for_what_belongs_to_it() {
+    const RULE: &str = "[[terms]]\nwords = [\"Juniper Bay\"]\nhide = \"messages\"";
+    let line = |more: Value| {
+        let mut v = json!({"type": "user", "cwd": "/w/shop", "timestamp": "2030-01-02T11:00:00.000Z"});
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        format!("{v}\n")
+    };
+    let said = |text: &str| line(json!({"message": {"role": "user", "content": [{"type": "text", "text": text}]}}));
+    let file = line(json!({"type": "attachment", "attachment": {"type": "file", "path": "Juniper Bay.pdf"}}));
+    let tool =
+        line(json!({"message": {"role": "user", "content": [{"type": "tool_result", "content": "Juniper Bay"}]}}));
+    let link = line(json!({"type": "pr-link", "prUrl": "https://example.com/juniper-bay/app/pull/1"}));
+    let title = line(json!({"type": "custom-title", "customTitle": "Juniper Bay"}));
+    let texts = |home: &Home, id: &str, args: &[&str]| -> Vec<String> {
+        let v = home.serve(args, &show(id)).0;
+        let all = v["show"]["messages"].as_array().cloned().unwrap_or_default();
+        all.iter().map(|m| m["text"].as_str().unwrap().to_owned()).filter(|t| t.contains("lantern")).collect()
+    };
+    let (one, two, three) = (said("a lantern one"), said("a lantern two"), said("a lantern three"));
+    let marked = said("a lantern two <system-reminder>for Juniper Bay</system-reminder>");
+    for (what, text, left) in [
+        ("an attachment", [&one, &two, &file, &three], vec!["a lantern one", "a lantern three"]),
+        ("a reminder", [&one, &marked, &three, &three], vec!["a lantern one", "a lantern three", "a lantern three"]),
+        ("a linked pull request", [&one, &two, &link, &three], vec![]),
+        ("tool text", [&one, &two, &tool, &three], vec!["a lantern one", "a lantern two", "a lantern three"]),
+        ("a title", [&one, &two, &title, &three], vec!["a lantern one", "a lantern two", "a lantern three"]),
+    ] {
+        let home = Home::new();
+        home.write(".claude/projects/p/s1.jsonl", text.map(String::as_str).concat());
+        let list = home.write("exclude.toml", RULE).display().to_string();
+        assert!(texts(&home, "claude:s1", &[]).len() >= 3, "the control: {what}");
+        assert_eq!(texts(&home, "claude:s1", &["--exclude-file", &list]), left, "{what}");
+        let v = home.serve(&["--exclude-file", &list], &search(&["lantern"])).0;
+        let c = &v["search"]["conversations"][0];
+        let hits = c["hits"].as_array().map_or(0, Vec::len) as u64 + c["more"].as_u64().unwrap_or(0);
+        assert_eq!(hits, left.len() as u64, "{what}: {v:#}");
+        assert!(!v.to_string().to_lowercase().contains("juniper"), "{what}: {v:#}");
+    }
+
+    let message = "update orchestration_v2_projection_messages set payload_json =
+        '{\"text\":\"a lantern in the cart\",\"attachments\":[{\"name\":\"juniper-bay.pdf\"}]}' where message_id = 'm5'";
+    let item = "create table orchestration_v2_projection_turn_items(turn_item_id text primary key, thread_id text, payload_json text);
+        insert into orchestration_v2_projection_turn_items values
+            ('i1','t1','{\"messageId\":\"m5\",\"text\":\"a lantern in the cart. Reminder: Juniper Bay\"}')";
+    let tool = item.replace("messageId", "itemId");
+    let link = "update orchestration_v2_projection_threads set payload_json =
+        '{\"pullRequests\":[{\"repository\":\"juniper-bay/app\"}]}' where thread_id = 't1'";
+    for (what, sql, left) in [
+        ("an attachment in T3 Code", message, 0),
+        ("a reminder in T3 Code", item, 0),
+        ("tool text in T3 Code", &tool, 1),
+        ("a linked pull request in T3 Code", link, 0),
+    ] {
+        let home = Home::new();
+        drop(whole_t3(&home, "human"));
+        threads(
+            &home,
+            "insert into orchestration_v2_projection_messages values('m5','t1','user','2030-01-02T10:03:00.000Z','{\"text\":\"a lantern in the cart\"}')",
+        );
+        assert_eq!(found(&home, RULE), ["t3code:t1"], "the control: {what}");
+        threads(&home, sql);
+        assert_eq!(found(&home, RULE).len(), left, "{what}");
+    }
+}

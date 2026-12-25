@@ -10,6 +10,7 @@ pub mod context;
 pub mod db;
 pub mod engine;
 pub mod exclude;
+mod gate;
 pub mod glob;
 pub mod injected;
 pub mod json;

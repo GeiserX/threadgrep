@@ -33,7 +33,8 @@ const OWN_PROMPTS: [&str; 3] = [
 /// The titles of a session that has no title yet.
 const NO_TITLE: [&str; 3] = ["New Session", "Untitled Session", "Generate a title"];
 
-const OWNERS: db::Owners = db::Owners { main: &[("sessions", "id")], columns: &["session_id"], through: &[] };
+const OWNERS: db::Owners =
+    db::Owners { main: &[("sessions", "id")], columns: &["session_id"], messages: &[("messages", "id")], through: &[] };
 
 /// The folders that hold the registry.
 fn registries(env: &Env) -> Vec<PathBuf> {
@@ -123,7 +124,7 @@ impl Adapter for Crush {
             return;
         }
         let mut found = Found::default();
-        db::listen(ID, &unit.path, &OWNERS, ctx);
+        db::listen(ID, &unit.path, &OWNERS, ask.id.as_deref(), ctx);
         let result = db::read(&unit.path, ctx.deadline, |db| {
             found = Found::default();
             rows(db, ask, ctx, &mut found)

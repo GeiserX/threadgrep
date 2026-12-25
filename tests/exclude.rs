@@ -89,9 +89,11 @@ fn what_the_list_names_is_not_found_in_any_source() {
     for word in ["juniper", "quarry", "payroll", "claude-work", "attic", "nine"] {
         assert!(!text.contains(word), "{word}: {text}");
     }
+    // The numbers come from titles, folders and messages. That the tool output
+    // of one more names the word is known only for what would be returned.
     let c = &v["search"]["searched"];
-    assert_eq!((c["conversations"].as_u64(), c["messages"].as_u64()), (Some(2), Some(4)), "{c:#}");
-    assert_eq!(c["excluded"], 10, "nine hidden and one in part: {c:#}");
+    assert_eq!((c["conversations"].as_u64(), c["messages"].as_u64()), (Some(3), Some(5)), "{c:#}");
+    assert_eq!(c["excluded"], 9, "eight hidden and one in part: {c:#}");
     assert_eq!((c["outside_folder"].as_u64(), c["unknown_folder"].as_u64()), (Some(0), Some(0)));
 }
 
@@ -132,7 +134,7 @@ fn the_number_does_not_tell_what_is_hidden() {
         json!({"role": "assistant"}),
     ] {
         let (v, _) = home.serve(&args, &search(more.clone()));
-        assert_eq!(v["search"]["searched"]["excluded"], 10, "{more} {v:#}");
+        assert_eq!(v["search"]["searched"]["excluded"], 9, "{more} {v:#}");
         assert!(refs(&v).iter().all(|r| r == "claude:open" || r == "claude:partly"), "{more}");
     }
 }

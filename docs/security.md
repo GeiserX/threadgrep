@@ -65,7 +65,7 @@ The caller controls the bytes on standard input. threadgrep treats them as data:
 - The config is `.config/threadgrep/config.toml` in that home folder, unless the forced command has `--config FILE`. If you keep it elsewhere with `XDG_CONFIG_HOME`, you need that flag.
 - If a tool keeps its data in another folder, write the folder in the config of this computer, under `roots`. You can also let one variable count with `--variable`. Then make sure that your ssh server does not accept that variable from callers.
 - A request for a source that is not allowed is refused. A filter for a folder that is not allowed finds nothing.
-- `show` gives the same answer for a conversation that does not exist and for one that the caller may not see. With a restriction, it reads the whole source first in both cases, so the time is about the same too.
+- `show` gives the same answer for a conversation that does not exist and for one that the caller may not see. With a restriction, it reads the whole source first in both cases, so the time is about the same. A conversation that only its tool text or its attachments hide takes slightly longer, because these are read last.
 - Conversations that a rule leaves out are dropped before anything is counted, so scores do not depend on them. Two numbers are reported: how many conversations are in other folders, and how many have no known folder.
 - When a restriction is set, warnings do not contain paths. The caller can see how many conversations and messages it may search in each tool that it asks for.
 - The config of the serving side can name archive folders. A caller can name some only when `serve` runs with `--allow-caller-roots`, and that flag cannot be combined with a restriction.
@@ -116,11 +116,15 @@ Name the file with `--exclude-file` in the forced command, or with `exclude_file
 - The list applies to every source, to subagents, to archives and to `show`. `show` answers for a hidden conversation as if it did not exist.
 - If one record of a conversation is hidden, its copies in other tools, its subagents and the conversation that started it are hidden too. A fork and its origin also hide each other, as far as [the tool records the origin](#forks).
 - Conversations that nobody sees any more still count: deleted threads, and threads without a message. If a rule hides one of them, the conversations that belong to it are hidden too.
-- A word is looked for in everything that the tool stored: thinking, tool text, injected text, attachments and fields that threadgrep does not know. The caller does not get these texts. This reads much more: on a Mac with about 10 GB of history, a request with a word rule took 14 seconds, and 7 without these texts. `hidden_text = false` at the top of the file switches it off.
+- A word is looked for in everything that the tool stored: thinking, tool text, injected text, attachments and fields that threadgrep does not know. The caller does not get these texts. `hidden_text = false` at the top of the file switches this off.
+- threadgrep searches and ranks first. Then it reads everything that is stored about the best conversations and about all that belongs to them. If a rule hides one of them, the next one takes its place. So the time follows the amount of messages, and tool text adds little. On a Mac with 12 cores, a request with a word rule took 9 seconds. The store had 37 GB, of which 0.8 GB were messages.
+- With `hide = "messages"`, a message is also hidden when an attachment, a reminder, a linked pull request or a tool result that was recorded with it contains the word. When threadgrep cannot tell which message such a record belongs to, the whole conversation is hidden.
 - A title rule counts for every title that a conversation had, as far as the tool keeps the old ones.
 - A `roots` rule counts for the path in the config, for every link on the way, and for the real place of the file.
 - With a folder rule, a conversation without a known folder is hidden. A git worktree counts as part of its repository, as long as it still exists.
-- The answer holds one number: how many conversations were left out, wholly or in part. It is the same for every request, so a caller cannot use it to test for a word. Subagents and copies are counted separately.
+- The answer holds one number: how many conversations were left out, wholly or in part. It counts what a title, a folder, a store or a visible message hides. It is the same for every request, so a caller cannot use it to test for a word. Subagents and copies are counted separately.
+- When only tool text, an attachment or another text that is never shown hides a conversation, the answer does not mention it at all. The number of conversations that were searched still includes it.
+- The order of the answer and its scores are the same as if the hidden conversations did not exist.
 
 ### When something cannot be read
 
@@ -129,14 +133,17 @@ What cannot be read cannot be checked. With an exclusion list, `serve` then hide
 - A damaged line, a line above `limits.line_mb` or a file that unpacks to more than `limits.unpacked_mb` hides the conversation of that file.
 - A file that cannot be opened hides the conversations that its name tells.
 - When the name does not tell them, or when a folder or a link cannot be read, all conversations of that tool are hidden.
+- A damaged record in a database hides the conversation that it belongs to. That includes a record of a tool call that is not complete JSON.
 
-The answer then has the warning that something could not be checked. Run `threadgrep sources` on the serving computer to see which file it is. Repair the file, or skip it with `exclude_files`.
+Unless the damage is in a text that is never shown, the answer then has the warning that something could not be checked. Run `threadgrep sources` on the serving computer to see which file it is. Repair the file, or skip it with `exclude_files`.
 
 `serve` refuses every request, without a search, in these cases:
 
 - The list is missing, cannot be read, has a mistake or has no rule.
-- The time limit passes before all conversations are checked.
-- The database of T3 Code cannot be read. It says which conversations of other tools belong together, so nobody can know what to hide.
+- The time limit passes before all messages are read.
+- The database of T3 Code cannot be read. It says which conversations of other tools belong together, so nobody can know what to hide. A database that is not there at all does not stop the search.
+
+If the time limit passes later, the answer holds the conversations that were checked until then, and `incomplete` is `true`.
 
 ### Forks
 
@@ -162,7 +169,7 @@ Where the answer is no, a fork is judged by its own text, title and folder. The 
 - It does not check sources that are switched off, or files that `exclude_files` skips. The caller gets nothing from them either, but a title or a word that is only there hides no copy elsewhere.
 - It cannot know that a damaged line said which other conversation started this one. That other conversation stays visible.
 - A conversation that a hidden one only mentions stays visible. So does text that somebody copied from a hidden conversation, unless it contains one of the words.
-- The conversations are checked first and searched after that, usually within seconds. The search checks the text that it returns once more. A hidden text that arrives in between can be missed for one answer.
+- What belongs together is decided at the start of a request, and the text is read once more just before it is returned. A new subagent or fork that arrives in between, usually within seconds, can be missed for one answer.
 - Someone with two copies of an answer, from before and after a change, can see that something changed. The size of an answer and the time that it takes can also show this.
 
 ## How the folder rule decides

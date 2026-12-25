@@ -5,7 +5,7 @@
 //! accents, spacing and punctuation.
 
 use crate::context::Env;
-use crate::model::{Conversation, Role};
+use crate::model::{Conversation, Message, Role};
 use crate::policy::resolve;
 use crate::squeeze::{entity_end, is_accent, may_have, squeeze};
 use crate::{glob, json, text};
@@ -46,13 +46,45 @@ struct TermsSection {
     except_folders: Vec<String>,
 }
 
-/// The rules that have a word in some text of a conversation.
+/// What a stored record belongs to. A rule with `hide = "messages"` must know
+/// which message to hide.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spot<'a> {
+    /// The line of a text file. It holds a message, or something that was
+    /// recorded between two messages.
+    Line(u64),
+    /// The message with this key.
+    Message(&'a str),
+    /// The conversation as a whole, or nobody knows which message.
+    Whole,
+    /// Something that is never shown, or whose text is all in the messages.
+    Aside,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Place {
+    Line(u64),
+    Message(String),
+    Whole,
+}
+
+/// The rules that have a word in some record of a conversation.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Heard(BTreeSet<usize>);
+pub struct Heard {
+    /// Rules that hide the conversation.
+    whole: BTreeSet<usize>,
+    /// Rules that hide messages, each with the place and the text.
+    parts: BTreeSet<(usize, Place, String)>,
+}
 
 impl Heard {
-    pub fn add(&mut self, other: &Heard) {
-        self.0.extend(&other.0);
+    pub fn add(&mut self, other: Heard) {
+        self.whole.extend(other.whole);
+        self.parts.extend(other.parts);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.whole.is_empty() && self.parts.is_empty()
     }
 }
 
@@ -389,14 +421,14 @@ impl Exclusions {
         })
     }
 
-    /// True when tool text, thinking and injected text must be read to decide.
     /// True when a title that a conversation had before can matter.
     pub fn needs_old_titles(&self) -> bool {
         !self.titles.is_empty() || !self.rules.is_empty()
     }
 
+    /// True when tool text, thinking and injected text must be read to decide.
     pub fn needs_hidden_text(&self) -> bool {
-        self.hidden_text && self.rules.iter().any(|r| r.hide == Hide::Conversation)
+        self.hidden_text && !self.rules.is_empty()
     }
 
     fn place(&self, folder: &str) -> Option<Vec<String>> {
@@ -413,16 +445,26 @@ impl Exclusions {
         place
     }
 
-    /// Looks for the words in a record as a tool stored it.
-    pub fn listen(&self, record: &str, heard: &mut Heard) {
+    /// Looks for the words in a record as a tool stored it. `known` is what was
+    /// heard before, so that a rule that hides everything is not asked again.
+    pub fn listen(&self, record: &str, spot: Spot, known: &Heard) -> Heard {
+        let mut heard = Heard::default();
         let mut open: Vec<usize> = (0..self.rules.len())
-            .filter(|i| self.hidden_text && self.rules[*i].hide == Hide::Conversation && !heard.0.contains(i))
+            .filter(|i| match self.rules[*i].hide {
+                Hide::Conversation => !known.whole.contains(i),
+                Hide::Messages => spot != Spot::Aside,
+            })
             .collect();
         let words: Vec<_> = open.iter().flat_map(|i| &self.rules[*i].terms).map(|t| &t.find).collect();
         // Most records end here. Everything after this is exact and slow.
-        if open.is_empty() || !may_have(record, json::is_json(record), &words) {
-            return;
+        if !self.hidden_text || open.is_empty() || !may_have(record, json::is_json(record), &words) {
+            return heard;
         }
+        let place = match spot {
+            Spot::Line(number) => Place::Line(number),
+            Spot::Message(key) => Place::Message(key.to_owned()),
+            Spot::Whole | Spot::Aside => Place::Whole,
+        };
         let mut hear = |text: &str| {
             if text.len() < 2 || open.is_empty() || is_code(text) {
                 return;
@@ -430,15 +472,19 @@ impl Exclusions {
             let readings = squeezed(text);
             open.retain(|i| {
                 let found = self.rules[*i].is_in(&readings);
-                if found {
-                    heard.0.insert(*i);
+                let whole = self.rules[*i].hide == Hide::Conversation;
+                if found && whole {
+                    heard.whole.insert(*i);
+                } else if found {
+                    heard.parts.insert((*i, place.clone(), text.to_owned()));
                 }
-                !found
+                !(found && whole)
             });
         };
         if !json::texts(record, &mut hear) {
             hear(record);
         }
+        heard
     }
 
     fn places(&self, folders: &[String]) -> Places {
@@ -448,10 +494,58 @@ impl Exclusions {
     /// True when what [`Exclusions::listen`] heard hides a conversation that ran
     /// in these folders.
     pub fn hides(&self, folders: &[String], heard: &Heard) -> bool {
-        !heard.0.is_empty() && {
+        !heard.whole.is_empty() && {
             let places = self.places(folders);
-            heard.0.iter().any(|i| self.rules[*i].applies(&places))
+            heard.whole.iter().any(|i| self.rules[*i].applies(&places))
         }
+    }
+
+    /// Removes the messages whose records have a word that is not in their text,
+    /// such as an attachment, a reminder or a linked pull request. False when no
+    /// message can be blamed: the whole conversation is then hidden. `titles`
+    /// are titles from other records.
+    pub fn mute(&self, c: &mut Conversation, titles: &[&str], heard: &Heard) -> bool {
+        if heard.parts.is_empty() {
+            return true;
+        }
+        let places = self.places(&c.folders);
+        // `apply` looks at the title, the folders and the text of each message.
+        let names: Vec<&str> = c
+            .title
+            .iter()
+            .chain(&c.titles)
+            .chain(&c.folders)
+            .map(String::as_str)
+            .chain(titles.iter().copied())
+            .collect();
+        let mut keys: BTreeSet<String> = BTreeSet::new();
+        for (rule, place, text) in &heard.parts {
+            if !self.rules[*rule].applies(&places) || names.contains(&text.as_str()) {
+                continue;
+            }
+            match place {
+                Place::Message(key) => {
+                    keys.insert(key.clone());
+                }
+                Place::Line(number) => {
+                    let own = number.to_string();
+                    let line = |m: &Message| m.key.parse::<u64>().ok();
+                    let mut key = c.messages.iter().find(|m| m.key == own);
+                    // It belongs to the message that the reader saw before it.
+                    let seen = || c.messages.iter().filter(|m| !m.hidden);
+                    key = key.or_else(|| seen().rfind(|m| line(m).is_some_and(|l| l < *number)));
+                    key = key.or_else(|| seen().next());
+                    keys.extend(key.map(|m| m.key.clone()));
+                }
+                Place::Whole => {
+                    if !c.messages.iter().any(|m| m.text.contains(text.as_str())) {
+                        return false;
+                    }
+                }
+            }
+        }
+        c.messages.retain(|m| !keys.contains(&m.key));
+        true
     }
 
     /// Removes what the rules hide. `titles` are titles from other records,
@@ -535,7 +629,6 @@ impl Exclusions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Message;
     use proptest::prelude::*;
 
     fn list(text: &str) -> Exclusions {
@@ -592,11 +685,7 @@ mod tests {
     #[test]
     fn a_word_is_heard_anywhere_in_a_record() {
         let list = list("[[terms]]\nwords = [\"Juniper Bay\", \"face\"]");
-        let heard = |record: &str| {
-            let mut heard = Heard::default();
-            list.listen(record, &mut heard);
-            heard != Heard::default()
-        };
+        let heard = |record: &str| !list.listen(record, Spot::Whole, &Heard::default()).is_empty();
         for record in [
             r#"{"type":"new","deep":[{"x":{"y":"to juniper bay"}}]}"#,
             r#"{"a":"\u004auniper\nBay"}"#,

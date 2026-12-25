@@ -19,6 +19,7 @@
 
 use super::{Adapter, Ask, Place, Unit, names_in, records, stem};
 use crate::context::{Ctx, Env};
+use crate::exclude::Spot;
 use crate::injected;
 use crate::json::{self, Raw};
 use crate::lines::{self, Guard};
@@ -272,7 +273,7 @@ fn session(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn Fn
     let mut s = Session::default();
     if is_json(&unit.path) {
         let Some(text) = whole(family.id, unit, ctx) else { return };
-        ctx.hear(&text);
+        ctx.hear(&text, Spot::Whole);
         let Ok(r) = serde_json::from_str::<Record>(&text) else {
             return ctx.warn(family.id, "a file is not valid JSON and was skipped", Some(&unit.path));
         };
@@ -600,7 +601,7 @@ fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversati
             bad += 1;
             continue;
         };
-        ctx.hear_about(&id, list[i].get());
+        ctx.hear_about(&id, list[i].get(), Spot::Whole);
         if json::cow(e.speaker).is_some_and(|s| s == "user")
             && let Some(text) = json::cow(e.message).and_then(|t| typed(&t))
         {
@@ -636,7 +637,7 @@ fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversati
 /// A conversation saved under a name with `/chat save`.
 fn checkpoint(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
     let Some(text) = whole(family.id, unit, ctx) else { return };
-    ctx.hear(&text);
+    ctx.hear(&text, Spot::Whole);
     let turns = match serde_json::from_str::<&RawValue>(&text) {
         // At first the file was only the list.
         Ok(raw) if raw.get().starts_with('[') => json::list(Some(raw)),

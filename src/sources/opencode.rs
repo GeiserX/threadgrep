@@ -16,6 +16,7 @@
 use super::{Adapter, Ask, Unit, names_in, side_file, stem};
 use crate::context::{Ctx, Env};
 use crate::db;
+use crate::exclude::Spot;
 use crate::injected;
 use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
@@ -69,7 +70,7 @@ impl Adapter for OpenCode {
         }
         let path = Some(unit.path.as_path());
         let mut found = Found::default();
-        db::listen(ID, &unit.path, &OWNERS, ctx);
+        db::listen(ID, &unit.path, &OWNERS, ask.id.as_deref(), ctx);
         let result = db::read(&unit.path, ctx.deadline, |db| {
             found = Found::default();
             database(db, ask, ctx, &mut found)
@@ -112,6 +113,7 @@ fn session(id: String, parent: Option<String>, folder: &str, title: Option<Strin
 const OWNERS: db::Owners = db::Owners {
     main: &[("session", "id"), ("session_v2", "id")],
     columns: &["session_id"],
+    messages: &[("message", "id"), ("session_message", "id"), ("part", "message_id"), ("session_part", "message_id")],
     through: &[("part", "message_id", "message"), ("session_part", "message_id", "session_message")],
 };
 
@@ -631,7 +633,7 @@ fn not_json(path: &Path, ctx: &Ctx) {
 
 fn file(path: &Path, ctx: &Ctx) -> Option<String> {
     let text = json::text_of(side_file(ID, path, ctx)?);
-    ctx.hear(&text);
+    ctx.hear(&text, Spot::Whole);
     Some(text)
 }
 

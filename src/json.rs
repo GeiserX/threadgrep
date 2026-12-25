@@ -136,6 +136,23 @@ pub fn is_json(text: &str) -> bool {
     strings(text, &mut |_, _, _| {})
 }
 
+/// False when a part of the document is missing or damaged.
+pub fn is_whole(text: &str) -> bool {
+    parse::<serde::de::IgnoredAny>(text).is_some()
+}
+
+/// The id of the message that a record is about.
+pub fn message_id(record: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct About<'a> {
+        #[serde(borrow)]
+        message_id: Raw<'a>,
+    }
+    memchr::memmem::find(record.as_bytes(), b"\"messageId\"")?;
+    string(serde_json::from_str::<About>(record).ok()?.message_id)
+}
+
 /// Passes on every text in a JSON document, at any depth. A field name counts
 /// when it is more than a name. False when this is not JSON.
 pub fn texts(json: &str, each: &mut dyn FnMut(&str)) -> bool {

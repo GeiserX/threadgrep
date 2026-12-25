@@ -10,6 +10,7 @@
 
 use super::{Adapter, Ask, Place, Unit, records_of_many};
 use crate::context::{Ctx, Env};
+use crate::exclude::Spot;
 use crate::model::{Conversation, Message, Role};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -95,7 +96,7 @@ impl Adapter for Aider {
             }
             if ctx.listens() {
                 let text: Vec<&str> = lines.iter().map(|(_, line)| line.as_str()).collect();
-                ctx.hear_about(&id, &text.join("\n"));
+                ctx.hear_about(&id, &text.join("\n"), Spot::Aside);
             }
             let mut c = Conversation::new(ID, id);
             c.messages = messages(lines, time.and_then(|t| clock.utc(t)), ask);

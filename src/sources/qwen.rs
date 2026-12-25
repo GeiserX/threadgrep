@@ -17,6 +17,7 @@
 use super::gemini::{self, Family, Said};
 use super::{Adapter, Ask, Unit, records, stem};
 use crate::context::{Ctx, Env};
+use crate::exclude::Spot;
 use crate::json::{self, Raw};
 use crate::lines::{Line, Lines};
 use crate::model::{Conversation, Message, Role};
@@ -353,7 +354,7 @@ fn event(r: &Record, number: u64, unit: &Unit, ask: &Ask, ctx: &Ctx, store: &mut
     let reference = reference.and_then(|r| serde_json::from_str::<Reference>(r.get()).ok());
     let body = store.folder.as_deref().zip(reference).and_then(|(f, r)| body(f, &r, ctx));
     let done = body.and_then(|text| {
-        ctx.hear(&text);
+        ctx.hear(&text, Spot::Whole);
         if is_title {
             let value: Value = serde_json::from_str(&text).ok()?;
             if let Some(title) = value.get("title").and_then(Value::as_str) {

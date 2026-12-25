@@ -81,7 +81,7 @@ Times are UTC in ISO 8601, for example `2030-01-02T10:00:00.000Z`. A value that 
 | `ok` | `false` when that computer was not searched. `reason` and `code` say why, and `warnings` may say more |
 | `incomplete` | `true` when a time limit ended the search early |
 | `outside_folder`, `unknown_folder` | Conversations that a folder rule of that computer left out |
-| `excluded` | Conversations that an exclusion list of that computer hides, wholly or in part. The two numbers above are then 0 |
+| `excluded` | Conversations that an exclusion list of that computer hides, wholly or in part, for something that a search could show. The two numbers above are then 0 |
 | `warnings` | What could not be read there: `source`, `message`, `count` and, when it may be shown, one `example` path |
 
 Before you conclude that something was never discussed, check that every host has `ok: true` and `incomplete: false`, and read the warnings.
