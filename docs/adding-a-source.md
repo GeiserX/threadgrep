@@ -46,7 +46,7 @@ Ship an adapter only for a format that you can confirm in the published source c
 
 4. Add the module and the adapter to `src/sources/mod.rs`, in the `mod` list and in `builtin()`. If the tool is in the list `NO_ADAPTER` there, remove it.
 
-5. Add the tool to the table in `README.md`, and to `CHANGELOG.md`.
+5. Add the tool to the table of [supported tools](usage.md#supported-tools), to the table of [archive folders](archives.md), and to `CHANGELOG.md`.
 
 6. Run `cargo test`. Some tests go through all adapters and name what is missing in yours.
 
