@@ -589,7 +589,7 @@ mod tests {
 
     #[test]
     fn may_hold_goes_by_the_name() {
-        let unit = Unit { path: FILE.into(), root: "/r".into(), place: Place::Default, size: 1, modified: 0 };
+        let unit = Unit { path: FILE.into(), root: "/r".into(), place: Place::Default, size: 1, changed: 0 };
         assert!(Qwen.may_hold(&unit, "s1"));
         assert!(!Qwen.may_hold(&unit, "s2"));
     }

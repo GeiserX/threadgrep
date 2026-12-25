@@ -10,7 +10,7 @@ use crate::protocol::{
     ArchiveRoot, Code, Coverage, Failure, Found, Hit, MAX_QUERIES, MAX_QUERY_CHARS, SearchAnswer, SearchRequest,
     ShowAnswer, ShowRequest, Shown, SourceCount,
 };
-use crate::sources::{self, Ask, Configured, Link, Place, Unit};
+use crate::sources::{self, Adapter, Ask, Configured, Link, Place, Unit};
 use crate::text::{self, Finder, Slips};
 use crate::time;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -157,6 +157,8 @@ struct Part {
     outside: u64,
     unknown: u64,
     undated: u64,
+    /// The marks of all conversations whose id is not unique by itself.
+    marks: HashMap<String, HashSet<u64>>,
 }
 
 pub struct Engine<'a> {
@@ -330,18 +332,30 @@ impl Engine<'_> {
         }
         let archived = request.archived;
         let mut jobs = self.jobs(&all, &request.sources, archived, &request.archives);
+        let absent: Vec<Warning> = request
+            .sources
+            .iter()
+            .filter(|id| !jobs.iter().any(|(i, _)| all[*i].adapter.id() == **id))
+            .map(|id| Warning {
+                source: id.clone(),
+                message: "was not searched: no conversations of it were found here".into(),
+                count: 1,
+                example: None,
+            })
+            .collect();
         if jobs.is_empty() {
-            return Err(Failure::new(Code::NothingToSearch, "no conversation store found"));
+            let mut warnings = self.warnings();
+            warnings.extend(absent);
+            return Err(Failure { warnings, ..Failure::new(Code::NothingToSearch, "no conversation store found") });
         }
         let read: BTreeMap<usize, (u64, u64)> = jobs.iter().map(|(i, _)| (*i, (0, 0))).collect();
         // The number of refused conversations must not follow the date, because it
         // would tell when each of them changed.
         if let Some(since) = request.since.filter(|_| !self.policy.is_restricted()) {
-            // A text file is not older than the last message in it. A database
-            // can have newer rows in its log, so it is always read. A date in the
-            // future says nothing about files.
-            let past = since < time::now();
-            jobs.retain(|(i, u)| !past || !all[*i].adapter.dated_by_file() || u.modified >= since);
+            // A date in the future says nothing about files.
+            if since < time::now() {
+                jobs.retain(|(i, u)| may_be_since(&*all[*i].adapter, u, since));
+            }
         }
         let links = self.links();
         if !request.subagents {
@@ -433,6 +447,9 @@ impl Engine<'_> {
             whole.outside += part.outside;
             whole.unknown += part.unknown;
             whole.undated += part.undated;
+            for (name, marks) in part.marks {
+                whole.marks.entry(name).or_default().extend(marks);
+            }
         }
         self.ctx.report.warn_many(
             "search",
@@ -441,11 +458,21 @@ impl Engine<'_> {
             whole.undated,
         );
         let messages: u64 = whole.counts.values().map(|c| c.1).sum();
-        let found = score(whole.talks, &matcher, request, messages, &whole.exact, &whole.near);
+        let mut found = score(whole.talks, &matcher, request, messages, &whole.exact, &whole.near);
+        for f in &mut found {
+            if whole.marks.get(&f.reference).is_some_and(|marks| marks.len() > 1) {
+                let own = marked(&f.reference, u64::from_str_radix(&f.mark, 16).unwrap_or_default());
+                for hit in &mut f.hits {
+                    hit.reference.replace_range(..f.reference.len(), &own);
+                }
+                f.reference = own;
+            }
+        }
         if whole.kept.load(Ordering::Relaxed) > MAX_KEPT {
             return Err(bad("too many messages match. Use rarer words, fewer wordings or a date".into()));
         }
-        let warnings = self.warnings();
+        let mut warnings = self.warnings();
+        warnings.extend(absent);
         Ok(SearchAnswer {
             conversations: found,
             searched: Coverage {
@@ -482,17 +509,29 @@ impl Engine<'_> {
     }
 
     pub fn show(&self, request: &ShowRequest) -> Result<ShowAnswer, Failure> {
-        // An id can contain an @, so the last one is tried first.
-        let whole = self.show_message(request, request.reference.rsplit_once('@'));
-        match whole {
-            Err(e) if e.code == Code::NotFound && request.reference.contains('@') => {
-                self.show_message(request, None).map_err(|_| e)
+        // An id can contain an @ or end like a mark, so each reading is tried.
+        let whole = request.reference.as_str();
+        let split = whole.rsplit_once('@').map(|(name, message)| (name, Some(message)));
+        let mut first = None;
+        for (name, message) in split.into_iter().chain([(whole, None)]) {
+            let read = unmarked(name).map(|(name, mark)| (name, Some(mark))).into_iter().chain([(name, None)]);
+            for (name, mark) in read {
+                match self.show_message(request, name, mark, message) {
+                    Err(e) if e.code == Code::NotFound => first = first.or(Some(e)),
+                    other => return other,
+                }
             }
-            other => other,
         }
+        Err(first.unwrap_or_else(|| Failure::new(Code::NotFound, "no such conversation here")))
     }
 
-    fn show_message(&self, request: &ShowRequest, split: Option<(&str, &str)>) -> Result<ShowAnswer, Failure> {
+    fn show_message(
+        &self,
+        request: &ShowRequest,
+        name: &str,
+        mark: Option<&str>,
+        message: Option<&str>,
+    ) -> Result<ShowAnswer, Failure> {
         let restricted = self.policy.is_restricted();
         // The same words for "does not exist", "not for you" and "no time left".
         let missing = || {
@@ -502,10 +541,6 @@ impl Engine<'_> {
                 "no such conversation here"
             };
             Failure::new(Code::NotFound, why)
-        };
-        let (name, message) = match split {
-            Some((name, message)) => (name, Some(message)),
-            None => (request.reference.as_str(), None),
         };
         let (source, id) = name.split_once(':').filter(|(s, i)| !s.is_empty() && !i.is_empty()).ok_or_else(|| {
             Failure::new(Code::BadRequest, "write the conversation as source:id or source:id@message")
@@ -523,7 +558,8 @@ impl Engine<'_> {
         let deep = hidden || list.is_some_and(Exclusions::needs_hidden_text);
         let ask = Ask { hidden: deep, subagents: true, since: None, id: Some(id.to_owned()) };
         let jobs = self.jobs(&all, &[source.to_owned()], Archived::Include, &request.archives);
-        let mut best: Option<(Conversation, &Job, Left)> = None;
+        // More than one when several conversations have this id.
+        let mut found: Vec<(Conversation, &Job, Left, u64)> = Vec::new();
         for job in jobs.iter().filter(|(i, u)| all[*i].adapter.may_hold(u, id)) {
             all[job.0].adapter.read(&job.1, &ask, self.ctx, &mut |mut c| {
                 // Half a conversation does not name all of its folders.
@@ -537,9 +573,15 @@ impl Engine<'_> {
                     if left == Left::Nothing {
                         return;
                     }
-                    // A live file and its archived copy: take the longer one.
-                    if best.as_ref().is_none_or(|(b, ..)| b.messages.len() < c.messages.len()) {
-                        best = Some((c, job, left));
+                    let own = mark_of(&c);
+                    if mark.is_some_and(|m| !marked("", own).ends_with(m)) {
+                        return;
+                    }
+                    match found.iter_mut().find(|f| f.3 == own || is_unique(name)) {
+                        // A live file and its archived copy: take the longer one.
+                        Some(same) if same.0.messages.len() < c.messages.len() => *same = (c, job, left, own),
+                        Some(_) => {}
+                        None => found.push((c, job, left, own)),
                     }
                 }
             });
@@ -547,7 +589,17 @@ impl Engine<'_> {
                 break;
             }
         }
-        let Some((mut c, (i, unit), left)) = best else {
+        if self.ctx.was_stopped() && mark.is_none() && !is_unique(name) {
+            // There can be another one in what was not read.
+            found.clear();
+        }
+        if found.len() > 1 {
+            let message = message.map(|m| format!("@{m}")).unwrap_or_default();
+            let names: Vec<String> = found.iter().take(5).map(|f| marked(name, f.3) + &message).collect();
+            let why = format!("{} conversations have this name. Write one of: {}", found.len(), names.join(", "));
+            return Err(Failure::new(Code::BadRequest, why));
+        }
+        let Some((mut c, (i, unit), left, own)) = found.pop() else {
             return Err(if self.ctx.was_stopped() && !restricted {
                 Failure::new(Code::Broken, "the time limit passed before the conversation was found")
             } else {
@@ -555,7 +607,7 @@ impl Engine<'_> {
             });
         };
         c.messages.retain(|m| hidden || !m.hidden);
-        let head = head(*i, &all[*i], unit, &c, None, 200, left);
+        let head = head(*i, &all[*i], unit, &c, links.get(&c.key()), 200, left);
         // Several messages can share one line of a file.
         let first = message.and_then(|key| c.messages.iter().position(|m| m.key == key));
         if message.is_some() && first.is_none() {
@@ -573,7 +625,7 @@ impl Engine<'_> {
         };
         let warnings = self.warnings();
         Ok(ShowAnswer {
-            reference: c.key(),
+            reference: if mark.is_some() { marked(name, own) } else { c.key() },
             source: c.source.clone(),
             title: head.title,
             folder: head.folder,
@@ -749,7 +801,10 @@ impl Filter<'_> {
                 return;
             }
         }
-        let mark = c.messages.iter().find(|m| !m.hidden).map_or(0, |m| sources::mark(&m.text));
+        let mark = mark_of(&c);
+        if !is_unique(&c.key()) {
+            part.marks.entry(c.key()).or_default().insert(mark);
+        }
         let subagent = c.subagent || link.is_some_and(|l| l.subagent);
         let names: Vec<&str> = c
             .aliases
@@ -762,6 +817,7 @@ impl Filter<'_> {
         if (subagent && !self.request.subagents)
             || self.archived == (if c.archived { Archived::Exclude } else { Archived::Only })
             || skipped(&c.key())
+            || skipped(&marked(&c.key(), mark))
             || skipped(&c.id)
             || names.iter().any(|n| skipped(n))
             || !self.folder(&c)
@@ -784,7 +840,7 @@ impl Filter<'_> {
                 && self.request.role.admits(m.role)
                 && !m.text.trim().is_empty()
         };
-        let title = c.title.as_deref().map(|t| text::normalize(t, matcher.fold)).filter(|t| !t.is_empty());
+        let title = title_of(&c, link, left).map(|t| text::normalize(t, matcher.fold)).filter(|t| !t.is_empty());
         let mut matches: Vec<Match> = Vec::new();
         // Messages with the same terms differ only by length in the end, so the
         // text of a few of them is enough.
@@ -889,6 +945,16 @@ impl Filter<'_> {
     }
 }
 
+/// The title that is searched and shown: the conversation's own, or that of the
+/// conversation in another tool that drives it.
+fn title_of<'a>(c: &'a Conversation, link: Option<&'a Link>, left: Left) -> Option<&'a str> {
+    if matches!(left, Left::Some { title: false, .. }) {
+        return None;
+    }
+    let real = |t: &&str| !t.trim().is_empty();
+    c.title.as_deref().filter(real).or_else(|| link.and_then(|l| l.title.as_deref()).filter(real))
+}
+
 fn head(
     index: usize,
     s: &Configured,
@@ -898,16 +964,8 @@ fn head(
     title_chars: usize,
     left: Left,
 ) -> Head {
-    let (may_title, may_folder) = match left {
-        Left::Some { title, folder } => (title, folder),
-        _ => (true, true),
-    };
-    let given = c
-        .title
-        .clone()
-        .or_else(|| link.and_then(|l| l.title.clone()))
-        .filter(|_| may_title)
-        .filter(|t| !t.trim().is_empty());
+    let may_folder = !matches!(left, Left::Some { folder: false, .. });
+    let given = title_of(c, link, left).map(str::to_owned);
     let first = || {
         let typed = |m: &&Message| !m.hidden && m.role == Role::User;
         c.messages.iter().find(typed).or_else(|| c.messages.iter().find(|m| !m.hidden)).map(|m| m.text.clone())
@@ -1059,6 +1117,32 @@ fn score(
     out
 }
 
+/// False when every message in this file is certainly older. The clock of the
+/// computer that wrote a message can be ahead, so a day is added. A database can
+/// have newer rows in its log and is always read.
+fn may_be_since(adapter: &dyn Adapter, unit: &Unit, since: i64) -> bool {
+    !adapter.dated_by_file() || unit.changed.saturating_add(time::DAY_MS) >= since
+}
+
+/// The name of a conversation with the start of its mark, for an id that several
+/// conversations have.
+fn marked(reference: &str, mark: u64) -> String {
+    format!("{reference}~{}", &format!("{mark:016x}")[..8])
+}
+
+/// Splits what `marked` made. An id can also end like that by itself.
+fn unmarked(reference: &str) -> Option<(&str, &str)> {
+    let (name, mark) = reference.rsplit_once('~')?;
+    (mark.len() == 8 && mark.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some((name, mark))
+}
+
+/// What tells two conversations with the same id apart: the first message and
+/// its time.
+fn mark_of(c: &Conversation) -> u64 {
+    let first = c.messages.iter().find(|m| !m.hidden);
+    first.map_or(0, |m| sources::mark(&m.text) ^ (m.time.unwrap_or(0) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
 /// An id that no other conversation has, on any computer.
 fn is_unique(reference: &str) -> bool {
     let id = reference.split_once(':').map_or(reference, |(_, id)| id);
@@ -1138,7 +1222,9 @@ pub fn join_hosts<T>(mut all: Vec<T>, found: impl Fn(&T) -> (&Found, bool)) -> V
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     for item in all {
         let (new, remote) = found(&item);
-        let known = by_name.entry(new.reference.clone()).or_default();
+        // One computer can have to tell two conversations apart and another not.
+        let name = unmarked(&new.reference).map_or(new.reference.as_str(), |(name, _)| name);
+        let known = by_name.entry(name.to_owned()).or_default();
         let twin = |i: &usize| {
             let (old, _) = found(&out[*i]);
             !old.mark.is_empty() && old.mark == new.mark
@@ -1172,6 +1258,29 @@ mod tests {
         assert_eq!(join([with("goose:1", "a", 0.9), with("goose:1", "b", 0.8), with("goose:1", "a", 0.7)]).len(), 2);
         let uuid = "claude:5f0c2f8e-0000-4000-8000-000000000001";
         assert_eq!(join([with(uuid, "a", 0.9), with(uuid, "b", 0.8)]).len(), 1);
+    }
+
+    #[test]
+    fn a_file_is_skipped_only_when_its_messages_are_certainly_older() {
+        let unit = |changed| Unit { path: "/x".into(), root: "/".into(), place: Place::Default, size: 1, changed };
+        let since = 100 * time::DAY_MS;
+        for adapter in sources::builtin() {
+            let own = matches!(adapter.id(), "claude" | "codex" | "pi");
+            assert!(may_be_since(&*adapter, &unit(since), since));
+            // The clock of the computer that wrote it can be ahead.
+            assert!(may_be_since(&*adapter, &unit(since - time::DAY_MS), since));
+            let skipped = !may_be_since(&*adapter, &unit(since - 2 * time::DAY_MS), since);
+            assert!(skipped || !own, "{}", adapter.id());
+            // The messages of these are in other files, or in the log of a database.
+            assert!(!skipped || !matches!(adapter.id(), "kimi" | "t3code" | "opencode"), "{}", adapter.id());
+        }
+    }
+
+    #[test]
+    fn a_mark_is_joined_with_the_same_id_on_another_computer() {
+        let with = |reference: &str, mark: &str| Found { mark: mark.into(), ..found(reference, &[], 0.5) };
+        let one = [with("n:1~0123abcd", "a"), with("n:1~4567abcd", "b"), with("n:1", "a")];
+        assert_eq!(join_hosts(vec![(&one[0], false), (&one[1], false), (&one[2], true)], |i| *i).len(), 2);
     }
 
     #[test]

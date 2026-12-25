@@ -786,7 +786,7 @@ mod tests {
             root: "/r".into(),
             place: super::super::Place::Default,
             size: 0,
-            modified: 0,
+            changed: 0,
         };
         assert!(Kimi.may_hold(&unit(shop("/context.jsonl")), "s1"));
         assert!(!Kimi.may_hold(&unit(shop("/context.jsonl")), "s2"));

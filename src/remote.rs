@@ -62,6 +62,7 @@ pub fn ask(settings: &Settings, host: &Host, request: &Request) -> Result<Respon
                 return match response.error {
                     Some(mut e) => {
                         e.message = text::shorten(&e.message, 300);
+                        limit(&mut e.warnings);
                         Err(e)
                     }
                     None => Ok(cut(response, &request)),
@@ -77,14 +78,19 @@ pub fn ask(settings: &Settings, host: &Host, request: &Request) -> Result<Respon
     Err(Failure::new(Code::Broken, text::shorten(&why, 300)))
 }
 
+fn short(text: &mut String, max: usize) {
+    if let Some((at, _)) = text.char_indices().nth(max) {
+        text.truncate(at);
+    }
+}
+
+fn limit(warnings: &mut Vec<Warning>) {
+    warnings.truncate(50);
+    warnings.iter_mut().for_each(|w| short(&mut w.message, 500));
+}
+
 /// Another computer is not trusted to keep to what was asked.
 fn cut(mut response: Response, request: &Request) -> Response {
-    const TEXT: usize = 500;
-    fn short(text: &mut String, max: usize) {
-        if let Some((at, _)) = text.char_indices().nth(max) {
-            text.truncate(at);
-        }
-    }
     let name = |r: &mut Option<Resume>| {
         if let Some(r) = r {
             // Names that a shell would not accept, or would read as something else.
@@ -94,10 +100,6 @@ fn cut(mut response: Response, request: &Request) -> Response {
                     && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             });
         }
-    };
-    let warn = |all: &mut Vec<Warning>| {
-        all.truncate(50);
-        all.iter_mut().for_each(|w| short(&mut w.message, TEXT));
     };
     if let (Some(answer), Some(asked)) = (&mut response.search, &request.search) {
         answer.conversations.truncate(asked.limit);
@@ -111,12 +113,12 @@ fn cut(mut response: Response, request: &Request) -> Response {
             name(&mut c.resume);
         }
         answer.searched.sources.truncate(100);
-        warn(&mut answer.searched.warnings);
+        limit(&mut answer.searched.warnings);
     }
     if let (Some(answer), Some(asked)) = (&mut response.show, &request.show) {
         answer.messages.truncate(asked.before.saturating_add(asked.after).saturating_add(100));
         name(&mut answer.resume);
-        warn(&mut answer.warnings);
+        limit(&mut answer.warnings);
     }
     response
 }

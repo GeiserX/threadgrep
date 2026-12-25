@@ -436,7 +436,129 @@ fn the_same_counted_id_in_two_profiles_is_two_conversations() {
         );
     }
     home.config("[sources.goose]\nroots = [\"~/work\"]\n");
-    assert_eq!(titles(&home.json(&["cart"])), ["goose:20300102_1", "goose:20300102_1"]);
+    each_can_be_opened(&home, "goose:20300102_1");
+}
+
+/// Both conversations with this id are found under a name of their own, and
+/// that name opens the right one.
+fn each_can_be_opened(home: &Home, name: &str) {
+    let found = home.json(&["cart"]);
+    let refs = titles(&found);
+    assert!(refs.len() == 2 && refs[0] != refs[1], "{refs:?}");
+    for c in found["conversations"].as_array().unwrap() {
+        let (own, hit) = (c["ref"].as_str().unwrap(), &c["hits"][0]);
+        assert!(own.starts_with(&format!("{name}~")), "{own}");
+        for reference in [own, hit["ref"].as_str().unwrap()] {
+            let shown = home.json(&["show", reference]);
+            assert_eq!(shown["ref"], own);
+            assert_eq!(shown["messages"][0]["text"], hit["text"]);
+        }
+    }
+    let both = home.run(&["show", name]);
+    assert_eq!(both.code, 2, "{both:?}");
+    assert!(refs.iter().all(|r| both.err.contains(r.as_str())), "{both:?}");
+}
+
+const NOTES: &str =
+    "[custom.n]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nfields = { id = \"id\", role = \"who\", text = \"text\" }\n";
+
+#[test]
+fn two_files_with_one_id_are_two_conversations() {
+    let home = Home::new();
+    home.config(NOTES);
+    for part in ["red", "blue"] {
+        home.write(&format!("notes/{part}.jsonl"), format!(r#"{{"id":"1","who":"user","text":"cart in {part}"}}"#));
+    }
+    each_can_be_opened(&home, "n:1");
+}
+
+#[test]
+fn an_id_can_end_like_a_mark() {
+    let home = Home::new();
+    home.config(NOTES);
+    home.write("notes/a.jsonl", r#"{"id":"1~0123abcd","who":"user","text":"cart"}"#);
+    assert_eq!(titles(&home.json(&["cart"])), ["n:1~0123abcd"]);
+    assert_eq!(home.json(&["show", "n:1~0123abcd@1"])["ref"], "n:1~0123abcd");
+}
+
+#[test]
+fn a_requested_source_that_is_not_here_is_named() {
+    let home = shop();
+    let run = home.run(&["--source", "claude", "--source", "goose", "cart"]);
+    assert!(run.code == 0 && run.out.contains("claude:s1"), "{run:?}");
+    assert!(run.out.contains("goose: was not searched"), "{run:?}");
+    assert!(!run.out.contains("claude: was not searched"), "{run:?}");
+    let found = home.json(&["--source", "claude", "--source", "goose", "cart"]);
+    let warnings = found["hosts"][0]["coverage"]["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w["source"] == "goose"), "{warnings:?}");
+}
+
+#[test]
+fn what_went_wrong_is_told_when_there_is_nothing_to_search() {
+    let home = Home::new();
+    home.config("[sources.claude]\nroots = [\"~/gone\"]\n");
+    let run = home.run(&["--source", "claude", "cart"]);
+    assert_eq!(run.code, 3, "{run:?}");
+    assert!(run.out.contains("no conversation store found"), "{run:?}");
+    assert!(run.out.contains("root") && run.out.contains("claude: was not searched"), "{run:?}");
+    let host = &home.json(&["--source", "claude", "cart"])["hosts"][0];
+    assert!(host["warnings"].as_array().unwrap().len() >= 2, "{host:#}");
+}
+
+/// A restored or copied file can be older than the messages in it.
+#[test]
+fn an_old_file_time_does_not_hide_a_newer_message() {
+    let home = Home::new();
+    let file = home.claude("s1", "/w", &["the cart is empty"]);
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
+    assert_eq!(titles(&home.json(&["--since", "2024-01-01", "cart"])), ["claude:s1"]);
+}
+
+#[test]
+fn the_title_of_the_thread_that_drives_a_conversation_finds_it() {
+    let home = Home::new();
+    home.claude("s1", "/work/shop", &["a lantern"]);
+    t3(&home, "human");
+    let db = rusqlite::Connection::open(home.path(".t3/userdata/statev2.sqlite")).unwrap();
+    db.execute("update orchestration_v2_projection_threads set title = 'Zeppelin garden'", []).unwrap();
+    drop(db);
+    let found = home.json(&["--source", "claude", "zeppelin"]);
+    assert_eq!(titles(&found), ["claude:s1"]);
+    assert_eq!(found["conversations"][0]["title"], "Zeppelin garden");
+    assert_eq!(home.json(&["show", "claude:s1"])["title"], "Zeppelin garden");
+}
+
+#[test]
+fn damaged_messages_of_a_thread_are_counted() {
+    let home = Home::new();
+    t3(&home, "human");
+    let run = home.run(&["cart empty"]);
+    assert!(run.out.contains("t3code:t1") && run.out.contains("t3code: messages are damaged"), "{run:?}");
+}
+
+#[test]
+fn archives_of_the_other_tools_can_be_compressed() {
+    use std::io::Write;
+    let home = Home::new();
+    let zip = |text: &str| {
+        let mut z = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+        z.write_all(text.as_bytes()).unwrap();
+        z.finish().unwrap()
+    };
+    let id = "11111111-2222-4333-8444-555555555555";
+    let session = json!({"sessionId": id, "title": "T", "workspaceDirectory": "/w",
+        "history": [{"message": {"role": "user", "content": "a cart in continue"}}]});
+    home.write(&format!("attic/continue/{id}.json.gz"), zip(&session.to_string()));
+    let logs = json!([{"sessionId": "g1", "messageId": 0, "type": "user", "message": "a cart in gemini",
+        "timestamp": "2030-01-02T10:00:00.000Z"}]);
+    home.write("attic/gemini/x/logs.json.gz", zip(&logs.to_string()));
+    home.config(
+        "[[archives]]\npath = \"~/attic/continue\"\nsource = \"continue\"\n[[archives]]\npath = \"~/attic/gemini\"\nsource = \"gemini\"\n",
+    );
+    let mut found = titles(&home.json(&["--archived", "include", "cart"]));
+    found.sort();
+    assert_eq!(found, [format!("continue:{id}"), "gemini:g1".into()]);
 }
 
 #[test]

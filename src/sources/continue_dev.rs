@@ -132,7 +132,9 @@ impl Adapter for Continue {
     }
 
     fn archive_files(&self) -> Option<Vec<String>> {
-        Some(vec!["**/sessions/*.json".into()])
+        // Outside the folder `sessions`, only a name like that of a session.
+        let names = ["**/sessions/*.json", "**/*-*-*-*-*.json"];
+        Some(names.iter().flat_map(|n| ["", ".zst", ".gz"].map(|end| format!("{n}{end}"))).collect())
     }
 
     // `cn --resume` continues the last session only, and `cn --fork` starts a
@@ -188,7 +190,9 @@ impl Adapter for Continue {
 }
 
 fn created(path: &Path, id: &str, ctx: &Ctx) -> Option<i64> {
-    let list = path.parent()?.join("sessions.json");
+    let folder = path.parent()?;
+    let list = ["", ".zst", ".gz"].map(|end| folder.join(format!("sessions.json{end}")));
+    let list = list.into_iter().find(|p| p.is_file())?;
     let known = LISTS.get(&list, || {
         let text = load(ID, &list, ctx)?;
         if text.trim().is_empty() {

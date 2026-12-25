@@ -430,6 +430,7 @@ fn search(a: &SearchArgs, settings: &Settings, env: &Env) -> Result<(u8, String)
                     ok: true,
                     reason: None,
                     code: None,
+                    warnings: vec![],
                     coverage: Some(answer.searched),
                 });
             }
@@ -440,6 +441,7 @@ fn search(a: &SearchArgs, settings: &Settings, env: &Env) -> Result<(u8, String)
                 ok: false,
                 reason: Some(e.message),
                 code: Some(e.code),
+                warnings: e.warnings,
                 coverage: None,
             }),
         }

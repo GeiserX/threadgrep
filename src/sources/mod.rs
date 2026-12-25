@@ -7,6 +7,7 @@ use crate::glob;
 use crate::lines::{Line, Lines};
 use crate::model::Conversation;
 use std::collections::HashSet;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 mod aider;
@@ -47,8 +48,8 @@ pub struct Unit {
     pub root: PathBuf,
     pub place: Place,
     pub size: u64,
-    /// Last change, in UTC milliseconds.
-    pub modified: i64,
+    /// When the system last saw the file change, in UTC milliseconds.
+    pub changed: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,8 +125,8 @@ pub trait Adapter: Send + Sync {
         None
     }
 
-    /// False when a message can be newer than its file, because the time of
-    /// another file counts.
+    /// False when a message can be newer than the last change of its file,
+    /// because it is in another file. A date filter then always reads it.
     fn dated_by_file(&self) -> bool {
         self.archive_files().is_some()
     }
@@ -339,14 +340,10 @@ impl Configured {
 
 fn unit_of(path: &Path, root: &Path, place: Place) -> Option<Unit> {
     let meta = path.metadata().ok().filter(std::fs::Metadata::is_file)?;
-    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-    Some(Unit {
-        path: path.to_owned(),
-        root: root.to_owned(),
-        place,
-        size: meta.len(),
-        modified: modified.map_or(i64::MAX, |d| d.as_millis() as i64),
-    })
+    // Not the time of modification: a copy or a restored file can have an old
+    // one, and any program can set it. Nobody can set this one.
+    let changed = meta.ctime().saturating_mul(1000);
+    Some(Unit { path: path.to_owned(), root: root.to_owned(), place, size: meta.len(), changed })
 }
 
 /// The file name without its folder and its known endings.
@@ -473,6 +470,21 @@ pub mod testing {
             }
             std::fs::write(&path, bytes).unwrap();
             read_root(adapter, dir.path(), &Ask { hidden: true, subagents: true, ..Ask::default() });
+        }
+    }
+
+    /// docs/archives.md says for every tool whether an archive folder works.
+    #[test]
+    fn the_table_of_archives_is_true() {
+        let table = include_str!("../../docs/archives.md");
+        for adapter in builtin() {
+            let name = format!("`{}`", adapter.id());
+            let row = table.lines().find(|l| l.starts_with('|') && l.contains(&name)).expect(&name);
+            let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+            let files = adapter.archive_files();
+            assert_eq!(cells[2], if files.is_some() { "Yes" } else { "No" }, "{name}");
+            let packed = files.is_some_and(|f| f.iter().any(|p| p.ends_with(".gz")));
+            assert_eq!(cells[3] == "Yes", packed, "{name}");
         }
     }
 }

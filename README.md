@@ -18,10 +18,10 @@ NOT SEARCHED: workshop: ssh: connect to host workshop port 22: Operation timed o
 
 - You can give several wordings of one topic in one call. The best wording counts for each message.
 - The words of a title count for every message of its conversation.
-- Your own messages and exact phrases rank first. Rare words count more than common ones.
+- Your own messages, exact phrases and rare words count more. They do not always come first.
 - Accents, one misspelled letter and common words in six languages do not get in the way.
 - A conversation that two tools recorded is shown once.
-- Every computer and every file that could not be searched is named, with the reason.
+- Every computer that could not be searched is named, with the reason. Files that could not be read are counted for each reason, with one example.
 - It only reads. It has no index, no background process and no telemetry.
 
 ## Install
@@ -33,6 +33,8 @@ git clone https://github.com/GeiserX/threadgrep
 cd threadgrep
 cargo install --locked --path .
 ```
+
+The program does not hold the path of your home folder when you build it like this. `cargo install --git` cannot take care of that.
 
 There are no published releases yet. Windows is not supported.
 
@@ -123,7 +125,7 @@ name = "workshop"
 via = "desktop"                      # reached through the desktop
 ```
 
-threadgrep runs `ssh <host> <command> serve`, sends the wordings and the filters, and gets the hits back. All hosts are searched at the same time. It uses your ssh config and keys, and it never asks for a password.
+threadgrep runs `ssh <host> <command> serve`, sends the wordings and the filters, and gets the hits back. It asks up to 8 hosts at the same time (`ssh.parallel`). It uses your ssh config and keys, and it never asks for a password.
 
 An ssh key can be limited to searching, and to the conversations of one folder. [The security page](docs/security.md) explains the setup.
 
@@ -136,7 +138,7 @@ An ssh key can be limited to searching, and to the conversations of one folder. 
 ## Limits
 
 - The search compares words. It does not understand meaning: a description in other words, or in another language than the conversation, almost always finds nothing. [The measured numbers](docs/evals.md) show how often. Give several wordings.
-- Every search reads the whole history. [The measurements](docs/evals.md) have the times for different sizes.
+- There is no index. Every search reads the stores again, except subagents and files that are older than `--days` or `--since`. [The measurements](docs/evals.md) have the times for different sizes.
 - A misspelled word is recognized only when it has five letters or more, one of them is wrong, and nobody wrote it that way anywhere.
 - Text in Chinese, Japanese and other scripts without spaces is found as an exact run of characters. A term of fewer than four characters there must stand alone.
 - An image or an attached file is not searched.

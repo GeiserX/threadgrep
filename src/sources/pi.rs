@@ -427,7 +427,7 @@ mod tests {
             root: "/r".into(),
             place: super::super::Place::Default,
             size: 0,
-            modified: 0,
+            changed: 0,
         };
         assert!(Pi.may_hold(&unit("/r/mine.jsonl"), "own-id"));
         assert!(Pi.may_hold(&unit(NAME), "s1") && !Pi.may_hold(&unit(NAME), "s2"));

@@ -69,7 +69,7 @@ Times are UTC in ISO 8601, for example `2030-01-02T10:00:00.000Z`. A value that 
 | Field | Meaning |
 | --- | --- |
 | `conversations` | The best conversations, best first |
-| `ref` | The name for `threadgrep show`: `source:id`, or `source:id@message` for a hit |
+| `ref` | The name for `threadgrep show`: `source:id`, or `source:id@message` for a hit. When several conversations have one id, `~` and eight characters follow the id |
 | `folder` | The first folder that the conversation ran in |
 | `score` | Higher is better. Compare scores only within one search |
 | `link` | Opens the conversation in its tool |
@@ -78,7 +78,7 @@ Times are UTC in ISO 8601, for example `2030-01-02T10:00:00.000Z`. A value that 
 | `role` | `user`, `assistant`, `system` or `tool`. The last two appear only with `--include-hidden` |
 | `more` | Matching messages that are not in `hits`. The words of the title count for every message, so a message can match without holding every word |
 | `hosts` | Every computer that was asked |
-| `ok` | `false` when that computer was not searched. `reason` and `code` say why |
+| `ok` | `false` when that computer was not searched. `reason` and `code` say why, and `warnings` may say more |
 | `incomplete` | `true` when a time limit ended the search early |
 | `outside_folder`, `unknown_folder` | Conversations that a folder rule of that computer left out |
 | `excluded` | Conversations that an exclusion list of that computer hides, wholly or in part. The two numbers above are then 0 |
@@ -134,13 +134,13 @@ A request with a field that the serving side does not know is refused. An old ve
 
 The answer has `version`, `tool` and one of these three:
 
-- `search`: an object with `conversations` and `searched`. They are the `conversations` and the `coverage` from above, without `host`. Each conversation also has `mark`, a checksum of its first message. The caller uses it to tell two conversations with the same `ref` apart.
+- `search`: an object with `conversations` and `searched`. They are the `conversations` and the `coverage` from above, without `host`. Each conversation also has `mark`, a checksum of its first message and the time of that message. The caller uses it to tell two conversations with the same `ref` apart.
 - `show`: the object from above, without `version` and `host`.
-- `error`: an object with `code` and `message`.
+- `error`: an object with `code`, `message` and, if there are any, `warnings`.
 
 | Code | Meaning |
 | --- | --- |
-| `bad_request` | The request is not valid |
+| `bad_request` | The request is not valid, or several conversations have the id that `show` asks for |
 | `refused` | The serving side does not allow it |
 | `nothing_to_search` | There is no conversation store that can be read |
 | `not_found` | `show`: there is no such conversation, or the caller may not see it |

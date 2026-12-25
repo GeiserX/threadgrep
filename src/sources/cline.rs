@@ -889,7 +889,7 @@ fn texts(content: Raw) -> Vec<String> {
 pub(super) fn load(source: &str, path: &Path, ctx: &Ctx) -> Option<String> {
     let mut bytes = Vec::new();
     let limit = ctx.max_line as u64;
-    let read = std::fs::File::open(path).and_then(|f| f.take(limit.saturating_add(1)).read_to_end(&mut bytes));
+    let read = crate::lines::open(path).and_then(|f| f.take(limit.saturating_add(1)).read_to_end(&mut bytes));
     if let Err(e) = read {
         ctx.report.warn(source, format!("a file cannot be read: {}", e.kind()), Some(path));
         return None;
@@ -1206,7 +1206,7 @@ mod tests {
     #[test]
     fn only_the_file_with_the_id_is_opened() {
         let unit =
-            |path: &str| Unit { path: path.into(), root: "/r".into(), place: Place::Default, size: 0, modified: 0 };
+            |path: &str| Unit { path: path.into(), root: "/r".into(), place: Place::Default, size: 0, changed: 0 };
         let session = unit("/r/sessions/s/s.messages.json");
         assert!(Cline.may_hold(&session, "s") && !Cline.may_hold(&session, "t") && !Cline.may_hold(&session, "ts"));
         let agent = unit("/r/sessions/s/agent_1.messages.json");

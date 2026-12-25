@@ -164,8 +164,9 @@
 #: order by m.created_at
 #: """
 
-# Folders with old conversations that were moved away. The files can be plain,
-# .zst or .gz, in any folder structure. A file keeps its original name.
+# Folders with old conversations that were moved away. Not every tool can be
+# read that way, and some need their original folders: see docs/archives.md.
+# A file keeps its original name. It can be plain, .zst or .gz.
 #: [[archives]]
 #: path = "~/archive/claude"
 #: source = "claude"

@@ -198,9 +198,11 @@ impl Adapter for Gemini {
 }
 
 pub(super) fn archive_patterns() -> Vec<String> {
-    let mut out = vec!["**/logs.json".to_owned(), "**/checkpoint*.json".to_owned()];
+    let mut out = Vec::new();
     for end in ["", ".zst", ".gz"] {
-        out.extend(["**/*.jsonl", "**/session-*.json"].map(|p| format!("{p}{end}")));
+        out.extend(
+            ["**/*.jsonl", "**/session-*.json", "**/logs.json", "**/checkpoint*.json"].map(|p| format!("{p}{end}")),
+        );
     }
     out
 }
@@ -1054,7 +1056,7 @@ mod tests {
 
     #[test]
     fn may_hold_goes_by_the_name() {
-        let unit = |path: &str, place| Unit { path: path.into(), root: "/r".into(), place, size: 1, modified: 0 };
+        let unit = |path: &str, place| Unit { path: path.into(), root: "/r".into(), place, size: 1, changed: 0 };
         let name = format!("/r/{FILE}");
         assert!(may_hold(&unit(&name, Place::Default), ID1));
         assert!(!may_hold(&unit(&name, Place::Default), "22222222-aaaa"));

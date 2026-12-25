@@ -197,9 +197,10 @@ fn rows(
                 {folder}, \
                 json_extract(t.payload_json,'$.lineage.parentThreadId'), \
                 m.message_id, m.role, m.created_at, \
-                coalesce(json_extract(m.payload_json,'$.createdBy'),'user'), json_extract(m.payload_json,'$.text') \
+                case when json_valid(m.payload_json) then coalesce(json_extract(m.payload_json,'$.createdBy'),'user') end, \
+                case when json_valid(m.payload_json) then json_extract(m.payload_json,'$.text') end \
          from {THREADS} t cross join {MESSAGES} m using(thread_id) \
-         where t.deleted_at is null and json_valid(m.payload_json) and json_valid(t.payload_json) \
+         where t.deleted_at is null and json_valid(t.payload_json) \
            and (?1 or not {SUBAGENT}) and (?2 is null or t.thread_id = ?2) \
          order by t.rowid, m.created_at, m.rowid"
     );
@@ -227,7 +228,7 @@ fn rows(
         // A value can have another type in a damaged row. That row is skipped.
         let text = |i: usize| row.get::<_, String>(i);
         let (Ok(key), Ok(role), Ok(by), Ok(text)) = (text(6), text(7), text(9), lossy(row, 10)) else {
-            ctx.report.warn(ID, "messages have no text and were skipped", Some(path));
+            ctx.report.warn(ID, "messages are damaged or have no text and were skipped", Some(path));
             continue;
         };
         let when = row.get::<_, String>(8).ok().and_then(|t| time::parse(&t));

@@ -2,6 +2,7 @@
 //! conversation or from another computer is cleaned before it is printed.
 
 use crate::config::{Color, Format, Settings};
+use crate::context::Warning;
 use crate::engine::Inventory;
 use crate::model::{Resume, Role};
 use crate::protocol::{Code, Coverage, Found, ShowAnswer};
@@ -32,6 +33,9 @@ pub struct HostReport {
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<Code>,
+    /// Only when the computer was not searched. Else they are in `coverage`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Warning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage: Option<Coverage>,
 }
@@ -186,6 +190,9 @@ fn coverage(hosts: &[HostReport], paint: &Paint) -> String {
     for h in hosts {
         if let Some(reason) = &h.reason {
             loud(format!("NOT SEARCHED: {}: {}", h.host, clean_line(reason)));
+        }
+        for w in &h.warnings {
+            loud(warning(&h.host, w));
         }
         let Some(c) = &h.coverage else { continue };
         if c.incomplete {
