@@ -21,6 +21,7 @@ Ship an adapter only for a format that you can confirm in the published source c
    | `default_roots` | The folders where the tool keeps its data on macOS and Linux, with its environment variables |
    | `files` | Patterns for the files below a root. `*` stays inside a folder name, and `**` crosses folders |
    | `archive_files` | Patterns for an archive folder, or `None` for a database |
+   | `packs` | True when `read` opens nothing but the transcript with `records`. A `.tar.gz` of each conversation can then be read |
    | `id_in_name` | The id of the conversation, when the file name contains it |
    | `resume`, `link` | Templates, when the tool has a command or a link that opens a conversation |
    | `root_variable` | The environment variable that points the tool to another root |

@@ -18,6 +18,7 @@ pub mod lines;
 mod logins;
 pub mod model;
 pub mod output;
+pub mod pack;
 pub mod policy;
 pub mod protocol;
 pub mod remote;

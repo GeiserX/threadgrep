@@ -56,6 +56,9 @@ pub struct Gate<'a> {
     /// its titles and words count too.
     pub all: Arc<Vec<Configured>>,
     pub jobs: Vec<Job>,
+    /// The older states of packed conversations, for each source, by the file of
+    /// the newest one. A word in them counts too.
+    older: Vec<HashMap<PathBuf, Vec<Unit>>>,
     /// By the conversation of the other tool.
     pub links: HashMap<String, Vec<Link>>,
     /// For each source, where links lead to, with the places of these links.
@@ -141,6 +144,7 @@ impl<'a> Gate<'a> {
             is_guarded,
             all: Arc::new(all),
             jobs: vec![],
+            older: vec![],
             links: HashMap::new(),
             aliases: vec![],
             lost: Lost::default(),
@@ -166,9 +170,10 @@ impl<'a> Gate<'a> {
                     gate.links.entry(link.inner.clone()).or_default().push(link);
                 }
             }
+            gate.older.push(sources::take_older(s, &mut units, &ctx));
             let missed = ctx.lost();
+            gate.has_holes |= missed != Lost::default();
             if missed.unit {
-                gate.has_holes = true;
                 if s.adapter.drives_others() && is_guarded {
                     return Err(unknown());
                 }
@@ -216,7 +221,7 @@ impl<'a> Gate<'a> {
                         let adapter = &self.all[*source].adapter;
                         let files = ways_to(&unit.path, &self.aliases[*source]);
                         let first = records.len();
-                        adapter.read(unit, &ask, &ctx, &mut |mut c| {
+                        sources::read(&**adapter, unit, &ask, &ctx, &mut |mut c| {
                             let record = self.record(number, &mut c, &files);
                             let shown = record.left != Left::Nothing && !record.gone && !record.refused;
                             let left = record.left;
@@ -447,9 +452,12 @@ impl<'a> Gate<'a> {
                             continue;
                         }
                         let mut own = new();
-                        if self.is_clear(families[*at], *job, id, &mut |c, left| {
+                        let (family, (source, unit)) = (families[*at], &self.jobs[*job]);
+                        let mut older = self.older[*source].get(&unit.path).into_iter().flatten();
+                        let is_clear = self.is_clear(family, *source, unit, id, &mut |c, left| {
                             visit(&self.jobs[*job], c, left, &mut own)
-                        }) {
+                        });
+                        if is_clear && older.all(|unit| self.is_clear(family, *source, unit, id, &mut |_, _| ())) {
                             done[*at].lock().unwrap_or_else(|e| e.into_inner()).push(own);
                         } else {
                             closed[*at].store(true, Ordering::Relaxed);
@@ -467,9 +475,15 @@ impl<'a> Gate<'a> {
         self.quiet.was_stopped()
     }
 
-    fn is_clear(&self, family: usize, job: usize, id: &str, visit: &mut dyn FnMut(Conversation, Left)) -> bool {
-        let (source, unit) = &self.jobs[job];
-        let adapter = &self.all[*source].adapter;
+    fn is_clear(
+        &self,
+        family: usize,
+        source: usize,
+        unit: &Unit,
+        id: &str,
+        visit: &mut dyn FnMut(Conversation, Left),
+    ) -> bool {
+        let adapter = &self.all[source].adapter;
         let ctx = self.quiet.one();
         let ask = Ask {
             hidden: true,
@@ -480,8 +494,9 @@ impl<'a> Gate<'a> {
             ..Ask::default()
         };
         let mut found = Vec::new();
-        adapter.read(unit, &ask, &ctx, &mut |c| {
-            if c.id == id {
+        sources::read(&**adapter, unit, &ask, &ctx, &mut |c| {
+            // The subagents in a pack have no other record.
+            if c.id == id || unit.pack.is_some() && c.gone {
                 found.push(c);
             }
         });
@@ -496,9 +511,9 @@ impl<'a> Gate<'a> {
             let is_absent = absent.filter_map(|n| n.split_once(':')).any(|n| n == (adapter.id(), id));
             return is_absent && !self.list.as_ref().is_some_and(|l| l.hides(&[], &ctx.heard_about(id)));
         }
-        let heard = ctx.heard(id);
-        let files = ways_to(&unit.path, &self.aliases[*source]);
+        let files = ways_to(&unit.path, &self.aliases[source]);
         for mut c in found {
+            let heard = if c.id == id { ctx.heard(id) } else { ctx.heard_about(&c.id) };
             let known = self.links.get(&c.key()).map_or(&[][..], Vec::as_slice);
             c.archived |= unit.place == Place::Archive || known.iter().any(|l| l.archived && !l.deleted);
             let titles: Vec<&str> = known.iter().filter_map(|l| l.title.as_deref()).collect();

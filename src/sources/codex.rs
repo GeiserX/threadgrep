@@ -97,6 +97,10 @@ impl Adapter for Codex {
             .collect()
     }
 
+    fn packs(&self) -> bool {
+        true
+    }
+
     fn resume(&self) -> Option<&str> {
         Some("codex resume {id}")
     }

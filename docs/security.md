@@ -174,6 +174,7 @@ Name the file with `--exclude-file` in the forced command, or with `exclude_file
 - A `roots` rule counts for the path in the config, for every link on the way, and for the real place of the file.
 - Words, patterns and bare names in `folders` are also looked for in the remotes of the git repository around a folder. When its configuration is there and cannot be read, the conversation is hidden.
 - The title of a project in T3 Code counts as a title. Text files in the folder beside a transcript that has its name count as tool text. Claude Code keeps long tool results there.
+- In a [packed conversation](archives.md#packed-conversations), every file counts, and so does every older state of it. A word that is in another file than the transcript hides the whole conversation, also with `hide = "messages"`.
 - With a folder rule, a conversation without a known folder is hidden. A git worktree counts as part of its repository, as long as it still exists.
 - The answer holds one number: how many conversations were left out, wholly or in part. It counts what a title, a folder, a store or a visible message hides. It is the same for every request, so a caller cannot use it to test for a word. Subagents and copies are counted separately.
 - When only tool text, an attachment or another text that is never shown hides a conversation, the answer does not mention it at all. The number of conversations that were searched still includes it.
