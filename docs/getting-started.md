@@ -4,7 +4,7 @@
 
 ### Homebrew
 
-On macOS with Apple silicon, and on 64-bit Linux:
+On macOS with Apple silicon, and on 64-bit Linux with glibc 2.39 or newer (for example Ubuntu 24.04). On an older Linux, [build from source](#build).
 
 ```sh
 brew install GeiserX/threadgrep/threadgrep
@@ -12,9 +12,10 @@ brew install GeiserX/threadgrep/threadgrep
 
 ### Arch Linux
 
-The package [`threadgrep-bin`](https://aur.archlinux.org/packages/threadgrep-bin) is in the AUR:
+The package [`threadgrep-bin`](https://aur.archlinux.org/packages/threadgrep-bin) is in the AUR. Building it needs `git` and `base-devel`:
 
 ```sh
+sudo pacman -S --needed git base-devel
 git clone https://aur.archlinux.org/threadgrep-bin.git
 cd threadgrep-bin
 makepkg -si
@@ -22,7 +23,7 @@ makepkg -si
 
 ### Download
 
-[The latest release](https://github.com/GeiserX/threadgrep/releases/latest) has an archive for macOS on Apple silicon, and for 64-bit Linux (x86_64 and aarch64). Unpack it and put `threadgrep` in a folder of your `PATH`. The programs for Linux are built on Ubuntu 24.04 and need its C library or a newer one.
+[The latest release](https://github.com/GeiserX/threadgrep/releases/latest) has an archive for macOS on Apple silicon, and for 64-bit Linux (x86_64 and aarch64). Unpack it and put `threadgrep` in a folder of your `PATH`. The programs for Linux need glibc 2.39 or newer.
 
 The macOS program has no Apple signature. If macOS refuses to open it and you trust the download, run this in the folder of the program:
 

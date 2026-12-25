@@ -36,7 +36,7 @@ NOT SEARCHED: workshop: ssh: connect to host workshop port 22: Operation timed o
 
 ## Quick start
 
-With [Homebrew](https://brew.sh), on macOS with Apple silicon or on 64-bit Linux:
+With [Homebrew](https://brew.sh), on macOS with Apple silicon, or on 64-bit Linux with glibc 2.39 or newer (for example Ubuntu 24.04). On an older Linux, [build from source](docs/getting-started.md#build).
 
 ```sh
 brew install GeiserX/threadgrep/threadgrep
