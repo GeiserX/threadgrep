@@ -14,16 +14,18 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the older run of that pull request. Each
+# commit on main has a group of its own, so that no run on main is cancelled.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   linux:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,10 +47,10 @@ jobs:
       - name: The program must not tell who built it
         run: cargo build --locked --release && scripts/check-binary.sh target/release/threadgrep
 
-  # While the repository is private, macOS minutes cost ten times as much.
-  # Start this job by hand before a release.
+  # macOS minutes are free for a public repository. While it is private, start
+  # this job by hand.
   macos:
-    if: github.event_name == 'workflow_dispatch' && inputs.macos
+    if: ${{ !github.event.repository.private || (github.event_name == 'workflow_dispatch' && inputs.macos) }}
     runs-on: macos-15
     timeout-minutes: 20
     steps:
