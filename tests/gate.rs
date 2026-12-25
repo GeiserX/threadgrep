@@ -592,3 +592,160 @@ fn a_session_without_messages_still_joins_the_others() {
     assert_eq!(refs(&home.serve(&[], &search(&["lantern"])).0).last().unwrap(), "zed:b", "the control");
     assert_eq!(found(&home, titles), ["claude:ok"]);
 }
+
+/// Writes one conversation with this id and this text.
+type Put<'a> = &'a dyn Fn(&Home, &str, &str);
+
+/// Two conversations that both record an origin, or a session of another tool,
+/// without saying which one. They have nothing to do with each other.
+#[test]
+fn an_empty_id_joins_nothing() {
+    let line = |v: Value| format!("{v}\n");
+    let claude = |home: &Home, id: &str, text: &str, session: &str| {
+        let said = json!({"type": "user", "cwd": "/w/shop", "sessionId": session, "message": {"content": text}});
+        home.write(&format!(".claude/projects/p/{id}/subagents/agent-{id}.jsonl"), line(said));
+    };
+    let t3 = |home: &Home, id: &str, text: &str, payload: &str, native: Option<&str>| {
+        if !home.path(".t3").exists() {
+            whole_t3(home, "human");
+            threads(home, "delete from orchestration_v2_projection_provider_threads");
+        }
+        threads(
+            home,
+            &format!(
+                "insert into orchestration_v2_projection_threads values('{id}','p1','Thread',null,null,'{payload}');
+                 insert into orchestration_v2_projection_messages values('m-{id}','{id}','user','2030-01-02T10:05:00.000Z','{{\"text\":\"{text}\"}}');"
+            ),
+        );
+        if let Some(native) = native {
+            threads(
+                home,
+                &format!(
+                    "insert into orchestration_v2_projection_provider_threads values('x-{id}','{id}','claudeAgent','{{\"nativeThreadRef\":{{\"nativeId\":\"{native}\"}}}}')"
+                ),
+            );
+        }
+    };
+    let cases: [(&str, Put); 10] = [
+        ("Claude", &|home, id, text| claude(home, id, text, "")),
+        ("Claude, only spaces", &|home, id, text| claude(home, id, text, "  ")),
+        ("T3 Code, the parent", &|home, id, text| t3(home, id, text, r#"{"lineage":{"parentThreadId":""}}"#, None)),
+        ("T3 Code, the session of the other tool", &|home, id, text| t3(home, id, text, "{}", Some(""))),
+        ("Codex", &|home, id, text| {
+            let source = json!({"subagent": {"thread_spawn": {"parent_thread_id": ""}}});
+            let meta = json!({"type": "session_meta", "payload": {"id": id, "cwd": "/w/shop", "source": source}});
+            let said = codex(id, text).lines().last().unwrap().to_owned() + "\n";
+            home.write(&format!(".codex/sessions/rollout-{id}.jsonl"), line(meta) + &said);
+        }),
+        ("Zed", &|home, id, text| {
+            let path = home.path(".local/share/zed/threads/threads.db");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let db = rusqlite::Connection::open(path).unwrap();
+            db.execute_batch("create table if not exists threads(id text primary key, summary text, updated_at text, data_type text, data blob)")
+                .unwrap();
+            let data = json!({"version": "0.3.0", "subagent_context": {"parent_thread_id": ""},
+                "messages": [{"User": {"id": "u", "content": [{"Text": text}]}}]});
+            db.execute(
+                "insert into threads values(?1, 'x', '2030-01-02T10:00:00Z', 'json', ?2)",
+                [id, &data.to_string()],
+            )
+            .unwrap();
+        }),
+        ("Qwen, a subagent", &|home, id, text| {
+            let said =
+                json!({"type": "user", "cwd": "/w/shop", "sessionId": "", "message": {"parts": [{"text": text}]}});
+            home.write(&format!(".qwen/projects/p/subagents/s/agent-{id}.jsonl"), line(said));
+        }),
+        ("Qwen, a session", &|home, id, text| {
+            let from = json!({"type": "system", "subtype": "parent_session", "systemPayload": {"parentSessionId": ""}});
+            let said = json!({"type": "user", "cwd": "/w/shop", "message": {"parts": [{"text": text}]}});
+            home.write(&format!(".qwen/projects/p/chats/{id}.jsonl"), line(from) + &line(said));
+        }),
+        ("Gemini, a file", &|home, id, text| {
+            let head = json!({"sessionId": id, "kind": "subagent", "subagentMetadata": {"parentSessionId": ""}});
+            let said = json!({"id": "u", "type": "user", "content": text});
+            home.write(&format!(".gemini/tmp/g/chats/session-{id}.jsonl"), line(head) + &line(said));
+        }),
+        ("Gemini, a folder", &|home, id, text| {
+            let head = json!({"sessionId": id, "kind": "subagent", "subagentMetadata": {"parentSessionId": ""}});
+            let said = json!({"id": "u", "type": "user", "content": text});
+            home.write(&format!(".gemini/tmp/g/chats/of-{id}/{id}.jsonl"), line(head) + &line(said));
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (what, write) in cases {
+        let home = Home::new();
+        write(&home, "one", "a lantern for Juniper Bay");
+        write(&home, "two", "a lantern for all");
+        let all = refs(&home.serve(&[], &search(&["lantern"])).0);
+        assert_eq!(all.len(), 2, "the control: {what}: {all:?}");
+        // The one with the word is still judged by its own text.
+        let left: Vec<_> = all.into_iter().filter(|r| r.contains("two")).collect();
+        let got = found(&home, TERM);
+        if got != left {
+            wrong.push((what, got));
+        }
+    }
+    assert_eq!(wrong, []);
+}
+
+/// Without an origin, the title and the folder of the conversation still count.
+#[test]
+fn an_empty_origin_opens_nothing() {
+    let home = Home::new();
+    let write = |id: &str, folder: &str, title: &str| {
+        let title = json!({"type": "custom-title", "customTitle": title, "sessionId": ""});
+        let said = json!({"type": "user", "cwd": folder, "sessionId": "", "forkedFrom": {"sessionId": ""},
+            "message": {"content": "a lantern"}});
+        home.write(&format!(".claude/projects/p/x/subagents/agent-{id}.jsonl"), format!("{title}\n{said}\n"));
+    };
+    write("paid", "/w/shop", "Payroll");
+    write("quarry", "/w/quarry", "Two");
+    write("ok", "/w/shop", "Three");
+    assert_eq!(found(&home, "titles = [\"payroll\"]"), ["claude:agent-ok", "claude:agent-quarry"]);
+    assert_eq!(found(&home, "folders = [\"/w/quarry\"]"), ["claude:agent-ok", "claude:agent-paid"]);
+}
+
+/// An empty parent does not replace the one that is known in another way.
+#[test]
+fn an_empty_parent_leaves_the_real_one() {
+    let line = |v: Value| format!("{v}\n");
+    let secret = "a lantern for Juniper Bay";
+    let home = Home::new();
+    let gemini = |id: &str, more: Value, text: &str| {
+        let mut head = json!({"sessionId": id});
+        head.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        line(head) + &line(json!({"id": "u", "type": "user", "content": text}))
+    };
+    let child = json!({"kind": "subagent", "subagentMetadata": {"parentSessionId": ""}});
+    home.write(".gemini/tmp/g/chats/session-origin.jsonl", gemini("origin", json!({}), secret));
+    home.write(".gemini/tmp/g/chats/origin/child.jsonl", gemini("child", child, "a lantern"));
+    let qwen = |text: &str| line(json!({"type": "user", "cwd": "/w/shop", "message": {"parts": [{"text": text}]}}));
+    let from = |id: &str| {
+        line(json!({"type": "system", "subtype": "parent_session", "systemPayload": {"parentSessionId": id}}))
+    };
+    home.write(".qwen/projects/p/chats/origin.jsonl", qwen(secret));
+    home.write(".qwen/projects/p/chats/child.jsonl", from("origin") + &from("") + &qwen("a lantern"));
+    let all = ["gemini:child", "gemini:origin", "qwen:child", "qwen:origin"];
+    assert_eq!(refs(&home.serve(&[], &search(&["lantern"])).0), all, "the control");
+    assert_eq!(found(&home, TERM), [""; 0]);
+}
+
+/// Only the first colon ends the name of the tool.
+#[test]
+fn an_id_can_have_colons() {
+    for origin in ["a:b", ":b", "b:"] {
+        let home = Home::new();
+        let said = |session: &str, text: &str| {
+            format!(
+                "{}\n",
+                json!({"type": "user", "cwd": "/w/shop", "sessionId": session, "message": {"content": text}})
+            )
+        };
+        home.write(&format!(".claude/projects/p/{origin}.jsonl"), said(origin, "a lantern for Juniper Bay"));
+        home.write(".claude/projects/p/fork.jsonl", said(origin, "a lantern"));
+        home.claude("ok", "/w/shop", &["another lantern"]);
+        assert_eq!(refs(&home.serve(&[], &search(&["lantern"])).0).len(), 3, "the control: {origin}");
+        assert_eq!(found(&home, TERM), ["claude:ok"], "{origin}");
+    }
+}
