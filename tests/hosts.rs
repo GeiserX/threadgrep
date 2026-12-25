@@ -186,7 +186,9 @@ fn a_host_gets_no_more_room_than_was_asked_for() {
                 "ref": format!("claude:x{i}"), "source": "claude", "title": "t".repeat(9000), "folder": null,
                 "archived": false, "subagent": false, "score": 1e300, "link": null, "also": [], "more": 0,
                 "hits": vec![hit.clone(); 30],
-                "resume": {"folder": null, "argv": ["claude"], "env": {"A\nB": "1", "": "2", "GOOD": "3"}},
+                "resume": {"folder": null, "argv": ["claude"], "env": {
+                    "A\nB": "1", "": "2", "PATH": "/x", "LD_PRELOAD": "/x", "CLAUDE_CONFIG_DIR": "/w/claude",
+                }},
             })
         })
         .collect();
@@ -203,7 +205,7 @@ fn a_host_gets_no_more_room_than_was_asked_for() {
     let far = all.iter().find(|c| c["host"] == "desktop").unwrap();
     assert!(far["score"].as_f64().unwrap() <= 100.0);
     assert_eq!(far["hits"].as_array().unwrap().len(), 3);
-    assert_eq!(far["resume"]["env"], serde_json::json!({"GOOD": "3"}));
+    assert_eq!(far["resume"]["env"], serde_json::json!({"CLAUDE_CONFIG_DIR": "/w/claude"}));
     assert!(v.to_string().len() < 100_000, "{}", v.to_string().len());
     let out = me.run(&["cart"]).out;
     for want in ["INCOMPLETE: desktop", "LEFT OUT: desktop: its folder rule excludes 2", "its rules exclude 4"] {

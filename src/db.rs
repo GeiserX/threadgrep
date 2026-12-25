@@ -120,13 +120,16 @@ fn single<'a>(db: &'a Connection, query: &'a str) -> rusqlite::Result<rusqlite::
     }
 }
 
+/// They load code. Everything else that SQLite calls a function may run.
+const NO_FUNCTIONS: [&str; 2] = ["load_extension", "fts3_tokenizer"];
+
 fn guard(db: &mut Connection) -> rusqlite::Result<()> {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0)?;
     db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
         AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => Authorization::Allow,
         AuthAction::Function { function_name }
-            if !["load_extension", "fts3_tokenizer"].iter().any(|f| function_name.eq_ignore_ascii_case(f)) =>
+            if !NO_FUNCTIONS.iter().any(|f| function_name.eq_ignore_ascii_case(f)) =>
         {
             Authorization::Allow
         }
@@ -176,6 +179,10 @@ pub fn check_query(query: &str) -> Result<(), String> {
         |word: &str| query.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.eq_ignore_ascii_case(word));
     if query.to_ascii_lowercase().contains("pragma_") {
         return Err("may only read tables, not a pragma_ function".into());
+    }
+    // SQLite says so only when it knows the tables.
+    if let Some(name) = NO_FUNCTIONS.iter().find(|name| has(name)) {
+        return Err(format!("may only read, so it cannot use {name}"));
     }
     if !query.contains('*')
         && let Some(name) = ["id", "role", "text"].into_iter().find(|n| !has(n))
@@ -460,6 +467,10 @@ mod tests {
         ] {
             assert!(run(&bad).is_err(), "{bad}");
             assert!(check_query(&bad).is_err(), "{bad}");
+        }
+        for call in ["load_extension('x')", "FTS3_Tokenizer('simple')", "\"load_extension\" /* */ ('x')"] {
+            let query = format!("select id, role, {call} as text from missing");
+            assert!(check_query(&query).unwrap_err().contains("may only read"), "{query}");
         }
         assert_eq!(check_query("select id, role, 'a;b' as text /* ; */ from missing; -- the end;\n"), Ok(()));
         assert_eq!(check_query("select * from missing"), Ok(()));

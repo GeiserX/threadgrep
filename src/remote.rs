@@ -91,14 +91,12 @@ fn limit(warnings: &mut Vec<Warning>) {
 
 /// Another computer is not trusted to keep to what was asked.
 fn cut(mut response: Response, request: &Request) -> Response {
+    // Only the variables that say where a tool keeps its data. Others, such as
+    // `PATH` or `LD_PRELOAD`, could start another program.
+    let tools = crate::sources::builtin();
     let name = |r: &mut Option<Resume>| {
         if let Some(r) = r {
-            // Names that a shell would not accept, or would read as something else.
-            r.env.retain(|k, _| {
-                !k.starts_with(|c: char| c.is_ascii_digit())
-                    && !k.is_empty()
-                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            });
+            r.env.retain(|k, _| tools.iter().any(|t| t.root_variable() == Some(k)));
         }
     };
     if let (Some(answer), Some(asked)) = (&mut response.search, &request.search) {

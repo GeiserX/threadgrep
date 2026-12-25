@@ -7,7 +7,7 @@
 use crate::context::Env;
 use crate::model::{Conversation, Role};
 use crate::policy::resolve;
-use crate::squeeze::{is_accent, may_have, squeeze};
+use crate::squeeze::{entity_end, is_accent, may_have, squeeze};
 use crate::{glob, json, text};
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -87,10 +87,7 @@ fn unescaped(text: &str) -> Option<String> {
         at += next;
         let rest = &text[at + 1..];
         let found: Option<(usize, char)> = match text.as_bytes()[at] {
-            b'&' => {
-                let end = rest.bytes().take(12).position(|b| b == b';');
-                end.and_then(|end| Some((end + 2, entity(&rest[..end])?)))
-            }
+            b'&' => entity_end(rest.as_bytes()).and_then(|end| Some((end + 2, entity(&rest[..end])?))),
             b'%' => hex(rest.get(..2)).and_then(|code| {
                 // Letters outside ASCII take several of these.
                 let (mut bytes, mut len) = (vec![code as u8], 3);
@@ -102,7 +99,18 @@ fn unescaped(text: &str) -> Option<String> {
             }),
             _ => match rest.as_bytes().first() {
                 Some(b'n' | b't' | b'r' | b'b' | b'f') => Some((2, ' ')),
-                Some(b'u') => hex(rest.get(1..5)).and_then(char::from_u32).map(|c| (6, c)),
+                Some(b'u') => hex(rest.get(1..5)).and_then(|code| match char::from_u32(code) {
+                    Some(c) => Some((6, c)),
+                    // The first half of a character. The other half is the next
+                    // escape, which can have more backslashes.
+                    None => {
+                        let next = rest.get(5..)?;
+                        let other = next.trim_start_matches('\\');
+                        let low = hex(other.strip_prefix('u')?.get(..4)).filter(|_| other.len() < next.len())?;
+                        let c = char::decode_utf16([code as u16, low as u16]).next()?.ok()?;
+                        Some((6 + next.len() - other.len() + 5, c))
+                    }
+                }),
                 Some(b'x') => hex(rest.get(1..3)).and_then(char::from_u32).map(|c| (4, c)),
                 _ => None,
             },
@@ -563,6 +571,10 @@ mod tests {
             "Júniper\u{200b}Bay",
             "Juniper&nbsp;Bay",
             "J&#117;niper&#x20;Bay",
+            "J&#00000000000117;niper Bay",
+            "J&#x000000000000000075;niper&#0000000000000032;Bay",
+            r"\ud835\udc09uniper Bay",
+            r"Juniper \\uD835\\uDC01ay",
             "J&uacute;niper Bay",
             "Juniper&amp;nbsp;Bay",
             "Juniper%20Bay",
@@ -620,7 +632,7 @@ mod tests {
         fn the_quick_look_misses_nothing(
             parts in proptest::collection::vec(proptest::sample::select(vec![
                 "ju", "n", "iper", "Bay", "juniper", "bay", " ", "-", "\n", "\\", "\\n", "\\\\n", "\\t", "\\u006e", "\\u000a",
-                "\\u0026", "nbsp;", "&nbsp;", "&#110;", "&", "&&", "%20", "%6e", "%", "\\x6e", "\\x1b", "\"", "ú", "u\u{301}",
+                "\\u0026", "nbsp;", "&nbsp;", "&#110;", "&", "&&", "%20", "%6e", "%", "\\x6e", "&#00000000000110;", "\\ud835", "\\udc27", "\\x1b", "\"", "ú", "u\u{301}",
                 "\u{ff4e}", "ⓝ", "𝐧", "\u{200b}", "é", "/", "u", "0", "006e", "[", "{", ":", "true ",
             ]), 1..14),
             depth in 0..3,

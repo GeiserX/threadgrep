@@ -118,6 +118,13 @@ enum Escapes {
     Keep,
 }
 
+/// Where the `;` of an HTML entity is, in what follows the `&`. A number can
+/// have any number of zeros in front.
+pub fn entity_end(rest: &[u8]) -> Option<usize> {
+    let end = rest.iter().position(|b| !b.is_ascii_alphanumeric() && *b != b'#')?;
+    (end > 0 && rest[end] == b';').then_some(end)
+}
+
 /// Squeezes a whole record at once, with its field names and punctuation. An
 /// error when it has an escape that only [`super::exclude`] resolves. The other
 /// value says whether two backslashes in a row came before a letter.
@@ -125,12 +132,7 @@ fn record(text: &str, escapes: Escapes, out: &mut Vec<u8>) -> Result<bool, ()> {
     let bytes = text.as_bytes();
     let hex = |at: usize, len: usize| u32::from_str_radix(text.get(at..at + len)?, 16).ok();
     // `&` and `%` as they are, or as the escape that some programs write.
-    let is_entity = |at: usize| {
-        let name = &bytes[at.min(bytes.len())..bytes.len().min(at + 12)];
-        name.iter()
-            .position(|b| *b == b';')
-            .is_some_and(|end| end > 0 && name[..end].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'#'))
-    };
+    let is_entity = |at: usize| entity_end(&bytes[at.min(bytes.len())..]).is_some();
     let is_code = |at: usize| hex(at, 2).is_some();
     let (mut at, mut doubled) = (0, false);
     loop {
