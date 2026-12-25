@@ -59,11 +59,11 @@ The serving side sets these, with flags or in the `[serve]` section of its own c
 The caller controls the bytes on standard input. threadgrep treats them as data: it never passes a wording to a shell, to SQL or to a pattern language.
 
 - A request has no field for a restriction. An unknown field is refused.
-- `serve` ignores the `THREADGREP_*` environment variables, because an ssh server can be set to accept variables from the caller.
+- `serve` ignores the `THREADGREP_*` environment variables, because an ssh server can be set to accept variables from the caller. The variables that the tools use for their own folders, such as `CLAUDE_CONFIG_DIR`, still count. Do not let your ssh server accept those.
 - A request for a source that is not allowed is refused. A filter for a folder that is not allowed finds nothing.
 - `show` gives the same answer for a conversation that does not exist and for one that the caller may not see.
 - Conversations that a rule leaves out are dropped before anything is counted, so scores do not depend on them. Two numbers are reported: how many conversations are in other folders, and how many have no known folder.
-- When a restriction is set, warnings do not contain paths.
+- When a restriction is set, warnings do not contain paths. The caller can see how many conversations and messages it may search in each tool that it asks for.
 - The config of the serving side can name archive folders. A caller can name some only when `serve` runs with `--allow-caller-roots`, and that flag cannot be combined with a restriction.
 - A request must arrive within 10 seconds.
 - If the config is not valid, or if a folder in a rule does not exist, `serve` refuses every request. The answer does not say why, because the reason can quote the config. Run `threadgrep config check` on that computer to see it.
@@ -133,6 +133,7 @@ A conversation records the folders that it ran in. threadgrep follows symlinks a
 
 - A conversation without a recorded folder, or with a relative one, is left out and counted.
 - A folder that no longer exists is compared as it is written. threadgrep cannot know whether it was a symlink.
+- A damaged line cannot be read, so a folder that only this line names is not checked.
 - A git worktree outside the allowed folder is outside, even when its repository is inside.
 - A subagent is judged by its own folders.
 

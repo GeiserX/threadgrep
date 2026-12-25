@@ -17,6 +17,7 @@ NOT SEARCHED: workshop: ssh: connect to host workshop port 22: Operation timed o
 ```
 
 - You can give several wordings of one topic in one call. The best wording counts for each message.
+- The words of a title count for every message of its conversation.
 - Your own messages and exact phrases rank first. Rare words count more than common ones.
 - Accents, one misspelled letter and common words in six languages do not get in the way.
 - A conversation that two tools recorded is shown once.
@@ -103,7 +104,7 @@ threadgrep config check    # names mistakes with their line
 threadgrep config show     # every value, and where it comes from
 ```
 
-[The example](docs/config.example.toml) describes every setting. It covers sources and their folders, archives of old conversations, scoring, languages, filters, exclusions, links, limits and output.
+[The example](docs/config.example.toml) describes every setting. `--config FILE` or the variable `THREADGREP_CONFIG` names another file. `NO_COLOR` switches colours off. The example covers sources and their folders, archives of old conversations, scoring, languages, filters, exclusions, links, limits and output.
 
 ## Several computers
 
@@ -134,9 +135,9 @@ An ssh key can be limited to searching, and to the conversations of one folder. 
 
 ## Limits
 
-- The search compares words. It does not understand meaning: a description in other words, or in another language than the conversation, often finds nothing. [The measured numbers](docs/evals.md) show how often. Give several wordings.
-- Every search reads the whole history. `docs/evals.md` has the times for different sizes.
-- A misspelled word is recognized only when nobody wrote it that way anywhere, and only with one wrong letter.
+- The search compares words. It does not understand meaning: a description in other words, or in another language than the conversation, almost always finds nothing. [The measured numbers](docs/evals.md) show how often. Give several wordings.
+- Every search reads the whole history. [The measurements](docs/evals.md) have the times for different sizes.
+- A misspelled word is recognized only when it has five letters or more, one of them is wrong, and nobody wrote it that way anywhere.
 - Text in Chinese, Japanese and other scripts without spaces is found as an exact run of characters. A term of fewer than four characters there must stand alone.
 - An image or an attached file is not searched.
 - Times are printed in UTC.

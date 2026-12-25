@@ -4,6 +4,8 @@ There are two formats. `--json` is for programs that call threadgrep. The `serve
 
 Both have a `version` number, which is 1. A later version of threadgrep can add fields without a new number, so ignore the fields that you do not know. The number changes when a field is removed or gets another meaning.
 
+When a command or the config is wrong, the exit code is 2, standard output is empty and the reason is plain text on standard error.
+
 Times are UTC in ISO 8601, for example `2030-01-02T10:00:00.000Z`. A value that is not known is `null`.
 
 ## `threadgrep --json "wording"`
@@ -74,7 +76,7 @@ Times are UTC in ISO 8601, for example `2030-01-02T10:00:00.000Z`. A value that 
 | `resume` | A command that continues the conversation. `argv` is a list of words, `folder` is where to run it, and `env`, when present, holds variables to set. Quote the words before you give them to a shell |
 | `also` | Other records of the same conversation |
 | `role` | `user`, `assistant`, `system` or `tool`. The last two appear only with `--include-hidden` |
-| `more` | Matching messages that are not in `hits` |
+| `more` | Matching messages that are not in `hits`. The words of the title count for every message, so a message can match without holding every word |
 | `hosts` | Every computer that was asked |
 | `ok` | `false` when that computer was not searched. `reason` and `code` say why |
 | `incomplete` | `true` when a time limit ended the search early |
@@ -132,7 +134,7 @@ A request with a field that the serving side does not know is refused. An old ve
 
 The answer has `version`, `tool` and one of these three:
 
-- `search`: an object with `conversations` and `searched`. They are the `conversations` and the `coverage` from above, without `host`.
+- `search`: an object with `conversations` and `searched`. They are the `conversations` and the `coverage` from above, without `host`. Each conversation also has `mark`, a checksum of its first message. The caller uses it to tell two conversations with the same `ref` apart.
 - `show`: the object from above, without `version` and `host`.
 - `error`: an object with `code` and `message`.
 

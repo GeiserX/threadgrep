@@ -45,6 +45,8 @@ There are also 42 queries that no conversation answers. They sound like the corp
 
 The queries were written before their author read the scoring code.
 
+The classes do not measure what orders two good matches: the factors for an exact phrase, for your own messages and for the length, and the date. `tests/ranking.rs` checks each of them with one pair of conversations.
+
 ## The two splits
 
 Topics belong to `tune` and `held-out` in turns, so both have the same mix of languages. Use `tune` to try settings. Use `held-out` only to report a result and for `--check`. If you choose a setting by its held-out result, that result no longer says how the search does on new queries.

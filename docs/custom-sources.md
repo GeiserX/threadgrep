@@ -26,7 +26,7 @@ resume = "notes open {id}"
 
 - A field is a path into the line. `a.b` goes into an object, and `a[].b` takes `b` from each item of a list and joins the texts.
 - `text` and `role` are required. `id`, `title`, `folder` and `time` are optional.
-- Without `id`, each file is one conversation, and its name is the file name without the ending.
+- Without `id`, each file is one conversation, and its name is the path below the root without the ending.
 - `time` can be an ISO 8601 text, or a number of seconds, milliseconds, microseconds or nanoseconds since 1970.
 - `only` reads just the lines whose field has one of the listed values.
 - `files` selects the files below each root. The default is every `.jsonl`, `.jsonl.zst` and `.jsonl.gz` file.
@@ -49,6 +49,8 @@ order by m.created_at
 The names of the columns matter. `id`, `role` and `text` are required. `title`, `folder`, `time` and `key` are optional. `key` names the message in references. Without it, threadgrep uses the number of the row, which can change when older messages are deleted.
 
 SQLite runs the query on a connection that can only read. A query that tries to write, to attach another database or to run a second statement is refused.
+
+When a root is a folder, every `.db`, `.sqlite` and `.sqlite3` file below it is read. `files` selects others.
 
 ## Roles
 
