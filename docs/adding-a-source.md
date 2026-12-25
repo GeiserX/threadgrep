@@ -78,6 +78,8 @@ The [exclusion list](security.md#exclusion-list) of `serve` hides conversations.
 
   When in doubt, use `ctx.warn`.
 - **Read other files with the helpers.** `side_file` reads a file beside the conversation, and `names_in` lists a folder. Both report what they cannot read.
+- **Name the relatives.** Call `c.relate` with the id of every other conversation that this one was copied from or belongs to. Set `parent` for the one that started it. If the tool does not record the origin of a fork, say so in the [table of forks](security.md#forks).
+- **Return what nobody sees.** When `ask.every` is set, also return conversations that the tool deleted and those without a message, with `gone` set. A rule can hide them, and then it also hides their relatives.
 - **Set every title.** Use `retitle` when a later record changes the title, so that the old one still counts. If old titles take more reading, do it only when `ask.old_titles` is set.
 
 ## Tests

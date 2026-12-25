@@ -249,6 +249,14 @@ fn rows(
         c.titles.extend(text(row, 1));
         c.title = title(text(row, 1));
         c.parent = text(row, 3).filter(|p| !p.is_empty());
+        // One that cannot be read still belongs to the thread that started it.
+        let skip = |mut c: Conversation, sink: &mut dyn FnMut(Conversation)| {
+            if ask.every {
+                c.gone = true;
+                c.parent = c.parent.map(|p| format!("{ID}:{p}"));
+                sink(c);
+            }
+        };
         // Most of the work is in the document, so look at the columns first.
         if (c.parent.is_some() && !wanted) || matches!((ask.since, when), (Some(s), Some(w)) if w < s) {
             continue;
@@ -260,11 +268,13 @@ fn rows(
             Ok(Some(json)) => json,
             Ok(None) => {
                 ctx.lose(c.key());
+                skip(c, sink);
                 trouble.large += 1;
                 continue;
             }
             Err(()) => {
                 ctx.lose(c.key());
+                skip(c, sink);
                 trouble.threads += 1;
                 continue;
             }
@@ -272,11 +282,13 @@ fn rows(
         ctx.hear_about(&c.id, &json);
         let Ok(thread) = serde_json::from_str::<Thread>(&json) else {
             ctx.lose(c.key());
+            skip(c, sink);
             trouble.threads += 1;
             continue;
         };
         if thread.messages.is_none_or(|m| !m.get().starts_with('[')) {
             ctx.lose(c.key());
+            skip(c, sink);
             trouble.threads += 1;
             continue;
         }

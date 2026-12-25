@@ -40,6 +40,8 @@ struct Record<'a> {
     #[serde(borrow)]
     session_id: Raw<'a>,
     #[serde(borrow)]
+    forked_from: Raw<'a>,
+    #[serde(borrow)]
     timestamp: Raw<'a>,
     #[serde(borrow)]
     cwd: Raw<'a>,
@@ -51,6 +53,13 @@ struct Record<'a> {
     external_input_kind: Raw<'a>,
     #[serde(borrow)]
     managed_session: Raw<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForkedFrom<'a> {
+    #[serde(borrow)]
+    session_id: Raw<'a>,
 }
 
 #[derive(Deserialize)]
@@ -191,6 +200,11 @@ impl Adapter for Qwen {
             // A write that was cut off can leave two records on one line.
             for r in serde_json::Deserializer::from_str(line).into_iter::<Record>() {
                 let r = r.ok()?;
+                // A copy of a session names its origin in each record.
+                let fork = r.forked_from.and_then(|f| serde_json::from_str::<ForkedFrom>(f.get()).ok());
+                for session in [r.session_id, fork.and_then(|f| f.session_id)] {
+                    json::cow(session).into_iter().for_each(|id| c.relate(&id));
+                }
                 if r.managed_session.is_some() {
                     event(&r, number, unit, ask, ctx, &mut store, &mut c);
                 } else {

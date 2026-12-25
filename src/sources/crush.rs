@@ -177,10 +177,11 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::R
         summary.push("m.is_summary_message is 1");
     }
     let summary = if summary.is_empty() { "0".to_owned() } else { summary.join(" or ") };
-    // The cross join reads sessions first, so that skipped ones cost nothing.
+    // Both joins read sessions first, so that skipped ones cost nothing.
+    let join = if ask.every { "left" } else { "cross" };
     let query = format!(
-        "select s.id, s.title, s.parent_session_id, m.id, m.role, m.created_at, {summary}, m.parts \
-         from sessions s cross join messages m on m.session_id = s.id \
+        "select s.id, s.title, s.parent_session_id, m.id, m.role, m.created_at, {summary}, m.parts, m.rowid is null \
+         from sessions s {join} join messages m on m.session_id = s.id \
          where (?1 or coalesce(s.parent_session_id, '') = '') and (?2 is null or s.id = ?2) \
          order by s.rowid, m.created_at, m.rowid"
     );
@@ -190,7 +191,9 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::R
         if ctx.expired() {
             break;
         }
-        let (Ok(id), Ok(key)) = (row.get::<_, String>(0), row.get::<_, String>(3)) else {
+        let gone: bool = row.get(8)?;
+        let key = if gone { Ok(String::new()) } else { row.get(3) };
+        let (Ok(id), Ok(key)) = (row.get::<_, String>(0), key) else {
             found.nameless += 1;
             continue;
         };
@@ -202,7 +205,11 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::R
             let parent: Option<String> = row.get(2).ok().flatten();
             c.parent = parent.filter(|p| !p.is_empty()).map(|p| format!("{ID}:{p}"));
             c.subagent = c.parent.is_some();
+            c.gone = gone;
             found.all.push(c);
+        }
+        if gone {
+            continue;
         }
         let role = row.get_ref(4)?.as_str().unwrap_or("");
         let when = row.get::<_, f64>(5).ok().and_then(crate::time::from_epoch);

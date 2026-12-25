@@ -15,7 +15,6 @@ use crate::injected;
 use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
 use serde::Deserialize;
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub struct Pi;
@@ -137,6 +136,7 @@ impl Adapter for Pi {
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let name = stem(&unit.path);
         let mut c = Conversation::new(ID, id_in(&name).unwrap_or(&name));
+        let mut origin = None;
         let (mut header, mut newer) = (false, false);
         records(ID, unit, ctx, |number, line| {
             let r: Record = serde_json::from_str(line).ok()?;
@@ -154,7 +154,8 @@ impl Adapter for Pi {
                         if let Some(id) = json::string(r.id).filter(|id| !id.is_empty()) {
                             c.id = id;
                         }
-                        c.parent = json::cow(r.parent_session).or_else(|| json::cow(r.branched_from)).and_then(parent);
+                        origin = json::string(r.parent_session).or_else(|| json::string(r.branched_from));
+                        c.parent = origin.as_deref().and_then(parent);
                         newer = r.version.and_then(|v| v.get().parse::<f64>().ok()).is_some_and(|v| v > VERSION);
                     }
                     if let Some(cwd) = json::cow(r.cwd) {
@@ -182,6 +183,13 @@ impl Adapter for Pi {
             // The first line also tells which session started this one.
             ctx.lose_source(ID);
         }
+        // The id in a name can differ from the one in the file, and a name that
+        // the user chose has none. The whole path then stands for it.
+        c.relate(id_in(&name).unwrap_or(&unit.path.to_string_lossy()));
+        if let Some(path) = origin.filter(|_| c.parent.is_none()) {
+            let real = crate::policy::resolve(Path::new(&path));
+            c.relate(real.as_deref().and_then(Path::to_str).unwrap_or(&path));
+        }
         // Other programs may keep JSONL files in a folder that the user named.
         if header || !c.messages.is_empty() {
             sink(c);
@@ -190,7 +198,7 @@ impl Adapter for Pi {
 }
 
 /// The other session is recorded as the path of its file.
-fn parent(path: Cow<str>) -> Option<String> {
+fn parent(path: &str) -> Option<String> {
     let name = stem(Path::new(path.rsplit(['/', '\\']).next()?));
     id_in(&name).map(|id| format!("{ID}:{id}"))
 }

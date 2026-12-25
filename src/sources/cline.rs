@@ -197,6 +197,14 @@ struct Origin<'a> {
     parent: Raw<'a>,
 }
 
+/// `createForkSessionMetadata` in the SDK.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Fork<'a> {
+    #[serde(borrow)]
+    forked_from_session_id: Raw<'a>,
+}
+
 #[derive(Deserialize)]
 struct Manifest<'a> {
     #[serde(borrow)]
@@ -208,9 +216,11 @@ struct Manifest<'a> {
 }
 
 #[derive(Deserialize)]
-struct Titled<'a> {
+struct Metadata<'a> {
     #[serde(borrow)]
     title: Raw<'a>,
+    #[serde(borrow)]
+    fork: Raw<'a>,
 }
 
 /// An entry of `taskHistory.json`, and the whole of `history_item.json`.
@@ -227,6 +237,8 @@ struct Item<'a> {
     workspace: Raw<'a>,
     #[serde(borrow)]
     parent_task_id: Raw<'a>,
+    #[serde(borrow)]
+    root_task_id: Raw<'a>,
 }
 
 #[derive(Clone, Default)]
@@ -234,6 +246,7 @@ struct About {
     title: Option<String>,
     folder: Option<String>,
     parent: Option<String>,
+    root: Option<String>,
 }
 
 impl From<&Item<'_>> for About {
@@ -243,6 +256,7 @@ impl From<&Item<'_>> for About {
             title: full(item.task),
             folder: full(item.cwd_on_task_initialization).or_else(|| full(item.workspace)),
             parent: full(item.parent_task_id),
+            root: full(item.root_task_id),
         }
     }
 }
@@ -386,6 +400,7 @@ fn task(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     let about = about(folder, id, ctx);
     c.subagent = about.parent.is_some();
     c.parent = about.parent.map(|p| format!("{ID}:{p}"));
+    about.root.iter().for_each(|root| c.relate(root));
     if c.subagent && !ask.subagents {
         return None;
     }
@@ -526,8 +541,8 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
             return None;
         }
         c.parent = c.parent.or_else(|| (stem != root).then(|| root.to_owned())).map(|p| format!("{ID}:{p}"));
-    } else {
-        c.parent = None;
+    } else if let Some(origin) = c.parent.take() {
+        c.relate(&origin);
     }
     let records: Vec<&RawValue> = records.unwrap_or_default();
     let mut talk = Talk { ask, messages: Vec::new() };
@@ -555,8 +570,12 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
                 c.add_folder(&folder);
             }
             if !c.subagent {
-                let titled = m.metadata.and_then(|m| object::<Titled>(m.get()));
-                let named = titled.and_then(|t| json::string(t.title));
+                let more = m.metadata.and_then(|m| object::<Metadata>(m.get()));
+                let fork = more.as_ref().and_then(|m| object::<Fork>(m.fork?.get()));
+                if let Some(origin) = fork.and_then(|f| json::string(f.forked_from_session_id)) {
+                    c.relate(&origin);
+                }
+                let named = more.and_then(|m| json::string(m.title));
                 c.titles.extend(named.clone());
                 c.title = given(named, &c.messages);
             }
@@ -970,7 +989,7 @@ mod tests {
     use super::super::testing::*;
     use super::*;
 
-    const ALL: Ask = Ask { hidden: true, subagents: true, since: None, id: None, old_titles: false };
+    const ALL: Ask = Ask { hidden: true, subagents: true, since: None, id: None, old_titles: false, every: false };
 
     const SESSION_FILE: &str = r#"{"version":1,"updated_at":"2030-01-02T10:01:00.000Z","agent":"lead","sessionId":"1893578400000_abcde",
 "origin":{"source":"cli","mode":"user","sessionId":"1893578400000_abcde"},"messages":[

@@ -263,6 +263,11 @@ impl Ctx {
         all
     }
 
+    /// Every conversation that something was heard about, by its id.
+    pub fn heard_ids(&self) -> Vec<String> {
+        self.notes().heard_by_id.keys().cloned().collect()
+    }
+
     pub fn follow(&self, from: PathBuf, to: PathBuf) {
         self.notes().followed.push((from, to));
     }

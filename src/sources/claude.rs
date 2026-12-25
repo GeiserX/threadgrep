@@ -27,6 +27,8 @@ struct Record<'a> {
     #[serde(borrow)]
     session_id: Raw<'a>,
     #[serde(borrow)]
+    forked_from: Raw<'a>,
+    #[serde(borrow)]
     entrypoint: Raw<'a>,
     #[serde(borrow)]
     tool_use_result: Raw<'a>,
@@ -84,6 +86,13 @@ struct Attachment<'a> {
     origin: Raw<'a>,
     #[serde(borrow)]
     is_meta: Raw<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ForkedFrom<'a> {
+    #[serde(borrow)]
+    session_id: Raw<'a>,
 }
 
 #[derive(Deserialize)]
@@ -155,6 +164,12 @@ impl Adapter for Claude {
         records(ID, unit, ctx, |number, line| {
             let r: Record = serde_json::from_str(line).ok()?;
             let kind = json::cow(r.kind)?;
+            // A session that began as a copy keeps the id of its origin in the
+            // records that it took over, or names it in a field.
+            let fork = r.forked_from.and_then(|f| serde_json::from_str::<ForkedFrom>(f.get()).ok());
+            for session in [r.session_id, fork.and_then(|f| f.session_id)] {
+                json::cow(session).into_iter().for_each(|id| c.relate(&id));
+            }
             match &*kind {
                 "custom-title" => {
                     custom = json::string(r.custom_title).or(custom.take()).inspect(|t| titles.push(t.clone()))

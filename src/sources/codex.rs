@@ -43,6 +43,12 @@ struct Payload<'a> {
     #[serde(borrow)]
     id: Raw<'a>,
     #[serde(borrow)]
+    session_id: Raw<'a>,
+    #[serde(borrow)]
+    forked_from_id: Raw<'a>,
+    #[serde(borrow)]
+    parent_thread_id: Raw<'a>,
+    #[serde(borrow)]
     source: Raw<'a>,
     #[serde(borrow)]
     thread_source: Raw<'a>,
@@ -140,7 +146,10 @@ impl Adapter for Codex {
             match &*kind {
                 "session_meta" => {
                     // A fork repeats the records of its origin. Only the first
-                    // one is about this session.
+                    // one is about this session, but all of them are its family.
+                    for id in [p.id, p.forked_from_id, p.parent_thread_id, p.session_id] {
+                        json::cow(id).into_iter().for_each(|id| c.relate(&id));
+                    }
                     let own = !has_meta || json::cow(p.id).is_some_and(|id| id == c.id);
                     if !has_meta {
                         has_meta = true;

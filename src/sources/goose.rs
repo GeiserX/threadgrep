@@ -215,11 +215,12 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
     // A schedule from before `session_type` has the type `user`.
     let subagent =
         format!("(coalesce({kind}, 'user') in ('sub_agent', 'scheduled', 'hidden') or coalesce({schedule}, '') <> '')");
+    let all = if ask.every { "left" } else { "cross" };
     // Some messages have their time in seconds and some in milliseconds.
     let query = format!(
         "select s.id, {name}, s.description, s.working_dir, {subagent}, {archived} is not null, {parent}, \
                 m.id, m.role, m.content_json, m.created_timestamp, {metadata}, {thread} \
-         from sessions s {join} cross join messages m on m.session_id = s.id \
+         from sessions s {join} {all} join messages m on m.session_id = s.id \
          where (?1 or not {subagent}) and (?2 is null or s.id = ?2) \
          order by s.rowid, \
                   case when m.created_timestamp > 10000000000 then m.created_timestamp / 1000 \
@@ -251,7 +252,11 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
             current = Some(c);
         }
         let Some(c) = current.as_mut() else { continue };
-        let key: i64 = row.get(7)?;
+        // A session without a message.
+        let Some(key) = row.get::<_, Option<i64>>(7)? else {
+            c.gone = true;
+            continue;
+        };
         let when = row.get::<_, f64>(10).ok().and_then(time::from_epoch);
         let content = text(row, 9);
         let content = content.as_deref().and_then(|t| serde_json::from_str::<&RawValue>(t).ok());

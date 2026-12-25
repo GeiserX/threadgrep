@@ -86,10 +86,11 @@ impl Adapter for T3Code {
         let query = |folder: &str| {
             format!(
                 "select n.driver, case when json_valid(n.payload_json) then json_extract(n.payload_json,'$.nativeThreadRef.nativeId') end, \
-                    t.thread_id, t.title, case when json_valid(t.payload_json) then {SUBAGENT} end, \
+                    n.thread_id, t.title, case when json_valid(t.payload_json) then {SUBAGENT} end, \
                     t.archived_at is not null, case when json_valid(t.payload_json) then {folder} end, \
-                    t.deleted_at is not null, json_valid(n.payload_json) is 1, json_valid(t.payload_json) is 1 \
-             from {NATIVE} n join {THREADS} t using(thread_id)"
+                    t.thread_id is null or t.deleted_at is not null, json_valid(n.payload_json) is 1, \
+                    t.thread_id is null or json_valid(t.payload_json) is 1 \
+             from {NATIVE} n left join {THREADS} t on t.thread_id = n.thread_id where n.thread_id is not null"
             )
         };
         let by_others = format!(
@@ -178,8 +179,18 @@ impl Adapter for T3Code {
             }
             Err(why) => ctx.warn(ID, format!("the database {why}"), Some(&unit.path)),
         }
-        for mut c in all {
+        for c in &mut all {
             c.titles = titles.remove(&c.id).unwrap_or_default();
+        }
+        if ask.every {
+            // The log can know a thread that has no record any more.
+            all.extend(titles.into_iter().map(|(id, titles)| Conversation {
+                titles,
+                gone: true,
+                ..Conversation::new(ID, id)
+            }));
+        }
+        for mut c in all {
             if let Some(e) = &environment {
                 c.vars.insert("environment", e.clone());
             }
@@ -241,22 +252,27 @@ fn rows(
         return Ok(false);
     }
     let folder = folder(db)?;
-    // The cross join reads threads first. Without subagents most messages are
+    let join = if ask.every { "left" } else { "cross" };
+    // Both joins read threads first. Without subagents most messages are
     // then never touched, and they are most of the database.
     let query = format!(
         "select t.thread_id, t.title, t.archived_at is not null, {SUBAGENT}, \
                 {folder}, \
                 json_extract(t.payload_json,'$.lineage.parentThreadId'), \
+                json_extract(t.payload_json,'$.lineage.rootThreadId'), \
+                json_extract(t.payload_json,'$.forkedFrom.threadId'), \
+                json_extract(t.payload_json,'$.delegatedFrom.threadId'), \
+                t.deleted_at is not null or m.rowid is null, m.rowid is null, \
                 m.message_id, m.role, m.created_at, \
                 case when json_valid(m.payload_json) then coalesce(json_extract(m.payload_json,'$.createdBy'),'user') end, \
                 case when json_valid(m.payload_json) then json_extract(m.payload_json,'$.text') end \
-         from {THREADS} t cross join {MESSAGES} m using(thread_id) \
-         where t.deleted_at is null and json_valid(t.payload_json) \
+         from {THREADS} t {join} join {MESSAGES} m on m.thread_id = t.thread_id \
+         where (?3 or t.deleted_at is null) and json_valid(t.payload_json) \
            and (?1 or not {SUBAGENT}) and (?2 is null or t.thread_id = ?2) \
          order by t.rowid, m.created_at, m.rowid"
     );
     let mut stmt = db.prepare(&query)?;
-    let mut rows = stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id])?;
+    let mut rows = stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id, ask.every])?;
     let mut current: Option<Conversation> = None;
     while let Some(row) = rows.next()? {
         if ctx.expired() {
@@ -273,17 +289,24 @@ fn rows(
                 c.add_folder(&folder);
             }
             c.parent = row.get::<_, Option<String>>(5).unwrap_or_default().map(|p| format!("{ID}:{p}"));
+            for i in 6..9 {
+                row.get::<_, Option<String>>(i).unwrap_or_default().iter().for_each(|other| c.relate(other));
+            }
+            c.gone = row.get(9)?;
             current = Some(c);
+        }
+        if row.get(10)? {
+            continue;
         }
         let Some(c) = current.as_mut() else { continue };
         // A value can have another type in a damaged row. That row is skipped.
         let text = |i: usize| row.get::<_, String>(i);
-        let (Ok(key), Ok(role), Ok(by), Ok(text)) = (text(6), text(7), text(9), lossy(row, 10)) else {
+        let (Ok(key), Ok(role), Ok(by), Ok(text)) = (text(11), text(12), text(14), lossy(row, 15)) else {
             ctx.lose(c.key());
             ctx.note(ID, "messages are damaged or have no text and were skipped", Some(path), 1);
             continue;
         };
-        let when = row.get::<_, String>(8).ok().and_then(|t| time::parse(&t));
+        let when = row.get::<_, String>(13).ok().and_then(|t| time::parse(&t));
         c.messages.push(match role.as_str() {
             "assistant" => Message::new(key, when, Role::Assistant, text),
             "user" if by == "user" => Message::new(key, when, Role::User, text),
@@ -292,8 +315,8 @@ fn rows(
         });
     }
     current.into_iter().for_each(sink);
-    let query =
-        format!("select thread_id from {THREADS} where deleted_at is null and json_valid(payload_json) is not 1");
+    let shown = if ask.every { "" } else { "deleted_at is null and" };
+    let query = format!("select thread_id from {THREADS} where {shown} json_valid(payload_json) is not 1");
     let mut stmt = db.prepare(&query)?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {

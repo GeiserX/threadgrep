@@ -40,6 +40,10 @@ pub struct Ask {
     pub id: Option<String>,
     /// Also fill [`Conversation::titles`] when that takes more reading.
     pub old_titles: bool,
+    /// Also return conversations that are never shown, with
+    /// [`Conversation::gone`]: deleted ones, and ones without a message. A rule
+    /// can hide them, and then it hides what belongs to them.
+    pub every: bool,
 }
 
 /// One file or database to read.

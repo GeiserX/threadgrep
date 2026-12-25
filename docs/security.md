@@ -114,7 +114,8 @@ Name the file with `--exclude-file` in the forced command, or with `exclude_file
 - Wide letters, ligatures and letters in circles count as the plain letters. Escapes such as `&#74;`, `%4A` and `\u004a` are resolved first.
 - When two sections apply to a conversation, the stricter one counts.
 - The list applies to every source, to subagents, to archives and to `show`. `show` answers for a hidden conversation as if it did not exist.
-- If one record of a conversation is hidden, its copies in other tools, its subagents and the conversation that started it are hidden too.
+- If one record of a conversation is hidden, its copies in other tools, its subagents and the conversation that started it are hidden too. A fork and its origin also hide each other, as far as [the tool records the origin](#forks).
+- Conversations that nobody sees any more still count: deleted threads, and threads without a message. If a rule hides one of them, the conversations that belong to it are hidden too.
 - A word is looked for in everything that the tool stored: thinking, tool text, injected text, attachments and fields that threadgrep does not know. The caller does not get these texts. This reads much more: on a Mac with about 10 GB of history, a request with a word rule took 14 seconds, and 7 without these texts. `hidden_text = false` at the top of the file switches it off.
 - A title rule counts for every title that a conversation had, as far as the tool keeps the old ones.
 - A `roots` rule counts for the path in the config, for every link on the way, and for the real place of the file.
@@ -136,6 +137,23 @@ The answer then has the warning that something could not be checked. Run `thread
 - The list is missing, cannot be read, has a mistake or has no rule.
 - The time limit passes before all conversations are checked.
 - The database of T3 Code cannot be read. It says which conversations of other tools belong together, so nobody can know what to hide.
+
+### Forks
+
+A fork is a new conversation that starts with a copy of another one. If a word or a title is only in the origin, threadgrep must know which conversation that was.
+
+| Tool | Does it record the origin of a fork? |
+| --- | --- |
+| T3 Code, Codex, Qwen Code, Pi | Yes |
+| Claude Code | Yes, in a field, or because the copied records keep the id of the origin. A copy without either cannot be recognized |
+| OpenCode | Since version 2. Version 1 does not record it |
+| Cline | Yes, for sessions. Tasks of Cline and Roo Code record only the task that started them |
+| Goose, Kimi CLI, Continue | No |
+| Gemini CLI | No, for a conversation that was saved with `/chat save` |
+| Crush, Zed | They record only the conversation that started a subagent |
+| Aider, custom sources | No |
+
+Where the answer is no, a fork is judged by its own text, title and folder. The copied part is in it, so a word from there still hides it.
 
 ### What the list cannot do
 
@@ -170,6 +188,7 @@ A host that you search is not trusted either:
 
 - threadgrep removes control characters and escape sequences from everything that it receives.
 - It limits the size of an answer and the time to wait.
+- In a command from a host, it keeps only the variables that say where a tool stores its data, such as `CODEX_HOME`. A variable such as `PATH` or `LD_PRELOAD` is dropped.
 - It quotes every value in the commands that it prints. Read a printed command before you run it, because a host decides what is in it.
 - It drops a link from a host unless it starts with `http:` or `https:`, or has the form that this computer uses for that tool.
 

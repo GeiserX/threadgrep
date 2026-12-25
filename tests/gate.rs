@@ -330,3 +330,265 @@ fn a_tool_whose_files_have_no_names_is_judged_by_what_was_read() {
     home.write("notes/b.jsonl", line("y") + "{\"who\n");
     assert_eq!(found(&home, TERM), ["claude:ok"], "a file of several");
 }
+
+fn threads(home: &Home, sql: &str) {
+    let db = rusqlite::Connection::open(home.path(".t3/userdata/statev2.sqlite")).unwrap();
+    db.execute_batch(sql).unwrap();
+}
+
+/// The session s1 holds nothing that is hidden. Only the thread that drove it
+/// does, and nobody sees that thread any more.
+#[test]
+fn a_thread_that_is_not_shown_still_hides_the_session_it_drove() {
+    const EVENTS: &str = "create table orchestration_v2_events(thread_id text, event_type text, payload_json text);";
+    let threads_ = "orchestration_v2_projection_threads";
+    let word = "insert into orchestration_v2_projection_messages values('m6','t1','user','2030-01-02T10:04:00.000Z','{\"text\":\"for Juniper Bay\"}');";
+    let title = format!("update {threads_} set title = 'Payroll' where thread_id = 't1';");
+    let deleted = format!("update {threads_} set deleted_at = '2030-01-03' where thread_id = 't1';");
+    let empty = "delete from orchestration_v2_projection_messages where thread_id = 't1';".to_owned();
+    let payload =
+        format!("update {threads_} set payload_json = '{{\"note\":\"Juniper Bay\"}}' where thread_id = 't1';");
+    let archived = format!("update {threads_} set archived_at = '2030-01-03' where thread_id = 't1';");
+    let gone = format!("delete from {threads_} where thread_id = 't1';");
+    let old_title =
+        format!("{EVENTS} insert into orchestration_v2_events values('t1', 'x', '{{\"title\":\"Payroll\"}}');");
+    let elsewhere = "update projection_projects set workspace_root = '/w/quarry';".to_owned();
+    let no_project = "delete from projection_projects;".to_owned();
+    let (titles, folders) = ("titles = [\"payroll\"]", "folders = [\"/w/quarry\"]");
+    let mut shown = Vec::new();
+    for (what, sql, rules) in [
+        ("a word in a deleted thread", [&deleted, word], TERM),
+        ("the title of a deleted thread", [&deleted, title.as_str()], titles),
+        ("an old title of a deleted thread", [&deleted, old_title.as_str()], titles),
+        ("the folder of a deleted thread", [&deleted, elsewhere.as_str()], folders),
+        ("a deleted thread of a deleted project", [&deleted, no_project.as_str()], folders),
+        ("a word in an archived thread", [&archived, word], TERM),
+        ("the title of an archived thread", [&archived, title.as_str()], titles),
+        ("the folder of an archived thread", [&archived, elsewhere.as_str()], folders),
+        ("a word in the record of an empty thread", [&empty, payload.as_str()], TERM),
+        ("the title of an empty thread", [&empty, title.as_str()], titles),
+        ("the folder of an empty thread", [&empty, elsewhere.as_str()], folders),
+        ("a word about a thread without a record", [&gone, word], TERM),
+        ("an old title of a thread without a record", [&gone, old_title.as_str()], titles),
+    ] {
+        let home = Home::new();
+        whole_t3(&home, "human");
+        home.claude("s1", "/w/shop", &["a lantern in the cart"]);
+        home.claude("ok", "/w/shop", &["another lantern"]);
+        let control = rules.replace("Juniper Bay", "Maple Bay").replace("payroll", "pay day").replace("quarry", "mill");
+        assert_eq!(found(&home, &control).len(), 2, "the control before: {what}");
+        threads(&home, &sql.concat());
+        if !what.contains("deleted project") {
+            assert_eq!(found(&home, &control), ["claude:ok", "claude:s1"], "the control: {what}");
+        }
+        if found(&home, rules) != ["claude:ok"] {
+            shown.push(what);
+        }
+    }
+    assert_eq!(shown, [""; 0]);
+}
+
+/// A conversation that began as a copy of another one names its origin. The
+/// word is only in the origin, in the part that was not copied.
+#[test]
+fn a_fork_is_hidden_with_its_origin() {
+    let turn = |session: Value, text: &str| {
+        let mut v = json!({"type": "user", "cwd": "/w/shop", "message": {"role": "user", "content": text}});
+        v.as_object_mut().unwrap().extend(session.as_object().unwrap().clone());
+        format!("{v}\n")
+    };
+    let secret = "a lantern for Juniper Bay";
+    let claude_origin = |home: &Home| {
+        home.write(".claude/projects/p/origin.jsonl", turn(json!({"sessionId": "origin"}), secret));
+    };
+    let meta = |payload: Value| format!("{}\n", json!({"type": "session_meta", "payload": payload}));
+    let says = |text: &str| codex("x", text).lines().last().unwrap().to_owned() + "\n";
+    let (a, b, d) = (
+        "00000000-0000-0000-0000-00000000000a",
+        "00000000-0000-0000-0000-00000000000b",
+        "00000000-0000-0000-0000-00000000000d",
+    );
+    let rollout = |id: &str| format!(".codex/sessions/rollout-2030-01-02T10-00-00-{id}.jsonl");
+    let codex_origin = |home: &Home| {
+        home.write(&rollout(a), meta(json!({"id": a, "cwd": "/w/shop"})) + &says(secret));
+    };
+    let codex_fork = |home: &Home, more: Value, rest: &str| {
+        codex_origin(home);
+        let mut own = json!({"id": b, "cwd": "/w/shop"});
+        own.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        home.write(&rollout(b), meta(own) + rest + &says("a lantern after the fork"));
+    };
+    let qwen = |session: Value, text: &str| {
+        let mut v = json!({"type": "user", "cwd": "/w/shop", "message": {"role": "user", "parts": [{"text": text}]}});
+        v.as_object_mut().unwrap().extend(session.as_object().unwrap().clone());
+        format!("{v}\n")
+    };
+    let cline = |home: &Home, id: &str, text: &str, metadata: Value| {
+        let messages = json!([{"id": "m1", "role": "user", "content": [{"type": "text", "text": text}]}]);
+        let file = json!({"version": 1, "agent": "lead", "sessionId": id, "messages": messages});
+        home.write(&format!(".cline/data/sessions/{id}/{id}.messages.json"), file.to_string());
+        let manifest = json!({"cwd": "/w/shop", "metadata": metadata});
+        home.write(&format!(".cline/data/sessions/{id}/{id}.json"), manifest.to_string());
+    };
+    let pi = |id: &str, more: Value, text: &str| {
+        let mut head = json!({"type": "session", "id": id, "cwd": "/w/shop"});
+        head.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        format!("{head}\n{}\n", json!({"type": "message", "message": {"role": "user", "content": text}}))
+    };
+    let t3_other = |home: &Home, payload: &str| {
+        whole_t3(home, "human");
+        threads(
+            home,
+            &format!(
+                "insert into orchestration_v2_projection_threads values('t3','p1','Copy',null,null,'{payload}');
+             insert into orchestration_v2_projection_messages values
+                ('m6','t1','user','2030-01-02T10:04:00.000Z','{{\"text\":\"a lantern for Juniper Bay\"}}'),
+                ('m7','t3','user','2030-01-02T10:05:00.000Z','{{\"text\":\"a lantern after the fork\"}}');"
+            ),
+        );
+    };
+    type Case<'a> = (&'a str, &'a dyn Fn(&Home));
+    let cases: [Case; 16] = [
+        ("Claude, the records keep the id of the origin", &|home| {
+            claude_origin(home);
+            let old = turn(json!({"sessionId": "origin"}), "a lantern before the fork");
+            home.write(
+                ".claude/projects/p/fork.jsonl",
+                old + &turn(json!({"sessionId": "fork"}), "a lantern after the fork"),
+            );
+        }),
+        ("Claude, a copied title names the origin", &|home| {
+            claude_origin(home);
+            let old = json!({"type": "custom-title", "customTitle": "x", "sessionId": "origin"}).to_string() + "\n";
+            home.write(
+                ".claude/projects/p/fork.jsonl",
+                old + &turn(json!({"sessionId": "fork"}), "a lantern after the fork"),
+            );
+        }),
+        ("Claude, a field names the origin", &|home| {
+            claude_origin(home);
+            let from = json!({"sessionId": "fork", "forkedFrom": {"sessionId": "origin", "messageUuid": "u"}});
+            home.write(".claude/projects/p/fork.jsonl", turn(from, "a lantern after the fork"));
+        }),
+        ("Codex, a fork", &|home| codex_fork(home, json!({"forked_from_id": a}), "")),
+        ("Codex, another thread", &|home| codex_fork(home, json!({"parent_thread_id": a}), "")),
+        ("Codex, the first thread", &|home| codex_fork(home, json!({"session_id": a}), "")),
+        ("Codex, the record of the origin is repeated", &|home| {
+            codex_fork(home, json!({}), &meta(json!({"id": a, "cwd": "/w/shop"})));
+        }),
+        ("Codex, a fork of a fork that is gone", &|home| {
+            codex_fork(home, json!({"forked_from_id": d}), &meta(json!({"id": d, "forked_from_id": a})));
+        }),
+        ("Qwen", &|home| {
+            home.write(".qwen/projects/p/chats/origin.jsonl", qwen(json!({"sessionId": "origin"}), secret));
+            let from = json!({"sessionId": "fork", "forkedFrom": {"sessionId": "origin", "messageUuid": "u"}});
+            home.write(".qwen/projects/p/chats/fork.jsonl", qwen(from, "a lantern after the fork"));
+        }),
+        ("Qwen, the records keep the id of the origin", &|home| {
+            home.write(".qwen/projects/p/chats/origin.jsonl", qwen(json!({"sessionId": "origin"}), secret));
+            let old = qwen(json!({"sessionId": "origin"}), "a lantern before the fork");
+            home.write(
+                ".qwen/projects/p/chats/fork.jsonl",
+                old + &qwen(json!({"sessionId": "fork"}), "a lantern after the fork"),
+            );
+        }),
+        ("OpenCode", &|home| {
+            std::fs::create_dir_all(home.path(".local/share/opencode")).unwrap();
+            let db = rusqlite::Connection::open(home.path(".local/share/opencode/opencode.db")).unwrap();
+            db.execute_batch(
+                "create table session_v2(id text primary key, parent_id text, fork_session_id text, directory text, title text, time_updated integer, time_archived integer);
+                 create table session_message(id text primary key, session_id text, type text, time_created integer, data text);
+                 insert into session_v2 values('origin', null, null, '/w/shop', 'One', 1, null), ('fork', null, 'origin', '/w/shop', 'Two', 1, null);
+                 insert into session_message values('m1', 'origin', 'user', 1, '{\"text\":\"a lantern for Juniper Bay\"}'), ('m2', 'fork', 'user', 2, '{\"text\":\"a lantern after the fork\"}');",
+            )
+            .unwrap();
+        }),
+        ("Cline", &|home| {
+            cline(home, "origin", secret, json!({}));
+            cline(home, "fork", "a lantern after the fork", json!({"fork": {"forkedFromSessionId": "origin"}}));
+        }),
+        ("Pi, the origin has a file name of its own", &|home| {
+            let origin = home.write(".pi/agent/sessions/p/mine.jsonl", pi("origin", json!({}), secret));
+            let from = json!({"parentSession": origin.display().to_string()});
+            home.write(".pi/agent/sessions/p/fork.jsonl", pi("fork", from, "a lantern after the fork"));
+        }),
+        ("T3 Code, a fork", &|home| t3_other(home, r#"{"forkedFrom":{"type":"thread","threadId":"t1"}}"#)),
+        ("T3 Code, a delegated thread", &|home| t3_other(home, r#"{"delegatedFrom":{"threadId":"t1"}}"#)),
+        ("T3 Code, the first thread", &|home| t3_other(home, r#"{"lineage":{"rootThreadId":"t1"}}"#)),
+    ];
+    let mut shown = Vec::new();
+    for (what, build) in cases {
+        let home = Home::new();
+        build(&home);
+        home.claude("ok", "/w/shop", &["another lantern"]);
+        let all = found(&home, "titles = [\"no such title\"]");
+        assert_eq!(all.len(), 3, "the control: {what}: {all:?}");
+        if found(&home, TERM) != ["claude:ok"] {
+            shown.push(what);
+        }
+    }
+    assert_eq!(shown, [""; 0]);
+}
+
+/// A caller learns nothing about a thread that nobody sees any more.
+#[test]
+fn a_deleted_thread_is_not_counted() {
+    let home = site();
+    threads(&home, "update orchestration_v2_projection_threads set deleted_at = '2030-01-03'");
+    let list = home.write("exclude.toml", TERM).display().to_string();
+    let v = home.serve(&["--exclude-file", &list], &search(&["lantern"])).0;
+    assert_eq!(v["search"]["searched"]["excluded"], 1, "only the session itself: {v:#}");
+}
+
+/// One of the family has nothing to show, but it is what joins the others.
+#[test]
+fn a_session_without_messages_still_joins_the_others() {
+    let titles = "titles = [\"payroll\"]";
+    let home = Home::new();
+    home.claude("ok", "/w/shop", &["another lantern"]);
+    let open = |rel: &str| {
+        let path = home.path(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(path).unwrap()
+    };
+    open(".local/share/goose/sessions/sessions.db").execute_batch(
+        "create table sessions(id text primary key, name text, description text, working_dir text, parent_session_id text);
+         create table messages(id integer primary key, session_id text, role text, content_json text, created_timestamp integer);
+         insert into sessions values('a', 'Payroll', '', '/w/shop', null), ('b', 'Two', '', '/w/shop', 'a');
+         insert into messages values(1, 'b', 'user', '[{\"type\":\"text\",\"text\":\"a lantern\"}]', 1);",
+    )
+    .unwrap();
+    open(".local/share/crush/crush.db")
+        .execute_batch(
+            "create table sessions(id text primary key, parent_session_id text, title text);
+         create table messages(id text primary key, session_id text, role text, parts text, created_at integer);
+         insert into sessions values('a', null, 'Payroll'), ('b', 'a', 'Two');
+         insert into messages values('m', 'b', 'user', '[{\"type\":\"text\",\"data\":{\"text\":\"a lantern\"}}]', 1);",
+        )
+        .unwrap();
+    // Version 2 deleted the first session and left its old row.
+    open(".local/share/opencode/opencode.db").execute_batch(
+        "create table session(id text primary key, parent_id text, directory text, title text, time_updated integer, time_archived integer);
+         create table session_v2(id text primary key, parent_id text, directory text, title text, time_updated integer, time_archived integer);
+         create table session_message(id text primary key, session_id text, type text, time_created integer, data text);
+         create table kv(key text primary key, value text, time_updated integer);
+         insert into kv values('migration.v1-v2', '{\"status\":\"completed\"}', 5);
+         insert into session values('a', null, '/w/shop', 'Payroll', 1, null);
+         insert into session_v2 values('b', 'a', '/w/shop', 'Two', 9, null);
+         insert into session_message values('m', 'b', 'user', 9, '{\"text\":\"a lantern\"}');",
+    )
+    .unwrap();
+    // The first thread cannot be read, but its row names the one that started it.
+    open(".local/share/zed/threads/threads.db").execute_batch(
+        "create table threads(id text primary key, summary text, updated_at text, data_type text, data blob, parent_id text);
+         insert into threads values('a', 'Payroll', '2030-01-02T10:00:00Z', 'json', '{\"version\":\"0.3.0\"}', 'b'),
+             ('b', 'Two', '2030-01-02T10:00:00Z', 'json', '{\"version\":\"0.3.0\",\"messages\":[{\"User\":{\"id\":\"u\",\"content\":[{\"Text\":\"a lantern\"}]}}]}', null);",
+    )
+    .unwrap();
+    home.config(&format!("[sources.crush]\nroots = [\"{}\"]\n", home.path(".local/share/crush").display()));
+    let all = ["claude:ok", "crush:b", "goose:b", "opencode:b"];
+    // What cannot be read hides its family under any list.
+    assert_eq!(found(&home, "titles = [\"no such title\"]"), all, "the control");
+    assert_eq!(refs(&home.serve(&[], &search(&["lantern"])).0).last().unwrap(), "zed:b", "the control");
+    assert_eq!(found(&home, titles), ["claude:ok"]);
+}

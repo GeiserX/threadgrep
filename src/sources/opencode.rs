@@ -357,7 +357,7 @@ fn database(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlit
 
     let run = Run { db, ask, ctx };
     if new && projected {
-        for mut c in run.sessions("session_v2", "true")? {
+        for mut c in run.sessions("session_v2", "0")? {
             let before = found.trouble();
             run.projected("session_message", parts, &mut c, found)?;
             if found.trouble() > before {
@@ -374,12 +374,12 @@ fn database(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlit
     // a version 1 that still runs on this database goes on writing old rows.
     let done = "select time_updated from kv where key = 'migration.v1-v2' and value like '%\"completed\"%'";
     let done: Option<i64> = if kv { db.query_row(done, [], |r| r.get(0)).optional()? } else { None };
-    let only = match done {
-        Some(done) => format!("s.time_updated > {done}"),
-        None if new => "s.id not in (select id from session_v2)".into(),
-        None => "true".into(),
+    let gone = match done {
+        Some(done) => format!("s.time_updated <= {done}"),
+        None if new => "s.id in (select id from session_v2)".into(),
+        None => "0".into(),
     };
-    for mut c in run.sessions("session", &only)? {
+    for mut c in run.sessions("session", &gone)? {
         let before = found.trouble();
         let mut any = messages && run.messages(&mut c, found)?;
         // Sessions of the first version 2 are only here.
@@ -401,17 +401,24 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    fn sessions(&self, table: &str, only: &str) -> rusqlite::Result<Vec<Conversation>> {
+    /// `gone` is the condition for a session that is not shown.
+    fn sessions(&self, table: &str, gone: &str) -> rusqlite::Result<Vec<Conversation>> {
+        // Version 1 does not record the origin of a fork.
+        let fork = db::has_columns(self.db, &[(table, &["fork_session_id"])])?;
+        let fork = if fork { "s.fork_session_id" } else { "null" };
         let query = format!(
-            "select s.id, s.parent_id, s.directory, s.title, s.time_archived is not null from {table} s \
-             where (?1 or s.parent_id is null) and (?2 is null or s.id = ?2) and {only} order by s.rowid"
+            "select s.id, s.parent_id, s.directory, s.title, s.time_archived is not null, {fork}, {gone} from {table} s \
+             where (?1 or s.parent_id is null) and (?2 is null or s.id = ?2) and (?3 or not {gone}) order by s.rowid"
         );
         let mut stmt = self.db.prepare(&query)?;
         let subagents = self.ask.subagents || self.ask.id.is_some();
-        let rows = stmt.query_map(rusqlite::params![subagents, self.ask.id], |row| {
+        let rows = stmt.query_map(rusqlite::params![subagents, self.ask.id, self.ask.every], |row| {
             // A value of another type reads as missing.
             let text = |i| row.get::<_, Option<String>>(i).ok().flatten();
-            Ok(session(row.get(0)?, text(1), &text(2).unwrap_or_default(), text(3), row.get(4)?))
+            let mut c = session(row.get(0)?, text(1), &text(2).unwrap_or_default(), text(3), row.get(4)?);
+            text(5).into_iter().for_each(|origin| c.relate(&origin));
+            c.gone = row.get(6)?;
+            Ok(c)
         })?;
         rows.collect()
     }

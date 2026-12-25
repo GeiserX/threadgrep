@@ -319,6 +319,7 @@ impl Engine<'_> {
             hidden: hidden || deep.is_some(),
             subagents: true,
             old_titles: list.is_some_and(|l| l.needs_old_titles()),
+            every: list.is_some(),
             ..Ask::default()
         };
         let next = AtomicUsize::new(0);
@@ -339,12 +340,12 @@ impl Engine<'_> {
                             c.archived |=
                                 unit.place == Place::Archive || known.iter().any(|l| l.archived && !l.deleted);
                             let mut names = vec![c.key()];
-                            names.extend(c.aliases.iter().chain(&c.parent).cloned());
+                            names.extend(c.aliases.iter().chain(&c.parent).chain(&c.family).cloned());
                             let refused = self.policy.check(&c).is_err();
                             let titles: Vec<&str> = known.iter().filter_map(|l| l.title.as_deref()).collect();
-                            let (id, folders) = (c.id.clone(), c.folders.clone());
+                            let (id, folders, gone) = (c.id.clone(), c.folders.clone(), c.gone);
                             let left = list.map_or(Left::All, |l| l.apply(&mut c, &titles, &files));
-                            judged.push((Judged { names, left, refused }, id, folders));
+                            judged.push((Judged { names, left, refused, gone }, id, folders));
                         });
                         // Only now everything in the file is known.
                         let mut missed = ctx.lost();
@@ -362,6 +363,13 @@ impl Engine<'_> {
                                 j.left = Left::Nothing;
                             }
                         }
+                        // The adapter can know nothing of a conversation that the
+                        // tool still has something about. Its folder is not known.
+                        let mut closed = ctx.heard_ids();
+                        let known: HashSet<&str> = judged.iter().map(|(_, id, _)| id.as_str()).collect();
+                        closed.retain(|heard| {
+                            !known.contains(heard.as_str()) && list.is_some_and(|l| l.hides(&[], &ctx.heard(heard)))
+                        });
                         let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
                         results.0.extend(judged.into_iter().map(|(j, ..)| j));
                         results.2 |= missed != Lost::default();
@@ -369,6 +377,7 @@ impl Engine<'_> {
                             results.1.unit = true;
                         }
                         results.1.add(missed);
+                        results.1.names.extend(closed.iter().map(|id| format!("{}:{id}", adapter.id())));
                     }
                 });
             }
@@ -836,6 +845,8 @@ struct Judged {
     left: Left,
     /// Outside the allowed folders, or archived.
     refused: bool,
+    /// Never shown, so it does not count as left out.
+    gone: bool,
 }
 
 /// The names of the conversations that a restricted caller may see.
@@ -884,11 +895,11 @@ impl Gate {
         for j in &judged {
             let name = j.names[0].as_str();
             let hidden = closed.contains(&find(&mut up, number[name]));
-            if hidden || j.refused || j.left != Left::All {
+            if !j.gone && (hidden || j.refused || j.left != Left::All) {
                 out.insert(name);
             }
             // An archived copy that is refused does not close the live record.
-            if !hidden && !j.refused {
+            if !hidden && !j.refused && !j.gone {
                 open.insert(name.to_owned());
             }
         }
