@@ -36,7 +36,7 @@ NOT SEARCHED: workshop: ssh: connect to host workshop port 22: Operation timed o
 
 ## Quick start
 
-You need [Rust](https://rustup.rs) 1.92 or newer, a C compiler and `bash`, on macOS or Linux.
+[Download the program](https://github.com/GeiserX/threadgrep/releases/latest) for macOS on Apple silicon or for Linux, or build it with [Rust](https://rustup.rs) 1.92 or newer, a C compiler and `bash`:
 
 ```sh
 git clone https://github.com/GeiserX/threadgrep && cd threadgrep
@@ -48,7 +48,7 @@ threadgrep "cart empty after login" "session cookie expired"
 
 ## Status
 
-- There are no published releases yet. Windows is not supported.
+- Version 0.1.0 is the first release. Windows is not supported.
 - The adapters for T3 Code, Claude Code and Codex were compared with real histories. The others were written from the published source code of each tool and [tested only on synthetic files](docs/usage.md#supported-tools).
 - The search compares words and does not understand meaning. A description in other words, or in another language, almost always finds nothing. [The measured numbers](docs/evals.md) show how often.
 - There is no index, so a search reads the stores again each time. A date filter can skip older files. [Limits](docs/usage.md#limits) has the details and the other limits.

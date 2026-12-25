@@ -4,7 +4,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-The first version, 0.1.0, is not released yet.
+## [0.1.0] - 2026-12-25
+
+The first release.
+
+**The macOS program has no Apple signature.** macOS can refuse to open it when you download it with a browser. If you trust the download, remove the mark that the browser added, in the folder of the program:
+
+```sh
+xattr -d com.apple.quarantine threadgrep
+```
+
+You can also open System Settings > Privacy & Security and choose Open Anyway. A download with `curl` does not get this mark. `checksums.txt` has the SHA-256 of each archive.
 
 ### Added
 
@@ -36,10 +46,10 @@ The first version, 0.1.0, is not released yet.
 - `show` takes about the same time for a hidden conversation as for one that does not exist.
 - A link from another computer is dropped when it opens something else than a web page or the tool.
 - The exclusion list also looks at deleted threads and at threads without a message. If it hides one, it hides the conversations that belong to it.
-- The exclusion list hides a fork together with its origin, for the tools that record the origin. See [docs/security.md](docs/security.md#forks).
+- The exclusion list hides a fork together with its origin, for the tools that record the origin. See [docs/security.md](https://github.com/GeiserX/threadgrep/blob/v0.1.0/docs/security.md#forks).
 - The exclusion list resolves HTML numbers with many zeros and characters that JSON writes as two escapes.
 - A command from another computer can set only the variables that say where a tool stores its data.
 - `config check` refuses a custom SQL query with `load_extension` or `fts3_tokenizer` also when a table is missing.
 - A custom SQL query cannot use the functions for `pragma` or load a tokenizer.
 - Spanish wordings ignore "entre" and "sin".
-- Archives of Continue, Gemini CLI and Cline can be compressed in more cases. See [docs/archives.md](docs/archives.md).
+- Archives of Continue, Gemini CLI and Cline can be compressed in more cases. See [docs/archives.md](https://github.com/GeiserX/threadgrep/blob/v0.1.0/docs/archives.md).
