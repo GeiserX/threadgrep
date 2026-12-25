@@ -190,6 +190,27 @@ fn everything_in_a_pack_counts_for_the_exclusion_list() {
     assert_eq!(wrong, []);
 }
 
+/// A rule about the place of a file means the pack, also behind a link.
+#[test]
+fn rules_about_places_see_the_pack() {
+    let home = home();
+    for folder in ["other", "store"] {
+        std::fs::create_dir_all(home.path(folder)).unwrap();
+    }
+    home.write("store/s1.1.tar.gz", pack(&[("s1.jsonl", &claude("/usr", &["the lantern"]), 9)]));
+    std::os::unix::fs::symlink(home.path("store"), home.path("packs/more")).unwrap();
+    let both = vec!["claude:ok", "claude:s1"];
+    for (root, want) in
+        [("~/other", both), ("~/store", vec!["claude:ok"]), ("~/packs/more", vec!["claude:ok"]), ("~/packs", vec![])]
+    {
+        let list = home.write("list.toml", format!("roots = [\"{root}\"]\n")).display().to_string();
+        assert_eq!(served(&home, &["--exclude-file", &list]), want, "{root}");
+    }
+    let logins = home.write("logins", "~/store work\n").display().to_string();
+    assert_eq!(served(&home, &["--only-login", "work", "--login-of", &logins]), ["claude:s1"]);
+    assert_eq!(served(&home, &["--only-login", "other", "--login-of", &logins]), Vec::<String>::new());
+}
+
 /// A rule for messages takes one message of the transcript, and a name beside it
 /// takes the whole conversation, because nothing says to which message it belongs.
 #[test]

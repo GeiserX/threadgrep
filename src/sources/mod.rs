@@ -64,6 +64,13 @@ pub struct Unit {
     pub pack: Option<Packed>,
 }
 
+impl Unit {
+    /// The file on the disk.
+    pub fn file(&self) -> &Path {
+        self.pack.as_ref().map_or(&self.path, |p| &p.file)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Packed {
     pub file: PathBuf,

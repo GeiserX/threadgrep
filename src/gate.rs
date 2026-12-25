@@ -219,7 +219,7 @@ impl<'a> Gate<'a> {
                         let ctx = quiet.one();
                         let (source, unit) = job;
                         let adapter = &self.all[*source].adapter;
-                        let files = ways_to(&unit.path, &self.aliases[*source]);
+                        let files = ways_to(unit.file(), &self.aliases[*source]);
                         let first = records.len();
                         sources::read(&**adapter, unit, &ask, &ctx, &mut |mut c| {
                             let record = self.record(number, &mut c, &files);
@@ -511,7 +511,7 @@ impl<'a> Gate<'a> {
             let is_absent = absent.filter_map(|n| n.split_once(':')).any(|n| n == (adapter.id(), id));
             return is_absent && !self.list.as_ref().is_some_and(|l| l.hides(&[], &ctx.heard_about(id)));
         }
-        let files = ways_to(&unit.path, &self.aliases[source]);
+        let files = ways_to(unit.file(), &self.aliases[source]);
         for mut c in found {
             let heard = if c.id == id { ctx.heard(id) } else { ctx.heard_about(&c.id) };
             let known = self.links.get(&c.key()).map_or(&[][..], Vec::as_slice);
