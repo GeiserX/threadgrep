@@ -408,3 +408,62 @@ fn an_id_with_an_accent_is_one_id_however_it_is_stored() {
         }
     }
 }
+
+/// The same for a title and for a folder.
+#[test]
+fn the_order_of_marks_does_not_matter_in_a_title_and_a_folder() {
+    let (one, two) = ("\u{5e9}\u{5b8}\u{5bc}\u{5dc}\u{5d5}\u{5dd}", "\u{5e9}\u{5bc}\u{5b8}\u{5dc}\u{5d5}\u{5dd}");
+    for (rule, text) in [(one, two), (two, one), (one, one)] {
+        let home = Home::new();
+        home.claude("title", "/w/shop", &[&format!("{text} lantern")]);
+        home.claude("folder", &format!("/w/{text}"), &["a lantern"]);
+        for (key, left) in [("titles", "claude:folder"), ("folders", "claude:title")] {
+            let list = home.write("list.toml", format!("{key} = [\"{rule}\"]\n")).display().to_string();
+            let got = refs(&home.serve(&["--exclude-file", &list], &search(json!({}))).0);
+            assert_eq!(got, [left], "{key}: {rule:?} {text:?}");
+        }
+    }
+}
+
+/// An exception covers the folder that it names, and not one that only has other marks.
+#[test]
+fn an_exception_does_not_cover_a_folder_with_other_marks() {
+    let (one, two, bare) = ("\u{5e9}\u{5b8}\u{5dc}", "\u{5e9}\u{5b4}\u{5dc}", "\u{5e9}\u{5dc}");
+    let home = Home::new();
+    for (id, folder) in [("one", one), ("two", two), ("bare", bare), ("cafe", "Cafe\u{301}")] {
+        home.claude(id, &format!("/w/{folder}"), &["a lantern", "for Juniper Bay"]);
+    }
+    for (except, want) in
+        [(one, "claude:one"), (two, "claude:two"), (bare, "claude:bare"), ("caf\u{e9}", "claude:cafe")]
+    {
+        let rule = format!("[[terms]]\nwords = [\"Juniper Bay\"]\nexcept_folders = [\"{except}\"]\n");
+        let list = home.write("list.toml", rule).display().to_string();
+        assert_eq!(refs(&home.serve(&["--exclude-file", &list], &search(json!({}))).0), [want], "{except:?}");
+    }
+}
+
+/// A list beside the conversations can name one with its id in another form.
+#[test]
+fn a_list_of_prompts_names_an_id_however_its_accent_is_stored() {
+    for (own, told) in [("caf\u{e9}", "cafe\u{301}"), ("cafe\u{301}", "caf\u{e9}"), ("caf\u{e9}", "caf\u{e9}")] {
+        // Only a typed message makes a conversation of its own.
+        for kind in ["user", "info"] {
+            for (said, count) in [("for Juniper Bay", 0), ("for nobody", 1)] {
+                let home = Home::new();
+                let entry = |id: &str, kind: &str, key: &str, said: &str| {
+                    let mut entry = json!({"type": kind, "timestamp": "2030-01-02T10:00:00Z"});
+                    entry[if key == "content" { "id" } else { "sessionId" }] = json!(id);
+                    entry[key] = json!(said);
+                    entry
+                };
+                let chat = json!({"sessionId": own, "projectHash": "p", "messages": [entry("m1", "user", "content", "a lantern")]});
+                home.write(".gemini/tmp/p/chats/session-2030-01-02T10-00-x.json", chat.to_string());
+                let logs = json!([entry(told, kind, "message", said)]);
+                home.write(".gemini/tmp/p/logs.json", logs.to_string());
+                let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+                let got = refs(&home.serve(&["--exclude-file", &list], &search(json!({}))).0);
+                assert_eq!(got.len(), count, "{own:?} {told:?} {kind} {said}: {got:?}");
+            }
+        }
+    }
+}

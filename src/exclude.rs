@@ -9,7 +9,7 @@ use crate::entities;
 use crate::model::{Conversation, Message, Role};
 use crate::needles::needles;
 use crate::policy::resolve;
-use crate::squeeze::{entity_end, is_accent, may_have, squeeze};
+use crate::squeeze::{entity_end, is_accent, may_have, squeeze, with_marks};
 use crate::{glob, json, text};
 use memchr::memmem::Finder;
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
@@ -540,6 +540,9 @@ struct Forms {
     /// The same with escapes in the names resolved. They only help to hide: the
     /// folder is not really there.
     read: Vec<String>,
+    /// The first ones with the marks that `squeeze` drops. An exception asks these, so
+    /// that two names that differ only in such marks stay two.
+    exact: Vec<String>,
 }
 
 /// What the recorded folders of a conversation are compared as. `None` when a
@@ -551,7 +554,7 @@ type Places = Option<Vec<Forms>>;
 struct Folders(Vec<String>);
 
 impl Folders {
-    fn new(patterns: &[String], env: &Env) -> Result<Self, String> {
+    fn new(patterns: &[String], env: &Env, squeeze: fn(&str) -> String) -> Result<Self, String> {
         let mut out = Vec::new();
         for (i, pattern) in patterns.iter().enumerate() {
             let at = |what: &str| format!("number {}: {what}", i + 1);
@@ -593,7 +596,7 @@ impl Folders {
 }
 
 /// A folder in the form in which patterns are compared.
-fn comparable(path: &Path) -> String {
+fn comparable(path: &Path, squeeze: fn(&str) -> String) -> String {
     let mut out = String::new();
     for part in path.to_string_lossy().split('/').filter(|p| !p.is_empty() && *p != ".") {
         let low = squeeze(part);
@@ -608,7 +611,7 @@ fn comparable(path: &Path) -> String {
 fn unescaped_forms(path: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     readings(path, &mut |text, _| {
-        out.push(comparable(Path::new(text)));
+        out.push(comparable(Path::new(text), squeeze));
         true
     })
     .then(|| out.split_off(1))
@@ -642,7 +645,7 @@ impl TermRule {
     fn applies(&self, places: &Places) -> bool {
         let Some(places) = places else { return true };
         self.only.as_ref().is_none_or(|f| places.iter().any(|p| f.may_have(p)))
-            && !places.iter().all(|p| self.except.has(&p.own))
+            && !places.iter().all(|p| self.except.has(&p.exact))
     }
 }
 
@@ -733,7 +736,7 @@ fn remotes_of(folder: &Path) -> Option<Vec<String>> {
 fn as_folder(line: &str) -> Option<Forms> {
     let address = line.split_once('=').map_or(line, |(_, address)| address).trim().trim_matches('"');
     let path = address.trim_end_matches('/').trim_end_matches(".git").replace(':', "/");
-    Some(Forms { own: vec![comparable(Path::new(&path))], read: unescaped_forms(&path)? })
+    Some(Forms { own: vec![comparable(Path::new(&path), squeeze)], read: unescaped_forms(&path)?, exact: vec![] })
 }
 
 /// Replaces Unicode word-boundary look-arounds with empty matches so the fast
@@ -863,7 +866,7 @@ impl Exclusions {
 
     fn new(file: File, env: &Env) -> Result<Self, String> {
         let mut patterns: Vec<String> = Vec::new();
-        let folders = |key: &str, list: &[String]| Folders::new(list, env).map_err(|e| format!("{key}, {e}"));
+        let folders = |key: &str, list: &[String]| Folders::new(list, env, squeeze).map_err(|e| format!("{key}, {e}"));
         let mut titles = Vec::new();
         for (i, title) in file.titles.iter().enumerate() {
             let low: Vec<String> = title.split('*').map(squeeze).collect();
@@ -899,7 +902,8 @@ impl Exclusions {
                 patterns: first..patterns.len(),
                 hide: section.hide,
                 only: section.folders.as_ref().map(|f| folders(&at("folders"), f)).transpose()?,
-                except: folders(&at("except_folders"), &section.except_folders)?,
+                except: Folders::new(&section.except_folders, env, with_marks)
+                    .map_err(|e| format!("{}, {e}", at("except_folders")))?,
             });
         }
         let size = PATTERN_SIZE.saturating_mul(patterns.len().max(1));
@@ -946,7 +950,8 @@ impl Exclusions {
             let main = main_of_worktree(&real);
             let mut out = Forms::default();
             for path in [Some(Path::new(folder)), Some(&*real), main.as_deref()].into_iter().flatten() {
-                out.own.push(comparable(path));
+                out.own.push(comparable(path, squeeze));
+                out.exact.push(comparable(path, with_marks));
                 out.read.extend(unescaped_forms(&path.to_string_lossy())?);
             }
             out.own.dedup();

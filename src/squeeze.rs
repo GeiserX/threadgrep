@@ -26,6 +26,13 @@ fn of_char(c: char, out: &mut Vec<u8>) {
     }
 }
 
+/// The same as `squeeze`, but only accents are left out. All other marks count, and
+/// so does their order.
+pub fn with_marks(text: &str) -> String {
+    let parts = text.chars().flat_map(|c| std::iter::once(c).nfkd()).flat_map(char::to_lowercase);
+    parts.filter(|part| part.is_alphanumeric() && !is_accent(*part)).collect()
+}
+
 pub fn is_accent(c: char) -> bool {
     matches!(c, '\u{300}'..='\u{36f}' | '\u{3099}' | '\u{309a}')
 }

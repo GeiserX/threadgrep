@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use unicode_normalization::UnicodeNormalization;
 
 /// Maximum database file size for combining `links` and `read` into a single
 /// cached in-memory read of `orchestration_v2_projection_messages`.
@@ -300,21 +301,27 @@ const OWNERS: db::Owners = db::Owners {
 fn old_titles(unit: &Unit, ask: &Ask, ctx: &Ctx) -> HashMap<String, Vec<String>> {
     let read = db::read(&unit.path, ctx.deadline, |db| {
         let mut out: HashMap<String, Vec<String>> = HashMap::new();
-        for (table, thread) in [("orchestration_events", "stream_id"), ("orchestration_v2_events", "thread_id")] {
-            if !db::has_columns(db, &[(table, &[thread, "payload_json"])])? {
-                continue;
+        let mut places = Vec::new();
+        for table in ["orchestration_events", "orchestration_v2_events"] {
+            if db::has_columns(db, &[(table, &["payload_json"])])? {
+                places.extend(db::owner_columns(db, &OWNERS, table)?.into_iter().map(|column| (table, column)));
             }
-            let about = match ask.id {
-                Some(_) => db::is_about(db, table, thread)?,
-                None => vec!["?1 is null".to_owned()],
+        }
+        for (table, thread) in &places {
+            let (about, ids) = match &ask.id {
+                Some(id) => (
+                    db::is_about(db, table, thread)?,
+                    db::stored_forms(db, table, thread, id)?.into_iter().map(Some).collect(),
+                ),
+                None => (vec!["?1 is null".to_owned()], vec![None]),
             };
-            for about in about {
+            for (about, stored) in about.iter().flat_map(|about| ids.iter().map(move |id| (about, id))) {
                 let query = format!(
                     "select distinct t.{thread}, case when json_valid(t.payload_json) then json_extract(t.payload_json,'$.title') end \
                  from {table} t where {about} and t.payload_json like '%\"title\"%'"
                 );
                 let mut stmt = db.prepare_cached(&query)?;
-                let mut rows = stmt.query([&ask.id])?;
+                let mut rows = stmt.query([stored])?;
                 while let Some(row) = rows.next()? {
                     // SQLite has compared the id, and it can be equal in another form.
                     let id = ask.id.clone().map_or_else(|| row.get(0), Ok);
@@ -403,12 +410,20 @@ fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>
             );
             let mut logins: HashMap<String, Vec<String>> = HashMap::new();
             let mut stmt = db.prepare_cached(&query)?;
-            let mut rows = stmt.query([&ask.id])?;
-            while let Some(row) = rows.next()? {
-                let id = ask.id.clone().map_or_else(|| row.get(0), Ok)?;
-                logins.entry(id).or_default().push(row.get(1).unwrap_or_default());
+            // The id can be stored with its accents in another form.
+            let one = |id: &str| id.nfc().collect::<String>();
+            let ids: Vec<Option<String>> = match &ask.id {
+                Some(id) => db::stored_forms(db, NATIVE, "thread_id", id)?.into_iter().map(Some).collect(),
+                None => vec![None],
+            };
+            for stored in &ids {
+                let mut rows = stmt.query([stored])?;
+                while let Some(row) = rows.next()? {
+                    let id = ask.id.clone().map_or_else(|| row.get(0), Ok)?;
+                    logins.entry(one(&id)).or_default().push(row.get(1).unwrap_or_default());
+                }
             }
-            out.iter_mut().for_each(|c| c.logins.extend(logins.remove(&c.id).unwrap_or_default()));
+            out.iter_mut().for_each(|c| c.logins.extend(logins.get(&one(&c.id)).into_iter().flatten().cloned()));
         }
         let shown = if ctx.is_ruled { "" } else { "deleted_at is null and" };
         let query = format!(

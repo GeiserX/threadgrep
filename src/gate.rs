@@ -432,7 +432,9 @@ impl<'a> Gate<'a> {
         self.has_unknown |= has_unknown;
         self.has_holes |= holes;
         let mut pairs: Vec<_> = self.links.values().flatten().map(|l| [l.inner.clone(), l.outer.clone()]).collect();
-        pairs.extend(other_forms(records.iter().flat_map(|r| &r.names).chain(pairs.iter().flatten())));
+        // A list of prompts, or a record that cannot be read, can also name one in another form.
+        let told = records.iter().flat_map(|r| &r.names).chain(pairs.iter().flatten());
+        pairs.extend(other_forms(told.chain(self.mentioned.keys()).chain(&lost.names)));
         self.families = Families::new(&records, &pairs, &lost);
         let barred = self.barred(&records, &pairs);
         self.families.open.retain(|name| !barred.contains(name.as_str()));
@@ -947,6 +949,8 @@ fn ways_to(file: &Path, led: &HashMap<PathBuf, Vec<PathBuf>>) -> Vec<PathBuf> {
 struct Families {
     /// The number of the family of each name.
     of: HashMap<String, usize>,
+    /// The same for names with accents, each in one form.
+    composed: HashMap<String, usize>,
     closed: HashSet<usize>,
     open: HashSet<String>,
 }
@@ -993,11 +997,13 @@ impl Families {
         // An archived copy that is refused does not close the live record.
         let open = records.iter().filter(|r| !r.refused && !r.gone && !closed.contains(&of[&r.names[0]]));
         let open = open.map(|r| r.names[0].clone()).collect();
-        Self { of, closed, open }
+        let composed = of.iter().filter(|(name, _)| !name.is_ascii()).map(|(name, i)| (name.nfc().collect(), *i));
+        Self { composed: composed.collect(), of, closed, open }
     }
 
     fn of(&self, name: &str) -> Option<usize> {
-        self.of.get(name).copied()
+        let other = || self.composed.get(&name.nfc().collect::<String>()).filter(|_| !name.is_ascii());
+        self.of.get(name).or_else(other).copied()
     }
 
     fn names(&self) -> impl Iterator<Item = (&str, usize)> {

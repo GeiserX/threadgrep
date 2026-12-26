@@ -6,7 +6,7 @@ use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
+use unicode_normalization::UnicodeNormalization;
 
 /// A table is read in about this many pieces, several at the same time.
 const PIECES: i64 = 128;
@@ -301,8 +302,9 @@ pub struct Owners<'a> {
 /// a list, or without an id, it does nothing.
 pub fn listen(source: &str, path: &Path, owners: &Owners, id: Option<&str>, ctx: &Ctx) {
     let Some(id) = id.filter(|_| ctx.checks() && !ctx.is_told && !ctx.is_cancelled()) else { return };
-    let result =
-        read(path, ctx.deadline, |db| rows_about(db, owners)?.iter().try_for_each(|q| hear(db, q, id, source, ctx)));
+    let result = read(path, ctx.deadline, |db| {
+        rows_about(db, owners, id)?.iter().try_for_each(|about| hear(db, about, id, source, ctx))
+    });
     if let Err(why) = result {
         ctx.warn(source, format!("the database {why}"), Some(path));
     }
@@ -344,6 +346,8 @@ pub struct RowNumbers {
 }
 
 type ScannedTable = (Option<FileStamp>, Option<FileStamp>, Arc<HashSet<String>>, Arc<Ctx>);
+/// A table, and the columns with an id that one scan compares.
+type ScanKey = (PathBuf, String, Vec<String>);
 type CachedMessages = HashMap<String, Vec<Option<crate::model::Message>>>;
 
 /// Maximum number of full rescans of one unindexed table in a single request
@@ -358,8 +362,8 @@ const MAX_RESCANS_PER_TABLE: usize = 2;
 #[derive(Default)]
 pub struct RequestCache {
     wanted: Mutex<HashMap<String, Arc<HashSet<String>>>>,
-    scanned: Mutex<HashMap<(PathBuf, String), ScannedTable>>,
-    rescan_counts: Mutex<HashMap<(PathBuf, String), usize>>,
+    scanned: Mutex<HashMap<ScanKey, ScannedTable>>,
+    rescan_counts: Mutex<HashMap<ScanKey, usize>>,
     read_ahead_done: Mutex<HashSet<PathBuf>>,
     t3_messages: Mutex<HashMap<BoundsKey, CachedMessages>>,
 }
@@ -406,10 +410,11 @@ impl RequestCache {
         }
     }
 
-    fn get_scanned(&self, path: &Path, table: &str, ids: &HashSet<String>) -> Option<Arc<Ctx>> {
+    fn get_scanned(&self, key: &ScanKey, ids: &HashSet<String>) -> Option<Arc<Ctx>> {
+        let path = &key.0;
         let (db_stamp, wal_stamp) = (file_stamp(path), file_stamp(&side_file(path, "-wal")));
         let map = self.scanned.lock().unwrap_or_else(|e| e.into_inner());
-        let (s_db, s_wal, scanned_ids, heard) = map.get(&(path.to_path_buf(), table.to_owned()))?;
+        let (s_db, s_wal, scanned_ids, heard) = map.get(key)?;
         if *s_db == db_stamp && *s_wal == wal_stamp && ids.iter().all(|id| scanned_ids.contains(id)) {
             Some(heard.clone())
         } else {
@@ -419,27 +424,24 @@ impl RequestCache {
 
     fn put_scanned(
         &self,
-        path: &Path,
-        table: &str,
+        key: ScanKey,
         before: (Option<FileStamp>, Option<FileStamp>),
         scanned_ids: Arc<HashSet<String>>,
         heard: Arc<Ctx>,
     ) {
-        let after = (file_stamp(path), file_stamp(&side_file(path, "-wal")));
+        let after = stamps(&key.0);
         if before != after {
             return;
         }
-        self.scanned
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((path.to_path_buf(), table.to_owned()), (after.0, after.1, scanned_ids, heard));
+        let mut scanned = self.scanned.lock().unwrap_or_else(|e| e.into_inner());
+        scanned.insert(key, (after.0, after.1, scanned_ids, heard));
     }
 
-    /// Increments the scan count for `(path, table)` and returns `true` if the
-    /// table has exceeded `MAX_RESCANS_PER_TABLE` and should fall back to per-id queries.
-    fn record_scan_and_exceeded(&self, path: &Path, table: &str) -> bool {
+    /// Increments the scan count for these columns of a table and returns `true` if they
+    /// have exceeded `MAX_RESCANS_PER_TABLE` and should fall back to per-id queries.
+    fn record_scan_and_exceeded(&self, key: &ScanKey) -> bool {
         let mut counts = self.rescan_counts.lock().unwrap_or_else(|e| e.into_inner());
-        let n = counts.entry((path.to_path_buf(), table.to_owned())).or_insert(0);
+        let n = counts.entry(key.clone()).or_insert(0);
         *n += 1;
         *n > MAX_RESCANS_PER_TABLE
     }
@@ -599,29 +601,30 @@ fn classify_table(db: &Connection, table: &str, column: &str) -> rusqlite::Resul
     Ok(TablePlan::Scan(row_numbers(db, table)))
 }
 
-type Work = (String, String, Option<(i64, i64)>);
+/// The first and the last row number of a piece. `None` is the whole table.
+type Work = Option<(i64, i64)>;
 
-fn build_pieces_for_table(table: &str, column: &str, numbers: Option<RowNumbers>) -> [Vec<Work>; 2] {
+fn build_pieces(numbers: Option<RowNumbers>) -> [Vec<Work>; 2] {
     let (mut out, mut tails): (Vec<Work>, Vec<Work>) = Default::default();
     match numbers {
         Some(RowNumbers { first: Some(first), last: Some(last), .. }) => {
             let step = (last.saturating_sub(first) / PIECES).max(256);
             // A row that is replaced meanwhile gets a new number, behind all others.
             if last < i64::MAX {
-                tails.push((table.to_owned(), column.to_owned(), Some((last + 1, i64::MAX))));
+                tails.push(Some((last + 1, i64::MAX)));
             }
             let mut from = first;
             loop {
                 let to = from.saturating_add(step);
-                out.push((table.to_owned(), column.to_owned(), Some((from, to.min(last)))));
+                out.push(Some((from, to.min(last))));
                 if to >= last {
                     break;
                 }
                 from = to + 1;
             }
         }
-        Some(_) => tails.push((table.to_owned(), column.to_owned(), Some((i64::MIN, i64::MAX)))),
-        None => out.push((table.to_owned(), column.to_owned(), None)),
+        Some(_) => tails.push(Some((i64::MIN, i64::MAX))),
+        None => out.push(None),
     }
     [out, tails]
 }
@@ -656,23 +659,34 @@ pub fn listen_to_many(
     if !ctx.checks() || ids.is_empty() {
         return false;
     }
+    if ids.iter().any(|id| !id.is_ascii()) {
+        // A row can store such an id in another form, and only `listen` looks for these.
+        let (plain, others): (HashSet<String>, HashSet<String>) = ids.iter().cloned().partition(|id| id.is_ascii());
+        for id in &others {
+            let part = ctx.one();
+            listen(source, path, owners, Some(id), &part);
+            ctx.absorb(&part, None);
+            if left(&part) == 0 {
+                return false;
+            }
+        }
+        return plain.is_empty() || listen_to_many(source, path, owners, &plain, ctx, left);
+    }
     let cache_key = (path.to_path_buf(), file_stamp(path), file_stamp(&side_file(path, "-wal")));
     let cached = BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).cloned();
     let plan = match cached {
         Some(plans) => Ok(plans),
         None => read(path, ctx.deadline, |db| {
-            let mut tables: Vec<(String, String)> = Vec::new();
-            for (table, column, _main) in tables_about(db, owners)? {
-                let Some(column) = column else {
+            let mut plans: TablePlans = Vec::new();
+            for Table { name, columns, through, .. } in tables_about(db, owners)? {
+                if through.is_some() {
                     BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key.clone(), None);
                     return Ok(None);
-                };
-                tables.push((table, column));
-            }
-            let mut plans: TablePlans = Vec::with_capacity(tables.len());
-            for (table, column) in tables {
-                let tp = classify_table(db, &table, &column)?;
-                plans.push((table, column, tp));
+                }
+                for column in columns {
+                    let plan = classify_table(db, &name, &column)?;
+                    plans.push((name.clone(), column, plan));
+                }
             }
             if !ctx.expired() && stamps(path) == (cache_key.1, cache_key.2) {
                 BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key.clone(), Some(plans.clone()));
@@ -775,33 +789,39 @@ pub fn listen_to_many(
 
     // 2. For unindexed (or unsafe-index) tables: reuse a completed per-request scan
     // when available for every id in `ids`; otherwise scan once for all wanted ids.
-    let mut to_scan: Vec<(&str, &str, Option<RowNumbers>)> = Vec::new();
-    let mut per_id_tables: Vec<(&str, &str)> = Vec::new();
+    // One scan compares all such columns of a table.
+    let mut scans: BTreeMap<&str, (Vec<String>, Option<RowNumbers>)> = BTreeMap::new();
+    let mut per_id_tables: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (table, column, plan) in &plans {
         match plan {
-            TablePlan::PerId => per_id_tables.push((table.as_str(), column.as_str())),
+            TablePlan::PerId => per_id_tables.entry(table).or_default().push(column.clone()),
             TablePlan::Scan(numbers) => {
-                if let Some(cached) = ctx.db_cache.as_ref().and_then(|c| c.get_scanned(path, table, ids)) {
-                    for id in ids {
-                        ctx.absorb(&cached, Some(id));
-                    }
-                    if left(&cached) == 0 {
-                        is_over.store(true, Ordering::Relaxed);
-                        return false;
-                    }
-                } else if ctx.db_cache.as_ref().is_some_and(|c| c.record_scan_and_exceeded(path, table)) {
-                    per_id_tables.push((table.as_str(), column.as_str()));
-                } else {
-                    to_scan.push((table.as_str(), column.as_str(), *numbers));
-                }
+                scans.entry(table).or_insert_with(|| (vec![], *numbers)).0.push(column.clone());
             }
             TablePlan::Indexed | TablePlan::IndexedTwoCol { .. } => {}
+        }
+    }
+    let mut to_scan: Vec<(ScanKey, Option<RowNumbers>)> = Vec::new();
+    for (table, (columns, numbers)) in scans {
+        let key = (path.to_path_buf(), table.to_owned(), columns);
+        if let Some(cached) = ctx.db_cache.as_ref().and_then(|c| c.get_scanned(&key, ids)) {
+            for id in ids {
+                ctx.absorb(&cached, Some(id));
+            }
+            if left(&cached) == 0 {
+                return false;
+            }
+        } else if ctx.db_cache.as_ref().is_some_and(|c| c.record_scan_and_exceeded(&key)) {
+            per_id_tables.entry(table).or_default().extend(key.2);
+        } else {
+            to_scan.push((key, numbers));
         }
     }
 
     if !to_scan.is_empty() {
         // Only read-ahead the whole database file when most tables are being scanned.
-        if to_scan.len() * 2 >= plans.len() && ctx.db_cache.as_ref().is_none_or(|c| c.mark_read_ahead(path)) {
+        let tables = plans.iter().map(|(table, ..)| table).collect::<HashSet<_>>().len();
+        if to_scan.len() * 2 >= tables && ctx.db_cache.as_ref().is_none_or(|c| c.mark_read_ahead(path)) {
             read_ahead(path, ctx);
         }
 
@@ -810,16 +830,17 @@ pub fn listen_to_many(
             None => Arc::new(ids.clone()),
         };
 
-        for (table, column, numbers) in to_scan {
+        for (key, numbers) in to_scan {
+            let (_, table, columns) = &key;
             if is_over.load(Ordering::Relaxed) {
                 break;
             }
             let before_stamp = stamps(path);
-            let table_pieces = build_pieces_for_table(table, column, numbers);
+            let table_pieces = build_pieces(numbers);
             let table_ctx = ctx.one();
             let had_error = AtomicBool::new(false);
             let saw_non_text = AtomicBool::new(false);
-            let hear_piece = |(table, column, rows): &Work| {
+            let hear_piece = |rows: &Work| {
                 let done = read(path, ctx.deadline, |db| {
                     // `read` can start again.
                     let part = ctx.one();
@@ -828,7 +849,8 @@ pub fn listen_to_many(
                         .map_or(String::new(), |n| format!(" where t.{} between ?1 and ?2", n.name));
                     let mut stmt = db.prepare_cached(&format!("select t.* from {} t{place}", name(table)))?;
                     let hearer = Hearer::new(&stmt, messages(table), is_main(table));
-                    let own = hearer.columns.iter().position(|c| c == column);
+                    let place_of = |column| hearer.columns.iter().position(|c| c == column);
+                    let own: Vec<usize> = columns.iter().filter_map(place_of).collect();
                     let mut found = match rows {
                         Some((from, to)) => stmt.query([from, to])?,
                         None => stmt.query([])?,
@@ -837,16 +859,18 @@ pub fn listen_to_many(
                         if part.expired() || saw_non_text.load(Ordering::Relaxed) {
                             break;
                         }
-                        match own.map(|i| row.get_ref(i)).transpose()? {
-                            Some(ValueRef::Text(id)) => {
-                                if let Some(id) = std::str::from_utf8(id).ok().filter(|id| scan_ids.contains(*id)) {
-                                    hearer.hear(row, id, source, &part)?;
+                        for (n, i) in own.iter().enumerate() {
+                            match row.get_ref(*i)? {
+                                ValueRef::Text(id) => {
+                                    let mut before = own[..n].iter().filter_map(|b| row.get_ref(*b).ok());
+                                    if let Some(id) = std::str::from_utf8(id).ok().filter(|id| scan_ids.contains(*id))
+                                        && !before.any(|b| b == ValueRef::Text(id.as_bytes()))
+                                    {
+                                        hearer.hear(row, id, source, &part)?;
+                                    }
                                 }
-                            }
-                            Some(ValueRef::Null) | None => {}
-                            Some(_) => {
-                                saw_non_text.store(true, Ordering::Relaxed);
-                                break;
+                                ValueRef::Null => {}
+                                _ => saw_non_text.store(true, Ordering::Relaxed),
                             }
                         }
                     }
@@ -884,14 +908,15 @@ pub fn listen_to_many(
                 });
             }
             if saw_non_text.load(Ordering::Relaxed) {
-                // This TEXT-affinity table holds a non-text id: fall back to SQLite's own `=` per-id query.
-                per_id_tables.push((table, column));
+                // One of these columns holds a non-text id: fall back to SQLite's own `=` per-id query.
+                let table = plans.iter().map(|(t, ..)| t.as_str()).find(|t| t == table);
+                table.into_iter().for_each(|t| per_id_tables.entry(t).or_default().extend(columns.iter().cloned()));
             } else if !is_over.load(Ordering::Relaxed)
                 && !ctx.expired()
                 && !had_error.load(Ordering::Relaxed)
                 && let Some(cache) = &ctx.db_cache
             {
-                cache.put_scanned(path, table, before_stamp, scan_ids.clone(), Arc::new(table_ctx));
+                cache.put_scanned(key, before_stamp, scan_ids.clone(), Arc::new(table_ctx));
             }
         }
     }
@@ -899,26 +924,25 @@ pub fn listen_to_many(
     // 3. Any table whose id column lacks TEXT affinity or holds a non-text id uses
     // the original per-id `=` query so SQLite performs its own type conversions.
     if !per_id_tables.is_empty() && !is_over.load(Ordering::Relaxed) {
-        let per_id_jobs: Vec<(&str, &str, &str)> = per_id_tables
+        let per_id_jobs: Vec<(&str, &[String], &str)> = per_id_tables
             .iter()
-            .flat_map(|(table, column)| id_list.iter().map(move |id| (*table, *column, *id)))
+            .flat_map(|(table, columns)| id_list.iter().map(move |id| (*table, columns.as_slice(), *id)))
             .collect();
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..ctx.threads.min(per_id_jobs.len()).max(1) {
                 scope.spawn(|| {
                     while !is_over.load(Ordering::Relaxed)
-                        && let Some(&(table, column, id)) = per_id_jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                        && let Some(&(table, columns, id)) = per_id_jobs.get(next.fetch_add(1, Ordering::Relaxed))
                     {
                         let done = read(path, ctx.deadline, |db| {
                             let part = ctx.one();
-                            let message = messages(table).map(str::to_owned);
-                            let main = is_main(table);
-                            for condition in is_about(db, table, column)? {
+                            for condition in conditions(db, table, columns)? {
                                 let about = About {
                                     query: format!("select t.* from {} t where {condition}", name(table)),
-                                    message: message.clone(),
-                                    is_main: main,
+                                    ids: vec![id.to_owned()],
+                                    message: messages(table).map(str::to_owned),
+                                    is_main: is_main(table),
                                 };
                                 hear(db, &about, id, source, &part)?;
                             }
@@ -966,65 +990,146 @@ fn read_ahead(path: &Path, ctx: &Ctx) {
 /// How to read what one table has about a conversation.
 struct About {
     query: String,
+    /// The forms in which the id is stored. The query is asked for each.
+    ids: Vec<String>,
     /// The column with the key of the message that a row is about.
     message: Option<String>,
     /// A row describes the conversation as a whole.
     is_main: bool,
 }
 
-/// Every table that says to which conversation its rows belong, with the column that
-/// does, and whether it has one row for each. `None` when another table must tell.
-fn tables_about(db: &Connection, owners: &Owners) -> rusqlite::Result<Vec<(String, Option<String>, bool)>> {
+/// A table that says to which conversation its rows belong.
+struct Table<'a> {
+    name: String,
+    /// Every column with an id of a conversation. A row belongs to each one that is named.
+    columns: Vec<String>,
+    /// The column with the id of a message, and the table of messages.
+    through: Option<(&'a str, &'a str)>,
+    is_main: bool,
+}
+
+fn tables_about<'a>(db: &Connection, owners: &Owners<'a>) -> rusqlite::Result<Vec<Table<'a>>> {
     let mut stmt = db.prepare_cached("select name from sqlite_master where type = 'table' and name not like 'sqlite!_%' escape '!' and sql not like 'create virtual%'")?;
     let tables: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
     let mut out = Vec::new();
-    for table in &tables {
-        let main = owners.main.iter().find(|(t, _)| t == table).map(|(_, column)| *column);
-        let columns = columns_of(db, table)?;
-        let own = main
-            .into_iter()
-            .chain(owners.columns.iter().copied())
-            .find_map(|wanted| columns.iter().find(|c| c.eq_ignore_ascii_case(wanted)).cloned());
-        let through = owners.through.iter().find(|(t, ..)| t == table);
-        if own.is_some() || through.is_some_and(|(.., messages)| tables.iter().any(|t| t == messages)) {
-            out.push((table.clone(), own, main.is_some()));
+    for name in &tables {
+        let columns = owner_columns(db, owners, name)?;
+        let through = owners.through.iter().find(|(t, _, messages)| t == name && tables.iter().any(|t| t == messages));
+        if !columns.is_empty() || through.is_some() {
+            out.push(Table {
+                name: name.clone(),
+                columns,
+                through: through.map(|(_, message, messages)| (*message, *messages)),
+                is_main: owners.main.iter().any(|(t, _)| t == name),
+            });
         }
     }
     Ok(out)
 }
 
-/// Queries that together give every row about the conversation `?1`.
-fn rows_about(db: &Connection, owners: &Owners) -> rusqlite::Result<Vec<About>> {
+/// The columns of a table that can hold the id of a conversation, as the table spells them.
+pub fn owner_columns(db: &Connection, owners: &Owners, table: &str) -> rusqlite::Result<Vec<String>> {
+    let main = owners.main.iter().filter(|(t, _)| *t == table).map(|(_, column)| *column);
+    let wanted: Vec<&str> = main.chain(owners.columns.iter().copied()).collect();
+    let mut all = columns_of(db, table)?;
+    all.retain(|c| wanted.iter().any(|w| w.eq_ignore_ascii_case(c)));
+    Ok(all)
+}
+
+/// Queries that together give every row about this conversation.
+fn rows_about(db: &Connection, owners: &Owners, id: &str) -> rusqlite::Result<Vec<About>> {
     let mut out = Vec::new();
-    for (table, own, is_main) in &tables_about(db, owners)? {
-        let through = owners.through.iter().find(|(t, ..)| t == table);
-        let queries = match (own, through) {
-            (Some(column), _) => is_about(db, table, column)?
-                .iter()
-                .map(|condition| format!("select t.* from {} t where {condition}", name(table)))
-                .collect(),
-            (None, Some((_, message, messages))) => vec![format!(
-                "select t.* from {} m cross join {} t on t.{} = m.id where m.session_id = ?1",
-                name(messages),
-                name(table),
-                name(message)
-            )],
-            (None, None) => continue,
+    for Table { name: table, columns, through, is_main } in tables_about(db, owners)? {
+        let message = owners.messages.iter().find(|(t, _)| *t == table).map(|(_, column)| (*column).to_owned());
+        let mut add = |condition: String, ids: Vec<String>| {
+            let query = format!("select t.* from {} t where {condition}", name(&table));
+            out.push(About { query, ids, message: message.clone(), is_main });
         };
-        let message = owners.messages.iter().find(|(t, _)| t == table).map(|(_, column)| (*column).to_owned());
-        out.extend(queries.into_iter().map(|query| About { query, message: message.clone(), is_main: *is_main }));
+        let mut ids = Vec::new();
+        for column in &columns {
+            ids.extend(stored_forms(db, &table, column, id)?);
+        }
+        ids.sort();
+        ids.dedup();
+        for condition in conditions(db, &table, &columns)? {
+            add(condition, ids.clone());
+        }
+        // The row can name another conversation than its message, or none.
+        if let Some((message, messages)) = through {
+            let condition = format!(
+                "t.{} in (select m.id from {} m where m.session_id = ?1){}",
+                name(message),
+                name(messages),
+                without(&columns)
+            );
+            add(condition, stored_forms(db, messages, "session_id", id)?);
+        }
     }
     Ok(out)
+}
+
+/// The id, and all other ways in which this column stores it with its accents and
+/// marks. SQLite compares only bytes.
+pub fn stored_forms(db: &Connection, table: &str, column: &str, id: &str) -> rusqlite::Result<Vec<String>> {
+    let mut out = vec![id.to_owned()];
+    if !id.is_ascii() {
+        let (column, table) = (name(column), name(table));
+        let query = format!("select distinct t.{column} from {table} t where t.{column} glob '*[^ -~]*'");
+        let mut stmt = db.prepare_cached(&query)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if let ValueRef::Text(other) = row.get_ref(0)?
+                && let Ok(other) = std::str::from_utf8(other)
+                && other != id
+                && is_same_id(other, id)
+            {
+                out.push(other.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn is_same_id(one: &str, two: &str) -> bool {
+    one == two || !two.is_ascii() && one.nfc().eq(two.nfc())
 }
 
 fn name(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Conditions that together give the rows of the conversation `?1` once. They use
-/// an index when there is one. SQLite does not use an index by its second column
-/// on its own, and the largest table can have only such an index.
+/// Conditions that together give the rows once that name the conversation `?1` in any
+/// of these columns. All columns without an index are compared in one scan.
+fn conditions(db: &Connection, table: &str, columns: &[String]) -> rusqlite::Result<Vec<String>> {
+    let (mut out, mut sought, mut scanned) = (Vec::new(), Vec::new(), Vec::new());
+    for column in columns {
+        match seek(db, table, column)? {
+            Some(all) => {
+                out.extend(all.into_iter().map(|condition| condition + &without(&sought)));
+                sought.push(column.clone());
+            }
+            None => scanned.push(format!("t.{} = ?1", name(column))),
+        }
+    }
+    if !scanned.is_empty() {
+        out.push(format!("({}){}", scanned.join(" or "), without(&sought)));
+    }
+    Ok(out)
+}
+
+/// Leaves out the rows that another query gives, because they name `?1` in these columns.
+fn without(columns: &[String]) -> String {
+    columns.iter().map(|c| format!(" and t.{} is not ?1", name(c))).collect()
+}
+
+/// The same for one column.
 pub fn is_about(db: &Connection, table: &str, column: &str) -> rusqlite::Result<Vec<String>> {
+    Ok(seek(db, table, column)?.unwrap_or_else(|| vec![format!("t.{} = ?1", name(column))]))
+}
+
+/// Conditions for one column that use an index. `None` when there is none. SQLite does not use an index by its second column
+/// on its own, and the largest table can have only such an index.
+fn seek(db: &Connection, table: &str, column: &str) -> rusqlite::Result<Option<Vec<String>>> {
     let own = format!("t.{} = ?1", name(column));
     let mut stmt = db.prepare_cached(
         "select group_concat(c.name, char(0)) from (select name from pragma_index_list(?1) where partial = 0) i, \
@@ -1033,10 +1138,10 @@ pub fn is_about(db: &Connection, table: &str, column: &str) -> rusqlite::Result<
     let indexes: Vec<String> =
         stmt.query_map([table], |r| r.get::<_, Option<String>>(0))?.flatten().flatten().collect();
     if indexes.iter().any(|i| i.split('\0').next() == Some(column)) {
-        return Ok(vec![own]);
+        return Ok(Some(vec![own]));
     }
     let first = indexes.iter().find_map(|i| i.split_once('\0').filter(|(_, second)| *second == column));
-    let Some((first, _)) = first else { return Ok(vec![own]) };
+    let Some((first, _)) = first else { return Ok(None) };
     let query = "select \"notnull\" = 0 from pragma_table_xinfo(?1) where name = ?2";
     let can_be_null: bool = db.query_row(query, [table, first], |r| r.get(0))?;
     let (first, table) = (name(first), name(table));
@@ -1052,7 +1157,7 @@ pub fn is_about(db: &Connection, table: &str, column: &str) -> rusqlite::Result<
         // Joined with `or`, SQLite would read the whole table.
         out.push(format!("t.{first} is null and {own}"));
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 fn hear(db: &Connection, about: &About, id: &str, source: &str, ctx: &Ctx) -> rusqlite::Result<()> {
@@ -1061,13 +1166,15 @@ fn hear(db: &Connection, about: &About, id: &str, source: &str, ctx: &Ctx) -> ru
     }
     let mut stmt = db.prepare_cached(&about.query)?;
     let hearer = Hearer::new(&stmt, about.message.as_deref(), about.is_main);
-    let mut rows = stmt.query([id])?;
-    while let Some(row) = rows.next()? {
-        if ctx.expired() || ctx.is_cancelled() {
-            return Ok(());
+    for stored in &about.ids {
+        let mut rows = stmt.query([stored])?;
+        while let Some(row) = rows.next()? {
+            if ctx.expired() || ctx.is_cancelled() {
+                return Ok(());
+            }
+            hearer.hear(row, id, source, ctx)?;
+            ctx.cancel_if_hidden(id);
         }
-        hearer.hear(row, id, source, ctx)?;
-        ctx.cancel_if_hidden(id);
     }
     Ok(())
 }
@@ -1096,7 +1203,7 @@ impl Hearer {
         for (i, column) in self.columns.iter().enumerate() {
             let value = row.get_ref(i)?;
             let (ValueRef::Text(text) | ValueRef::Blob(text)) = value else { continue };
-            if text == id.as_bytes() {
+            if std::str::from_utf8(text).is_ok_and(|text| is_same_id(text, id)) {
                 continue;
             }
             // A text can hold a NUL. Only a blob can be a picture or compressed.
@@ -1587,7 +1694,10 @@ mod tests {
         expired_ctx.db_cache = Some(cache.clone());
         let ids = HashSet::from(["c1".to_owned()]);
         let _ = listen_to_many("t", &path, &owners, &ids, &expired_ctx, &|_| 1);
-        assert!(cache.get_scanned(&path, "unidx", &ids).is_none(), "expired scan must not populate RequestCache");
+        assert!(
+            cache.get_scanned(&(path.clone(), "unidx".into(), vec!["thread".into()]), &ids).is_none(),
+            "expired scan must not populate RequestCache"
+        );
         let bkey = (path.clone(), file_stamp(&path), file_stamp(&side_file(&path, "-wal")));
         assert!(
             !BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&bkey),
@@ -1601,7 +1711,10 @@ mod tests {
         let err_cache = Arc::new(RequestCache::default());
         err_ctx.db_cache = Some(err_cache.clone());
         let _ = listen_to_many("t", &path, &owners, &ids, &err_ctx, &|_| 1);
-        assert!(err_cache.get_scanned(&path, "unidx", &ids).is_none(), "error scan must not populate RequestCache");
+        assert!(
+            err_cache.get_scanned(&(path.clone(), "unidx".into(), vec!["thread".into()]), &ids).is_none(),
+            "error scan must not populate RequestCache"
+        );
         assert!(
             !BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&bkey),
             "errored call must not populate BOUNDS_CACHE"
@@ -1629,7 +1742,7 @@ mod tests {
         let owners =
             Owners { main: &[], columns: &["thread"], messages: &[], through: &[("part", "message_id", "message")] };
         let mut got: Vec<i64> = Vec::new();
-        for about in rows_about(&db, &owners).unwrap() {
+        for about in rows_about(&db, &owners, "1").unwrap() {
             let mut stmt = db.prepare(&about.query).unwrap();
             got.extend(stmt.query_map(["1"], |r| r.get::<_, i64>("x")).unwrap().map(Result::unwrap));
             let plan = format!("explain query plan {}", about.query);
