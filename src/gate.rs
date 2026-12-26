@@ -82,6 +82,10 @@ pub struct Gate<'a> {
     families: Families,
     /// The names that a rule about folders or logins or strict mode hides already.
     barred: HashSet<String>,
+    /// The names whose login was not known in the survey.
+    nameless: HashSet<String>,
+    /// The caller gets hidden messages too, so the rules look at them.
+    shows_hidden: bool,
     /// For each family, its records as a job and an id.
     members: HashMap<usize, Vec<(usize, String)>>,
     /// The files that a job read beside its own one.
@@ -199,6 +203,8 @@ impl<'a> Gate<'a> {
                 .and_then(|folder| Facts::open(folder, ctx)),
             families: Families::default(),
             barred: HashSet::new(),
+            nameless: HashSet::new(),
+            shows_hidden: false,
             members: HashMap::new(),
             more: HashMap::new(),
             names: HashMap::new(),
@@ -254,6 +260,7 @@ impl<'a> Gate<'a> {
         new: impl Fn() -> T + Sync,
         visit: impl Fn(&Job, Conversation, Left, &mut T) + Sync,
     ) -> Result<Vec<T>, Failure> {
+        self.shows_hidden = hidden;
         let ask = Ask { hidden, subagents: true, every: self.is_guarded, ..Ask::default() };
         let next = AtomicUsize::new(0);
         let results = Mutex::new((Vec::new(), std::mem::take(&mut self.lost), false, false));
@@ -388,6 +395,7 @@ impl<'a> Gate<'a> {
         }
         self.excluded = out.len() as u64;
         self.barred = barred.into_iter().map(str::to_owned).collect();
+        self.nameless = records.iter().filter(|r| r.is_nobody).map(|r| r.names[0].clone()).collect();
         Ok(())
     }
 
@@ -676,7 +684,8 @@ impl<'a> Gate<'a> {
         ctx.checked = files.clone();
         told.into_iter().for_each(|told| ctx.absorb(told, Some(id)));
         let ask = Ask {
-            hidden: true,
+            // With `hidden_text = false`, the owner does not want it to count.
+            hidden: self.shows_hidden || self.policy.strict || self.list.as_ref().is_none_or(|l| l.needs_hidden_text()),
             subagents: true,
             old_titles: self.list.as_ref().is_some_and(|l| l.needs_old_titles()),
             every: true,
@@ -697,7 +706,10 @@ impl<'a> Gate<'a> {
         }
         if found.is_empty() {
             // Its folder is not known. A record that the survey saw is gone now.
-            return !is_member && !self.list.as_ref().is_some_and(|l| l.hides(&[], &ctx.heard_about(id)));
+            let heard = ctx.heard_about(id);
+            let mut nobody = Conversation::new(adapter.id(), id);
+            let is_named = |l: &Arc<Exclusions>| l.hides(&[], &heard) || !l.mute(&mut nobody, &[], &heard);
+            return !is_member && !self.list.as_ref().is_some_and(is_named);
         }
         let files = ways_to(unit.file(), &self.aliases[source]);
         for mut c in found {
@@ -718,6 +730,12 @@ impl<'a> Gate<'a> {
                     || self.policy.check_folders(&judged).is_err()
                     || !c.parent.iter().chain(&c.family).all(is_ours))
             {
+                return false;
+            }
+            // Its folder or its login can have gone since the survey. What belongs to it
+            // was judged by them.
+            let key = c.key();
+            if self.is_open(&key) && (is_barred || is_nobody && !self.nameless.contains(&key)) {
                 return false;
             }
             // Asked again, because it can have moved since the survey, and before a
@@ -833,6 +851,76 @@ impl Families {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{LoginOf, Serve};
+    use crate::context::Env;
+
+    /// Something can change between the survey and the check. A conversation that was
+    /// judged by its folder or its login then hides what came out of it.
+    #[test]
+    fn what_goes_after_the_survey_hides_the_family() {
+        for what in ["nothing", "the folder", "the login"] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            let (first, second) = (home.join("first"), home.join("second"));
+            [&first, &second].iter().for_each(|f| std::fs::create_dir_all(f).unwrap());
+            let sessions = home.join(".codex/sessions");
+            std::fs::create_dir_all(&sessions).unwrap();
+            let write = |id: &str, folder: &Path, more: &str| {
+                let said = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"a lantern"}]}}"#;
+                let folder = folder.display();
+                let head = format!(r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"{folder}"{more}}}}}"#);
+                std::fs::write(
+                    sessions.join(format!("rollout-2030-01-02T10-00-00-{id}.jsonl")),
+                    format!("{head}\n{said}\n"),
+                )
+                .unwrap();
+            };
+            let (origin, fork) = ("00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002");
+            write(origin, &first, "");
+            write(fork, &second, &format!(r#","forked_from_id":"{origin}""#));
+            let mut settings = Settings::default();
+            settings.search.threads = 1;
+            settings.serve = Serve { strict: what != "the login", ..Serve::default() };
+            settings.sources.insert("t3code".into(), crate::config::Source { enabled: false, ..Default::default() });
+            if what == "the login" {
+                let list = home.join("logins");
+                // The first one gets its login from the place where it is.
+                std::fs::create_dir_all(home.join("old")).unwrap();
+                let file = format!("rollout-2030-01-02T10-00-00-{origin}.jsonl");
+                std::fs::rename(sessions.join(&file), home.join("old").join(&file)).unwrap();
+                std::os::unix::fs::symlink(home.join("old").join(&file), sessions.join(&file)).unwrap();
+                std::fs::write(&list, format!("{fork} me\n{} me\n", home.join("old").display())).unwrap();
+                settings.serve.logins = vec!["me".into()];
+                settings.serve.login_of = LoginOf::File(list.display().to_string());
+            }
+            let env = Env { home: home.clone(), ..Env::default() };
+            let policy = Policy::new(&settings.serve, &env).unwrap();
+            let ctx = Ctx::new(env, None);
+            let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+            let mut gate = Gate::new(&engine, None).unwrap();
+            gate.survey(false, |_| false, || (), |_, _, _, _| ()).unwrap();
+            let key = format!("codex:{fork}");
+            assert!(gate.is_open(&key), "{what}");
+            match what {
+                "the folder" => std::fs::remove_dir(&first).unwrap(),
+                "the login" => gate.aliases.iter_mut().for_each(HashMap::clear),
+                _ => {}
+            }
+            if what == "the login" {
+                for (_, unit) in &mut gate.jobs {
+                    // As if it had moved to a place that the list does not name.
+                    if unit.path.starts_with(home.join("old")) {
+                        let to = home.join(unit.path.file_name().unwrap());
+                        std::fs::rename(&unit.path, &to).unwrap();
+                        unit.path = to;
+                    }
+                }
+            }
+            let family = gate.family(&key).unwrap();
+            let got = gate.check(&[family], || 0, |_, _, _, n| *n += 1);
+            assert_eq!(got[0].is_some(), what == "nothing", "{what}");
+        }
+    }
 
     #[test]
     fn only_a_name_with_an_id_joins_records() {

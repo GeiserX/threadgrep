@@ -60,6 +60,10 @@ struct TermsSection {
     except_folders: Vec<String>,
 }
 
+pub fn is_folder(field: &str) -> bool {
+    FOLDER_FIELDS.contains(&field)
+}
+
 /// What a stored record belongs to. A rule with `hide = "messages"` must know
 /// which message to hide.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,15 +75,45 @@ pub enum Spot<'a> {
     Message(&'a str),
     /// The conversation as a whole, or nobody knows which message.
     Whole,
+    /// A fact about the conversation as a whole. That a message has the same text
+    /// says nothing about it.
+    About,
+    /// The folder of the conversation, in a field of its own.
+    Folder,
+    /// A line in which the field with this name holds the folder.
+    LineIn(u64, &'a str),
     /// Something that is never shown, or whose text is all in the messages.
     Aside,
 }
+
+/// Fields in which the tools keep the folder of a conversation. The rules look at a
+/// folder by itself, so it takes away no message. The same text elsewhere does.
+const FOLDER_FIELDS: [&str; 17] = [
+    "cwd",
+    "cwdOnTaskInitialization",
+    "directories",
+    "directory",
+    "folder",
+    "folder_paths",
+    "originCwd",
+    "root",
+    "workdir",
+    "workingDirectory",
+    "working_dir",
+    "workspace",
+    "workspaceDirectory",
+    "workspaceRoot",
+    "workspace_root",
+    "worktree",
+    "worktree_path",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Place {
     Line(u64),
     Message(String),
     Whole,
+    About,
 }
 
 impl File {
@@ -104,8 +138,9 @@ impl File {
 pub struct Heard {
     /// Rules that hide the conversation.
     whole: BTreeSet<usize>,
-    /// Rules that hide messages, each with the place and the text.
-    parts: BTreeSet<(usize, Place, String)>,
+    /// Rules that hide messages, each with the place, the text, and whether the text is
+    /// from a field for a folder.
+    parts: BTreeSet<(usize, Place, String, bool)>,
     /// Lines that only give the conversation a title.
     titles: BTreeSet<u64>,
     /// A text has too many levels of escapes to know what it says.
@@ -126,7 +161,7 @@ impl Heard {
 
     /// The same for a file whose messages are not those of the conversation.
     pub fn as_whole(self) -> Self {
-        let parts = self.parts.into_iter().map(|(rule, _, text)| (rule, Place::Whole, text)).collect();
+        let parts = self.parts.into_iter().map(|(rule, _, text, _)| (rule, Place::Whole, text, false)).collect();
         Self { parts, titles: BTreeSet::new(), ..self }
     }
 
@@ -628,22 +663,29 @@ fn remotes_of(folder: &Path) -> Option<Vec<String>> {
         }
         Ok(String::from_utf8_lossy(&text).into_owned())
     };
-    let common = if meta.is_dir() {
-        git
+    let (own, common) = if meta.is_dir() {
+        (git.clone(), git)
     } else {
         // A worktree or a submodule. Only a worktree shares the configuration.
         let own = git.parent()?.join(read(&git).ok()?.strip_prefix("gitdir:")?.trim());
         match read(&own.join("commondir")) {
-            Ok(common) => own.join(common.trim()),
-            Err(e) if is_absent(&e) => own,
+            Ok(common) => (own.clone(), own.join(common.trim())),
+            Err(e) if is_absent(&e) => (own.clone(), own),
             Err(_) => return None,
         }
     };
-    let config = match read(&common.join("config")) {
+    let mut config = match read(&common.join("config")) {
         Ok(config) => config,
         Err(e) if is_absent(&e) => return Some(vec![]),
         Err(_) => return None,
     };
+    // Git reads it only with `extensions.worktreeConfig`. Without that, an address in
+    // it is an old one, and counts too.
+    match read(&own.join("config.worktree")) {
+        Ok(more) => config = config + "\n" + &more,
+        Err(e) if is_absent(&e) => {}
+        Err(_) => return None,
+    }
     let mut inside = false;
     let mut out = Vec::new();
     for line in config.lines().map(str::trim) {
@@ -913,12 +955,16 @@ impl Exclusions {
             return heard;
         }
         let place = match spot {
-            Spot::Line(number) => Place::Line(number),
+            Spot::Line(number) | Spot::LineIn(number, _) => Place::Line(number),
             Spot::Message(key) => Place::Message(key.to_owned()),
             Spot::Whole | Spot::Aside => Place::Whole,
+            Spot::About | Spot::Folder => Place::About,
         };
-        let mut hear = |text: &str| {
-            if text.len() < 2 || open.is_empty() {
+        let own_field = if let Spot::LineIn(_, field) = spot { Some(field) } else { None };
+        let mut hear = |field: &str, text: &str| {
+            // No word is this short, and a pattern can be.
+            let is_short = |i: &usize| self.rules[*i].patterns.is_empty();
+            if text.is_empty() || open.is_empty() || text.len() < 2 && open.iter().all(is_short) {
                 return;
             }
             let Some(plain) = without_code(text) else { return };
@@ -930,13 +976,14 @@ impl Exclusions {
                 if self.rules[*i].hide == Hide::Conversation {
                     heard.whole.insert(*i);
                 } else {
-                    heard.parts.insert((*i, place.clone(), text.to_owned()));
+                    let is_folder = spot == Spot::Folder || is_folder(field) || own_field.is_some_and(|f| f == field);
+                    heard.parts.insert((*i, place.clone(), text.to_owned(), is_folder));
                 }
             }
             open.retain(|i| !(found.contains(i) && self.rules[*i].hide == Hide::Conversation));
         };
         if !json::texts(record, &mut hear) {
-            hear(record);
+            hear("", record);
         }
         heard
     }
@@ -976,15 +1023,15 @@ impl Exclusions {
         let line = |m: &Message| m.key.parse::<u64>().ok();
         let has_lines = c.messages.iter().any(|m| line(m).is_some());
         let mut keys: BTreeSet<String> = BTreeSet::new();
-        for (rule, place, text) in &heard.parts {
+        for (rule, place, text, is_folder) in &heard.parts {
             // `apply` looks at the folders, the titles and the text of each message.
             let is_title = match place {
                 Place::Line(number) => !has_lines || heard.titles.contains(number),
                 Place::Message(_) => false,
-                Place::Whole => true,
+                Place::Whole | Place::About => true,
             };
             if !self.rules[*rule].applies(&places)
-                || c.folders.contains(text)
+                || *is_folder && c.folders.contains(text)
                 || is_title && known.contains(&text.as_str())
             {
                 continue;
@@ -1004,6 +1051,7 @@ impl Exclusions {
                     }
                     None
                 }
+                Place::About => None,
             };
             match key {
                 Some(m) => keys.insert(m.key.clone()),
@@ -1203,9 +1251,9 @@ mod tests {
                 record = serde_json::json!({"a": ["x", record], "b": 1}).to_string();
             }
             let mut exact = false;
-            let mut hear = |text: &str| exact |= list.find(text, &[0]).is_none_or(|f| !f.is_empty());
+            let mut hear = |_: &str, text: &str| exact |= list.find(text, &[0]).is_none_or(|f| !f.is_empty());
             if !json::texts(&record, &mut hear) {
-                hear(&record);
+                hear("", &record);
             }
             proptest::prop_assert!(!exact || may_have(&record, json::is_json(&record), &words), "{record}");
             let mut plain = false;

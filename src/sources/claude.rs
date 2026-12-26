@@ -226,7 +226,7 @@ impl Adapter for Claude {
                     c.messages[first..].iter_mut().for_each(|m| m.sidechain = side);
                 }
                 // It says what the whole session is about, not one message.
-                "pr-link" => ctx.hear(line, Spot::Whole),
+                "pr-link" => ctx.hear(line, Spot::About),
                 _ => {}
             }
             Some(())

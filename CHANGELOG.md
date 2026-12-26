@@ -24,6 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A search no longer reads Codex runs without a person to their end, only to leave them out. A request to `serve` with rules is faster too, and more so with `serve.cache`.
 - An exclusion list no longer reads the tool text of every conversation before each answer. `serve` ranks first and then checks only the conversations that it is about to return, with everything that belongs to them. On a made-up store of 37 GB, a request with a word rule went from 97 to 9 seconds.
 - A damaged record of a tool call in T3 Code hides its conversation from a caller of `serve` with a word rule. Until now it was skipped without a word.
+- With `hidden_text = false`, a word that is only in tool text hides a conversation only from a caller who gets hidden messages.
 - `hide = "messages"` also counts a word in an attachment, a reminder, a linked pull request or a tool result that belongs to a message. Until now the message stayed visible.
 - A search in a large T3 Code database reads several threads at the same time. With 33 GB that are not in memory, it takes 4 seconds instead of 11.
 

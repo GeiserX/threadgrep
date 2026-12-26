@@ -1,7 +1,7 @@
 //! Opens somebody else's SQLite database without changing it.
 
 use crate::context::Ctx;
-use crate::exclude::Spot;
+use crate::exclude::{Spot, is_folder};
 use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
@@ -588,7 +588,8 @@ impl Hearer {
             let named;
             let spot = match &key {
                 Some(key) => Spot::Message(key),
-                None if self.is_main => Spot::Whole,
+                None if self.is_main && is_folder(column) => Spot::Folder,
+                None if self.is_main => Spot::About,
                 None => {
                     named = crate::json::message_id(&text);
                     named.as_deref().map_or(Spot::Aside, Spot::Message)

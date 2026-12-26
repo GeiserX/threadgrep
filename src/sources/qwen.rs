@@ -393,7 +393,7 @@ fn event(r: &Record, number: u64, unit: &Unit, ask: &Ask, ctx: &Ctx, store: &mut
     let reference = reference.and_then(|r| serde_json::from_str::<Reference>(r.get()).ok());
     let body = store.folder.as_deref().zip(reference).and_then(|(f, r)| body(f, &r, ctx));
     let done = body.and_then(|text| {
-        ctx.hear(&text, Spot::Whole);
+        ctx.hear(&text, if is_title { Spot::Whole } else { Spot::Line(number) });
         if is_title {
             let value: Value = serde_json::from_str(&text).ok()?;
             if let Some(title) = value.get("title").and_then(Value::as_str) {
@@ -410,13 +410,19 @@ fn event(r: &Record, number: u64, unit: &Unit, ask: &Ask, ctx: &Ctx, store: &mut
 /// One stored message. A long one is cut into parts at any byte.
 fn body(folder: &Path, reference: &Reference, ctx: &Ctx) -> Option<String> {
     let max = ctx.max_line;
-    let read = |r: &Reference| {
+    let mut files = Vec::new();
+    let mut read = |r: &Reference| {
         let plain = |name: &str| !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0']);
         if !plain(&r.kind) || !plain(&r.resource_id) {
             return None;
         }
         let path = folder.join(&r.kind).join(&r.resource_id);
-        gemini::read_capped(&path, max, ctx.guard()).ok()?.inspect(|_| ctx.done(&path))
+        let bytes = gemini::read_capped(&path, max, ctx.guard()).ok()?;
+        // The list of parts is not a part of the text, so it is checked like other files.
+        if r.kind != "managed-message-chunks" {
+            files.push(path);
+        }
+        bytes
     };
     let mut bytes = read(reference)?;
     if reference.kind == "managed-message-chunks" {
@@ -429,6 +435,7 @@ fn body(folder: &Path, reference: &Reference, ctx: &Ctx) -> Option<String> {
             }
         }
     }
+    files.iter().for_each(|path| ctx.done(path));
     Some(gemini::text_of(bytes))
 }
 

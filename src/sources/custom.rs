@@ -125,7 +125,8 @@ impl CustomSource {
         records_of_many(&self.id, unit, ctx, |number, line| {
             let v: Value = serde_json::from_str(line).ok()?;
             let id = text_at(&v, f.id.as_ref()).unwrap_or_else(|| own_name(unit));
-            ctx.hear_about(&id, line, Spot::Line(number));
+            let folder = f.folder.as_deref().and_then(|p| p.rsplit('.').next()).map(|n| n.trim_end_matches("[]"));
+            ctx.hear_about(&id, line, folder.map_or(Spot::Line(number), |name| Spot::LineIn(number, name)));
             for (path, wanted) in &self.config.only {
                 if !text_at(&v, Some(path)).is_some_and(|got| wanted.contains(&got)) {
                     return Some(());
@@ -184,10 +185,14 @@ impl CustomSource {
                 return Ok(true);
             };
             let key = string("key").unwrap_or_else(|| number.to_string());
-            let about = [column("title"), column("folder")];
+            let (title, folder) = (column("title"), column("folder"));
             for i in (0..stmt.column_count()).filter(|_| ctx.listens()) {
                 if let ValueRef::Text(t) | ValueRef::Blob(t) = row.get_ref(i)? {
-                    let spot = if about.contains(&Some(i)) { Spot::Whole } else { Spot::Message(&key) };
+                    let spot = match Some(i) {
+                        at if at == title => Spot::About,
+                        at if at == folder => Spot::Folder,
+                        _ => Spot::Message(&key),
+                    };
                     ctx.hear_about(&id, &String::from_utf8_lossy(t), spot);
                 }
             }
