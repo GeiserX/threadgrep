@@ -84,6 +84,24 @@ impl Filler {
         let title = capital(rng.pick(&theme.problem));
         Thread { title, messages }
     }
+
+    /// Generates `turns` pairs of unrelated filler messages (user + assistant) and a title.
+    pub fn turns(&self, rng: &mut Prng, turns: usize) -> Thread {
+        let theme = &self.theme[rng.below(self.theme.len())];
+        let phrases = self.phrases.iter().find(|p| p.language == theme.language).unwrap_or(&self.phrases[0]);
+        let mut messages = Vec::with_capacity(turns * 2);
+        for turn in 0..turns {
+            let asked = if turn == 0 { &phrases.open } else { &phrases.reply };
+            messages.push(fill(rng.pick(asked), theme, rng));
+            let mut answer = fill(rng.pick(&phrases.answer), theme, rng);
+            if rng.once_in(4) {
+                answer = format!("{answer}\n\n{}", fill(rng.pick(&phrases.long), theme, rng));
+            }
+            messages.push(answer);
+        }
+        let title = capital(rng.pick(&theme.problem));
+        Thread { title, messages }
+    }
 }
 
 fn capital(text: &str) -> String {

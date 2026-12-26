@@ -1,0 +1,1083 @@
+# Queries where the remembered word (file name, command, or flag) appears
+# ONLY inside tool calls (tool_use / function_call / output), never in prose.
+# 30 tune + 30 held-out = 60 distinct conversations.
+
+[[scenario]]
+id = "tt-ledger-reconcile"
+class = "tool_text"
+split = "tune"
+title = "Nightly balance check failed"
+messages = [
+  "The nightly balance job failed on staging. Can you find out why?",
+  "One batch skipped the rounding step when a currency had zero decimals. I fixed the loop and added a regression test.",
+  "Does the suite pass now?",
+  "All 18 cases pass.",
+]
+query = "reconcile_jpy_batch.rs"
+[[scenario.tool_calls]]
+name = "Read"
+file = "src/ledger/reconcile_jpy_batch.rs"
+command = "cargo test --test reconcile_jpy_batch"
+output = "running 18 tests\ntest jpy_zero_decimal ... ok\n"
+
+[[scenario]]
+id = "tt-webhook-hmac"
+class = "tool_text"
+split = "held-out"
+title = "Signature mismatch on incoming hooks"
+messages = [
+  "Incoming hooks from the partner started failing signature verification.",
+  "The raw body was parsed and re-serialized before checking the digest. I switched to verifying the raw bytes first.",
+  "Any other endpoints affected?",
+  "No, only that handler.",
+]
+query = "verify_ed25519_digest.go"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "src/hooks/verify_ed25519_digest.go"
+command = "go test ./src/hooks -run TestVerifyDigest"
+output = "PASS ok src/hooks 0.04s"
+
+[[scenario]]
+id = "tt-proration-calc"
+class = "tool_text"
+split = "tune"
+title = "Mid-month plan upgrade charged too much"
+messages = [
+  "Upgrading a plan in the middle of a billing cycle charged the full month instead of the remaining days.",
+  "The remaining days calculation used integer division before multiplying by the daily rate. Fixed and tested.",
+  "Looks clean.",
+  "Deployed to staging.",
+]
+query = "proration_ledger.ts"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "packages/billing/proration_ledger.ts"
+command = "bun test proration_ledger.test.ts"
+output = "12 pass, 0 fail"
+
+[[scenario]]
+id = "tt-caddy-compress"
+class = "tool_text"
+split = "held-out"
+title = "Static assets sent uncompressed"
+messages = [
+  "Our static bundles are being served without compression since the edge update.",
+  "The reverse rule matched before the compression directive. I reordered the blocks and verified the response headers.",
+  "Checked with curl?",
+  "Yes, zstd and gzip headers are back.",
+]
+query = "Caddyfile.edge-eu"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "deploy/edge/Caddyfile.edge-eu"
+command = "caddy validate --config deploy/edge/Caddyfile.edge-eu"
+output = "Valid configuration"
+
+[[scenario]]
+id = "tt-systemd-timer"
+class = "tool_text"
+split = "tune"
+title = "Cleanup job stopped running on Sunday"
+messages = [
+  "The weekly cleanup did not run this weekend and storage climbed.",
+  "The schedule syntax had a typo that rejected the unit after the reload. Fixed and re-enabled.",
+  "When is the next run?",
+  "Tonight at 03:00 UTC.",
+]
+query = "prune-cold-blobs.timer"
+[[scenario.tool_calls]]
+name = "Bash"
+file = "/etc/systemd/system/prune-cold-blobs.timer"
+command = "systemctl status prune-cold-blobs.timer"
+output = "Active: active (waiting)"
+
+[[scenario]]
+id = "tt-sql-partition"
+class = "tool_text"
+split = "held-out"
+title = "Monthly rollup timed out"
+messages = [
+  "The monthly rollup job hit the statement timeout last night.",
+  "The new month partition had not been created yet, so rows fell into the default bucket. I ran the partition script.",
+  "Will next month be automatic?",
+  "Yes, the cron job now creates two months ahead.",
+]
+query = "create_audit_partitions.sql"
+[[scenario.tool_calls]]
+name = "Bash"
+file = "db/scripts/create_audit_partitions.sql"
+command = "psql -f db/scripts/create_audit_partitions.sql"
+output = "CREATE TABLE audit_2026_05"
+
+[[scenario]]
+id = "tt-docker-bake"
+class = "tool_text"
+split = "tune"
+title = "Cross-compile build failed on arm64"
+messages = [
+  "The release pipeline failed while building the arm64 artifact.",
+  "The build definition referenced an old base tag that only existed for amd64. Updated the tag.",
+  "Green now?",
+  "Both architectures built in four minutes.",
+]
+query = "docker-bake.arm64-musl.hcl"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "ci/docker-bake.arm64-musl.hcl"
+command = "docker buildx bake -f ci/docker-bake.arm64-musl.hcl"
+output = "exporting to image ... done"
+
+[[scenario]]
+id = "tt-helm-pdb"
+class = "tool_text"
+split = "held-out"
+title = "Node drain stalled during rollout"
+messages = [
+  "Cluster node maintenance stalled because one pod refused to evict.",
+  "The disruption budget required two available pods while the deployment only ran two replicas. Changed minAvailable to 1.",
+  "Maintenance finished?",
+  "All four nodes drained cleanly.",
+]
+query = "pdb-eviction-guard.yaml"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "charts/worker/templates/pdb-eviction-guard.yaml"
+command = "helm template charts/worker -s templates/pdb-eviction-guard.yaml"
+output = "minAvailable: 1"
+
+[[scenario]]
+id = "tt-rust-macro"
+class = "tool_text"
+split = "tune"
+title = "Compile error after macro change"
+messages = [
+  "Updating dependencies broke compilation in the schema crate.",
+  "A derive helper used a deprecated attribute name. Fixed the macro expansion.",
+  "Clippy clean too?",
+  "Zero warnings.",
+]
+query = "wire_tag_derive.rs"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "crates/schema-macros/src/wire_tag_derive.rs"
+command = "cargo test -p schema-macros"
+output = "test result: ok. 9 passed"
+
+[[scenario]]
+id = "tt-py-fixture"
+class = "tool_text"
+split = "held-out"
+title = "CI test suite flaky on Mondays"
+messages = [
+  "One integration test fails only on Monday mornings.",
+  "The fixture generated a window starting two days ago, which crossed a weekend boundary. Pinned the reference date.",
+  "Re-ran it?",
+  "Passed 50 times in a row.",
+]
+query = "calendar_window_stub.py"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "tests/fixtures/calendar_window_stub.py"
+command = "pytest tests/fixtures/calendar_window_stub.py"
+output = "6 passed in 0.18s"
+
+[[scenario]]
+id = "tt-es-cron-log"
+class = "tool_text"
+split = "tune"
+title = "El servidor se llenó por los registros antiguos"
+messages = [
+  "El servidor de pruebas se quedó sin espacio esta mañana.",
+  "La rotación de archivos no comprimía el fichero diario. He corregido la regla y borrado los de hace un mes.",
+  "¿Cuánto espacio libre queda?",
+  "Quedan 42 GB libres.",
+]
+query = "rotacion-trazas-diarias.conf"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "ops/logrotate/rotacion-trazas-diarias.conf"
+command = "logrotate -d ops/logrotate/rotacion-trazas-diarias.conf"
+output = "rotating pattern: daily"
+
+[[scenario]]
+id = "tt-es-backup-key"
+class = "tool_text"
+split = "held-out"
+title = "La copia cifrada no se podía abrir"
+messages = [
+  "Al probar la restauración mensual falló el descifrado del paquete.",
+  "El script leía una clave antigua de otro entorno. He corregido la ruta del fichero de claves.",
+  "¿Ya se restaura bien?",
+  "Restaurado y comprobado.",
+]
+query = "restaurar_boveda_age.sh"
+[[scenario.tool_calls]]
+name = "Bash"
+file = "ops/backup/restaurar_boveda_age.sh"
+command = "bash ops/backup/restaurar_boveda_age.sh --dry-run"
+output = "decrypted 142 files ok"
+
+[[scenario]]
+id = "tt-envoy-circuit"
+class = "tool_text"
+split = "tune"
+title = "Upstream retries amplified an outage"
+messages = [
+  "A brief slowdown in the auth service snowballed into a full outage.",
+  "The gateway kept retrying without a cap on concurrent retries. Added a circuit breaker limit.",
+  "Verified under load?",
+  "Retries stayed bounded in the chaos test.",
+]
+query = "envoy_retry_budget.yaml"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "infra/gateway/envoy_retry_budget.yaml"
+command = "envoy --mode validate -c infra/gateway/envoy_retry_budget.yaml"
+output = "configuration OK"
+
+[[scenario]]
+id = "tt-swift-keychain"
+class = "tool_text"
+split = "held-out"
+title = "Session lost after macOS reboot"
+messages = [
+  "Desktop users are signed out every time they restart their Mac.",
+  "The secret item used an accessibility attribute that required active unlock during background launch. Changed it.",
+  "Tested across reboot?",
+  "Session stayed signed in.",
+]
+query = "KeychainVaultStore.swift"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "apps/mac/Sources/KeychainVaultStore.swift"
+command = "swift test --filter KeychainVaultTests"
+output = "Executed 7 tests, with 0 failures"
+
+[[scenario]]
+id = "tt-sql-vacuum"
+class = "tool_text"
+split = "tune"
+title = "Nightly compaction script exited early"
+messages = [
+  "The weekend compaction job stopped halfway through with a syntax error.",
+  "An environment variable expanded empty when a table had no bloat. Quoted the variable and added set -u.",
+  "Ran cleanly now?",
+  "Finished all 14 relations in 11 minutes.",
+]
+query = "compact_hot_tables.sh"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "ops/db/compact_hot_tables.sh"
+command = "shellcheck ops/db/compact_hot_tables.sh"
+output = "0 issues"
+
+[[scenario]]
+id = "tt-css-print"
+class = "tool_text"
+split = "held-out"
+title = "Printed receipts cut off the footer"
+messages = [
+  "Printing a receipt from Chrome splits the totals box across two pages.",
+  "Added break-inside avoid on the summary block and narrowed the print margins.",
+  "Checked in print preview?",
+  "Fits cleanly on one sheet.",
+]
+query = "receipt_print_layout.css"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "web/styles/receipt_print_layout.css"
+command = "bun run lint:css"
+output = "0 errors"
+
+[[scenario]]
+id = "tt-go-pprof"
+class = "tool_text"
+split = "tune"
+title = "Goroutine count grows every hour"
+messages = [
+  "The worker binary leaks about fifty goroutines every hour until restart.",
+  "A channel reader returned early on context cancel while the producer stayed blocked. Buffered the channel.",
+  "Count steady now?",
+  "Flat at 42 goroutines over six hours.",
+]
+query = "pool_fanout_worker.go"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "internal/jobs/pool_fanout_worker.go"
+command = "go test -race ./internal/jobs"
+output = "PASS ok internal/jobs 1.12s"
+
+[[scenario]]
+id = "tt-nix-flake"
+class = "tool_text"
+split = "held-out"
+title = "Dev shell missing pkg-config on Linux"
+messages = [
+  "New contributors on Ubuntu hit a linker error inside the dev shell.",
+  "The Linux branch of the environment omitted pkg-config and openssl headers. Added both.",
+  "Rebuilt the lock?",
+  "Verified on both Linux and macOS.",
+]
+query = "devshell_toolchain.nix"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "nix/devshell_toolchain.nix"
+command = "nix flake check --no-build"
+output = "checking flake outputs ... ok"
+
+[[scenario]]
+id = "tt-ts-zod"
+class = "tool_text"
+split = "tune"
+title = "Webhook parser rejected valid numbers"
+messages = [
+  "Valid payloads with integer cents as strings started failing validation.",
+  "Switched the schema field to coerce numeric strings and added a unit test.",
+  "All samples pass?",
+  "All 25 sample payloads validate.",
+]
+query = "parse_payout_event.ts"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "src/webhooks/parse_payout_event.ts"
+command = "bun test parse_payout_event.test.ts"
+output = "25 pass, 0 fail"
+
+[[scenario]]
+id = "tt-proto-lint"
+class = "tool_text"
+split = "held-out"
+title = "Schema check failed on field numbering"
+messages = [
+  "CI rejected our schema pull request with a backward-compatibility error.",
+  "A deleted field number was reused by a new string field. Reserved the old tag and assigned the next free number.",
+  "Check passes now?",
+  "Breaking-change check is green.",
+]
+query = "ledger_v2_envelope.proto"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "proto/ledger_v2_envelope.proto"
+command = "buf breaking --against .git#branch=main"
+output = "0 breaking changes"
+
+[[scenario]]
+id = "tt-k8s-hpa"
+class = "tool_text"
+split = "tune"
+title = "Autoscaler flaps every three minutes"
+messages = [
+  "The worker deployment scales from 4 to 12 pods and right back down every few minutes.",
+  "Scale-down had no stabilization window. Added a 300-second cooldown and raised the target utilization.",
+  "Flapping stopped?",
+  "Replica count stayed smooth all afternoon.",
+]
+query = "worker_hpa_scaling.yaml"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "k8s/prod/worker_hpa_scaling.yaml"
+command = "kubectl diff -f k8s/prod/worker_hpa_scaling.yaml"
+output = "stabilizationWindowSeconds: 300"
+
+[[scenario]]
+id = "tt-rust-bench"
+class = "tool_text"
+split = "held-out"
+title = "Parser got 40% slower on large files"
+messages = [
+  "Parsing a 50 MB log file regressed from 120 ms to 190 ms.",
+  "An inner loop allocated a temporary String on every line. Switched to borrowing the slice.",
+  "Back to baseline?",
+  "Down to 112 ms.",
+]
+query = "scan_jsonl_frames.rs"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "src/parse/scan_jsonl_frames.rs"
+command = "cargo bench --bench scan_jsonl_frames"
+output = "time: [111.4 ms 112.1 ms 113.0 ms]"
+
+[[scenario]]
+id = "tt-py-celery"
+class = "tool_text"
+split = "tune"
+title = "Long report job killed mid-run"
+messages = [
+  "The quarterly report worker was killed after five minutes before writing the output.",
+  "The soft time limit matched the hard kill timeout, leaving no time to flush. Raised the hard limit by two minutes.",
+  "Finished cleanly?",
+  "Completed in 6 minutes 10 seconds.",
+]
+query = "quarterly_rollup_task.py"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "workers/quarterly_rollup_task.py"
+command = "pytest tests/test_quarterly_rollup_task.py"
+output = "8 passed"
+
+[[scenario]]
+id = "tt-nginx-rate"
+class = "tool_text"
+split = "held-out"
+title = "Login endpoint throttled behind CDN"
+messages = [
+  "Every user behind the edge network shared a single rate-limit bucket.",
+  "The real-IP header was not trusted from the edge subnet, so all requests looked like one client. Added the CIDR ranges.",
+  "Buckets separated now?",
+  "Verified per-user limits in staging.",
+]
+query = "edge_realip_zones.conf"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "deploy/nginx/edge_realip_zones.conf"
+command = "nginx -t -c deploy/nginx/edge_realip_zones.conf"
+output = "syntax is ok"
+
+[[scenario]]
+id = "tt-gh-action"
+class = "tool_text"
+split = "tune"
+title = "Release workflow skipped checksum file"
+messages = [
+  "The latest GitHub release was published without the SHA256 sums file.",
+  "The glob pattern only matched tarballs and excluded text files. Added the checksum file to the upload list.",
+  "Tested on a dry tag?",
+  "Checksums uploaded alongside all three archives.",
+]
+query = "publish_release_artifacts.yml"
+[[scenario.tool_calls]]
+name = "Edit"
+file = ".github/workflows/publish_release_artifacts.yml"
+command = "actionlint .github/workflows/publish_release_artifacts.yml"
+output = "ok"
+
+[[scenario]]
+id = "tt-kotlin-coro"
+class = "tool_text"
+split = "held-out"
+title = "Android sync cancelled on screen rotation"
+messages = [
+  "Rotating the phone mid-sync cancels the upload and leaves partial rows.",
+  "Moved the sync launch from the view scope to the application supervisor scope.",
+  "Survives rotation now?",
+  "Tested five rotations during upload, zero cancellations.",
+]
+query = "OfflineUploadCoordinator.kt"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "android/sync/OfflineUploadCoordinator.kt"
+command = "./gradlew :sync:testDebugUnitTest"
+output = "BUILD SUCCESSFUL"
+
+[[scenario]]
+id = "tt-sql-mig"
+class = "tool_text"
+split = "tune"
+title = "Migration failed on empty staging database"
+messages = [
+  "Spinning up a fresh test environment failed on migration 48.",
+  "The script assumed a legacy seed row already existed. Guarded the update with an existence check.",
+  "Fresh boot works?",
+  "All 52 migrations applied cleanly.",
+]
+query = "0048_backfill_org_tier.sql"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "db/migrations/0048_backfill_org_tier.sql"
+command = "sqlx migrate run"
+output = "Applied 0048_backfill_org_tier"
+
+[[scenario]]
+id = "tt-tf-iam"
+class = "tool_text"
+split = "held-out"
+title = "Worker could not read new secret"
+messages = [
+  "The staging worker got access denied when loading the new signing key.",
+  "The IAM policy only granted read permission on the old secret prefix. Added the new ARN.",
+  "Applied cleanly?",
+  "Worker booted and signed a test payload.",
+]
+query = "iam_worker_secrets.tf"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "terraform/prod/iam_worker_secrets.tf"
+command = "terraform plan -target=aws_iam_policy.worker_secrets"
+output = "Plan: 0 to add, 1 to change, 0 to destroy."
+
+[[scenario]]
+id = "tt-es-cert"
+class = "tool_text"
+split = "tune"
+title = "El aviso de caducidad saltaba dos veces al día"
+messages = [
+  "El canal de alertas recibe el mismo aviso de certificado repetido cada doce horas.",
+  "El estado no guardaba el identificador del dominio avisado. Añadido un fichero de marcas para silenciar durante una semana.",
+  "¿Probado en local?",
+  "Solo avisa una vez por dominio.",
+]
+query = "vigilar_caducidad_tls.py"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "ops/alerts/vigilar_caducidad_tls.py"
+command = "pytest ops/alerts/test_vigilar_caducidad_tls.py"
+output = "5 passed"
+
+[[scenario]]
+id = "tt-es-csv"
+class = "tool_text"
+split = "held-out"
+title = "El importador de bancos fallaba con comas decimales"
+messages = [
+  "Al subir el extracto del banco español fallaron todas las cantidades con coma.",
+  "El lector esperaba punto decimal fijo. He añadido detección del separador según la cabecera del banco.",
+  "¿Ya entra el extracto completo?",
+  "Importadas 640 líneas sin errores.",
+]
+query = "importar_extracto_sepa.py"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "finanzas/importar_extracto_sepa.py"
+command = "pytest finanzas/test_importar_extracto_sepa.py"
+output = "11 passed"
+
+[[scenario]]
+id = "tt-rust-tls"
+class = "tool_text"
+split = "tune"
+title = "Client rejected corporate proxy root"
+messages = [
+  "Users behind a corporate firewall got certificate errors from the CLI.",
+  "Switched the HTTP client to load native system root certificates instead of only bundled roots.",
+  "Works on Windows and macOS?",
+  "Verified on both.",
+]
+query = "native_tls_roots.rs"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "src/net/native_tls_roots.rs"
+command = "cargo test native_tls_roots"
+output = "test result: ok. 4 passed"
+
+[[scenario]]
+id = "tt-py-parquet"
+class = "tool_text"
+split = "held-out"
+title = "Analytics export doubled in size"
+messages = [
+  "Daily analytics files jumped from 180 MB to 410 MB overnight.",
+  "The writer dropped zstd compression after a library bump. Re-enabled zstd level 3 explicitly.",
+  "Back to normal?",
+  "175 MB on today's run.",
+]
+query = "write_daily_parquet.py"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "pipelines/write_daily_parquet.py"
+command = "pytest pipelines/test_write_daily_parquet.py"
+output = "4 passed"
+
+[[scenario]]
+id = "tt-ts-vite"
+class = "tool_text"
+split = "tune"
+title = "Hot reload broke inside Docker container"
+messages = [
+  "Editing a component locally no longer refreshes the browser when running in a container.",
+  "Enabled polling in the dev server watcher when running inside Linux containers.",
+  "Reloads fast enough?",
+  "About 250 ms per save.",
+]
+query = "vite_container_hmr.config.ts"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "web/vite_container_hmr.config.ts"
+command = "bun run build --config web/vite_container_hmr.config.ts"
+output = "built in 1.82s"
+
+[[scenario]]
+id = "tt-go-sql"
+class = "tool_text"
+split = "held-out"
+title = "Null timestamp crashed JSON response"
+messages = [
+  "Fetching an unpublished draft returned 500 instead of null for the publish date.",
+  "Changed the struct field to a nullable time pointer with omitempty.",
+  "Draft endpoint works now?",
+  "Returns clean JSON.",
+]
+query = "draft_row_scanner.go"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "api/store/draft_row_scanner.go"
+command = "go test ./api/store -run TestDraftNullTime"
+output = "PASS ok api/store 0.03s"
+
+[[scenario]]
+id = "tt-sh-health"
+class = "tool_text"
+split = "tune"
+title = "Health probe hung when backend stalled"
+messages = [
+  "The monitoring probe waited forever whenever the backend stopped answering.",
+  "Added explicit connect and max-time flags so hung checks fail within five seconds.",
+  "Alert fires promptly now?",
+  "Triggered in six seconds during the test.",
+]
+query = "probe_edge_health.sh"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "ops/monitors/probe_edge_health.sh"
+command = "bash ops/monitors/probe_edge_health.sh --dry-run"
+output = "probe ok (142 ms)"
+
+[[scenario]]
+id = "tt-rb-mail"
+class = "tool_text"
+split = "held-out"
+title = "Password reset link expired immediately"
+messages = [
+  "Users clicking a password reset link five seconds later saw an expired error.",
+  "The expiry check compared UTC against local server time. Normalized both to UTC.",
+  "Verified end to end?",
+  "Reset flow works cleanly.",
+]
+query = "reset_token_expiry.rb"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "app/mailers/reset_token_expiry.rb"
+command = "bundle exec rspec spec/mailers/reset_token_expiry_spec.rb"
+output = "6 examples, 0 failures"
+
+[[scenario]]
+id = "tt-c-cmake"
+class = "tool_text"
+split = "tune"
+title = "Static library missed debug symbols"
+messages = [
+  "Crash dumps from the native audio library showed only hex addresses.",
+  "Enabled separate debug symbol generation in the release build configuration.",
+  "Stack traces readable now?",
+  "Full file and line numbers appear.",
+]
+query = "audio_dsp_symbols.cmake"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "native/cmake/audio_dsp_symbols.cmake"
+command = "cmake --build build --target audio_dsp"
+output = "Built target audio_dsp"
+
+[[scenario]]
+id = "tt-lua-redis"
+class = "tool_text"
+split = "held-out"
+title = "Token bucket leaked fractional tokens"
+messages = [
+  "Burst traffic slipped past the limiter by about 15%.",
+  "The script rounded elapsed milliseconds down to whole seconds before refilling. Switched to millisecond math.",
+  "Rate exact now?",
+  "Within 1% across a 60-second load test.",
+]
+query = "sliding_bucket_refill.lua"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "scripts/redis/sliding_bucket_refill.lua"
+command = "redis-cli --eval scripts/redis/sliding_bucket_refill.lua"
+output = "100"
+
+[[scenario]]
+id = "tt-py-yaml"
+class = "tool_text"
+split = "tune"
+title = "Country code NO parsed as boolean false"
+messages = [
+  "Norway disappeared from the shipping zone list after the config edit.",
+  "YAML 1.1 parsed bare NO as false. Quoted all country codes and switched to a strict loader.",
+  "All countries present?",
+  "All 34 shipping zones load properly.",
+]
+query = "shipping_zones_loader.py"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "config/shipping_zones_loader.py"
+command = "pytest config/test_shipping_zones_loader.py"
+output = "9 passed"
+
+[[scenario]]
+id = "tt-ts-cookie"
+class = "tool_text"
+split = "held-out"
+title = "Sign-out left session cookie on subdomain"
+messages = [
+  "Logging out on the main site left the user signed in on the docs subdomain.",
+  "The clear-cookie call omitted the parent domain attribute. Matched the exact domain used at sign-in.",
+  "Clears both now?",
+  "Confirmed in Chrome and Firefox.",
+]
+query = "clear_session_cookie.ts"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "src/auth/clear_session_cookie.ts"
+command = "bun test clear_session_cookie.test.ts"
+output = "7 pass, 0 fail"
+
+[[scenario]]
+id = "tt-sql-idx"
+class = "tool_text"
+split = "tune"
+title = "Activity feed query scanned whole table"
+messages = [
+  "Loading the team activity feed took 3.2 seconds on busy accounts.",
+  "The composite index had descending timestamp without matching the filter column order. Rebuilt the index concurrently.",
+  "Latency now?",
+  "Down to 14 ms.",
+]
+query = "idx_feed_team_created.sql"
+[[scenario.tool_calls]]
+name = "Bash"
+file = "db/indexes/idx_feed_team_created.sql"
+command = "psql -f db/indexes/idx_feed_team_created.sql"
+output = "CREATE INDEX"
+
+[[scenario]]
+id = "tt-go-zip"
+class = "tool_text"
+split = "held-out"
+title = "Archive unpacker allowed parent paths"
+messages = [
+  "Security review flagged a path-traversal risk in the bundle extractor.",
+  "Added a canonical path prefix check before creating any extracted file and rejected symlinks.",
+  "Added a hostile archive test?",
+  "Yes, traversal entries are refused.",
+]
+query = "safe_tar_extract.go"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "pkg/archive/safe_tar_extract.go"
+command = "go test ./pkg/archive -run TestRejectTraversal"
+output = "PASS ok pkg/archive 0.02s"
+
+[[scenario]]
+id = "tt-rs-clap"
+class = "tool_text"
+split = "tune"
+title = "CLI rejected negative offset flag"
+messages = [
+  "Passing a negative number to the offset option failed with an unknown flag error.",
+  "Enabled allow-hyphen-values on that argument definition.",
+  "Works now?",
+  "Tested with -10 and -1.",
+]
+query = "cli_offset_flags.rs"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "src/cli/cli_offset_flags.rs"
+command = "cargo test cli_offset_flags"
+output = "test result: ok. 5 passed"
+
+[[scenario]]
+id = "tt-es-nginx"
+class = "tool_text"
+split = "held-out"
+title = "Subida de archivos grandes daba error 413"
+messages = [
+  "Los clientes no podían adjuntar informes de más de 2 MB.",
+  "El límite de cuerpo en el balanceador estaba en el valor por defecto. Subido a 25 MB solo en la ruta de adjuntos.",
+  "¿Comprobado con 15 MB?",
+  "Subido sin problemas.",
+]
+query = "limites_subida_adjuntos.conf"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "deploy/nginx/limites_subida_adjuntos.conf"
+command = "nginx -t"
+output = "test is successful"
+
+[[scenario]]
+id = "tt-py-retry"
+class = "tool_text"
+split = "tune"
+title = "API client retried 401 forever"
+messages = [
+  "An expired API key caused the sync job to loop for an hour.",
+  "Restricted automatic retries to 429 and 5xx status codes and aborted immediately on 401.",
+  "Fails fast now?",
+  "Exits in under a second with a clear message.",
+]
+query = "http_backoff_policy.py"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "src/clients/http_backoff_policy.py"
+command = "pytest tests/test_http_backoff_policy.py"
+output = "10 passed"
+
+[[scenario]]
+id = "tt-ts-csv"
+class = "tool_text"
+split = "held-out"
+title = "Exported cells triggered spreadsheet formulas"
+messages = [
+  "Security audit flagged unescaped leading equals signs in user-supplied fields.",
+  "Prefixed values starting with formula characters with a single quote during serialization.",
+  "Verified in LibreOffice?",
+  "Renders as plain text.",
+]
+query = "escape_sheet_cells.ts"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "src/export/escape_sheet_cells.ts"
+command = "bun test escape_sheet_cells.test.ts"
+output = "8 pass, 0 fail"
+
+[[scenario]]
+id = "tt-sh-cron"
+class = "tool_text"
+split = "tune"
+title = "Two backup runs overlapped on Sunday"
+messages = [
+  "When the weekly full backup took longer than an hour, the hourly incremental started on top of it.",
+  "Wrapped the runner with flock so a second run exits cleanly if the lock is held.",
+  "Tested overlap?",
+  "Second invocation exited immediately.",
+]
+query = "flock_snapshot_guard.sh"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "ops/backup/flock_snapshot_guard.sh"
+command = "shellcheck ops/backup/flock_snapshot_guard.sh"
+output = "0 issues"
+
+[[scenario]]
+id = "tt-go-tz"
+class = "tool_text"
+split = "held-out"
+title = "Scratch container missing timezone data"
+messages = [
+  "Loading named timezones failed inside the minimal production container.",
+  "Imported the embedded tzdata package so the binary carries zoneinfo without OS files.",
+  "Container stays small?",
+  "Added only 450 KB.",
+]
+query = "embed_tzdata_init.go"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "cmd/server/embed_tzdata_init.go"
+command = "go test ./cmd/server -run TestLoadZone"
+output = "PASS ok cmd/server 0.01s"
+
+[[scenario]]
+id = "tt-rs-mmap"
+class = "tool_text"
+split = "tune"
+title = "Empty file panicked during index open"
+messages = [
+  "Opening a zero-byte segment file crashed the search daemon on startup.",
+  "Added an early length check to treat empty files as empty segments before reading headers.",
+  "Daemon boots cleanly now?",
+  "Added a regression test for zero-byte files.",
+]
+query = "open_segment_header.rs"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "src/index/open_segment_header.rs"
+command = "cargo test open_segment_header"
+output = "test result: ok. 6 passed"
+
+[[scenario]]
+id = "tt-py-utf8"
+class = "tool_text"
+split = "held-out"
+title = "Log tailer crashed on invalid byte"
+messages = [
+  "A binary line in stdout crashed the log collector with a decode error.",
+  "Opened the stream with errors=replace so malformed bytes become replacement characters instead of raising.",
+  "Tested with random bytes?",
+  "Stream continues without dropping lines.",
+]
+query = "tail_utf8_stream.py"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "agent/tail_utf8_stream.py"
+command = "pytest agent/test_tail_utf8_stream.py"
+output = "7 passed"
+
+[[scenario]]
+id = "tt-es-mail"
+class = "tool_text"
+split = "tune"
+title = "Los correos de factura salían sin asunto en móviles"
+messages = [
+  "Algunos clientes de correo móvil mostraban el asunto vacío cuando llevaba tilde.",
+  "El encabezado no estaba codificado en RFC 2047. Aplicada la codificación UTF-8 en el generador.",
+  "¿Se ve bien en iPhone?",
+  "Probado en iOS y Gmail.",
+]
+query = "codificar_asunto_mime.py"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "correo/codificar_asunto_mime.py"
+command = "pytest correo/test_codificar_asunto_mime.py"
+output = "6 passed"
+
+[[scenario]]
+id = "tt-es-cache"
+class = "tool_text"
+split = "held-out"
+title = "La caché de precios devolvía monedas mezcladas"
+messages = [
+  "Un usuario en México vio precios en euros durante cinco minutos.",
+  "La clave de caché incluía el país pero no el código de divisa. Añadida la divisa a la clave.",
+  "¿Purgada la caché vieja?",
+  "Purgada y comprobada.",
+]
+query = "clave_cache_divisas.ts"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "src/catalogo/clave_cache_divisas.ts"
+command = "bun test clave_cache_divisas.test.ts"
+output = "9 pass, 0 fail"
+
+[[scenario]]
+id = "tt-ts-debounce"
+class = "tool_text"
+split = "tune"
+title = "Search box fired requests out of order"
+messages = [
+  "Typing quickly showed results from an earlier, slower request over the latest query.",
+  "Attached an AbortController to each search call and cancelled the previous request on every keystroke.",
+  "No more stale results?",
+  "Verified with artificial 800 ms jitter.",
+]
+query = "abort_stale_search.ts"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "web/hooks/abort_stale_search.ts"
+command = "bun test abort_stale_search.test.ts"
+output = "5 pass, 0 fail"
+
+[[scenario]]
+id = "tt-go-grace"
+class = "tool_text"
+split = "held-out"
+title = "Worker dropped in-flight jobs on SIGTERM"
+messages = [
+  "Deploying a new version aborted running jobs mid-write.",
+  "Hooked SIGTERM to stop polling new work and wait up to 25 seconds for active handlers to finish.",
+  "Zero dropped jobs on deploy?",
+  "Verified in staging rollout.",
+]
+query = "drain_active_jobs.go"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "cmd/worker/drain_active_jobs.go"
+command = "go test ./cmd/worker -run TestGracefulDrain"
+output = "PASS ok cmd/worker 0.21s"
+
+[[scenario]]
+id = "tt-sql-view"
+class = "tool_text"
+split = "tune"
+title = "Reporting role could read private notes"
+messages = [
+  "The read-only analytics account had access to internal support comments.",
+  "Created a restricted view omitting internal columns and revoked direct access to the base table.",
+  "Verified permissions?",
+  "Analytics role sees only public fields.",
+]
+query = "grant_public_metrics_view.sql"
+[[scenario.tool_calls]]
+name = "Bash"
+file = "db/roles/grant_public_metrics_view.sql"
+command = "psql -f db/roles/grant_public_metrics_view.sql"
+output = "GRANT"
+
+[[scenario]]
+id = "tt-rs-path"
+class = "tool_text"
+split = "held-out"
+title = "Config loader ignored tilde on macOS"
+messages = [
+  "Writing a path starting with a tilde in the config file looked for a literal folder in the current directory.",
+  "Expanded leading tilde against the home directory before opening the file.",
+  "Added a test?",
+  "Tested both absolute and home-relative paths.",
+]
+query = "expand_home_tilde.rs"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "src/config/expand_home_tilde.rs"
+command = "cargo test expand_home_tilde"
+output = "test result: ok. 5 passed"
+
+[[scenario]]
+id = "tt-py-lock"
+class = "tool_text"
+split = "tune"
+title = "Cache stampede on cold boot"
+messages = [
+  "Restarting the app sent 80 identical queries to the database at once.",
+  "Added single-flight request coalescing so concurrent callers share one in-progress fetch.",
+  "DB load flat on restart?",
+  "Only one query ran on cold start.",
+]
+query = "singleflight_cache_fill.py"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "src/cache/singleflight_cache_fill.py"
+command = "pytest tests/test_singleflight_cache_fill.py"
+output = "6 passed"
+
+[[scenario]]
+id = "tt-ts-dates"
+class = "tool_text"
+split = "held-out"
+title = "Week picker started on Sunday for European users"
+messages = [
+  "European customers asked why the calendar week started on Sunday.",
+  "Read the user's locale first-day-of-week instead of hardcoding zero.",
+  "Looks right for en-GB and es-ES?",
+  "Both start on Monday now.",
+]
+query = "locale_week_start.ts"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "web/calendar/locale_week_start.ts"
+command = "bun test locale_week_start.test.ts"
+output = "10 pass, 0 fail"
+
+[[scenario]]
+id = "tt-go-gzip"
+class = "tool_text"
+split = "tune"
+title = "Decompressor vulnerable to zip bomb"
+messages = [
+  "A tiny malicious upload could expand to gigabytes in memory during gunzip.",
+  "Wrapped the gzip reader in an io.LimitReader capped at 32 MB and returned 413 when exceeded.",
+  "Tested with a 100 MB zero-filled gzip?",
+  "Rejected cleanly at 32 MB.",
+]
+query = "bounded_gunzip_reader.go"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "internal/http/bounded_gunzip_reader.go"
+command = "go test ./internal/http -run TestGunzipLimit"
+output = "PASS ok internal/http 0.05s"
+
+[[scenario]]
+id = "tt-rs-json"
+class = "tool_text"
+split = "held-out"
+title = "Unknown config key silently ignored"
+messages = [
+  "A typo in a setting name went unnoticed and fell back to the default.",
+  "Added deny_unknown_fields on the config struct so typos fail fast at startup.",
+  "Error message clear?",
+  "Names the bad key and line number.",
+]
+query = "strict_toml_schema.rs"
+[[scenario.tool_calls]]
+name = "Edit"
+file = "src/config/strict_toml_schema.rs"
+command = "cargo test strict_toml_schema"
+output = "test result: ok. 7 passed"

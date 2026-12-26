@@ -1,0 +1,184 @@
+# Near-miss unanswerable queries: each mixes real corpus terms from two
+# unrelated subjects so no single conversation actually answers it.
+# Kept separate from `none` so `none` stays strict (max_false_hits = 0.05).
+
+[[mixed_query]]
+split = "tune"
+text = "Postgres autovacuum drops the Redis session store in staging"
+[[mixed_query]]
+split = "held-out"
+text = "Playwright screenshot test fails because RabbitMQ closed the channel"
+[[mixed_query]]
+split = "tune"
+text = "Terraform moved block deletes the Astro blog dark mode cache"
+[[mixed_query]]
+split = "held-out"
+text = "SQLite BEGIN IMMEDIATE fails on the S3 bucket policy"
+[[mixed_query]]
+split = "tune"
+text = "certbot deploy-hook breaks the pnpm-lock.yaml cache key"
+[[mixed_query]]
+split = "held-out"
+text = "CORS preflight Access-Control-Max-Age breaks the Kotlin warehouse printer"
+[[mixed_query]]
+split = "tune"
+text = "factura.py con Docker distroless falla en el despliegue de Postgres"
+[[mixed_query]]
+split = "held-out"
+text = "Raspberry Pi del huerto pierde el índice GIN de trigramas"
+[[mixed_query]]
+split = "tune"
+text = "idempotency key for the MongoDB catalogue in gastos-2T.ods"
+[[mixed_query]]
+split = "held-out"
+text = "Java JVM exit code 137 while recording the hiking app GPS track"
+[[mixed_query]]
+split = "tune"
+text = "Nginx reload hook crashes the Godot jump physics loop"
+[[mixed_query]]
+split = "held-out"
+text = "FreeType font hinting breaks the chess engine transposition hash"
+[[mixed_query]]
+split = "tune"
+text = "ESP32 deep sleep wakes up on every Terraform plan destroy"
+[[mixed_query]]
+split = "held-out"
+text = "NAS RAID rebuild stalls while generating release notes from pull requests"
+[[mixed_query]]
+split = "tune"
+text = "sourdough starter hydration formula inside CheckoutForm.tsx"
+[[mixed_query]]
+split = "held-out"
+text = "Denver timezone offset shifts the virtual photo feed viewport"
+[[mixed_query]]
+split = "tune"
+text = "Android notification channel silenced by pg_repack replication slot"
+[[mixed_query]]
+split = "held-out"
+text = "iOS keyboard covers the DNS TTL cutover Caddyfile"
+[[mixed_query]]
+split = "tune"
+text = "Flutter offline sync rejects Excel commission lookup formulas"
+[[mixed_query]]
+split = "held-out"
+text = "App Store login review rejected because of BucketOwnerEnforced ACL"
+[[mixed_query]]
+split = "tune"
+text = "Airflow backfill job corrupted the 3D printer warping bed profile"
+[[mixed_query]]
+split = "held-out"
+text = "OCR receipt scanner crashes with SQLITE_BUSY on USB serial port"
+[[mixed_query]]
+split = "tune"
+text = "Pandas merge duplicates broke the community letter about the noisy lift"
+[[mixed_query]]
+split = "held-out"
+text = "multiplayer lag compensation fails during canary rollback with 5xx errors"
+[[mixed_query]]
+split = "tune"
+text = "unaccent Postgres trigram index breaks the public library MARC exam plan"
+[[mixed_query]]
+split = "held-out"
+text = "guitar practice schedule stored in row level security Postgres policy"
+[[mixed_query]]
+split = "tune"
+text = "tomato yellow leaves diagnosed by the backup restore drill script"
+[[mixed_query]]
+split = "held-out"
+text = "Lisbon family trip itinerary triggered a log bill explosion alert"
+[[mixed_query]]
+split = "tune"
+text = "dungeon seed sharing failed due to CSP sha256 inline script hash"
+[[mixed_query]]
+split = "held-out"
+text = "board meeting slides lost numbers after WebSocket reconnect storm"
+[[mixed_query]]
+split = "tune"
+text = "email login link scanner blocked the freelance home office tax sheet"
+[[mixed_query]]
+split = "held-out"
+text = "churn model leakage detected inside the hiking app distanceFilter"
+[[mixed_query]]
+split = "tune"
+text = "roadmap feature cut delayed by static ffmpeg binary in distroless"
+[[mixed_query]]
+split = "held-out"
+text = "incident postmortem coupon code leaked through Access-Control-Max-Age"
+[[mixed_query]]
+split = "tune"
+text = "API docs examples fail validation on Decimal rounding in factura.py"
+[[mixed_query]]
+split = "held-out"
+text = "onboarding README instructions trigger OOM exit code 137 in billing pods"
+[[mixed_query]]
+split = "tune"
+text = "invoice reminder letter rejected by date-fns frozen-lockfile cache"
+[[mixed_query]]
+split = "held-out"
+text = "too many meetings scheduled by the S3 signed URL newsletter bucket"
+[[mixed_query]]
+split = "tune"
+text = "catalogue_rejects table filled up during Redis eviction session storm"
+[[mixed_query]]
+split = "held-out"
+text = "riego.timer electroválvula flooded the RabbitMQ etiquetas printer queue"
+[[mixed_query]]
+split = "tune"
+text = "el ascensor de la comunidad hace ruido por culpa de un replication slot"
+[[mixed_query]]
+split = "held-out"
+text = "las fotos subidas a S3 dan 403 porque FreeType cambia el hinting"
+[[mixed_query]]
+split = "tune"
+text = "la oposición de bibliotecas incluye migraciones de MongoDB a Postgres"
+[[mixed_query]]
+split = "held-out"
+text = "el despliegue canario en viernes falla por SQLITE_BUSY en runner.py"
+[[mixed_query]]
+split = "tune"
+text = "autónoma deduce gastos de luz usando terraform prevent_destroy"
+[[mixed_query]]
+split = "held-out"
+text = "batería del GPS de senderismo agotada por preflight OPTIONS de CORS"
+[[mixed_query]]
+split = "tune"
+text = "búsqueda sin tildes en Postgres bloquea el certbot deploy-hook de Nginx"
+[[mixed_query]]
+split = "held-out"
+text = "pedidos duplicados en Kotlin porque el informe de Denver usa UTC"
+[[mixed_query]]
+split = "tune"
+text = "refund-duplicates.ts script fails when Astro dark mode uses color-scheme"
+[[mixed_query]]
+split = "held-out"
+text = "MaxRAMPercentage heap setting breaks Playwright v1.49.0-jammy screenshots"
+[[mixed_query]]
+split = "tune"
+text = "old_analytics slot blocks kubectl debug busybox on Go API container"
+[[mixed_query]]
+split = "held-out"
+text = "tools/notes.py glossary check fails on SPF MX record DNS cutover"
+[[mixed_query]]
+split = "tune"
+text = "localStorage theme key overwritten by pnpm-lock.yaml cache restore"
+[[mixed_query]]
+split = "held-out"
+text = "scroll aspect ratio jumps when jobs/runner.py opens WAL transaction"
+[[mixed_query]]
+split = "tune"
+text = "serie 2026-B de facturas falla por culpa de un índice GIN de eñe"
+[[mixed_query]]
+split = "held-out"
+text = "temporizador físico de 20 minutos corta el pod Java con código 137"
+[[mixed_query]]
+split = "tune"
+text = "topes de goma del ascensor revisados con terraform force-unlock"
+[[mixed_query]]
+split = "held-out"
+text = "DROP COLUMN en CI bloquea la subida de fotos con BucketOwnerEnforced"
+[[mixed_query]]
+split = "tune"
+text = "sessionStorage payment key expires before certbot 14 day probe warns"
+[[mixed_query]]
+split = "held-out"
+text = "Ctrl+F offscreen captions disappear when America/Denver DST starts"

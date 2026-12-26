@@ -1,0 +1,1305 @@
+# Near-duplicate conversations: forks, resumed sessions, and imported copies
+# sharing opening messages. The query asks for the detail that identifies the
+# right branch or continuation rather than the earlier or sibling copies.
+
+[[scenario]]
+id = "nd-fork-oauth"
+class = "near_dup"
+split = "tune"
+title = "OAuth token refresh race condition"
+messages = [
+  "Concurrent API calls trigger two OAuth refresh requests at the same time and invalidate the session.",
+  "Let's serialize the refresh call with a single in-flight promise.",
+  "That fixed the browser, but the mobile worker still races across two processes.",
+  "Switched the lock to a Redis SETNX key `oauth_refresh_lock` with a 15-second TTL and backoff retry.",
+]
+query = "OAuth token refresh race Redis SETNX lock"
+[[scenario.decoys]]
+forked = true
+title = "OAuth token refresh race condition"
+messages = [
+  "Concurrent API calls trigger two OAuth refresh requests at the same time and invalidate the session.",
+  "Let's serialize the refresh call with a single in-flight promise.",
+  "Tried an in-memory mutex, still seeing occasional 401s on restart.",
+  "Let's pause here and investigate logs tomorrow.",
+]
+[[scenario.decoys]]
+forked = true
+title = "OAuth token refresh race condition (retry)"
+messages = [
+  "Concurrent API calls trigger two OAuth refresh requests at the same time and invalidate the session.",
+  "Let's serialize the refresh call with a single in-flight promise.",
+  "Maybe we can refresh five minutes early instead.",
+  "That still fails when two tabs wake from sleep together.",
+]
+[[scenario.decoys]]
+title = "OAuth token refresh race condition (imported)"
+messages = [
+  "Concurrent API calls trigger two OAuth refresh requests at the same time and invalidate the session.",
+  "Let's serialize the refresh call with a single in-flight promise.",
+]
+
+[[scenario]]
+id = "nd-fork-quic"
+class = "near_dup"
+split = "held-out"
+title = "HTTP/2 tunnel disconnects after 5 minutes"
+messages = [
+  "Our bidirectional HTTP/2 tunnel closes silently after five minutes of low traffic.",
+  "The load balancer idle timeout is 300 seconds. We should turn on HTTP/2 keepalive pings.",
+  "The server rejected the client pings with ENHANCE_YOUR_CALM.",
+  "Set `KEEPALIVE_PERMIT_WITHOUT_CALLS` and raised server `MinPingInterval` to 60s.",
+]
+query = "HTTP/2 tunnel disconnects ENHANCE_YOUR_CALM MinPingInterval"
+[[scenario.decoys]]
+forked = true
+title = "HTTP/2 tunnel disconnects after 5 minutes"
+messages = [
+  "Our bidirectional HTTP/2 tunnel closes silently after five minutes of low traffic.",
+  "The load balancer idle timeout is 300 seconds. We should turn on HTTP/2 keepalive pings.",
+  "Client pings sent every 10 seconds, testing now.",
+  "Still disconnecting in staging.",
+]
+[[scenario.decoys]]
+forked = true
+title = "HTTP/2 tunnel disconnects after 5 minutes (attempt 2)"
+messages = [
+  "Our bidirectional HTTP/2 tunnel closes silently after five minutes of low traffic.",
+  "The load balancer idle timeout is 300 seconds. We should turn on HTTP/2 keepalive pings.",
+  "Could we raise the load balancer timeout to 3600 instead?",
+  "Ops said 300s is the hard ceiling on that gateway.",
+]
+[[scenario.decoys]]
+title = "HTTP/2 tunnel disconnects after 5 minutes (copy)"
+messages = [
+  "Our bidirectional HTTP/2 tunnel closes silently after five minutes of low traffic.",
+  "The load balancer idle timeout is 300 seconds.",
+]
+
+[[scenario]]
+id = "nd-fork-cache"
+class = "near_dup"
+split = "tune"
+title = "CDN serves stale JSON after publish"
+messages = [
+  "Editors publish a new article and the CDN still serves the old JSON for ten minutes.",
+  "We should add a surrogate key header and purge on publish.",
+  "Purging by URL missed the localized variants.",
+  "Added `Surrogate-Key: article-<id>` so one purge call clears every locale together.",
+]
+query = "CDN stale JSON Surrogate-Key locale purge"
+[[scenario.decoys]]
+forked = true
+title = "CDN serves stale JSON after publish"
+messages = [
+  "Editors publish a new article and the CDN still serves the old JSON for ten minutes.",
+  "We should add a surrogate key header and purge on publish.",
+  "Tried lowering max-age to 30 seconds.",
+  "Origin CPU jumped too much.",
+]
+[[scenario.decoys]]
+forked = true
+title = "CDN serves stale JSON after publish (resumed)"
+messages = [
+  "Editors publish a new article and the CDN still serves the old JSON for ten minutes.",
+  "We should add a surrogate key header and purge on publish.",
+  "Where are the API credentials for the CDN?",
+  "Need to ask infra for a purge token.",
+]
+[[scenario.decoys]]
+title = "CDN serves stale JSON after publish (backup)"
+messages = [
+  "Editors publish a new article and the CDN still serves the old JSON for ten minutes.",
+  "Checking the Cache-Control header first.",
+]
+
+[[scenario]]
+id = "nd-fork-queue"
+class = "near_dup"
+split = "held-out"
+title = "Dead letter queue fills up overnight"
+messages = [
+  "Over 400 jobs landed in the dead letter queue overnight with serialization errors.",
+  "A new optional field was missing on messages queued before the deploy.",
+  "Can we replay them without losing order?",
+  "Added `#[serde(default)]` on `priority_tier` and ran `dlq-replay --batch 50`.",
+]
+query = "dead letter queue priority_tier dlq-replay"
+[[scenario.decoys]]
+forked = true
+title = "Dead letter queue fills up overnight"
+messages = [
+  "Over 400 jobs landed in the dead letter queue overnight with serialization errors.",
+  "A new optional field was missing on messages queued before the deploy.",
+  "Checking if we can roll back the worker image.",
+  "Rolling back breaks the newer messages already in flight.",
+]
+[[scenario.decoys]]
+forked = true
+title = "Dead letter queue fills up overnight (draft)"
+messages = [
+  "Over 400 jobs landed in the dead letter queue overnight with serialization errors.",
+  "A new optional field was missing on messages queued before the deploy.",
+  "Let's inspect one raw payload first.",
+  "It is missing two keys.",
+]
+[[scenario.decoys]]
+title = "Dead letter queue fills up overnight (copy)"
+messages = [
+  "Over 400 jobs landed in the dead letter queue overnight with serialization errors.",
+  "Investigating the worker logs now.",
+]
+
+[[scenario]]
+id = "nd-fork-pdf"
+class = "near_dup"
+split = "tune"
+title = "Invoice renderer runs out of memory on large ledgers"
+messages = [
+  "Rendering a 10,000-row ledger to a printable statement crashes the container with OOM.",
+  "Headless Chromium builds the entire DOM before printing.",
+  "What if we switch libraries?",
+  "Rewrote the statement builder with Typst streaming chunks; peak memory dropped to 65 MB.",
+]
+query = "Chromium OOM Typst streaming chunks 65 MB"
+[[scenario.decoys]]
+forked = true
+title = "Invoice renderer runs out of memory on large ledgers"
+messages = [
+  "Rendering a 10,000-row ledger to a printable statement crashes the container with OOM.",
+  "Headless Chromium builds the entire DOM before printing.",
+  "Tried raising container RAM to 4 GB.",
+  "Still crashes on 30,000-row statements.",
+]
+[[scenario.decoys]]
+forked = true
+title = "Invoice renderer runs out of memory on large ledgers (v2)"
+messages = [
+  "Rendering a 10,000-row ledger to a printable statement crashes the container with OOM.",
+  "Headless Chromium builds the entire DOM before printing.",
+  "Could we split into 50-page chunks and merge with qpdf?",
+  "Page numbers break across splits.",
+]
+[[scenario.decoys]]
+title = "Invoice renderer runs out of memory on large ledgers (archive)"
+messages = [
+  "Rendering a 10,000-row ledger to a printable statement crashes the container with OOM.",
+  "Reproducing locally with a fixture.",
+]
+
+[[scenario]]
+id = "nd-fork-sqlite"
+class = "near_dup"
+split = "held-out"
+title = "SQLite WAL file grows to 12 GB"
+messages = [
+  "The SQLite WAL file grew to 12 GB and never shrinks.",
+  "A long-running reader is holding an old snapshot open, blocking checkpoints.",
+  "Found the culprit?",
+  "The metrics exporter kept a prepared statement open forever; closing it let `PRAGMA wal_checkpoint(TRUNCATE)` reclaim 11.8 GB.",
+]
+query = "SQLite WAL 12 GB metrics exporter wal_checkpoint TRUNCATE"
+[[scenario.decoys]]
+forked = true
+title = "SQLite WAL file grows to 12 GB"
+messages = [
+  "The SQLite WAL file grew to 12 GB and never shrinks.",
+  "A long-running reader is holding an old snapshot open, blocking checkpoints.",
+  "Tried setting journal_size_limit.",
+  "Still stuck at 12 GB while the reader is alive.",
+]
+[[scenario.decoys]]
+forked = true
+title = "SQLite WAL file grows to 12 GB (resumed)"
+messages = [
+  "The SQLite WAL file grew to 12 GB and never shrinks.",
+  "A long-running reader is holding an old snapshot open, blocking checkpoints.",
+  "Checking active connections in the pool.",
+  "All web connections look short-lived.",
+]
+[[scenario.decoys]]
+title = "SQLite WAL file grows to 12 GB (copy)"
+messages = [
+  "The SQLite WAL file grew to 12 GB and never shrinks.",
+  "Let's check wal_autocheckpoint first.",
+]
+
+[[scenario]]
+id = "nd-fork-cors"
+class = "near_dup"
+split = "tune"
+title = "WebSocket handshake fails behind Nginx"
+messages = [
+  "WebSocket connections return 400 behind our Nginx reverse proxy.",
+  "Nginx needs Upgrade and Connection headers forwarded.",
+  "Even with those headers, connections drop after 60 seconds.",
+  "Added `proxy_read_timeout 3600s` and `proxy_http_version 1.1` in `ws.conf`.",
+]
+query = "WebSocket Nginx proxy_read_timeout ws.conf"
+[[scenario.decoys]]
+forked = true
+title = "WebSocket handshake fails behind Nginx"
+messages = [
+  "WebSocket connections return 400 behind our Nginx reverse proxy.",
+  "Nginx needs Upgrade and Connection headers forwarded.",
+  "Checking the ingress annotations.",
+  "Still returning 400 on staging.",
+]
+[[scenario.decoys]]
+forked = true
+title = "WebSocket handshake fails behind Nginx (2)"
+messages = [
+  "WebSocket connections return 400 behind our Nginx reverse proxy.",
+  "Nginx needs Upgrade and Connection headers forwarded.",
+  "Is the upstream using TLS?",
+  "No, plain HTTP inside the cluster.",
+]
+[[scenario.decoys]]
+title = "WebSocket handshake fails behind Nginx (imported)"
+messages = [
+  "WebSocket connections return 400 behind our Nginx reverse proxy.",
+  "Let's inspect the access log.",
+]
+
+[[scenario]]
+id = "nd-fork-ci"
+class = "near_dup"
+split = "held-out"
+title = "Rust CI build runs out of disk space"
+messages = [
+  "Our GitHub runner runs out of disk during `cargo test --workspace`.",
+  "Debug symbols in `target/` take 18 GB across all integration tests.",
+  "Will stripping debug info help?",
+  "Set `CARGO_PROFILE_TEST_DEBUG=0` and `CARGO_INCREMENTAL=0`, cutting `target/` to 2.4 GB.",
+]
+query = "Rust CI disk space CARGO_PROFILE_TEST_DEBUG CARGO_INCREMENTAL"
+[[scenario.decoys]]
+forked = true
+title = "Rust CI build runs out of disk space"
+messages = [
+  "Our GitHub runner runs out of disk during `cargo test --workspace`.",
+  "Debug symbols in `target/` take 18 GB across all integration tests.",
+  "Tried deleting `/usr/share/dotnet` before the build.",
+  "Still tight on larger branches.",
+]
+[[scenario.decoys]]
+forked = true
+title = "Rust CI build runs out of disk space (retry)"
+messages = [
+  "Our GitHub runner runs out of disk during `cargo test --workspace`.",
+  "Debug symbols in `target/` take 18 GB across all integration tests.",
+  "Could we use sccache?",
+  "Need a bucket for sccache first.",
+]
+[[scenario.decoys]]
+title = "Rust CI build runs out of disk space (copy)"
+messages = [
+  "Our GitHub runner runs out of disk during `cargo test --workspace`.",
+  "Checking df -h on the runner.",
+]
+
+[[scenario]]
+id = "nd-fork-es-1"
+class = "near_dup"
+split = "tune"
+title = "Migración de contraseñas a Argon2"
+messages = [
+  "Queremos migrar los hashes antiguos de bcrypt a Argon2 sin obligar a cambiar contraseñas.",
+  "Al iniciar sesión verificamos con bcrypt y re-hasheamos con Argon2id.",
+  "¿Qué parámetros usamos para no saturar la CPU?",
+  "Elegimos `m=19456, t=2, p=1` y un límite de concurrencia con semáforo de 8 hilos.",
+]
+query = "Argon2 bcrypt semáforo 19456"
+[[scenario.decoys]]
+forked = true
+title = "Migración de contraseñas a Argon2"
+messages = [
+  "Queremos migrar los hashes antiguos de bcrypt a Argon2 sin obligar a cambiar contraseñas.",
+  "Al iniciar sesión verificamos con bcrypt y re-hasheamos con Argon2id.",
+  "Probé con 64 MB por hash y el servidor se quedó lento.",
+  "Revisamos los parámetros mañana.",
+]
+[[scenario.decoys]]
+forked = true
+title = "Migración de contraseñas a Argon2 (v2)"
+messages = [
+  "Queremos migrar los hashes antiguos de bcrypt a Argon2 sin obligar a cambiar contraseñas.",
+  "Al iniciar sesión verificamos con bcrypt y re-hasheamos con Argon2id.",
+  "¿Guardamos un campo de versión?",
+  "El prefijo `$argon2id$` ya indica el formato.",
+]
+[[scenario.decoys]]
+title = "Migración de contraseñas a Argon2 (copia)"
+messages = [
+  "Queremos migrar los hashes antiguos de bcrypt a Argon2 sin obligar a cambiar contraseñas.",
+  "Revisando las librerías disponibles.",
+]
+
+[[scenario]]
+id = "nd-fork-es-2"
+class = "near_dup"
+split = "held-out"
+title = "Exportación contable rechazada por el banco"
+messages = [
+  "El fichero SEPA XML de remesas fue rechazado por el banco sin detalle.",
+  "Vamos a validarlo contra el esquema XSD pain.001.001.03.",
+  "¿Qué etiqueta fallaba?",
+  "El campo `EndToEndId` tenía acentos y más de 35 caracteres; ahora se normaliza a ASCII y se recorta.",
+]
+query = "SEPA XML EndToEndId 35 caracteres ASCII"
+[[scenario.decoys]]
+forked = true
+title = "Exportación contable rechazada por el banco"
+messages = [
+  "El fichero SEPA XML de remesas fue rechazado por el banco sin detalle.",
+  "Vamos a validarlo contra el esquema XSD pain.001.001.03.",
+  "El total de control parece correcto.",
+  "Sigo buscando el error de esquema.",
+]
+[[scenario.decoys]]
+forked = true
+title = "Exportación contable rechazada por el banco (2)"
+messages = [
+  "El fichero SEPA XML de remesas fue rechazado por el banco sin detalle.",
+  "Vamos a validarlo contra el esquema XSD pain.001.001.03.",
+  "¿Puede ser la fecha de ejecución en domingo?",
+  "La movimos a lunes y sigue rechazando.",
+]
+[[scenario.decoys]]
+title = "Exportación contable rechazada por el banco (copia)"
+messages = [
+  "El fichero SEPA XML de remesas fue rechazado por el banco sin detalle.",
+  "Descargando el XSD oficial.",
+]
+
+[[scenario]]
+id = "nd-fork-k8s"
+class = "near_dup"
+split = "tune"
+title = "Pod readiness probe fails during rolling deploy"
+messages = [
+  "Rolling deploys return brief 502 errors for five seconds after a pod terminates.",
+  "Kubernetes removes the pod IP from kube-proxy asynchronously while SIGTERM already stops the app.",
+  "Still seeing 502s after adding graceful shutdown.",
+  "Added `preStop: exec: sleep 5` in `deployment.yaml` so the pod keeps serving while endpoints propagate.",
+]
+query = "rolling deploy 502 preStop sleep 5"
+[[scenario.decoys]]
+forked = true
+title = "Pod readiness probe fails during rolling deploy"
+messages = [
+  "Rolling deploys return brief 502 errors for five seconds after a pod terminates.",
+  "Kubernetes removes the pod IP from kube-proxy asynchronously while SIGTERM already stops the app.",
+  "Tried raising terminationGracePeriodSeconds to 60.",
+  "Still seeing 502s right when the pod starts exiting.",
+]
+[[scenario.decoys]]
+forked = true
+title = "Pod readiness probe fails during rolling deploy (2)"
+messages = [
+  "Rolling deploys return brief 502 errors for five seconds after a pod terminates.",
+  "Kubernetes removes the pod IP from kube-proxy asynchronously while SIGTERM already stops the app.",
+  "Checked readinessProbe periodSeconds.",
+  "Lowering periodSeconds did not stop the termination race.",
+]
+[[scenario.decoys]]
+title = "Pod readiness probe fails during rolling deploy (copy)"
+messages = [
+  "Rolling deploys return brief 502 errors for five seconds after a pod terminates.",
+  "Looking at ingress logs now.",
+]
+
+[[scenario]]
+id = "nd-fork-nats"
+class = "near_dup"
+split = "held-out"
+title = "JetStream worker redelivers jobs every minute"
+messages = [
+  "The billing JetStream worker redelivers the same job every minute under load.",
+  "Processing a large batch takes longer than `AckWait`.",
+  "Lowering batch size alone was not enough on spikes.",
+  "Dropped `MaxAckPending` from 500 to 50 and sent periodic `+WPI` in-progress heartbeats.",
+]
+query = "JetStream redelivers MaxAckPending 50 heartbeats"
+[[scenario.decoys]]
+forked = true
+title = "JetStream worker redelivers jobs every minute"
+messages = [
+  "The billing JetStream worker redelivers the same job every minute under load.",
+  "Processing a large batch takes longer than `AckWait`.",
+  "Checked server CPU and disk I/O.",
+  "Broker metrics look normal.",
+]
+[[scenario.decoys]]
+forked = true
+title = "JetStream worker redelivers jobs every minute (retry)"
+messages = [
+  "The billing JetStream worker redelivers the same job every minute under load.",
+  "Processing a large batch takes longer than `AckWait`.",
+  "Tried adding two more worker pods.",
+  "Redeliveries still happen on heavy subjects.",
+]
+[[scenario.decoys]]
+title = "JetStream worker redelivers jobs every minute (imported)"
+messages = [
+  "The billing JetStream worker redelivers the same job every minute under load.",
+  "Inspecting pending ack metrics.",
+]
+
+[[scenario]]
+id = "nd-fork-stripe"
+class = "near_dup"
+split = "tune"
+title = "Subscription invoice paid twice after webhook retry"
+messages = [
+  "Two fulfillment emails went out for the same subscription renewal.",
+  "The webhook handler returned 504 on a slow PDF call so the provider retried.",
+  "We need it idempotent even under parallel retries.",
+  "Stored `event.id` in `processed_webhooks` with a unique constraint and returned 200 before generating the PDF.",
+]
+query = "webhook retry processed_webhooks unique constraint PDF"
+[[scenario.decoys]]
+forked = true
+title = "Subscription invoice paid twice after webhook retry"
+messages = [
+  "Two fulfillment emails went out for the same subscription renewal.",
+  "The webhook handler returned 504 on a slow PDF call so the provider retried.",
+  "Tried raising the HTTP timeout to 30 seconds.",
+  "Still timed out on large enterprise invoices.",
+]
+[[scenario.decoys]]
+forked = true
+title = "Subscription invoice paid twice after webhook retry (2)"
+messages = [
+  "Two fulfillment emails went out for the same subscription renewal.",
+  "The webhook handler returned 504 on a slow PDF call so the provider retried.",
+  "Checking if we can deduplicate in the email service.",
+  "Better to fix at the webhook entry point.",
+]
+[[scenario.decoys]]
+title = "Subscription invoice paid twice after webhook retry (copy)"
+messages = [
+  "Two fulfillment emails went out for the same subscription renewal.",
+  "Looking at webhook delivery logs.",
+]
+
+[[scenario]]
+id = "nd-fork-pgpool"
+class = "near_dup"
+split = "held-out"
+title = "Prepared statements fail through PgBouncer"
+messages = [
+  "After putting PgBouncer in front of Postgres, queries fail with `prepared statement already exists`.",
+  "PgBouncer is in transaction pooling mode, so server connections change between transactions.",
+  "The ORM still tries to reuse named statements.",
+  "Set `prepare_threshold = None` in psycopg3 and enabled `max_prepared_statements = 200` on PgBouncer 1.22.",
+]
+query = "PgBouncer prepared statement prepare_threshold psycopg3"
+[[scenario.decoys]]
+forked = true
+title = "Prepared statements fail through PgBouncer"
+messages = [
+  "After putting PgBouncer in front of Postgres, queries fail with `prepared statement already exists`.",
+  "PgBouncer is in transaction pooling mode, so server connections change between transactions.",
+  "Could we switch to session pooling?",
+  "Session pooling would exhaust our max_connections limit.",
+]
+[[scenario.decoys]]
+forked = true
+title = "Prepared statements fail through PgBouncer (v2)"
+messages = [
+  "After putting PgBouncer in front of Postgres, queries fail with `prepared statement already exists`.",
+  "PgBouncer is in transaction pooling mode, so server connections change between transactions.",
+  "Restarting the app cleared it for five minutes.",
+  "Then the errors came right back.",
+]
+[[scenario.decoys]]
+title = "Prepared statements fail through PgBouncer (copy)"
+messages = [
+  "After putting PgBouncer in front of Postgres, queries fail with `prepared statement already exists`.",
+  "Checking pgbouncer.ini settings.",
+]
+
+[[scenario]]
+id = "nd-fork-s3cors"
+class = "near_dup"
+split = "tune"
+title = "Browser refuses presigned PUT upload"
+messages = [
+  "Direct browser uploads using a presigned S3 PUT URL fail with 403 SignatureDoesNotMatch.",
+  "The browser adds a Content-Type header that was not included in the signed headers.",
+  "Still failing on files with spaces in the filename.",
+  "Signed `content-type` explicitly and passed `Content-Disposition` with RFC 5987 encoding.",
+]
+query = "presigned PUT SignatureDoesNotMatch RFC 5987 Content-Disposition"
+[[scenario.decoys]]
+forked = true
+title = "Browser refuses presigned PUT upload"
+messages = [
+  "Direct browser uploads using a presigned S3 PUT URL fail with 403 SignatureDoesNotMatch.",
+  "The browser adds a Content-Type header that was not included in the signed headers.",
+  "Tried allowing all origins in CORS.",
+  "CORS passed, still getting 403 from S3.",
+]
+[[scenario.decoys]]
+forked = true
+title = "Browser refuses presigned PUT upload (2)"
+messages = [
+  "Direct browser uploads using a presigned S3 PUT URL fail with 403 SignatureDoesNotMatch.",
+  "The browser adds a Content-Type header that was not included in the signed headers.",
+  "Checked clock skew on the API server.",
+  "Server clock is synced with NTP.",
+]
+[[scenario.decoys]]
+title = "Browser refuses presigned PUT upload (copy)"
+messages = [
+  "Direct browser uploads using a presigned S3 PUT URL fail with 403 SignatureDoesNotMatch.",
+  "Reproducing with curl first.",
+]
+
+[[scenario]]
+id = "nd-fork-swift"
+class = "near_dup"
+split = "held-out"
+title = "macOS app notarization rejected by Apple"
+messages = [
+  "Notarytool rejected our macOS release bundle with an invalid signature error.",
+  "A bundled helper binary lacked the hardened runtime flag and secure timestamp.",
+  "Signed the helper separately, still one warning left.",
+  "Added `--options runtime --timestamp` to codesign on `bin/helper-daemon` before signing the outer `.app`.",
+]
+query = "notarytool hardened runtime codesign helper-daemon outer app"
+[[scenario.decoys]]
+forked = true
+title = "macOS app notarization rejected by Apple"
+messages = [
+  "Notarytool rejected our macOS release bundle with an invalid signature error.",
+  "A bundled helper binary lacked the hardened runtime flag and secure timestamp.",
+  "Tried `codesign --deep` on the bundle.",
+  "Apple recommends against `--deep` and it broke entitlements.",
+]
+[[scenario.decoys]]
+forked = true
+title = "macOS app notarization rejected by Apple (retry)"
+messages = [
+  "Notarytool rejected our macOS release bundle with an invalid signature error.",
+  "A bundled helper binary lacked the hardened runtime flag and secure timestamp.",
+  "Checking the Developer ID certificate expiry.",
+  "Certificate is valid until next year.",
+]
+[[scenario.decoys]]
+title = "macOS app notarization rejected by Apple (copy)"
+messages = [
+  "Notarytool rejected our macOS release bundle with an invalid signature error.",
+  "Fetching the notarization JSON log.",
+]
+
+[[scenario]]
+id = "nd-fork-dns"
+class = "near_dup"
+split = "tune"
+title = "Email bounces from corporate domains"
+messages = [
+  "Transactional emails started landing in spam for two corporate customers.",
+  "Our DMARC policy was set to none and the DKIM selector rotated last week.",
+  "SPF still shows a permerror on some checks.",
+  "Flattened two nested includes to stay under the 10-lookup SPF limit and published selector `s2026._domainkey`.",
+]
+query = "email spam SPF 10-lookup limit s2026._domainkey"
+[[scenario.decoys]]
+forked = true
+title = "Email bounces from corporate domains"
+messages = [
+  "Transactional emails started landing in spam for two corporate customers.",
+  "Our DMARC policy was set to none and the DKIM selector rotated last week.",
+  "Checked IP reputation on blocklists.",
+  "Our sending IP is clean.",
+]
+[[scenario.decoys]]
+forked = true
+title = "Email bounces from corporate domains (2)"
+messages = [
+  "Transactional emails started landing in spam for two corporate customers.",
+  "Our DMARC policy was set to none and the DKIM selector rotated last week.",
+  "Testing with mail-tester.",
+  "Score is 7 out of 10.",
+]
+[[scenario.decoys]]
+title = "Email bounces from corporate domains (copy)"
+messages = [
+  "Transactional emails started landing in spam for two corporate customers.",
+  "Checking DNS TXT records.",
+]
+
+[[scenario]]
+id = "nd-fork-es-3"
+class = "near_dup"
+split = "held-out"
+title = "Certificado autofirmado en pruebas locales"
+messages = [
+  "El navegador bloquea el entorno local en HTTPS con error de autoridad desconocida.",
+  "Generamos un certificado con mkcert para `*.local.test`.",
+  "Node y curl siguen rechazando el certificado aunque Chrome lo acepta.",
+  "Exportado `NODE_EXTRA_CA_CERTS` apuntando al `rootCA.pem` de mkcert antes de arrancar el proceso.",
+]
+query = "mkcert NODE_EXTRA_CA_CERTS rootCA.pem local"
+[[scenario.decoys]]
+forked = true
+title = "Certificado autofirmado en pruebas locales"
+messages = [
+  "El navegador bloquea el entorno local en HTTPS con error de autoridad desconocida.",
+  "Generamos un certificado con mkcert para `*.local.test`.",
+  "Probé desactivando la verificación TLS en desarrollo.",
+  "Mejor no desactivar TLS en el código.",
+]
+[[scenario.decoys]]
+forked = true
+title = "Certificado autofirmado en pruebas locales (2)"
+messages = [
+  "El navegador bloquea el entorno local en HTTPS con error de autoridad desconocida.",
+  "Generamos un certificado con mkcert para `*.local.test`.",
+  "¿Firefox usa el almacén del sistema?",
+  "Activado `security.enterprise_roots.enabled` en Firefox.",
+]
+[[scenario.decoys]]
+title = "Certificado autofirmado en pruebas locales (copia)"
+messages = [
+  "El navegador bloquea el entorno local en HTTPS con error de autoridad desconocida.",
+  "Instalando mkcert con brew.",
+]
+
+[[scenario]]
+id = "nd-fork-es-4"
+class = "near_dup"
+split = "tune"
+title = "Subida de imágenes muy lentas en móvil"
+messages = [
+  "Subir fotos desde el móvil tarda veinte segundos en redes 4G.",
+  "La app sube el JPEG original de 9 MB sin redimensionar.",
+  "Al comprimir en el cliente se giraron algunas fotos de iPhone.",
+  "Aplicado `createImageBitmap` con orientación EXIF y salida WebP a 1600px, bajando a 280 KB.",
+]
+query = "fotos móvil createImageBitmap EXIF WebP 1600px"
+[[scenario.decoys]]
+forked = true
+title = "Subida de imágenes muy lentas en móvil"
+messages = [
+  "Subir fotos desde el móvil tarda veinte segundos en redes 4G.",
+  "La app sube el JPEG original de 9 MB sin redimensionar.",
+  "Probamos a subir en paralelo tres fotos.",
+  "En 4G satura el ancho de banda igual.",
+]
+[[scenario.decoys]]
+forked = true
+title = "Subida de imágenes muy lentas en móvil (v2)"
+messages = [
+  "Subir fotos desde el móvil tarda veinte segundos en redes 4G.",
+  "La app sube el JPEG original de 9 MB sin redimensionar.",
+  "¿Podemos comprimir en el servidor?",
+  "Eso no ahorra la subida desde el teléfono.",
+]
+[[scenario.decoys]]
+title = "Subida de imágenes muy lentas en móvil (copia)"
+messages = [
+  "Subir fotos desde el móvil tarda veinte segundos en redes 4G.",
+  "Midiendo tiempos en DevTools.",
+]
+
+[[scenario]]
+id = "nd-fork-es-5"
+class = "near_dup"
+split = "held-out"
+title = "Bloqueo al refrescar vista materializada"
+messages = [
+  "El panel de ventas se congela dos minutos cada hora cuando se refresca la vista materializada.",
+  "Un `REFRESH MATERIALIZED VIEW` normal bloquea todas las lecturas.",
+  "Al añadir `CONCURRENTLY` Postgres dio error.",
+  "Creado un índice único en `(fecha, tienda_id)` para poder ejecutar `REFRESH MATERIALIZED VIEW CONCURRENTLY` sin bloqueos.",
+]
+query = "vista materializada CONCURRENTLY índice único tienda_id"
+[[scenario.decoys]]
+forked = true
+title = "Bloqueo al refrescar vista materializada"
+messages = [
+  "El panel de ventas se congela dos minutos cada hora cuando se refresca la vista materializada.",
+  "Un `REFRESH MATERIALIZED VIEW` normal bloquea todas las lecturas.",
+  "Pensamos en ejecutarlo solo por la noche.",
+  "Ventas necesita datos cada hora.",
+]
+[[scenario.decoys]]
+forked = true
+title = "Bloqueo al refrescar vista materializada (2)"
+messages = [
+  "El panel de ventas se congela dos minutos cada hora cuando se refresca la vista materializada.",
+  "Un `REFRESH MATERIALIZED VIEW` normal bloquea todas las lecturas.",
+  "Revisando si hay consultas lentas dentro de la vista.",
+  "La consulta tarda 90 segundos igualmente.",
+]
+[[scenario.decoys]]
+title = "Bloqueo al refrescar vista materializada (copia)"
+messages = [
+  "El panel de ventas se congela dos minutos cada hora cuando se refresca la vista materializada.",
+  "Midiendo tiempos en Postgres.",
+]
+
+# --- Additional 20 scenarios (10 tune + 10 held-out) to reach 20 per split ---
+
+[[scenario]]
+id = "nd-fork-redis-cluster"
+class = "near_dup"
+split = "tune"
+title = "Redis pipeline fails with CROSSSLOT error"
+messages = [
+  "Batch deletes in Redis cluster fail with `CROSSSLOT Keys in request don't hash to the same slot`.",
+  "Multi-key commands require all keys on the same hash slot.",
+  "How do we keep atomic multi-key ops per tenant?",
+  "Wrapped the tenant ID in curly braces `{tenant:42}:sessions` so hash tags pin every tenant key to one slot.",
+]
+query = "Redis CROSSSLOT curly braces hash tags tenant slot"
+[[scenario.decoys]]
+forked = true
+title = "Redis pipeline fails with CROSSSLOT error"
+messages = [
+  "Batch deletes in Redis cluster fail with `CROSSSLOT Keys in request don't hash to the same slot`.",
+  "Multi-key commands require all keys on the same hash slot.",
+  "Tried sending DEL one key at a time.",
+  "Too slow for 500 keys per request.",
+]
+[[scenario.decoys]]
+title = "Redis pipeline fails with CROSSSLOT error (copy)"
+messages = [
+  "Batch deletes in Redis cluster fail with `CROSSSLOT Keys in request don't hash to the same slot`.",
+  "Checking cluster slot assignments.",
+]
+
+[[scenario]]
+id = "nd-fork-cors-cred"
+class = "near_dup"
+split = "held-out"
+title = "Fetch with credentials fails CORS check"
+messages = [
+  "Browser blocks authenticated fetch requests with `Access-Control-Allow-Origin cannot be wildcard`.",
+  "When `credentials: 'include'` is set, the server must echo the exact origin instead of `*`.",
+  "What about preview domains?",
+  "Validated the Origin header against an explicit allowlist regex and echoed the matched origin with `Access-Control-Allow-Credentials: true`.",
+]
+query = "fetch credentials wildcard allowlist regex echoed origin"
+[[scenario.decoys]]
+forked = true
+title = "Fetch with credentials fails CORS check"
+messages = [
+  "Browser blocks authenticated fetch requests with `Access-Control-Allow-Origin cannot be wildcard`.",
+  "When `credentials: 'include'` is set, the server must echo the exact origin instead of `*`.",
+  "Tried hardcoding localhost:3000.",
+  "That broke staging.",
+]
+[[scenario.decoys]]
+title = "Fetch with credentials fails CORS check (copy)"
+messages = [
+  "Browser blocks authenticated fetch requests with `Access-Control-Allow-Origin cannot be wildcard`.",
+  "Checking response headers in DevTools.",
+]
+
+[[scenario]]
+id = "nd-fork-pg-deadlock"
+class = "near_dup"
+split = "tune"
+title = "Wallet transfer deadlocks under load"
+messages = [
+  "Concurrent wallet transfers between two accounts throw Postgres deadlock detected.",
+  "Transaction A locks account 1 then 2 while B locks 2 then 1.",
+  "How do we prevent the cycle?",
+  "Sorted both account IDs ascending before `SELECT ... FOR UPDATE` so every transfer acquires row locks in the same order.",
+]
+query = "wallet transfer deadlock sorted ascending FOR UPDATE"
+[[scenario.decoys]]
+forked = true
+title = "Wallet transfer deadlocks under load"
+messages = [
+  "Concurrent wallet transfers between two accounts throw Postgres deadlock detected.",
+  "Transaction A locks account 1 then 2 while B locks 2 then 1.",
+  "Tried retrying on serialization error.",
+  "Still slows down hot accounts.",
+]
+[[scenario.decoys]]
+title = "Wallet transfer deadlocks under load (copy)"
+messages = [
+  "Concurrent wallet transfers between two accounts throw Postgres deadlock detected.",
+  "Reading pg_locks output.",
+]
+
+[[scenario]]
+id = "nd-fork-s3-presign"
+class = "near_dup"
+split = "held-out"
+title = "Presigned download URL expires in 15 minutes"
+messages = [
+  "Signed S3 links generated with 24-hour expiry stop working after 15 minutes.",
+  "The STS temporary role credentials used to sign the URL expire before the link's own TTL.",
+  "How do we get full 24-hour links?",
+  "Switched signing to a dedicated IAM signer key with `MaxSessionDuration` or CloudFront signed cookies valid for 24h.",
+]
+query = "presigned S3 15 minutes STS credentials CloudFront signed cookies"
+[[scenario.decoys]]
+forked = true
+title = "Presigned download URL expires in 15 minutes"
+messages = [
+  "Signed S3 links generated with 24-hour expiry stop working after 15 minutes.",
+  "The STS temporary role credentials used to sign the URL expire before the link's own TTL.",
+  "Checked the Expires query parameter.",
+  "It says 86400 in the URL.",
+]
+[[scenario.decoys]]
+title = "Presigned download URL expires in 15 minutes (copy)"
+messages = [
+  "Signed S3 links generated with 24-hour expiry stop working after 15 minutes.",
+  "Inspecting AWS SDK signer logs.",
+]
+
+[[scenario]]
+id = "nd-fork-docker-pid1"
+class = "near_dup"
+split = "tune"
+title = "Container takes 10 seconds to stop"
+messages = [
+  "Docker stop always waits 10 seconds and then SIGKILLs our Node service.",
+  "Using shell form `CMD node server.js` runs `/bin/sh` as PID 1, which ignores SIGTERM.",
+  "Even with exec form, child processes became zombies.",
+  "Switched to exec form `CMD [\"node\", \"server.js\"]` with `--init` (tini) as PID 1 so SIGTERM stops cleanly in 200 ms.",
+]
+query = "Docker SIGKILL PID 1 tini exec form 200 ms"
+[[scenario.decoys]]
+forked = true
+title = "Container takes 10 seconds to stop"
+messages = [
+  "Docker stop always waits 10 seconds and then SIGKILLs our Node service.",
+  "Using shell form `CMD node server.js` runs `/bin/sh` as PID 1, which ignores SIGTERM.",
+  "Tried adding a signal handler in server.js.",
+  "Still waited 10 seconds.",
+]
+[[scenario.decoys]]
+title = "Container takes 10 seconds to stop (copy)"
+messages = [
+  "Docker stop always waits 10 seconds and then SIGKILLs our Node service.",
+  "Checking Dockerfile entrypoint.",
+]
+
+[[scenario]]
+id = "nd-fork-sql-null"
+class = "near_dup"
+split = "held-out"
+title = "Unique constraint allows duplicate NULLs"
+messages = [
+  "Our table ended up with multiple rows having the same `(org_id, NULL)` despite a unique constraint.",
+  "In SQL, NULL is not equal to NULL, so standard unique constraints treat each NULL as distinct.",
+  "How do we enforce at most one NULL per org in Postgres 15+?",
+  "Changed the constraint to `UNIQUE NULLS NOT DISTINCT (org_id, deleted_at)` so only one active row exists per org.",
+]
+query = "UNIQUE NULLS NOT DISTINCT org_id deleted_at Postgres"
+[[scenario.decoys]]
+forked = true
+title = "Unique constraint allows duplicate NULLs"
+messages = [
+  "Our table ended up with multiple rows having the same `(org_id, NULL)` despite a unique constraint.",
+  "In SQL, NULL is not equal to NULL, so standard unique constraints treat each NULL as distinct.",
+  "Could we use a sentinel date like 1970-01-01?",
+  "Sentinel dates complicate every query.",
+]
+[[scenario.decoys]]
+title = "Unique constraint allows duplicate NULLs (copy)"
+messages = [
+  "Our table ended up with multiple rows having the same `(org_id, NULL)` despite a unique constraint.",
+  "Checking table schema definition.",
+]
+
+[[scenario]]
+id = "nd-fork-dns-cname"
+class = "near_dup"
+split = "tune"
+title = "Cannot add CNAME at apex domain"
+messages = [
+  "DNS provider refuses a CNAME record on the bare apex domain `example.test`.",
+  "RFC 1034 forbids CNAME alongside SOA and NS records at the zone apex.",
+  "How do we point the apex to a CDN hostname?",
+  "Used an `ALIAS` / `ANAME` flattened record at the apex so authoritative servers synthesize the A record automatically.",
+]
+query = "CNAME apex domain RFC 1034 ALIAS ANAME flattened"
+[[scenario.decoys]]
+forked = true
+title = "Cannot add CNAME at apex domain"
+messages = [
+  "DNS provider refuses a CNAME record on the bare apex domain `example.test`.",
+  "RFC 1034 forbids CNAME alongside SOA and NS records at the zone apex.",
+  "Could we hardcode the CDN IP address in an A record?",
+  "The CDN rotates IPs without notice.",
+]
+[[scenario.decoys]]
+title = "Cannot add CNAME at apex domain (copy)"
+messages = [
+  "DNS provider refuses a CNAME record on the bare apex domain `example.test`.",
+  "Reading DNS zone docs.",
+]
+
+[[scenario]]
+id = "nd-fork-git-sub"
+class = "near_dup"
+split = "held-out"
+title = "Git rebase replayed already-merged commits"
+messages = [
+  "Rebasing a feature branch onto main caused 20 conflicts on commits already squashed into main.",
+  "Squash merge rewrote commit hashes, so git cannot match them by SHA.",
+  "How do we replay only the new commits?",
+  "Ran `git rebase --onto origin/main <old-base-sha> feature` to transplant only the 3 new commits cleanly.",
+]
+query = "git rebase --onto squash merge transplant 3 new commits"
+[[scenario.decoys]]
+forked = true
+title = "Git rebase replayed already-merged commits"
+messages = [
+  "Rebasing a feature branch onto main caused 20 conflicts on commits already squashed into main.",
+  "Squash merge rewrote commit hashes, so git cannot match them by SHA.",
+  "Tried git rebase -i and dropping lines by hand.",
+  "Easy to drop the wrong commit.",
+]
+[[scenario.decoys]]
+title = "Git rebase replayed already-merged commits (copy)"
+messages = [
+  "Rebasing a feature branch onto main caused 20 conflicts on commits already squashed into main.",
+  "Checking git log --graph.",
+]
+
+[[scenario]]
+id = "nd-fork-es-cors"
+class = "near_dup"
+split = "tune"
+title = "Subida de ficheros cortada por timeout de Nginx"
+messages = [
+  "Subir vídeos de 300 MB falla a los 60 segundos con error 504.",
+  "El proxy corta la conexión si el backend no responde cabeceras a tiempo.",
+  "¿Subimos solo el timeout?",
+  "Activado `proxy_request_buffering off` y `proxy_send_timeout 600s` para transmitir en streaming directo al backend.",
+]
+query = "Nginx 504 proxy_request_buffering off proxy_send_timeout 600s"
+[[scenario.decoys]]
+forked = true
+title = "Subida de ficheros cortada por timeout de Nginx"
+messages = [
+  "Subir vídeos de 300 MB falla a los 60 segundos con error 504.",
+  "El proxy corta la conexión si el backend no responde cabeceras a tiempo.",
+  "Probamos subiendo client_max_body_size.",
+  "Sigue dando 504 al minuto.",
+]
+[[scenario.decoys]]
+title = "Subida de ficheros cortada por timeout de Nginx (copia)"
+messages = [
+  "Subir vídeos de 300 MB falla a los 60 segundos con error 504.",
+  "Revisando error.log de Nginx.",
+]
+
+[[scenario]]
+id = "nd-fork-es-pg"
+class = "near_dup"
+split = "held-out"
+title = "Consulta lenta con ILIKE en tabla de artículos"
+messages = [
+  "Buscar artículos por título con `ILIKE '%texto%'` tarda 1.8 segundos.",
+  "Un índice B-tree normal no sirve para comodines al principio de la cadena.",
+  "¿Qué índice funciona para búsquedas parciales?",
+  "Creado un índice GIN con `gin_trgm_ops` tras activar `pg_trgm`; la consulta bajó a 7 ms.",
+]
+query = "ILIKE gin_trgm_ops pg_trgm artículos 7 ms"
+[[scenario.decoys]]
+forked = true
+title = "Consulta lenta con ILIKE en tabla de artículos"
+messages = [
+  "Buscar artículos por título con `ILIKE '%texto%'` tarda 1.8 segundos.",
+  "Un índice B-tree normal no sirve para comodines al principio de la cadena.",
+  "Probé con lower(titulo) en B-tree.",
+  "Solo acelera prefijos sin % inicial.",
+]
+[[scenario.decoys]]
+title = "Consulta lenta con ILIKE en tabla de artículos (copia)"
+messages = [
+  "Buscar artículos por título con `ILIKE '%texto%'` tarda 1.8 segundos.",
+  "Mirando EXPLAIN ANALYZE.",
+]
+
+[[scenario]]
+id = "nd-fork-go-ctx"
+class = "near_dup"
+split = "tune"
+title = "Background audit write cancelled when client disconnects"
+messages = [
+  "Audit rows disappear whenever a user closes the browser tab mid-request.",
+  "Passing `r.Context()` to the async goroutine cancels the DB insert as soon as the HTTP request ends.",
+  "How do we keep tracing values without inheriting cancellation?",
+  "Used `context.WithoutCancel(r.Context())` with a 5-second timeout so the audit insert finishes after client disconnect.",
+]
+query = "context.WithoutCancel audit insert client disconnect Go"
+[[scenario.decoys]]
+forked = true
+title = "Background audit write cancelled when client disconnects"
+messages = [
+  "Audit rows disappear whenever a user closes the browser tab mid-request.",
+  "Passing `r.Context()` to the async goroutine cancels the DB insert as soon as the HTTP request ends.",
+  "Tried context.Background(), but lost trace IDs.",
+  "We need request trace metadata preserved.",
+]
+[[scenario.decoys]]
+title = "Background audit write cancelled when client disconnects (copy)"
+messages = [
+  "Audit rows disappear whenever a user closes the browser tab mid-request.",
+  "Checking handler middleware.",
+]
+
+[[scenario]]
+id = "nd-fork-rust-pin"
+class = "near_dup"
+split = "held-out"
+title = "Tokio task blocked the async runtime"
+messages = [
+  "Health checks time out whenever a user triggers a large bcrypt hash.",
+  "CPU-bound hashing inside an async handler starves the Tokio worker thread.",
+  "How do we keep the runtime responsive?",
+  "Offloaded hashing to `tokio::task::spawn_blocking` behind a semaphore capped at available cores.",
+]
+query = "Tokio spawn_blocking semaphore bcrypt starves"
+[[scenario.decoys]]
+forked = true
+title = "Tokio task blocked the async runtime"
+messages = [
+  "Health checks time out whenever a user triggers a large bcrypt hash.",
+  "CPU-bound hashing inside an async handler starves the Tokio worker thread.",
+  "Tried raising worker_threads to 16.",
+  "Still spikes under burst logins.",
+]
+[[scenario.decoys]]
+title = "Tokio task blocked the async runtime (copy)"
+messages = [
+  "Health checks time out whenever a user triggers a large bcrypt hash.",
+  "Checking tokio-console metrics.",
+]
+
+[[scenario]]
+id = "nd-fork-py-mut"
+class = "near_dup"
+split = "tune"
+title = "Python function shared state across calls"
+messages = [
+  "Items from user A's cart appeared in user B's cart on the next request.",
+  "A function signature used `def build_cart(items=[])` with a mutable default list.",
+  "How do we catch this across the whole codebase?",
+  "Replaced with `items: list[str] | None = None` and turned on Ruff rule `B006` in CI.",
+]
+query = "mutable default list Ruff B006 build_cart"
+[[scenario.decoys]]
+forked = true
+title = "Python function shared state across calls"
+messages = [
+  "Items from user A's cart appeared in user B's cart on the next request.",
+  "A function signature used `def build_cart(items=[])` with a mutable default list.",
+  "Fixed that one function by hand.",
+  "Worried there are more in other modules.",
+]
+[[scenario.decoys]]
+title = "Python function shared state across calls (copy)"
+messages = [
+  "Items from user A's cart appeared in user B's cart on the next request.",
+  "Reproducing in pytest.",
+]
+
+[[scenario]]
+id = "nd-fork-css-grid"
+class = "near_dup"
+split = "held-out"
+title = "Long URL broke CSS Grid column width"
+messages = [
+  "A long unbroken URL pushed the right sidebar off screen inside our CSS Grid layout.",
+  "Grid tracks with `1fr` default to `minmax(auto, 1fr)`, so content refuses to shrink below min-content.",
+  "How do we let the column shrink cleanly?",
+  "Changed the track to `minmax(0, 1fr)` and added `overflow-wrap: anywhere` on the link container.",
+]
+query = "CSS Grid minmax(0, 1fr) overflow-wrap anywhere sidebar"
+[[scenario.decoys]]
+forked = true
+title = "Long URL broke CSS Grid column width"
+messages = [
+  "A long unbroken URL pushed the right sidebar off screen inside our CSS Grid layout.",
+  "Grid tracks with `1fr` default to `minmax(auto, 1fr)`, so content refuses to shrink below min-content.",
+  "Tried overflow: hidden on the outer page.",
+  "That clipped the sidebar instead of wrapping the link.",
+]
+[[scenario.decoys]]
+title = "Long URL broke CSS Grid column width (copy)"
+messages = [
+  "A long unbroken URL pushed the right sidebar off screen inside our CSS Grid layout.",
+  "Inspecting computed grid tracks.",
+]
+
+[[scenario]]
+id = "nd-fork-pg-seq"
+class = "near_dup"
+split = "tune"
+title = "Primary key sequence out of sync after import"
+messages = [
+  "Inserts fail with duplicate key after importing historical rows with explicit IDs.",
+  "The serial sequence counter is still below the maximum imported ID.",
+  "How do we reset it safely?",
+  "Ran `SELECT setval(pg_get_serial_sequence('orders', 'id'), MAX(id)) FROM orders;` and inserts worked immediately.",
+]
+query = "pg_get_serial_sequence setval MAX(id) duplicate key"
+[[scenario.decoys]]
+forked = true
+title = "Primary key sequence out of sync after import"
+messages = [
+  "Inserts fail with duplicate key after importing historical rows with explicit IDs.",
+  "The serial sequence counter is still below the maximum imported ID.",
+  "Tried restarting Postgres.",
+  "Sequence value persists across restarts.",
+]
+[[scenario.decoys]]
+title = "Primary key sequence out of sync after import (copy)"
+messages = [
+  "Inserts fail with duplicate key after importing historical rows with explicit IDs.",
+  "Checking nextval on the sequence.",
+]
+
+[[scenario]]
+id = "nd-fork-mac-quar"
+class = "near_dup"
+split = "held-out"
+title = "Downloaded CLI binary blocked by macOS Gatekeeper"
+messages = [
+  "Users who download our CLI binary via browser see 'cannot be opened because the developer cannot be verified'.",
+  "Browsers attach the `com.apple.quarantine` extended attribute to downloaded files.",
+  "How do we fix it properly for releases?",
+  "Signed the binary with Developer ID, zipped and notarized via `xcrun notarytool submit --wait`, and documented `xattr -d com.apple.quarantine` for dev builds.",
+]
+query = "com.apple.quarantine xattr notarytool Gatekeeper CLI"
+[[scenario.decoys]]
+forked = true
+title = "Downloaded CLI binary blocked by macOS Gatekeeper"
+messages = [
+  "Users who download our CLI binary via browser see 'cannot be opened because the developer cannot be verified'.",
+  "Browsers attach the `com.apple.quarantine` extended attribute to downloaded files.",
+  "Told users to right-click and click Open.",
+  "That does not work for a CLI binary run from Terminal.",
+]
+[[scenario.decoys]]
+title = "Downloaded CLI binary blocked by macOS Gatekeeper (copy)"
+messages = [
+  "Users who download our CLI binary via browser see 'cannot be opened because the developer cannot be verified'.",
+  "Checking codesign -dv output.",
+]
+
+[[scenario]]
+id = "nd-fork-jwt-alg"
+class = "near_dup"
+split = "tune"
+title = "JWT library accepted unsigned tokens"
+messages = [
+  "Pentest report warned that our JWT parser trusted the `alg` header from the token.",
+  "A forged token with `alg: none` or HS256 using our RSA public key could bypass checks.",
+  "How do we lock it down?",
+  "Pinned `algorithms: ['RS256']` explicitly in the verifier options and added a unit test rejecting `alg: none`.",
+]
+query = "JWT alg none RS256 pentest pinned algorithms"
+[[scenario.decoys]]
+forked = true
+title = "JWT library accepted unsigned tokens"
+messages = [
+  "Pentest report warned that our JWT parser trusted the `alg` header from the token.",
+  "A forged token with `alg: none` or HS256 using our RSA public key could bypass checks.",
+  "Checked if our signing key is strong enough.",
+  "Key length is fine; the issue is verifier algorithm pinning.",
+]
+[[scenario.decoys]]
+title = "JWT library accepted unsigned tokens (copy)"
+messages = [
+  "Pentest report warned that our JWT parser trusted the `alg` header from the token.",
+  "Reading the pentest finding.",
+]
+
+[[scenario]]
+id = "nd-fork-http-vary"
+class = "near_dup"
+split = "held-out"
+title = "Gzipped response served to plain HTTP client"
+messages = [
+  "Older CLI clients without gzip support received binary garbage from our CDN.",
+  "The origin compressed the response without sending `Vary: Accept-Encoding`.",
+  "How do we prevent cache poisoning between compressed and uncompressed clients?",
+  "Added `Vary: Accept-Encoding` on the origin and purged the affected CDN cache keys.",
+]
+query = "Vary Accept-Encoding gzip CDN purged cache keys"
+[[scenario.decoys]]
+forked = true
+title = "Gzipped response served to plain HTTP client"
+messages = [
+  "Older CLI clients without gzip support received binary garbage from our CDN.",
+  "The origin compressed the response without sending `Vary: Accept-Encoding`.",
+  "Tried turning off gzip completely.",
+  "Bandwidth tripled.",
+]
+[[scenario.decoys]]
+title = "Gzipped response served to plain HTTP client (copy)"
+messages = [
+  "Older CLI clients without gzip support received binary garbage from our CDN.",
+  "Inspecting curl -v response headers.",
+]
+
+[[scenario]]
+id = "nd-fork-es-utf"
+class = "near_dup"
+split = "tune"
+title = "MySQL rechazaba emojis en comentarios"
+messages = [
+  "Al guardar un comentario con emoji la base de datos devuelve `Incorrect string value`.",
+  "El juego de caracteres `utf8` de MySQL solo admite 3 bytes, no los 4 bytes de un emoji.",
+  "¿Qué conversión hace falta?",
+  "Migrada la tabla y la conexión a `utf8mb4` con `utf8mb4_unicode_ci` para soportar todos los emojis.",
+]
+query = "MySQL Incorrect string value utf8mb4_unicode_ci emoji"
+[[scenario.decoys]]
+forked = true
+title = "MySQL rechazaba emojis en comentarios"
+messages = [
+  "Al guardar un comentario con emoji la base de datos devuelve `Incorrect string value`.",
+  "El juego de caracteres `utf8` de MySQL solo admite 3 bytes, no los 4 bytes de un emoji.",
+  "Probamos a filtrar emojis en el cliente.",
+  "Los usuarios quieren poder usar emojis.",
+]
+[[scenario.decoys]]
+title = "MySQL rechazaba emojis en comentarios (copia)"
+messages = [
+  "Al guardar un comentario con emoji la base de datos devuelve `Incorrect string value`.",
+  "Revisando SHOW CREATE TABLE.",
+]
+
+[[scenario]]
+id = "nd-fork-es-dns"
+class = "near_dup"
+split = "held-out"
+title = "Certificado wildcard rechazado en renovación automática"
+messages = [
+  "La renovación de `*.ejemplo.test` falló con validación HTTP-01.",
+  "Let's Encrypt exige reto DNS-01 para cualquier certificado comodín.",
+  "¿Cómo lo automatizamos sin acceso manual?",
+  "Configurado el plugin `dns-cloudflare` de certbot con un token restringido a la zona DNS.",
+]
+query = "wildcard DNS-01 dns-cloudflare certbot comodín"
+[[scenario.decoys]]
+forked = true
+title = "Certificado wildcard rechazado en renovación automática"
+messages = [
+  "La renovación de `*.ejemplo.test` falló con validación HTTP-01.",
+  "Let's Encrypt exige reto DNS-01 para cualquier certificado comodín.",
+  "Probamos creando el TXT a mano.",
+  "Hay que repetirlo cada 90 días si es manual.",
+]
+[[scenario.decoys]]
+title = "Certificado wildcard rechazado en renovación automática (copia)"
+messages = [
+  "La renovación de `*.ejemplo.test` falló con validación HTTP-01.",
+  "Leyendo la salida de certbot.",
+]

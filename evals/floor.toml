@@ -7,6 +7,8 @@ split = "held-out"
 seed = 1
 # The share of queries without an answer that may return something.
 max_false_hits = 0.05
+# Near-miss queries that combine real terms from two unrelated topics.
+max_mixed_false_hits = 0.62
 
 [classes.exact]
 top1 = 0.95
@@ -18,8 +20,8 @@ top1 = 0.95
 top3 = 0.95
 top10 = 0.95
 
-# A lexical search finds almost nothing here, so there is nothing to protect
-# yet. These two floors cannot fail.
+# Lexical search finds almost nothing here, so these four floors are 0 and
+# cannot fail --check yet. They are diagnostic benchmarks, not passing checks.
 [classes.vague]
 top1 = 0.0
 top3 = 0.0
@@ -30,8 +32,18 @@ top1 = 0.0
 top3 = 0.0
 top10 = 0.0
 
+[classes.tool_text]
+top1 = 0.0
+top3 = 0.0
+top10 = 0.0
+
+[classes.folder_name]
+top1 = 0.0
+top3 = 0.0
+top10 = 0.0
+
 [classes.typo]
-top1 = 0.67
+top1 = 0.73
 top3 = 0.79
 top10 = 0.79
 
@@ -44,3 +56,43 @@ top10 = 0.79
 top1 = 0.83
 top3 = 0.95
 top10 = 0.95
+
+[classes.reword]
+top1 = 0.76
+top3 = 0.76
+top10 = 0.76
+
+[classes.bilingual]
+top1 = 0.70
+top3 = 0.70
+top10 = 0.70
+
+[classes.rare]
+top1 = 0.45
+top3 = 0.57
+top10 = 0.57
+
+[classes.split]
+top1 = 0.70
+top3 = 0.73
+top10 = 0.73
+
+[classes.context]
+top1 = 0.95
+top3 = 0.95
+top10 = 0.95
+
+[classes.near_dup]
+top1 = 0.95
+top3 = 0.95
+top10 = 0.95
+
+[classes.long]
+top1 = 0.95
+top3 = 0.95
+top10 = 0.95
+
+[classes.subagent]
+top1 = 0.45
+top3 = 0.45
+top10 = 0.45

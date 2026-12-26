@@ -1,0 +1,1300 @@
+# Additional realistic query classes evaluated against the existing topics.
+# Each query inherits its split (tune or held-out) from the topic it names.
+
+# --- reword: half-remembered paraphrases with partial word overlap ---
+
+[[topic_query]]
+topic = "ci-cache-poisoned"
+class = "reword"
+query = "branch build green but main breaks missing date-fns package"
+
+[[topic_query]]
+topic = "flaky-screenshot-test"
+class = "reword"
+query = "visual regression fails randomly due to FreeType text rendering"
+
+[[topic_query]]
+topic = "docker-image-size"
+class = "reword"
+query = "shrinking huge Go container using distroless and static binary"
+
+[[topic_query]]
+topic = "release-notes-bot"
+class = "reword"
+query = "automating changelog draft from merged PRs via notes.py"
+
+[[topic_query]]
+topic = "cart-double-charge"
+class = "reword"
+query = "customer billed twice on slow connection idempotency guard"
+
+[[topic_query]]
+topic = "cors-preflight-cache"
+class = "reword"
+query = "browser sends extra OPTIONS call hurting latency Access-Control-Max-Age"
+
+[[topic_query]]
+topic = "dark-mode-flash"
+class = "reword"
+query = "bright flicker on page reload in Astro site with CSP"
+
+[[topic_query]]
+topic = "infinite-scroll-memory"
+class = "reword"
+query = "gallery feed eats RAM while scrolling replaced with virtual list"
+
+[[topic_query]]
+topic = "tls-cert-expired-staging"
+class = "reword"
+query = "https expired on staging because nginx never reloaded after certbot"
+
+[[topic_query]]
+topic = "k8s-oom-java"
+class = "reword"
+query = "billing container restarting with OOM exit code 137 heap"
+
+[[topic_query]]
+topic = "terraform-state-lock"
+class = "reword"
+query = "renaming terraform module wanted to wipe media-prod bucket"
+
+[[topic_query]]
+topic = "dns-ttl-cutover"
+class = "reword"
+query = "migrating website server without stale DNS cache lowering TTL"
+
+[[topic_query]]
+topic = "postgres-vacuum-bloat"
+class = "reword"
+query = "events table huge on disk due to stale replication slot"
+
+[[topic_query]]
+topic = "sqlite-locked-worker"
+class = "reword"
+query = "background job hitting SQLITE_BUSY fixed with BEGIN IMMEDIATE"
+
+[[topic_query]]
+topic = "mongo-to-postgres"
+class = "reword"
+query = "migrating product catalogue from MongoDB without downtime using double writes"
+
+[[topic_query]]
+topic = "timezone-report-off-by-one"
+class = "reword"
+query = "accounting daily revenue shifted to next day from UTC offset"
+
+[[topic_query]]
+topic = "es-facturas-iva"
+class = "reword"
+query = "error de un céntimo en factura.py al calcular impuestos por línea"
+
+[[topic_query]]
+topic = "es-huerto-riego"
+class = "reword"
+query = "automatizar riego del huerto con Raspberry saltando días de lluvia"
+
+[[topic_query]]
+topic = "es-busqueda-tildes"
+class = "reword"
+query = "buscador en Postgres no encuentra apellidos con acento usar unaccent"
+
+[[topic_query]]
+topic = "es-despliegue-viernes"
+class = "reword"
+query = "despliegue canario que revierte solo si suben fallos 5xx"
+
+[[topic_query]]
+topic = "es-declaracion-autonomo"
+class = "reword"
+query = "porcentaje de luz e internet deducible trabajando desde casa"
+
+[[topic_query]]
+topic = "es-app-bateria-gps"
+class = "reword"
+query = "app de senderismo consume demasiada batería grabando mapa GPS"
+
+[[topic_query]]
+topic = "es-carta-comunidad"
+class = "reword"
+query = "escribir al presidente de vecinos por vibración nocturna del ascensor"
+
+[[topic_query]]
+topic = "es-cola-mensajes-duplicados"
+class = "reword"
+query = "pedidos llegan repetidos al almacén en RabbitMQ por canal cerrado"
+
+# --- bilingual: English and Spanish mixed in one query ---
+
+[[topic_query]]
+topic = "ci-cache-poisoned"
+class = "bilingual"
+query = "el cache key de node_modules rompe el build en main"
+
+[[topic_query]]
+topic = "flaky-screenshot-test"
+class = "bilingual"
+query = "los screenshot tests fallan por las fuentes FreeType en Playwright"
+
+[[topic_query]]
+topic = "docker-image-size"
+class = "bilingual"
+query = "reducir el tamaño de la Docker image usando distroless y ffmpeg"
+
+[[topic_query]]
+topic = "release-notes-bot"
+class = "bilingual"
+query = "script de release notes con Customer note en los pull requests"
+
+[[topic_query]]
+topic = "cart-double-charge"
+class = "bilingual"
+query = "el checkout cobró dos veces por falta de idempotency key"
+
+[[topic_query]]
+topic = "cors-preflight-cache"
+class = "bilingual"
+query = "latencia del dashboard en Australia por CORS preflight sin Max-Age"
+
+[[topic_query]]
+topic = "dark-mode-flash"
+class = "bilingual"
+query = "hay un white flash al recargar el blog en dark mode"
+
+[[topic_query]]
+topic = "infinite-scroll-memory"
+class = "bilingual"
+query = "el photo feed consume mucha memoria arreglado con virtual list"
+
+[[topic_query]]
+topic = "tls-cert-expired-staging"
+class = "bilingual"
+query = "el certificado TLS caducó en staging porque nginx no hizo reload"
+
+[[topic_query]]
+topic = "k8s-oom-java"
+class = "bilingual"
+query = "los billing pods mueren con exit code 137 por el JVM heap"
+
+[[topic_query]]
+topic = "terraform-state-lock"
+class = "bilingual"
+query = "terraform plan quería borrar el bucket resuelto con moved block"
+
+[[topic_query]]
+topic = "dns-ttl-cutover"
+class = "bilingual"
+query = "mover la web a un new host bajando el TTL del A record"
+
+[[topic_query]]
+topic = "postgres-vacuum-bloat"
+class = "bilingual"
+query = "la tabla events en Postgres creció por un replication slot inactivo"
+
+[[topic_query]]
+topic = "sqlite-locked-worker"
+class = "bilingual"
+query = "el background worker falla con SQLITE_BUSY arreglado con BEGIN IMMEDIATE"
+
+[[topic_query]]
+topic = "mongo-to-postgres"
+class = "bilingual"
+query = "migrar el product catalogue de MongoDB a Postgres con jsonb"
+
+[[topic_query]]
+topic = "timezone-report-off-by-one"
+class = "bilingual"
+query = "el daily revenue report sale desplazado por la zona horaria Denver"
+
+[[topic_query]]
+topic = "es-facturas-iva"
+class = "bilingual"
+query = "VAT rounding off by one céntimo in factura.py using Decimal"
+
+[[topic_query]]
+topic = "es-huerto-riego"
+class = "bilingual"
+query = "Raspberry Pi automatic watering for the huerto with electroválvula"
+
+[[topic_query]]
+topic = "es-busqueda-tildes"
+class = "bilingual"
+query = "Postgres search misses names with tildes fixed with unaccent trigramas"
+
+[[topic_query]]
+topic = "es-despliegue-viernes"
+class = "bilingual"
+query = "automatic rollback in despliegue canario when 5xx errors spike"
+
+[[topic_query]]
+topic = "es-declaracion-autonomo"
+class = "bilingual"
+query = "home office tax deduction for autónoma supplies in gastos-2T.ods"
+
+[[topic_query]]
+topic = "es-app-bateria-gps"
+class = "bilingual"
+query = "hiking app batería drain fixed with distanceFilter on the mapa"
+
+[[topic_query]]
+topic = "es-carta-comunidad"
+class = "bilingual"
+query = "letter to comunidad president about noisy ascensor at night"
+
+[[topic_query]]
+topic = "es-cola-mensajes-duplicados"
+class = "bilingual"
+query = "duplicate pedidos in RabbitMQ queue fixed with etiquetas retry"
+
+# --- rare: several common words plus one rare word ---
+
+[[topic_query]]
+topic = "ci-cache-poisoned"
+class = "rare"
+query = "fix the error in the main build config date-fns"
+
+[[topic_query]]
+topic = "flaky-screenshot-test"
+class = "rare"
+query = "the test fails on some machines with text diff FreeType"
+
+[[topic_query]]
+topic = "docker-image-size"
+class = "rare"
+query = "the deploy was slow so we changed the build distroless"
+
+[[topic_query]]
+topic = "release-notes-bot"
+class = "rare"
+query = "a script that checks the pull request description notes.py"
+
+[[topic_query]]
+topic = "cart-double-charge"
+class = "rare"
+query = "fix the problem on the payment page retry idempotency"
+
+[[topic_query]]
+topic = "cors-preflight-cache"
+class = "rare"
+query = "the API call was slow for users before adding Access-Control-Max-Age"
+
+[[topic_query]]
+topic = "dark-mode-flash"
+class = "rare"
+query = "fix the page reload issue on the site color-scheme"
+
+[[topic_query]]
+topic = "infinite-scroll-memory"
+class = "rare"
+query = "the page became slow when loading many items viewport"
+
+[[topic_query]]
+topic = "tls-cert-expired-staging"
+class = "rare"
+query = "the server error happened after the nightly job deploy-hook"
+
+[[topic_query]]
+topic = "k8s-oom-java"
+class = "rare"
+query = "the service kept restarting with a memory limit error MaxRAMPercentage"
+
+[[topic_query]]
+topic = "terraform-state-lock"
+class = "rare"
+query = "the plan wanted to remove a file bucket prevent_destroy"
+
+[[topic_query]]
+topic = "dns-ttl-cutover"
+class = "rare"
+query = "moving the site to a new server some offices resolvers"
+
+[[topic_query]]
+topic = "postgres-vacuum-bloat"
+class = "rare"
+query = "the database table used too much disk space pg_repack"
+
+[[topic_query]]
+topic = "sqlite-locked-worker"
+class = "rare"
+query = "the job failed with a database error while writing busy_timeout"
+
+[[topic_query]]
+topic = "mongo-to-postgres"
+class = "rare"
+query = "the import script found broken rows in the table catalogue_rejects"
+
+[[topic_query]]
+topic = "timezone-report-off-by-one"
+class = "rare"
+query = "the daily report query showed the wrong date America/Denver"
+
+[[topic_query]]
+topic = "es-facturas-iva"
+class = "rare"
+query = "el problema en el cálculo de las facturas nuevas céntimo"
+
+[[topic_query]]
+topic = "es-huerto-riego"
+class = "rare"
+query = "el sistema automático que corta el agua si falla electroválvula"
+
+[[topic_query]]
+topic = "es-busqueda-tildes"
+class = "rare"
+query = "la consulta de clientes en la base de datos unaccent"
+
+[[topic_query]]
+topic = "es-despliegue-viernes"
+class = "rare"
+query = "el cambio en producción vuelve a la versión anterior canario"
+
+[[topic_query]]
+topic = "es-declaracion-autonomo"
+class = "rare"
+query = "el gasto de la casa en la hoja trimestral gastos-2T.ods"
+
+[[topic_query]]
+topic = "es-app-bateria-gps"
+class = "rare"
+query = "la app en el móvil gastaba mucha batería distanceFilter"
+
+[[topic_query]]
+topic = "es-carta-comunidad"
+class = "rare"
+query = "el mensaje al presidente por el problema de noche ascensor"
+
+[[topic_query]]
+topic = "es-cola-mensajes-duplicados"
+class = "rare"
+query = "el servicio en producción recibía pedidos repetidos RabbitMQ"
+
+# --- split: words spread across 2 or 3 different messages, none in the title ---
+
+[[topic_query]]
+topic = "ci-cache-poisoned"
+class = "split"
+query = "date-fns pnpm-lock.yaml frozen-lockfile 14 old caches"
+
+[[topic_query]]
+topic = "flaky-screenshot-test"
+class = "split"
+query = "FreeType 2.12 v1.49.0-jammy make shots 200 runs"
+
+[[topic_query]]
+topic = "docker-image-size"
+class = "split"
+query = "distroless ffmpeg dockerignore kubectl debug busybox"
+
+[[topic_query]]
+topic = "release-notes-bot"
+class = "split"
+query = "Thursday tools/notes.py Customer note 31 pull requests"
+
+[[topic_query]]
+topic = "cart-double-charge"
+class = "split"
+query = "CheckoutForm.tsx sessionStorage refund-duplicates.ts --apply"
+
+[[topic_query]]
+topic = "cors-preflight-cache"
+class = "split"
+query = "Australia X-Workspace 7200 middleware/cors.go Sydney"
+
+[[topic_query]]
+topic = "dark-mode-flash"
+class = "split"
+query = "Astro localStorage sha256 public/_headers color-scheme"
+
+[[topic_query]]
+topic = "infinite-scroll-memory"
+class = "split"
+query = "400 pictures virtual aspect ratio 310 MB Ctrl+F"
+
+[[topic_query]]
+topic = "tls-cert-expired-staging"
+class = "split"
+query = "cron job Nginx deploy-hook 14 days probe"
+
+[[topic_query]]
+topic = "k8s-oom-java"
+class = "split"
+query = "metaspace MaxRAMPercentage Native memory tracking 48 hours"
+
+[[topic_query]]
+topic = "terraform-state-lock"
+class = "split"
+query = "media-prod moved block prevent_destroy allow-destroy"
+
+[[topic_query]]
+topic = "dns-ttl-cutover"
+class = "split"
+query = "86400 300 resolvers proxy MX records SPF"
+
+[[topic_query]]
+topic = "postgres-vacuum-bloat"
+class = "split"
+query = "40 GB old_analytics pg_repack 46 GB alert"
+
+[[topic_query]]
+topic = "sqlite-locked-worker"
+class = "split"
+query = "SQLITE_BUSY busy_timeout BEGIN IMMEDIATE jobs/runner.py WAL"
+
+[[topic_query]]
+topic = "mongo-to-postgres"
+class = "split"
+query = "jsonb 18,204 catalogue_rejects catalogue_pg Tuesday"
+
+[[topic_query]]
+topic = "timezone-report-off-by-one"
+class = "split"
+query = "date(created_at) Denver America/Denver daylight saving monthly sums"
+
+[[topic_query]]
+topic = "es-facturas-iva"
+class = "split"
+query = "factura.py 0,335 Decimal serie 2026-B 118 facturas"
+
+[[topic_query]]
+topic = "es-huerto-riego"
+class = "split"
+query = "electroválvula 5 mm inundaría temporizador 20 minutos riego.timer"
+
+[[topic_query]]
+topic = "es-busqueda-tildes"
+class = "split"
+query = "garcia unaccent 800.000 trigramas diccionario peña"
+
+[[topic_query]]
+topic = "es-despliegue-viernes"
+class = "split"
+query = "25 minutos canario 5xx DROP COLUMN 70 segundos"
+
+[[topic_query]]
+topic = "es-declaracion-autonomo"
+class = "split"
+query = "12 m² suministros amortiza NIF gastos-2T.ods gestoría"
+
+[[topic_query]]
+topic = "es-app-bateria-gps"
+class = "split"
+query = "18 % precisión distanceFilter segundo plano 14 km 90 metros"
+
+[[topic_query]]
+topic = "es-carta-comunidad"
+class = "split"
+query = "dormitorio 41 veces topes de goma junta ley del ruido"
+
+[[topic_query]]
+topic = "es-cola-mensajes-duplicados"
+class = "split"
+query = "almacén Kotlin 30 minutos impresora etiquetas 12.000"
+
+# --- Additional 40 topics (20 tune + 20 held-out) to reach 32 per split ---
+
+# reword (+40)
+
+[[topic_query]]
+topic = "pandas-merge-duplicates"
+class = "reword"
+query = "sales total doubled in pandas after joining stores.csv with moved locations"
+
+[[topic_query]]
+topic = "model-leakage-churn"
+class = "reword"
+query = "churn classifier hit 0.99 AUC in testing from target leakage column"
+
+[[topic_query]]
+topic = "airflow-backfill"
+class = "reword"
+query = "Airflow backfill spammed clients with 90 old summary digests"
+
+[[topic_query]]
+topic = "ocr-receipts"
+class = "reword"
+query = "improving Tesseract accuracy on faded receipt photos with CLAHE"
+
+[[topic_query]]
+topic = "godot-jump-feel"
+class = "reword"
+query = "platformer jump missed at ledge edges fixed with coyote time in Godot"
+
+[[topic_query]]
+topic = "chess-engine-hash"
+class = "reword"
+query = "Rust chess program made illegal moves from Zobrist transposition collision"
+
+[[topic_query]]
+topic = "dungeon-seed-sharing"
+class = "reword"
+query = "identical dungeon seed built different levels on Switch versus PC"
+
+[[topic_query]]
+topic = "multiplayer-lag-comp"
+class = "reword"
+query = "high ping shooter hits missed until server rewound past positions"
+
+[[topic_query]]
+topic = "esp32-deep-sleep"
+class = "reword"
+query = "ESP32 soil probe drained AA cells quickly due to voltage regulator"
+
+[[topic_query]]
+topic = "nas-raid-rebuild"
+class = "reword"
+query = "swapping a dying ZFS raidz1 drive with reallocated sectors in NAS"
+
+[[topic_query]]
+topic = "3d-print-warping"
+class = "reword"
+query = "ABS box corners curling off heated bed fixed with 8 mm brim"
+
+[[topic_query]]
+topic = "usb-serial-permission"
+class = "reword"
+query = "kiosk account blocked from serial label printer fixed with udev rule"
+
+[[topic_query]]
+topic = "sourdough-flat"
+class = "reword"
+query = "sourdough loaf came out flat because dough overproofed overnight at 26"
+
+[[topic_query]]
+topic = "trip-lisbon-kids"
+class = "reword"
+query = "five day Lisbon family itinerary with aquarium Cascais beach and carrier"
+
+[[topic_query]]
+topic = "tomato-leaves-yellow"
+class = "reword"
+query = "balcony tomato foliage turning yellow between veins treated with Epsom salt"
+
+[[topic_query]]
+topic = "guitar-practice-plan"
+class = "reword"
+query = "daily 20 minute guitar routine to learn Blackbird thumb alternating bass"
+
+[[topic_query]]
+topic = "android-notification-channel"
+class = "reword"
+query = "plant app alerts stayed silent on Android 14 fixed with watering_v2"
+
+[[topic_query]]
+topic = "ios-keyboard-covers-field"
+class = "reword"
+query = "iPhone keyboard hid recipe comment box fixed with useHeaderHeight offset"
+
+[[topic_query]]
+topic = "flutter-offline-sync"
+class = "reword"
+query = "shared Flutter shopping list lost offline edits switched to tombstone operations"
+
+[[topic_query]]
+topic = "app-store-rejection-login"
+class = "reword"
+query = "Apple review blocked version 3.4.0 for missing in-app account deletion"
+
+[[topic_query]]
+topic = "excel-lookup-commission"
+class = "reword"
+query = "replacing nested IF commission tiers in Excel with XLOOKUP or SUMPRODUCT"
+
+[[topic_query]]
+topic = "meeting-too-many"
+class = "reword"
+query = "cutting weekly team meetings in half by making Wednesday status written"
+
+[[topic_query]]
+topic = "invoice-reminder-letter"
+class = "reword"
+query = "polite follow-up email to bakery for overdue invoice 2207"
+
+[[topic_query]]
+topic = "slides-board-numbers"
+class = "reword"
+query = "trimming 34 cluttered board slides down to six with tables in appendix"
+
+[[topic_query]]
+topic = "fr-accessibilite-formulaire"
+class = "reword"
+query = "rendre formulaire d'inscription utilisable avec NVDA grâce à aria-describedby"
+
+[[topic_query]]
+topic = "de-zug-verspaetung"
+class = "reword"
+query = "morgendliche Zug Verspätungen aus Fahrplandaten in zuege.db messen"
+
+[[topic_query]]
+topic = "pt-loja-frete"
+class = "reword"
+query = "corrigir cálculo de frete barato demais para Açores e Madeira em fretes.yaml"
+
+[[topic_query]]
+topic = "fr-recette-cantine"
+class = "reword"
+query = "menus cantine scolaire sans œufs ni sésame pour 45 enfants dans menus.ods"
+
+[[topic_query]]
+topic = "api-docs-examples"
+class = "reword"
+query = "broken curl snippets in developer docs tested nightly against sandbox"
+
+[[topic_query]]
+topic = "onboarding-readme"
+class = "reword"
+query = "replacing 40 manual setup steps in README with single make dev command"
+
+[[topic_query]]
+topic = "roadmap-cut-features"
+class = "reword"
+query = "deciding which features to cut from autumn release and dropping calendar export"
+
+[[topic_query]]
+topic = "incident-postmortem-coupon"
+class = "reword"
+query = "post-mortem when SPRING10 discount gave 100% free orders for 47 minutes"
+
+[[topic_query]]
+topic = "email-login-link-scanner"
+class = "reword"
+query = "corporate mail scanner spent one-time login link before user clicked"
+
+[[topic_query]]
+topic = "websocket-reconnect-storm"
+class = "reword"
+query = "chat servers hit 100% CPU after deploy from 40,000 WebSocket reconnects"
+
+[[topic_query]]
+topic = "backup-restore-drill"
+class = "reword"
+query = "first restore drill found pg_trgm missing and audit_log excluded from dump"
+
+[[topic_query]]
+topic = "log-bill-explosion"
+class = "reword"
+query = "monthly logging cost jumped to 4,200 dollars from geo-lookup debug flag"
+
+[[topic_query]]
+topic = "redis-eviction-sessions"
+class = "reword"
+query = "random user logouts because Redis allkeys-lru evicted sessions for HTML cache"
+
+[[topic_query]]
+topic = "row-level-security-leak"
+class = "reword"
+query = "Postgres view bypassed RLS until updated with security_invoker true"
+
+[[topic_query]]
+topic = "es-examen-oposicion"
+class = "reword"
+query = "organizar estudio de 40 temas para oposición de biblioteca con registros MARC"
+
+[[topic_query]]
+topic = "es-permisos-s3"
+class = "reword"
+query = "imágenes subidas desde móvil devuelven 403 en S3 resuelto con BucketOwnerEnforced"
+
+# bilingual (+40)
+
+[[topic_query]]
+topic = "pandas-merge-duplicates"
+class = "bilingual"
+query = "el pandas merge duplica las ventas porque stores.csv tiene filas repetidas"
+
+[[topic_query]]
+topic = "model-leakage-churn"
+class = "bilingual"
+query = "el churn model tiene target leakage en last_invoice_status"
+
+[[topic_query]]
+topic = "airflow-backfill"
+class = "bilingual"
+query = "el Airflow backfill envió 90 emails antiguos al pausar daily_summary"
+
+[[topic_query]]
+topic = "ocr-receipts"
+class = "bilingual"
+query = "leer totales de receipts con Tesseract mejorando contraste con CLAHE"
+
+[[topic_query]]
+topic = "godot-jump-feel"
+class = "bilingual"
+query = "el salto en Godot mejora con coyote time y jump buffer en player.gd"
+
+[[topic_query]]
+topic = "chess-engine-hash"
+class = "bilingual"
+query = "el chess engine en Rust hace jugadas ilegales por el Zobrist key"
+
+[[topic_query]]
+topic = "dungeon-seed-sharing"
+class = "bilingual"
+query = "el mismo dungeon seed da otro mapa en Switch que en PC"
+
+[[topic_query]]
+topic = "multiplayer-lag-comp"
+class = "bilingual"
+query = "en el multiplayer shooter el server hace rewind de 250 ms por el ping"
+
+[[topic_query]]
+topic = "esp32-deep-sleep"
+class = "bilingual"
+query = "el sensor ESP32 agota la batería en deep sleep por el voltage regulator"
+
+[[topic_query]]
+topic = "nas-raid-rebuild"
+class = "bilingual"
+query = "cambiar un disco del NAS con ZFS raidz1 usando zpool replace"
+
+[[topic_query]]
+topic = "3d-print-warping"
+class = "bilingual"
+query = "las esquinas de la caja ABS se levantan resuelto con brim de 8 mm"
+
+[[topic_query]]
+topic = "usb-serial-permission"
+class = "bilingual"
+query = "la label printer en ttyUSB0 necesita una udev rule para el usuario kiosk"
+
+[[topic_query]]
+topic = "sourdough-flat"
+class = "bilingual"
+query = "el pan sourdough queda plano por overproofed a 26 grados"
+
+[[topic_query]]
+topic = "trip-lisbon-kids"
+class = "bilingual"
+query = "viaje de cinco días a Lisbon con niños al aquarium y Cascais"
+
+[[topic_query]]
+topic = "tomato-leaves-yellow"
+class = "bilingual"
+query = "las hojas de tomatoes se ponen amarillas falta magnesium y Epsom salt"
+
+[[topic_query]]
+topic = "guitar-practice-plan"
+class = "bilingual"
+query = "plan diario de guitar para tocar Blackbird con alternating bass"
+
+[[topic_query]]
+topic = "android-notification-channel"
+class = "bilingual"
+query = "los reminders no suenan en Android 14 creado canal watering_v2"
+
+[[topic_query]]
+topic = "ios-keyboard-covers-field"
+class = "bilingual"
+query = "el teclado tapa el comment field en iPhone arreglado con KeyboardAvoidingView"
+
+[[topic_query]]
+topic = "flutter-offline-sync"
+class = "bilingual"
+query = "ediciones offline en Flutter shopping list resueltas con tombstone"
+
+[[topic_query]]
+topic = "app-store-rejection-login"
+class = "bilingual"
+query = "Apple rechazó la app por guideline 5.1.1(v) sin delete account"
+
+[[topic_query]]
+topic = "excel-lookup-commission"
+class = "bilingual"
+query = "hoja de Excel para commission con XLOOKUP y SUMPRODUCT en Rates"
+
+[[topic_query]]
+topic = "meeting-too-many"
+class = "bilingual"
+query = "recortar weekly meetings cambiando el status round por written update"
+
+[[topic_query]]
+topic = "invoice-reminder-letter"
+class = "bilingual"
+query = "correo amable a la bakery por el unpaid invoice 2207 sin late fee"
+
+[[topic_query]]
+topic = "slides-board-numbers"
+class = "bilingual"
+query = "resumir 34 board slides moviendo las tables al appendix"
+
+[[topic_query]]
+topic = "fr-accessibilite-formulaire"
+class = "bilingual"
+query = "accesibilidad del formulaire d'inscription con NVDA y aria-describedby"
+
+[[topic_query]]
+topic = "de-zug-verspaetung"
+class = "bilingual"
+query = "medir retrasos del tren con Fahrplandaten guardados en zuege.db"
+
+[[topic_query]]
+topic = "pt-loja-frete"
+class = "bilingual"
+query = "shipping cost errado para Açores y Madeira en fretes.yaml"
+
+[[topic_query]]
+topic = "fr-recette-cantine"
+class = "bilingual"
+query = "school cantine menus sin alergenos para 45 enfants en menus.ods"
+
+[[topic_query]]
+topic = "api-docs-examples"
+class = "bilingual"
+query = "ejemplos curl rotos en API docs probados cada noche en sandbox"
+
+[[topic_query]]
+topic = "onboarding-readme"
+class = "bilingual"
+query = "nuevos hires tardan tres días resuelto con make dev y mise"
+
+[[topic_query]]
+topic = "roadmap-cut-features"
+class = "bilingual"
+query = "recortar features del autumn release quitando calendar export"
+
+[[topic_query]]
+topic = "incident-postmortem-coupon"
+class = "bilingual"
+query = "post-mortem del cupón SPRING10 que dio 312 free orders"
+
+[[topic_query]]
+topic = "email-login-link-scanner"
+class = "bilingual"
+query = "el mail scanner gasta el magic link resuelto con Continue button POST"
+
+[[topic_query]]
+topic = "websocket-reconnect-storm"
+class = "bilingual"
+query = "los chat servers se saturan tras deploy por WebSocket reconnect storm"
+
+[[topic_query]]
+topic = "backup-restore-drill"
+class = "bilingual"
+query = "prueba de restore de backups falló sin pg_trgm y faltaba audit_log"
+
+[[topic_query]]
+topic = "log-bill-explosion"
+class = "bilingual"
+query = "la factura de logs subió a 4,200 por debug level en geo-lookup"
+
+[[topic_query]]
+topic = "redis-eviction-sessions"
+class = "bilingual"
+query = "cierres de sesión aleatorios porque Redis allkeys-lru expulsa sessions"
+
+[[topic_query]]
+topic = "row-level-security-leak"
+class = "bilingual"
+query = "una vista de Postgres saltaba RLS resuelto con security_invoker"
+
+[[topic_query]]
+topic = "es-examen-oposicion"
+class = "bilingual"
+query = "study schedule for oposición de biblioteca with MARC records"
+
+[[topic_query]]
+topic = "es-permisos-s3"
+class = "bilingual"
+query = "mobile app uploaded fotos return 403 in S3 fixed with BucketOwnerEnforced"
+
+# rare (+40)
+
+[[topic_query]]
+topic = "pandas-merge-duplicates"
+class = "rare"
+query = "the report total was wrong after joining two files many_to_one"
+
+[[topic_query]]
+topic = "model-leakage-churn"
+class = "rare"
+query = "the model worked in test but failed live last_invoice_status"
+
+[[topic_query]]
+topic = "airflow-backfill"
+class = "rare"
+query = "the scheduled job sent too many old emails daily_summary"
+
+[[topic_query]]
+topic = "ocr-receipts"
+class = "rare"
+query = "reading the total amount from faded shop photos CLAHE"
+
+[[topic_query]]
+topic = "godot-jump-feel"
+class = "rare"
+query = "the game input felt late near the edge coyote"
+
+[[topic_query]]
+topic = "chess-engine-hash"
+class = "rare"
+query = "a rare bug in the Rust search table Zobrist"
+
+[[topic_query]]
+topic = "dungeon-seed-sharing"
+class = "rare"
+query = "the same number produced a different map version v2-4711"
+
+[[topic_query]]
+topic = "multiplayer-lag-comp"
+class = "rare"
+query = "players complained about missed shots on slow connections interpolation"
+
+[[topic_query]]
+topic = "esp32-deep-sleep"
+class = "rare"
+query = "the small device drained its battery way too fast ESP32"
+
+[[topic_query]]
+topic = "nas-raid-rebuild"
+class = "rare"
+query = "replacing one failing drive in the home storage pool raidz1"
+
+[[topic_query]]
+topic = "3d-print-warping"
+class = "rare"
+query = "the printed box lifted off the bed at the corners PETG"
+
+[[topic_query]]
+topic = "usb-serial-permission"
+class = "rare"
+query = "a local user could not open the device without sudo dialout"
+
+[[topic_query]]
+topic = "sourdough-flat"
+class = "rare"
+query = "the bread did not rise after staying out all night overproofed"
+
+[[topic_query]]
+topic = "trip-lisbon-kids"
+class = "rare"
+query = "a five day family holiday plan with no car Cascais"
+
+[[topic_query]]
+topic = "tomato-leaves-yellow"
+class = "rare"
+query = "the plants on the balcony had yellow lower leaves Epsom"
+
+[[topic_query]]
+topic = "guitar-practice-plan"
+class = "rare"
+query = "a short daily routine to learn a song before winter Blackbird"
+
+[[topic_query]]
+topic = "android-notification-channel"
+class = "rare"
+query = "alerts showed up on the phone with no sound watering_v2"
+
+[[topic_query]]
+topic = "ios-keyboard-covers-field"
+class = "rare"
+query = "the screen hid the input box while typing KeyboardAvoidingView"
+
+[[topic_query]]
+topic = "flutter-offline-sync"
+class = "rare"
+query = "changes made without internet overwrote the shared list tombstone"
+
+[[topic_query]]
+topic = "app-store-rejection-login"
+class = "rare"
+query = "the store review blocked our new app release 5.1.1(v)"
+
+[[topic_query]]
+topic = "excel-lookup-commission"
+class = "rare"
+query = "simplifying a spreadsheet formula with three rate tiers XLOOKUP"
+
+[[topic_query]]
+topic = "meeting-too-many"
+class = "rare"
+query = "the team spent too many hours on calls every week agenda"
+
+[[topic_query]]
+topic = "invoice-reminder-letter"
+class = "rare"
+query = "writing a polite email about an unpaid bill 2207"
+
+[[topic_query]]
+topic = "slides-board-numbers"
+class = "rare"
+query = "cutting a long presentation with too many tables appendix"
+
+[[topic_query]]
+topic = "fr-accessibilite-formulaire"
+class = "rare"
+query = "un problème sur le formulaire du site web NVDA"
+
+[[topic_query]]
+topic = "de-zug-verspaetung"
+class = "rare"
+query = "daten für den weg zur arbeit jeden morgen zuege.db"
+
+[[topic_query]]
+topic = "pt-loja-frete"
+class = "rare"
+query = "o preço da entrega estava errado na loja fretes.yaml"
+
+[[topic_query]]
+topic = "fr-recette-cantine"
+class = "rare"
+query = "un plan de quatre semaines pour les repas sésame"
+
+[[topic_query]]
+topic = "api-docs-examples"
+class = "rare"
+query = "half of the code samples in the docs failed sandbox"
+
+[[topic_query]]
+topic = "onboarding-readme"
+class = "rare"
+query = "setting up the local project took too many manual steps mise"
+
+[[topic_query]]
+topic = "roadmap-cut-features"
+class = "rare"
+query = "choosing which items to drop before the next release autumn.md"
+
+[[topic_query]]
+topic = "incident-postmortem-coupon"
+class = "rare"
+query = "a bug in the form gave free orders for an hour SPRING10"
+
+[[topic_query]]
+topic = "email-login-link-scanner"
+class = "rare"
+query = "the email link was already expired before users clicked malware"
+
+[[topic_query]]
+topic = "websocket-reconnect-storm"
+class = "rare"
+query = "servers spiked to full CPU right after a deploy terminationGracePeriodSeconds"
+
+[[topic_query]]
+topic = "backup-restore-drill"
+class = "rare"
+query = "testing a full database restore took almost two hours pg_trgm"
+
+[[topic_query]]
+topic = "log-bill-explosion"
+class = "rare"
+query = "monthly service cost jumped because a flag stayed on geo-lookup"
+
+[[topic_query]]
+topic = "redis-eviction-sessions"
+class = "rare"
+query = "users got signed out at random in the afternoon allkeys-lru"
+
+[[topic_query]]
+topic = "row-level-security-leak"
+class = "rare"
+query = "a query showed rows from another customer account security_invoker"
+
+[[topic_query]]
+topic = "es-examen-oposicion"
+class = "rare"
+query = "organizar el estudio de cada semana hasta noviembre MARC"
+
+[[topic_query]]
+topic = "es-permisos-s3"
+class = "rare"
+query = "las imágenes subidas desde el teléfono daban error BucketOwnerEnforced"
+
+# split (+40)
+
+[[topic_query]]
+topic = "pandas-merge-duplicates"
+class = "split"
+query = "stores.csv MergeError valid_from 37 stores north region"
+
+[[topic_query]]
+topic = "model-leakage-churn"
+class = "split"
+query = "0.99 last_invoice_status 30 days 0.74 41%"
+
+[[topic_query]]
+topic = "airflow-backfill"
+class = "split"
+query = "daily_summary 1,400 emails yesterday backfill-apology.md"
+
+[[topic_query]]
+topic = "ocr-receipts"
+class = "split"
+query = "Tesseract CLAHE 300 examples subtotal 93% unsure"
+
+[[topic_query]]
+topic = "godot-jump-feel"
+class = "split"
+query = "is_on_floor coyote time 0.12 seconds player.gd 80 ms"
+
+[[topic_query]]
+topic = "chess-engine-hash"
+class = "split"
+query = "2,000 games Zobrist 64 bits legality 50,000 fast games"
+
+[[topic_query]]
+topic = "dungeon-seed-sharing"
+class = "split"
+query = "4711 Switch dictionary loot random stream v2-4711"
+
+[[topic_query]]
+topic = "multiplayer-lag-comp"
+class = "split"
+query = "120 ms interpolation 250 ms quarter of a second 34 to 3"
+
+[[topic_query]]
+topic = "esp32-deep-sleep"
+class = "split"
+query = "15 minutes voltage regulator GPIO 25 14 µA 13 months"
+
+[[topic_query]]
+topic = "nas-raid-rebuild"
+class = "split"
+query = "48 reallocated raidz1 zpool replace 14 hours scrub"
+
+[[topic_query]]
+topic = "3d-print-warping"
+class = "split"
+query = "20 layers cardboard box 8 mm radius of 5 mm PETG"
+
+[[topic_query]]
+topic = "usb-serial-permission"
+class = "split"
+query = "ttyUSB0 dialout vendor 0403 label-printer udevadm trigger"
+
+[[topic_query]]
+topic = "sourdough-flat"
+class = "split"
+query = "pancake overproofed fridge overnight real ear 350 g"
+
+[[topic_query]]
+topic = "trip-lisbon-kids"
+class = "split"
+query = "Belém Cascais Alfama Alameda metro Pavilhão Conhecimento"
+
+[[topic_query]]
+topic = "tomato-leaves-yellow"
+class = "split"
+query = "10 litre magnesium Epsom salt tablespoon 20 litre"
+
+[[topic_query]]
+topic = "guitar-practice-plan"
+class = "split"
+query = "Blackbird 60 bpm week 7 bar 3 ring finger wrist"
+
+[[topic_query]]
+topic = "android-notification-channel"
+class = "split"
+query = "plant app low importance watering_v2 reinstall muted"
+
+[[topic_query]]
+topic = "ios-keyboard-covers-field"
+class = "split"
+query = "React Native 96 points Dynamic Island useHeaderHeight 16 Pro"
+
+[[topic_query]]
+topic = "flutter-offline-sync"
+class = "split"
+query = "shopping list operations tombstone 30 days 5,000 sync_queue.db"
+
+[[topic_query]]
+topic = "app-store-rejection-login"
+class = "split"
+query = "3.4.0 5.1.1(v) web form 14 days Play Store"
+
+[[topic_query]]
+topic = "excel-lookup-commission"
+class = "split"
+query = "nested IFs XLOOKUP SUMPRODUCT 60,000 3,000"
+
+[[topic_query]]
+topic = "meeting-too-many"
+class = "split"
+query = "11 hours 32 in reality Wednesday noon retro 30th"
+
+[[topic_query]]
+topic = "invoice-reminder-letter"
+class = "split"
+query = "bakery 2207 June 20 late fee phone call template"
+
+[[topic_query]]
+topic = "slides-board-numbers"
+class = "split"
+query = "34 slides second warehouse appendix large type 90 orders"
+
+[[topic_query]]
+topic = "fr-accessibilite-formulaire"
+class = "split"
+query = "NVDA étiquette aria-describedby axe deux minutes"
+
+[[topic_query]]
+topic = "de-zug-verspaetung"
+class = "split"
+query = "7:12 zuege.db freitags 11 Anschluss 6:52"
+
+[[topic_query]]
+topic = "pt-loja-frete"
+class = "split"
+query = "Açores 19 € código postal fretes.yaml 20 kg"
+
+[[topic_query]]
+topic = "fr-recette-cantine"
+class = "split"
+query = "45 enfants sésame graines de lin 1,94 € menus.ods houmous"
+
+[[topic_query]]
+topic = "api-docs-examples"
+class = "split"
+query = "2022 27 fail docs/examples/ sandbox yellow"
+
+[[topic_query]]
+topic = "onboarding-readme"
+class = "split"
+query = "40 steps 11 places mise weekly job 11 minutes"
+
+[[topic_query]]
+topic = "roadmap-cut-features"
+class = "split"
+query = "14 features January 200 lost deals CSV download planning/autumn.md"
+
+[[topic_query]]
+topic = "incident-postmortem-coupon"
+class = "split"
+query = "SPRING10 14:02 fractions 60% 312 free orders 9,400"
+
+[[topic_query]]
+topic = "email-login-link-scanner"
+class = "split"
+query = "malware GET request Continue button POST cookie"
+
+[[topic_query]]
+topic = "websocket-reconnect-storm"
+class = "split"
+query = "40,000 clients 50 messages 2% terminationGracePeriodSeconds 35% CPU"
+
+[[topic_query]]
+topic = "backup-restore-drill"
+class = "split"
+query = "pg_trgm 213 tables audit_log throwaway machine handbook"
+
+[[topic_query]]
+topic = "log-bill-explosion"
+class = "split"
+query = "93% geo-lookup one-time credit 16 KB 25 dollars"
+
+[[topic_query]]
+topic = "redis-eviction-sessions"
+class = "split"
+query = "30 day TTL allkeys-lru noeviction 180 MB evicted_keys"
+
+[[topic_query]]
+topic = "row-level-security-leak"
+class = "split"
+query = "invoice_summary migrator security_invoker overdue_by_month rls-views.md"
+
+[[topic_query]]
+topic = "es-examen-oposicion"
+class = "split"
+query = "noviembre 40 temas catalogación MARC domingo puntos gratis"
+
+[[topic_query]]
+topic = "es-permisos-s3"
+class = "split"
+query = "app móvil credenciales BucketOwnerEnforced ACL 3.200"

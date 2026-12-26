@@ -1,0 +1,1032 @@
+# Parent conversations with a spawned subagent thread.
+# Half have the remembered detail in the parent (echoed in the subagent),
+# and half have the remembered detail ONLY in the subagent thread (exposing
+# what default `subagents: false` misses).
+
+# --- Parent has the detail (5 tune + 5 held-out) ---
+
+[[scenario]]
+id = "sub-parent-retry"
+class = "subagent"
+split = "tune"
+title = "Investigate payment webhook retries"
+messages = [
+  "Payment webhooks are retrying 12 times on 422 responses instead of stopping.",
+  "I delegated a quick scan of the retry worker. Confirmed: `should_retry_status` treated all 4xx codes as transient except 400. Fixed it to stop on any 4xx except 429.",
+]
+query = "should_retry_status 422 webhook retries"
+[scenario.subagent]
+title = "Scan retry worker"
+messages = [
+  "Find where HTTP status codes are checked in the webhook retry worker.",
+  "Located `should_retry_status` in `workers/webhook_retry.rs`: it only excludes 400 and retries 422.",
+]
+
+[[scenario]]
+id = "sub-parent-pool"
+class = "subagent"
+split = "held-out"
+title = "Database pool exhaustion on Monday"
+messages = [
+  "The API ran out of database connections at 09:00 Monday.",
+  "Checked with a helper: `export_ledger_csv` held a pool connection while streaming to S3 for 40 seconds. Buffered the query result first so the connection returns in 200 ms.",
+]
+query = "export_ledger_csv pool connection streaming S3"
+[scenario.subagent]
+title = "Find long-held DB connections"
+messages = [
+  "Search for handlers that hold a SQL connection across network I/O.",
+  "Found `export_ledger_csv` streaming directly to S3 inside the transaction.",
+]
+
+[[scenario]]
+id = "sub-parent-jwt"
+class = "subagent"
+split = "tune"
+title = "JWT clock skew rejects mobile clients"
+messages = [
+  "Some Android phones get 401 right after login due to clock skew.",
+  "Updated `jwt_leeway_seconds` from 0 to 60 in the auth middleware so phones up to a minute off still validate.",
+]
+query = "jwt_leeway_seconds clock skew Android"
+[scenario.subagent]
+title = "Check JWT validation config"
+messages = [
+  "Check what leeway is configured in JWT validation.",
+  "Currently `jwt_leeway_seconds` is 0 in `auth/verify.rs`.",
+]
+
+[[scenario]]
+id = "sub-parent-cache"
+class = "subagent"
+split = "held-out"
+title = "Redis key prefix collision between tenants"
+messages = [
+  "Two staging tenants saw each other's cached dashboard counts.",
+  "The cache key omitted `tenant_slug` in `metrics_cache_key`. Added the prefix and flushed staging Redis.",
+]
+query = "metrics_cache_key tenant_slug collision"
+[scenario.subagent]
+title = "Audit Redis cache keys"
+messages = [
+  "List every Redis key builder in the metrics service.",
+  "`metrics_cache_key` formats only `metrics:{window}` without `tenant_slug`.",
+]
+
+[[scenario]]
+id = "sub-parent-csp"
+class = "subagent"
+split = "tune"
+title = "CSP blocks PDF preview iframe"
+messages = [
+  "The inline invoice preview iframe is blank in Firefox with a CSP error.",
+  "Added `frame-src 'self' blob:` to `content_security_policy` so blob URLs render inside the preview modal.",
+]
+query = "content_security_policy frame-src blob invoice preview"
+[scenario.subagent]
+title = "Inspect CSP headers"
+messages = [
+  "Find where Content-Security-Policy is assembled.",
+  "`content_security_policy` only allows `frame-src 'self'` without `blob:`.",
+]
+
+[[scenario]]
+id = "sub-parent-frame"
+class = "subagent"
+split = "held-out"
+title = "RPC payload size limit hit on batch sync"
+messages = [
+  "Batch sync failed with RESOURCE_EXHAUSTED on a 6 MB response.",
+  "Raised `max_decoding_message_size` to 16 MB on both client and server and added pagination for future batches.",
+]
+query = "max_decoding_message_size RESOURCE_EXHAUSTED 16 MB"
+[scenario.subagent]
+title = "Find RPC message size limits"
+messages = [
+  "Check where RPC channel limits are set.",
+  "Default 4 MB limit applies; `max_decoding_message_size` is unset.",
+]
+
+[[scenario]]
+id = "sub-parent-s3"
+class = "subagent"
+split = "tune"
+title = "Multipart upload leaves orphan parts"
+messages = [
+  "Our S3 storage bill grew even though total object count stayed flat.",
+  "Aborted multipart uploads were never cleaned up. Added `AbortIncompleteMultipartUpload` after 7 days in the bucket lifecycle rule.",
+]
+query = "AbortIncompleteMultipartUpload orphan parts S3"
+[scenario.subagent]
+title = "Inspect S3 lifecycle rules"
+messages = [
+  "Check S3 terraform config for multipart cleanup.",
+  "No `AbortIncompleteMultipartUpload` rule exists on the uploads bucket.",
+]
+
+[[scenario]]
+id = "sub-parent-font"
+class = "subagent"
+split = "held-out"
+title = "PDF invoices missing Euro symbol"
+messages = [
+  "Generated PDF invoices print a square box instead of the Euro sign.",
+  "Embedded `LiberationSans-Regular.ttf` in the report bundle instead of relying on the container's minimal Helvetica fallback.",
+]
+query = "LiberationSans-Regular.ttf Euro symbol PDF"
+[scenario.subagent]
+title = "Check PDF font configuration"
+messages = [
+  "Find which font the PDF generator loads.",
+  "It falls back to built-in Helvetica without Latin-9 glyphs; `LiberationSans-Regular.ttf` is available.",
+]
+
+[[scenario]]
+id = "sub-parent-es-1"
+class = "subagent"
+split = "tune"
+title = "Error de codificación en informe de nóminas"
+messages = [
+  "El archivo de nóminas sale con signos raros en los apellidos con eñe.",
+  "El exportador escribía en `ISO-8859-1` mientras la plantilla esperaba UTF-8. Cambiado `charset_nomina` a UTF-8.",
+]
+query = "charset_nomina ISO-8859-1 nóminas"
+[scenario.subagent]
+title = "Revisar exportador de nóminas"
+messages = [
+  "Busca qué codificación usa el exportador de nóminas.",
+  "`charset_nomina` está fijado en `ISO-8859-1`.",
+]
+
+[[scenario]]
+id = "sub-parent-es-2"
+class = "subagent"
+split = "held-out"
+title = "Alerta falsa de latencia en el balanceador"
+messages = [
+  "La alerta de latencia p99 salta cada madrugada sin tráfico real.",
+  "El filtro de `promql_p99_alert` incluía los pings de comprobación lenta. Excluida la ruta `/internal/warmup`.",
+]
+query = "promql_p99_alert internal warmup latencia"
+[scenario.subagent]
+title = "Revisar reglas de Prometheus"
+messages = [
+  "Comprueba qué rutas entran en la alerta de latencia p99.",
+  "`promql_p99_alert` incluye `/internal/warmup`.",
+]
+
+# --- Detail ONLY in the subagent (5 tune + 5 held-out) ---
+
+[[scenario]]
+id = "sub-only-deadlock"
+class = "subagent"
+split = "tune"
+title = "Fix sporadic CI hang"
+messages = [
+  "CI hung twice this morning. Can you send a helper to find the root cause and fix it?",
+  "Done. The helper found the lock order bug and I applied the fix; CI is green.",
+]
+query = "ledger_mutex wallet_rwlock settlement_engine"
+[scenario.subagent]
+title = "Trace CI deadlock"
+messages = [
+  "Find why the integration test suite hangs intermittently.",
+  "Deadlock between `ledger_mutex` and `wallet_rwlock` in `settlement_engine.rs` when two refunds run concurrently.",
+]
+
+[[scenario]]
+id = "sub-only-memory"
+class = "subagent"
+split = "held-out"
+title = "Investigate worker RAM growth"
+messages = [
+  "The background worker leaks memory over a few days. Have a subagent profile it and report back.",
+  "Found the leak and patched it; memory is flat now.",
+]
+query = "thumbnail_decode_cache media resizer bitmap"
+[scenario.subagent]
+title = "Profile worker heap"
+messages = [
+  "Inspect heap allocations in the background worker.",
+  "Unbounded `thumbnail_decode_cache` HashMap in `media/resizer.rs` retains every decoded bitmap forever.",
+]
+
+[[scenario]]
+id = "sub-only-cors"
+class = "subagent"
+split = "tune"
+title = "Check why browser upload failed"
+messages = [
+  "Direct uploads from the web app fail in Firefox. Ask a subagent to check the bucket config.",
+  "Subagent found the missing header and I updated the bucket config.",
+]
+query = "x-amz-checksum-crc32 ExposeHeaders multipart"
+[scenario.subagent]
+title = "Inspect upload bucket CORS"
+messages = [
+  "Check the bucket CORS policy for direct browser uploads.",
+  "`ExposeHeaders` is missing `ETag` and `x-amz-checksum-crc32` for multipart completion.",
+]
+
+[[scenario]]
+id = "sub-only-ssl"
+class = "subagent"
+split = "held-out"
+title = "Debug webhook TLS handshake failure"
+messages = [
+  "One partner's webhook fails TLS handshake. Delegate a check of their endpoint.",
+  "Confirmed it was a missing intermediate cert on their side; notified them.",
+]
+query = "Sectigo X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY"
+[scenario.subagent]
+title = "Inspect partner TLS chain"
+messages = [
+  "Run openssl against the partner webhook endpoint and report the chain.",
+  "Server omits intermediate `Sectigo RSA Organization Validation Secure Server CA`, causing `X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY`.",
+]
+
+[[scenario]]
+id = "sub-only-regex"
+class = "subagent"
+split = "tune"
+title = "API CPU spike on markdown input"
+messages = [
+  "A user's comment pegged a CPU core at 100%. Have a subagent find the slow path.",
+  "Replaced the slow parser step and added a regression test.",
+]
+query = "autolink_email_regex backtracking sanitize.js"
+[scenario.subagent]
+title = "Find CPU hotspot in markdown parser"
+messages = [
+  "Profile markdown rendering on long nested lists.",
+  "Catastrophic backtracking in `autolink_email_regex` inside `render/sanitize.js` on repeated dots.",
+]
+
+[[scenario]]
+id = "sub-only-dns"
+class = "subagent"
+split = "held-out"
+title = "Investigate intermittent 502 from gateway"
+messages = [
+  "The gateway logs occasional 502s right after scaling up. Have a subagent check DNS caching.",
+  "Applied the fix the subagent suggested; 502s stopped.",
+]
+query = "STRICT_DNS dns_refresh_rate Envoy terminated"
+[scenario.subagent]
+title = "Check gateway upstream DNS"
+messages = [
+  "Inspect how the gateway resolves upstream service IPs.",
+  "Envoy `STRICT_DNS` cluster had `dns_refresh_rate: 300s` and kept routing to terminated pod IPs.",
+]
+
+[[scenario]]
+id = "sub-only-sql"
+class = "subagent"
+split = "tune"
+title = "Slow dashboard page on large accounts"
+messages = [
+  "Enterprise accounts wait 8 seconds for the overview page. Send a subagent to check the SQL.",
+  "Added the missing index and query time dropped to 35 ms.",
+]
+query = "idx_audit_org_created audit_trail_events sequential scan"
+[scenario.subagent]
+title = "Explain slow overview query"
+messages = [
+  "Run EXPLAIN ANALYZE on the overview query.",
+  "Sequential scan on `audit_trail_events` because `idx_audit_org_created` had columns in reverse order.",
+]
+
+[[scenario]]
+id = "sub-only-wasm"
+class = "subagent"
+split = "held-out"
+title = "Browser bundle size jumped 4 MB"
+messages = [
+  "The frontend bundle grew by 4 MB in the last PR. Have a subagent inspect the stats.",
+  "Removed the accidental import and bundle size is back to normal.",
+]
+query = "harfbuzz_subset_wasm tooltip bundle"
+[scenario.subagent]
+title = "Analyze bundle diff"
+messages = [
+  "Find which module added 4 MB to the frontend bundle.",
+  "`harfbuzz_subset_wasm.wasm` was pulled in transitively by the chart tooltip helper.",
+]
+
+[[scenario]]
+id = "sub-only-es-1"
+class = "subagent"
+split = "tune"
+title = "Revisar fallo intermitente en envíos"
+messages = [
+  "Algunos envíos fallan al generar la etiqueta. Pide a un subagente que revise el conector.",
+  "Corregido el límite de caracteres que encontró el subagente.",
+]
+query = "codigo_postal_remitente ERR_CP_LONGITUD"
+[scenario.subagent]
+title = "Inspeccionar conector de mensajería"
+messages = [
+  "Busca por qué la API del transportista rechaza algunas etiquetas.",
+  "El campo `codigo_postal_remitente` falla con código `ERR_CP_LONGITUD` cuando lleva espacios.",
+]
+
+[[scenario]]
+id = "sub-only-es-2"
+class = "subagent"
+split = "held-out"
+title = "Buscar causa de bloqueo en importación"
+messages = [
+  "La importación nocturna se queda bloqueada a mitad. Que un subagente mire los logs.",
+  "Arreglado el cierre del cursor que indicó el subagente.",
+]
+query = "lote_facturas_pendientes importador_erp.py"
+[scenario.subagent]
+title = "Revisar bloqueo de importación"
+messages = [
+  "Revisa dónde se detiene el proceso de importación nocturna.",
+  "El cursor `lote_facturas_pendientes` queda abierto tras una excepción `IntegrityError` en `importador_erp.py`.",
+]
+
+# --- Additional 20 parent-has-detail (10 tune + 10 held-out) ---
+
+[[scenario]]
+id = "sub-parent-tls-ocsp"
+class = "subagent"
+split = "tune"
+title = "TLS handshake slow in Firefox"
+messages = [
+  "Firefox takes an extra 800 ms on first connection to our marketing domain.",
+  "A helper checked the edge config: `ssl_stapling_verify` was off so Firefox queried the CA directly. Enabled OCSP stapling and cached responses.",
+]
+query = "ssl_stapling_verify OCSP stapling Firefox"
+[scenario.subagent]
+title = "Inspect edge TLS stapling"
+messages = [
+  "Check whether OCSP stapling is enabled on the edge proxy.",
+  "`ssl_stapling` and `ssl_stapling_verify` are both absent in the server block.",
+]
+
+[[scenario]]
+id = "sub-parent-dns-ndots"
+class = "subagent"
+split = "held-out"
+title = "External API lookups slow inside cluster"
+messages = [
+  "Every outbound HTTPS call inside the cluster does four DNS queries first.",
+  "Confirmed via a helper: Kubernetes defaulted `ndots: 5`, so external hostnames tried every search domain first. Set `ndots: 2` in pod dnsConfig.",
+]
+query = "ndots dnsConfig external hostnames cluster"
+[scenario.subagent]
+title = "Check pod resolv.conf"
+messages = [
+  "Inspect /etc/resolv.conf inside the worker pods.",
+  "It sets `options ndots:5` with three cluster search domains.",
+]
+
+[[scenario]]
+id = "sub-parent-pg-idle"
+class = "subagent"
+split = "tune"
+title = "Stale transactions blocked autovacuum"
+messages = [
+  "Autovacuum stopped cleaning dead tuples on the orders table all morning.",
+  "Helper found a reporting script sitting idle in transaction for four hours. Set `idle_in_transaction_session_timeout` to 5 minutes.",
+]
+query = "idle_in_transaction_session_timeout autovacuum dead tuples"
+[scenario.subagent]
+title = "Find idle-in-transaction sessions"
+messages = [
+  "Query pg_stat_activity for long idle transactions.",
+  "One reporting worker has been `idle in transaction` for 4 hours; `idle_in_transaction_session_timeout` is 0.",
+]
+
+[[scenario]]
+id = "sub-parent-s3-etag"
+class = "subagent"
+split = "held-out"
+title = "Checksum verification failed on large uploads"
+messages = [
+  "Verifying S3 ETag against local MD5 fails for files over 100 MB.",
+  "Helper confirmed: multipart uploads produce a hyphenated composite ETag, not a plain MD5. Switched to `checksum_sha256_verify`.",
+]
+query = "checksum_sha256_verify composite ETag multipart"
+[scenario.subagent]
+title = "Check upload checksum code"
+messages = [
+  "See why ETag comparison fails on large files.",
+  "Multipart ETag ends in `-14`; `checksum_sha256_verify` should be used instead.",
+]
+
+[[scenario]]
+id = "sub-parent-cors-vary"
+class = "subagent"
+split = "tune"
+title = "CDN served wrong origin header"
+messages = [
+  "Users on app.example.test got a CORS error after someone visited staging.example.test.",
+  "Helper spotted it: the response lacked `Vary: Origin`, so the CDN cached the staging CORS header. Added `vary_origin_header`.",
+]
+query = "vary_origin_header Vary Origin CDN"
+[scenario.subagent]
+title = "Inspect CDN response headers"
+messages = [
+  "Check whether API responses include Vary: Origin.",
+  "Response sends Access-Control-Allow-Origin without `Vary: Origin`; needs `vary_origin_header`.",
+]
+
+[[scenario]]
+id = "sub-parent-zip-time"
+class = "subagent"
+split = "held-out"
+title = "Reproducible build artifacts differed by hash"
+messages = [
+  "Two builds from the same git commit produced different ZIP checksums.",
+  "Helper traced it to file mtimes inside the archive. Enabled `SOURCE_DATE_EPOCH` and sorted ZIP entries deterministically.",
+]
+query = "SOURCE_DATE_EPOCH reproducible ZIP checksums"
+[scenario.subagent]
+title = "Diff two release ZIPs"
+messages = [
+  "Compare two builds of the same commit to see what differs.",
+  "Only entry timestamps differ; `SOURCE_DATE_EPOCH` is not passed to the packager.",
+]
+
+[[scenario]]
+id = "sub-parent-http-keep"
+class = "subagent"
+split = "tune"
+title = "Intermittent EOF errors from upstream"
+messages = [
+  "The gateway logs occasional unexpected EOF errors talking to the Go backend.",
+  "Helper compared timeouts: backend idle keepalive was 60s while gateway pool held connections for 90s. Lowered `gateway_idle_conn_ttl` to 45s.",
+]
+query = "gateway_idle_conn_ttl unexpected EOF keepalive"
+[scenario.subagent]
+title = "Compare keepalive timeouts"
+messages = [
+  "Check idle connection timeouts on gateway and backend.",
+  "Backend closes at 60s; `gateway_idle_conn_ttl` is 90s.",
+]
+
+[[scenario]]
+id = "sub-parent-sqlite-busy"
+class = "subagent"
+split = "held-out"
+title = "CLI failed when two cron jobs overlapped"
+messages = [
+  "Two overlapping local CLI runs failed immediately on SQLite write.",
+  "Helper checked the connection setup: `busy_timeout` was 0. Set `sqlite_busy_ms` to 5000 on every connection.",
+]
+query = "sqlite_busy_ms overlapping cron SQLite"
+[scenario.subagent]
+title = "Check SQLite pragmas"
+messages = [
+  "Inspect how SQLite connections are initialized.",
+  "`sqlite_busy_ms` defaults to 0 so concurrent writers fail immediately.",
+]
+
+[[scenario]]
+id = "sub-parent-es-cron"
+class = "subagent"
+split = "tune"
+title = "Facturas enviadas en domingo por error"
+messages = [
+  "El envío semanal de recordatorios salió en domingo en vez de lunes.",
+  "Un subagente revisó la expresión: `cron_lunes_facturas` tenía el día 0 en lugar de 1. Corregido y probado.",
+]
+query = "cron_lunes_facturas recordatorios domingo"
+[scenario.subagent]
+title = "Revisar horario de recordatorios"
+messages = [
+  "Comprueba la expresión cron del envío semanal de recordatorios.",
+  "`cron_lunes_facturas` está puesto en `0 8 * * 0` (domingo).",
+]
+
+[[scenario]]
+id = "sub-parent-es-pdf"
+class = "subagent"
+split = "held-out"
+title = "Albarán salía cortado al imprimir en A5"
+messages = [
+  "El almacén avisa de que los albaranes en papel A5 cortan el código de barras.",
+  "El subagente encontró el margen fijo en `margen_albaran_a5`. Reducido a 6 mm y comprobado.",
+]
+query = "margen_albaran_a5 albaranes código de barras"
+[scenario.subagent]
+title = "Revisar plantilla de albarán"
+messages = [
+  "Busca qué margen usa la plantilla de impresión A5.",
+  "`margen_albaran_a5` está en 18 mm y empuja el código de barras fuera de la hoja.",
+]
+
+[[scenario]]
+id = "sub-parent-k8s-cpu"
+class = "subagent"
+split = "tune"
+title = "P99 latency doubled with low CPU usage"
+messages = [
+  "API p99 latency doubled even though average CPU usage stayed at 25%.",
+  "Helper checked cgroup stats: `cfs_quota_throttled` was 40% because of a tight CPU limit. Removed the CPU limit and kept the CPU request.",
+]
+query = "cfs_quota_throttled cgroup CPU limit p99"
+[scenario.subagent]
+title = "Check pod CPU throttling"
+messages = [
+  "Read container CPU throttling metrics for the API pods.",
+  "`cfs_quota_throttled` shows 40% throttled periods under the 500m limit.",
+]
+
+[[scenario]]
+id = "sub-parent-cookie-size"
+class = "subagent"
+split = "held-out"
+title = "Requests failed with 431 header too large"
+messages = [
+  "Power users with 30 workspaces started getting HTTP 431 errors.",
+  "Helper inspected the cookie: `workspace_prefs_cookie` stored every workspace object in base64. Moved preferences server-side.",
+]
+query = "workspace_prefs_cookie HTTP 431 header"
+[scenario.subagent]
+title = "Measure request cookie size"
+messages = [
+  "Check which cookie exceeds 4 KB on large accounts.",
+  "`workspace_prefs_cookie` grows to 9 KB with 30 workspaces.",
+]
+
+[[scenario]]
+id = "sub-parent-git-lfs"
+class = "subagent"
+split = "tune"
+title = "CI clone downloaded 3 GB of design assets"
+messages = [
+  "Every backend CI run spent four minutes downloading unused PSD files.",
+  "Helper checked the workflow: set `GIT_LFS_SKIP_SMUDGE=1` on backend jobs so only code is checked out.",
+]
+query = "GIT_LFS_SKIP_SMUDGE backend CI clone"
+[scenario.subagent]
+title = "Inspect CI checkout step"
+messages = [
+  "Find why backend CI jobs take four minutes to check out.",
+  "LFS smudge downloads 3 GB of PSD assets; `GIT_LFS_SKIP_SMUDGE=1` skips them.",
+]
+
+[[scenario]]
+id = "sub-parent-svg-xss"
+class = "subagent"
+split = "held-out"
+title = "User-uploaded SVG could run scripts"
+messages = [
+  "Security test showed an uploaded avatar SVG executed inline JavaScript when opened directly.",
+  "Helper checked our bucket headers: set `svg_sandbox_csp` with `Content-Disposition: attachment` on user uploads.",
+]
+query = "svg_sandbox_csp Content-Disposition attachment SVG"
+[scenario.subagent]
+title = "Audit avatar upload headers"
+messages = [
+  "Check response headers served for uploaded SVG files.",
+  "Served inline as image/svg+xml without `svg_sandbox_csp`.",
+]
+
+[[scenario]]
+id = "sub-parent-rust-lto"
+class = "subagent"
+split = "tune"
+title = "Release build OOMed on CI runner"
+messages = [
+  "The Linux release build ran out of RAM during linking.",
+  "Helper checked Cargo.toml: full LTO used 14 GB. Switched `release_lto_mode` to `thin` and memory peaked at 4.5 GB.",
+]
+query = "release_lto_mode thin LTO linking OOM"
+[scenario.subagent]
+title = "Profile release link memory"
+messages = [
+  "Check why the release build hits OOM on the 8 GB runner.",
+  "`lto = true` (fat LTO) spikes to 14 GB; `release_lto_mode` thin stays under 5 GB.",
+]
+
+[[scenario]]
+id = "sub-parent-py-csv"
+class = "subagent"
+split = "held-out"
+title = "Windows export had double blank lines"
+messages = [
+  "CSV files generated on Windows had an empty line between every row.",
+  "Helper found the culprit: `csv_newline_param` was omitted in `open(..., newline='')`, causing `\\r\\r\\n`. Fixed it.",
+]
+query = "csv_newline_param double blank lines Windows"
+[scenario.subagent]
+title = "Check CSV file open mode"
+messages = [
+  "Inspect how the Windows CSV exporter opens output files.",
+  "Missing `csv_newline_param` (`newline=''`) doubles CR/LF.",
+]
+
+[[scenario]]
+id = "sub-parent-go-time"
+class = "subagent"
+split = "tune"
+title = "Timer leaked memory in polling loop"
+messages = [
+  "The background poller's heap grew steadily over 48 hours.",
+  "Helper spotted `time.After` inside a hot select loop. Replaced with reusable `poller_reset_timer`.",
+]
+query = "poller_reset_timer time.After select loop"
+[scenario.subagent]
+title = "Inspect poller select loop"
+messages = [
+  "Look for timer allocations inside the polling loop.",
+  "Calls `time.After` on every iteration; switch to `poller_reset_timer`.",
+]
+
+[[scenario]]
+id = "sub-parent-ts-bigint"
+class = "subagent"
+split = "held-out"
+title = "Large invoice IDs lost last digit in browser"
+messages = [
+  "Invoice IDs over 16 digits rounded to even numbers in the web UI.",
+  "Helper traced it to JSON.parse turning 64-bit integers into IEEE floats. Serialized `invoice_snowflake_id` as strings.",
+]
+query = "invoice_snowflake_id IEEE floats JSON"
+[scenario.subagent]
+title = "Trace ID precision loss"
+messages = [
+  "Check how 64-bit invoice IDs are serialized to the frontend.",
+  "`invoice_snowflake_id` is sent as a JSON number exceeding Number.MAX_SAFE_INTEGER.",
+]
+
+[[scenario]]
+id = "sub-parent-es-zip"
+class = "subagent"
+split = "tune"
+title = "Archivo ZIP con tildes salía roto en Windows"
+messages = [
+  "Los nombres de fichero con acentos dentro del ZIP aparecían corruptos en Windows.",
+  "El subagente vio que faltaba la bandera UTF-8 en `zip_utf8_flag`. Activada y verificada en Windows 11.",
+]
+query = "zip_utf8_flag acentos ZIP Windows"
+[scenario.subagent]
+title = "Revisar empaquetado ZIP"
+messages = [
+  "Comprueba si el generador ZIP marca el bit 11 UTF-8.",
+  "`zip_utf8_flag` está desactivado por defecto.",
+]
+
+[[scenario]]
+id = "sub-parent-es-cache"
+class = "subagent"
+split = "held-out"
+title = "El buscador devolvía productos borrados"
+messages = [
+  "Productos eliminados del catálogo seguían saliendo en el buscador media hora después.",
+  "El subagente revisó el evento: `purgar_indice_borrado` solo escuchaba actualizaciones, no borrados. Conectado al evento delete.",
+]
+query = "purgar_indice_borrado productos eliminados catálogo"
+[scenario.subagent]
+title = "Revisar eventos del índice"
+messages = [
+  "Comprueba qué eventos disparan la actualización del índice de productos.",
+  "`purgar_indice_borrado` no está suscrito a `product.deleted`.",
+]
+
+# --- Additional 20 subagent-only (10 tune + 10 held-out) ---
+
+[[scenario]]
+id = "sub-only-fd-leak"
+class = "subagent"
+split = "tune"
+title = "Server hit too many open files"
+messages = [
+  "The staging server crashed with EMFILE. Send a helper to find the leaked descriptor.",
+  "Helper found the unclosed handle and I patched it.",
+]
+query = "unclosed_mmap_fd archive_reader.rs EMFILE"
+[scenario.subagent]
+title = "Trace leaked file descriptors"
+messages = [
+  "Find where file descriptors leak in the staging server.",
+  "`unclosed_mmap_fd` in `archive_reader.rs` stays open whenever gzip header validation fails.",
+]
+
+[[scenario]]
+id = "sub-only-cors-pref"
+class = "subagent"
+split = "held-out"
+title = "Browser blocked PATCH request"
+messages = [
+  "Settings saves fail in the browser with a CORS error. Have a subagent check the middleware.",
+  "Fixed the allowed methods list the helper reported.",
+]
+query = "cors_allowed_methods_patch api_router.go"
+[scenario.subagent]
+title = "Inspect CORS allowed methods"
+messages = [
+  "Check why PATCH requests fail CORS preflight.",
+  "`cors_allowed_methods_patch` in `api_router.go` lists GET, POST, PUT, DELETE but omits PATCH.",
+]
+
+[[scenario]]
+id = "sub-only-sql-n1"
+class = "subagent"
+split = "tune"
+title = "Project list endpoint became slow"
+messages = [
+  "Listing 100 projects takes 4 seconds. Ask a subagent to profile the SQL queries.",
+  "Replaced the per-row query with a join as the helper suggested.",
+]
+query = "load_member_counts_n1 project_repo.py"
+[scenario.subagent]
+title = "Profile project list SQL"
+messages = [
+  "Count SQL queries executed by GET /projects.",
+  "`load_member_counts_n1` in `project_repo.py` runs 101 separate COUNT queries per page.",
+]
+
+[[scenario]]
+id = "sub-only-tz-dst"
+class = "subagent"
+split = "held-out"
+title = "Recurring reminder shifted by one hour"
+messages = [
+  "Daily 9 AM reminders started arriving at 10 AM after daylight saving change. Have a helper check.",
+  "Updated the scheduler to store the IANA zone name as recommended.",
+]
+query = "fixed_utc_offset_bug reminder_sched.ts"
+[scenario.subagent]
+title = "Check reminder timezone storage"
+messages = [
+  "Find why daily reminders shifted after DST.",
+  "`fixed_utc_offset_bug` in `reminder_sched.ts` persisted `-07:00` instead of the IANA timezone.",
+]
+
+[[scenario]]
+id = "sub-only-img-exif"
+class = "subagent"
+split = "tune"
+title = "Uploaded photos leaked GPS location"
+messages = [
+  "Privacy check noted GPS coordinates remained in uploaded images. Have a helper check the pipeline.",
+  "Added metadata stripping before saving to storage.",
+]
+query = "strip_exif_gps_tag image_ingest.go"
+[scenario.subagent]
+title = "Inspect image metadata pipeline"
+messages = [
+  "Verify whether EXIF GPS tags are stripped on upload.",
+  "`strip_exif_gps_tag` in `image_ingest.go` is bypassed when the image is already below 1200px.",
+]
+
+[[scenario]]
+id = "sub-only-k8s-evict"
+class = "subagent"
+split = "held-out"
+title = "Worker pods evicted with ephemeral storage full"
+messages = [
+  "Worker pods keep getting evicted every few days. Send a subagent to see what fills /tmp.",
+  "Cleaned up the temp directory after each job.",
+]
+query = "orphan_tmp_extract_dir job_unpacker.rs"
+[scenario.subagent]
+title = "Check pod /tmp usage"
+messages = [
+  "Find what fills ephemeral storage in worker pods.",
+  "`orphan_tmp_extract_dir` in `job_unpacker.rs` is never deleted when a job returns early on error.",
+]
+
+[[scenario]]
+id = "sub-only-redis-ttl"
+class = "subagent"
+split = "tune"
+title = "Redis memory grew without bound"
+messages = [
+  "Cache Redis memory keeps climbing every day. Have a helper inspect key expiration.",
+  "Added the missing TTL on that key family.",
+]
+query = "session_audit_hash_nottl cache_store.ts"
+[scenario.subagent]
+title = "Scan Redis keys without TTL"
+messages = [
+  "Find which Redis key prefixes have TTL = -1.",
+  "`session_audit_hash_nottl` written by `cache_store.ts` never calls EXPIRE.",
+]
+
+[[scenario]]
+id = "sub-only-pdf-font"
+class = "subagent"
+split = "held-out"
+title = "Japanese customer names rendered as boxes"
+messages = [
+  "Statements for Tokyo customers show blank squares instead of kanji. Ask a helper to check fonts.",
+  "Installed the CJK fallback font the helper identified.",
+]
+query = "NotoSansCJK_subset_missing pdf_render.py"
+[scenario.subagent]
+title = "Check CJK font fallback"
+messages = [
+  "Find why kanji characters render as boxes in generated statements.",
+  "`NotoSansCJK_subset_missing` in `pdf_render.py`: container only ships Latin fonts.",
+]
+
+[[scenario]]
+id = "sub-only-git-hook"
+class = "subagent"
+split = "tune"
+title = "Merge commit broke release tag script"
+messages = [
+  "The version bump script failed on a merge commit. Send a subagent to inspect the parser.",
+  "Fixed the log flag so merge commits are handled.",
+]
+query = "first_parent_tag_parse bump_version.sh"
+[scenario.subagent]
+title = "Inspect version bump script"
+messages = [
+  "See why bump_version.sh fails on merge commits.",
+  "`first_parent_tag_parse` in `bump_version.sh` omits `--first-parent` and picks up an old branch tag.",
+]
+
+[[scenario]]
+id = "sub-only-http2-rst"
+class = "subagent"
+split = "held-out"
+title = "Mobile clients saw sporadic connection resets"
+messages = [
+  "Mobile logs show occasional stream reset errors. Have a helper inspect ingress logs.",
+  "Raised the concurrent streams limit as reported.",
+]
+query = "http2_max_concurrent_streams_low ingress_cfg.yaml"
+[scenario.subagent]
+title = "Inspect ingress HTTP/2 settings"
+messages = [
+  "Find why mobile clients receive RST_STREAM errors.",
+  "`http2_max_concurrent_streams_low` in `ingress_cfg.yaml` caps streams at 32 instead of 256.",
+]
+
+[[scenario]]
+id = "sub-only-css-z"
+class = "subagent"
+split = "tune"
+title = "Date picker opened behind modal backdrop"
+messages = [
+  "The calendar popup appears underneath the dialog overlay. Have a subagent find the stacking context.",
+  "Rendered the calendar in the document portal as suggested.",
+]
+query = "modal_stacking_context_trap DatePopover.tsx"
+[scenario.subagent]
+title = "Find CSS stacking context"
+messages = [
+  "Inspect why DatePopover renders behind the dialog backdrop.",
+  "`modal_stacking_context_trap` in `DatePopover.tsx`: parent transform creates an isolated stacking context.",
+]
+
+[[scenario]]
+id = "sub-only-sql-lock"
+class = "subagent"
+split = "held-out"
+title = "Nightly purge deadlocked with checkout"
+messages = [
+  "Checkout threw a deadlock error at 02:00 during nightly cleanup. Ask a helper to check lock order.",
+  "Ordered the delete IDs before running the batch.",
+]
+query = "unordered_batch_delete_lock purge_expired.sql"
+[scenario.subagent]
+title = "Analyze nightly deadlock"
+messages = [
+  "Find why nightly cleanup deadlocks with checkout writes.",
+  "`unordered_batch_delete_lock` in `purge_expired.sql` deletes rows in arbitrary order against checkout updates.",
+]
+
+[[scenario]]
+id = "sub-only-py-float"
+class = "subagent"
+split = "tune"
+title = "Percentage bars summed to 101 percent"
+messages = [
+  "The breakdown chart shows 34% + 34% + 33% = 101%. Have a helper check the rounding code.",
+  "Switched to largest-remainder rounding so bars always sum to 100%.",
+]
+query = "largest_remainder_pct chart_shares.py"
+[scenario.subagent]
+title = "Check percentage rounding"
+messages = [
+  "Inspect how breakdown chart percentages are rounded.",
+  "Each slice rounds independently; `largest_remainder_pct` in `chart_shares.py` guarantees a sum of 100.",
+]
+
+[[scenario]]
+id = "sub-only-go-slice"
+class = "subagent"
+split = "held-out"
+title = "Batch processor mutated shared buffer"
+messages = [
+  "Concurrent workers occasionally wrote mixed rows. Have a subagent check slice ownership.",
+  "Cloned the subslice before handing it to the goroutine.",
+]
+query = "shared_backing_array_race batch_split.go"
+[scenario.subagent]
+title = "Find slice data race"
+messages = [
+  "Check how batch_split.go passes slices to worker goroutines.",
+  "`shared_backing_array_race` in `batch_split.go`: append overwrites the next worker's slice capacity.",
+]
+
+[[scenario]]
+id = "sub-only-ts-url"
+class = "subagent"
+split = "tune"
+title = "Redirect after login broke with plus sign"
+messages = [
+  "Email links containing a plus sign failed to redirect back after login. Send a helper to trace it.",
+  "Used encodeURIComponent consistently on the return URL.",
+]
+query = "plus_decoded_as_space return_url.ts"
+[scenario.subagent]
+title = "Trace login redirect encoding"
+messages = [
+  "Find where the plus sign in returnUrl turns into a space.",
+  "`plus_decoded_as_space` in `return_url.ts` uses URLSearchParams on an already-decoded string.",
+]
+
+[[scenario]]
+id = "sub-only-rs-utf8"
+class = "subagent"
+split = "held-out"
+title = "Snippet trimmer panicked on emoji"
+messages = [
+  "A user message with an emoji crashed the preview formatter. Have a helper locate the slice index.",
+  "Replaced byte slicing with char-boundary truncation.",
+]
+query = "non_char_boundary_slice snippet_cut.rs"
+[scenario.subagent]
+title = "Find UTF-8 slice panic"
+messages = [
+  "Locate the panic when truncating messages with multibyte emojis.",
+  "`non_char_boundary_slice` in `snippet_cut.rs` slices `&s[..120]` without checking `is_char_boundary`.",
+]
+
+[[scenario]]
+id = "sub-only-es-iva"
+class = "subagent"
+split = "tune"
+title = "Revisar descuadre en informe trimestral"
+messages = [
+  "El resumen trimestral no coincide con la suma mensual. Pide a un subagente que revise la consulta.",
+  "Corregido el filtro de fechas que encontró el subagente.",
+]
+query = "filtro_trimestre_exclusivo resumen_fiscal.sql"
+[scenario.subagent]
+title = "Revisar consulta trimestral"
+messages = [
+  "Busca por qué falta el último día del trimestre en el informe.",
+  "`filtro_trimestre_exclusivo` en `resumen_fiscal.sql` compara timestamp con fecha sin incluir las 23:59.",
+]
+
+[[scenario]]
+id = "sub-only-es-auth"
+class = "subagent"
+split = "held-out"
+title = "Investigar fallo de acceso en la app móvil"
+messages = [
+  "Algunos usuarios móviles no pueden renovar sesión tras dormir el teléfono. Que un subagente mire los logs.",
+  "Aplicado el arreglo en el refresco de token.",
+]
+query = "renovacion_paralela_movil cliente_auth.kt"
+[scenario.subagent]
+title = "Revisar renovación de sesión móvil"
+messages = [
+  "Revisa por qué falla la renovación al despertar la app.",
+  "`renovacion_paralela_movil` en `cliente_auth.kt` lanza dos peticiones simultáneas con el mismo token de un solo uso.",
+]
+
+[[scenario]]
+id = "sub-only-s3-kms"
+class = "subagent"
+split = "tune"
+title = "Cross-region replica could not decrypt objects"
+messages = [
+  "Reads from the EU replica failed with access denied. Have a subagent check encryption keys.",
+  "Granted the replica role decrypt access on the destination key.",
+]
+query = "kms_replica_decrypt_missing bucket_repl.tf"
+[scenario.subagent]
+title = "Inspect replica KMS policy"
+messages = [
+  "Check why EU replica reads return AccessDenied.",
+  "`kms_replica_decrypt_missing` in `bucket_repl.tf`: destination KMS key policy omits the reader role.",
+]
+
+[[scenario]]
+id = "sub-only-ci-cache"
+class = "subagent"
+split = "held-out"
+title = "Build cache never hit on pull requests"
+messages = [
+  "Pull request builds always start cold even when dependencies did not change. Ask a helper to check.",
+  "Fixed the restore-keys prefix in the workflow.",
+]
+query = "restore_keys_branch_mismatch build_ci.yml"
+[scenario.subagent]
+title = "Inspect CI cache keys"
+messages = [
+  "Find why pull request jobs never restore the main branch cache.",
+  "`restore_keys_branch_mismatch` in `build_ci.yml` includes the commit SHA before the lockfile hash.",
+]

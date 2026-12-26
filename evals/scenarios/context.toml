@@ -1,0 +1,1064 @@
+# Queries where the person remembers only a weak/broad phrase plus a rough
+# date window and/or the project folder. Other distractors and a decoy share
+# the same project and date window, so the filter alone does not give the answer.
+
+[[scenario]]
+id = "ctx-billing-timeout"
+class = "context"
+split = "tune"
+folder = "billing-api"
+day = 25
+title = "Checkout timeout during monthly renewal"
+messages = [
+  "The renewal batch hit a timeout on the billing service last night.",
+  "Each renewal called the tax service one by one. Batching 50 invoices per request brought it under 4 seconds.",
+  "Did the failed ones retry?",
+  "Yes, all 210 renewals completed.",
+]
+query = "renewal batch timeout"
+filter_folder = "billing-api"
+since_day = 10
+until_day = 40
+[[scenario.decoys]]
+title = "Billing service startup check"
+messages = [
+  "The billing service took longer than usual to start after deploy.",
+  "The health check waited for the migration lock. Increased the initial delay to 30 seconds.",
+]
+
+[[scenario]]
+id = "ctx-mobile-crash"
+class = "context"
+split = "held-out"
+folder = "mobile-app"
+day = 55
+title = "Crash when opening settings offline"
+messages = [
+  "Users report a crash when they open the settings screen in airplane mode.",
+  "The screen unwrapped the cached profile without checking for null. Added a local fallback.",
+  "Reproduced on Android?",
+  "Fixed on both platforms.",
+]
+query = "settings screen crash offline"
+filter_folder = "mobile-app"
+since_day = 40
+until_day = 70
+[[scenario.decoys]]
+title = "Settings screen layout alignment"
+messages = [
+  "The settings screen icons look misaligned on small phones.",
+  "Replaced fixed padding with responsive spacing.",
+]
+
+[[scenario]]
+id = "ctx-infra-cert"
+class = "context"
+split = "tune"
+folder = "infra-ops"
+day = 85
+title = "Internal proxy certificate rotation"
+messages = [
+  "We need to rotate the internal proxy certificate before it expires next week.",
+  "Generated the new bundle and rolled the proxy pods one by one with zero dropped connections.",
+  "Old cert revoked?",
+  "Revoked after all nodes switched.",
+]
+query = "proxy certificate rotate"
+filter_folder = "infra-ops"
+since_day = 70
+until_day = 100
+[[scenario.decoys]]
+title = "Internal proxy log format"
+messages = [
+  "The internal proxy logs are missing the upstream latency field.",
+  "Added upstream_ms to the JSON log template.",
+]
+
+[[scenario]]
+id = "ctx-search-index"
+class = "context"
+split = "held-out"
+folder = "search-core"
+day = 115
+title = "Index rebuild slows down live queries"
+messages = [
+  "Live queries slow down from 20 ms to 400 ms while the nightly index rebuild runs.",
+  "The rebuild saturated disk I/O. Throttled merge threads to 2 and latency stayed flat.",
+  "How long does the rebuild take now?",
+  "Twenty minutes instead of twelve, totally fine.",
+]
+query = "index rebuild slow queries"
+filter_folder = "search-core"
+since_day = 100
+until_day = 130
+[[scenario.decoys]]
+title = "Index schema field rename"
+messages = [
+  "We want to rename the summary field in the search index.",
+  "Added an alias so old queries keep working during the transition.",
+]
+
+[[scenario]]
+id = "ctx-payments-retry"
+class = "context"
+split = "tune"
+folder = "payments-web"
+day = 145
+title = "Card decline banner stays visible"
+messages = [
+  "After a card is declined, the red error banner stays visible even when the second card succeeds.",
+  "The form state never cleared the previous gateway error on submit. Cleared it at the start of the handler.",
+  "Tested with a 3DS flow?",
+  "Yes, clears cleanly.",
+]
+query = "card error banner form"
+filter_folder = "payments-web"
+since_day = 130
+until_day = 160
+[[scenario.decoys]]
+title = "Card number spacing in form"
+messages = [
+  "The card input form drops spaces when pasting a number.",
+  "Updated the mask handler to format pasted digits.",
+]
+
+[[scenario]]
+id = "ctx-billing-export"
+class = "context"
+split = "held-out"
+folder = "billing-api"
+day = 175
+title = "CSV export missing currency column"
+messages = [
+  "Finance noticed the monthly CSV export is missing the currency column.",
+  "The new serializer skipped fields with default values. Marked currency as always included.",
+  "Re-exported April?",
+  "Sent the updated file.",
+]
+query = "monthly CSV export currency"
+filter_folder = "billing-api"
+since_day = 160
+until_day = 190
+[[scenario.decoys]]
+title = "CSV export file encoding"
+messages = [
+  "Excel shows garbled characters when opening the monthly CSV export.",
+  "Prepended a UTF-8 BOM so spreadsheets detect the encoding.",
+]
+
+[[scenario]]
+id = "ctx-mobile-push"
+class = "context"
+split = "tune"
+folder = "mobile-app"
+day = 205
+title = "Push badge count never clears"
+messages = [
+  "The app icon badge stays at 3 even after reading every notification.",
+  "Opening from a cold start did not reset the badge counter. Added the reset on foreground resume.",
+  "Works on iOS 18?",
+  "Verified on device.",
+]
+query = "badge count notification clears"
+filter_folder = "mobile-app"
+since_day = 190
+until_day = 220
+[[scenario.decoys]]
+title = "Push notification sound setting"
+messages = [
+  "Users want to mute the notification sound while keeping banners.",
+  "Added a silent channel toggle in preferences.",
+]
+
+[[scenario]]
+id = "ctx-infra-dns"
+class = "context"
+split = "held-out"
+folder = "infra-ops"
+day = 235
+title = "Staging DNS record stuck on old IP"
+messages = [
+  "Staging still resolves to the decommissioned load balancer IP.",
+  "The Terraform workspace pointed to the wrong zone ID. Corrected the zone and applied.",
+  "Propagated now?",
+  "Resolves to the new address everywhere.",
+]
+query = "staging resolves old IP"
+filter_folder = "infra-ops"
+since_day = 220
+until_day = 250
+[[scenario.decoys]]
+title = "Staging load balancer health port"
+messages = [
+  "The staging load balancer marks healthy instances as down.",
+  "Updated the target group health path to /healthz.",
+]
+
+[[scenario]]
+id = "ctx-search-rank"
+class = "context"
+split = "tune"
+folder = "search-core"
+day = 260
+title = "Archived items appear above active ones"
+messages = [
+  "Search results put archived documents above active ones with the same title.",
+  "The status multiplier was applied before normalization. Applied a 0.7 factor to archived hits.",
+  "Active items first now?",
+  "Checked ten sample queries, all good.",
+]
+query = "archived documents appear above"
+filter_folder = "search-core"
+since_day = 245
+until_day = 275
+[[scenario.decoys]]
+title = "Archived documents count in sidebar"
+messages = [
+  "The sidebar shows zero archived documents even when some exist.",
+  "Included archived rows in the facet count query.",
+]
+
+[[scenario]]
+id = "ctx-payments-refund"
+class = "context"
+split = "held-out"
+folder = "payments-web"
+day = 280
+title = "Partial refund button disabled for admins"
+messages = [
+  "Support admins see the partial refund button grayed out on settled orders.",
+  "The permission check tested for full_refund instead of refund_any. Fixed the role guard.",
+  "Works for support role now?",
+  "Confirmed with a test order.",
+]
+query = "partial refund button disabled"
+filter_folder = "payments-web"
+since_day = 265
+until_day = 295
+[[scenario.decoys]]
+title = "Refund confirmation modal text"
+messages = [
+  "The refund confirmation dialog says delete instead of refund.",
+  "Fixed the button label copy.",
+]
+
+[[scenario]]
+id = "ctx-date-only-1"
+class = "context"
+split = "tune"
+day = 35
+title = "Weekly digest email sent twice"
+messages = [
+  "Subscribers got the weekly digest email twice on Monday morning.",
+  "Two scheduler replicas picked up the same cron tick. Added a database advisory lock.",
+  "Any other jobs affected?",
+  "Wrapped all weekly jobs with the same lock.",
+]
+query = "weekly digest email twice"
+since_day = 20
+until_day = 50
+[[scenario.decoys]]
+day = 37
+title = "Weekly digest unsubscribe link"
+messages = [
+  "The unsubscribe link at the bottom of the weekly digest returns 404.",
+  "Fixed the route prefix in the email template.",
+]
+
+[[scenario]]
+id = "ctx-date-only-2"
+class = "context"
+split = "held-out"
+day = 95
+title = "Nightly backup alert false positive"
+messages = [
+  "The nightly backup alert fired even though the snapshot succeeded.",
+  "The monitor checked file mtime in local time instead of UTC. Switched to UTC timestamps.",
+  "Quiet since?",
+  "Three clean nights.",
+]
+query = "nightly backup alert false"
+since_day = 80
+until_day = 110
+[[scenario.decoys]]
+day = 97
+title = "Nightly backup retention policy"
+messages = [
+  "We want to keep nightly backups for 30 days instead of 14.",
+  "Updated the lifecycle rule on the archive bucket.",
+]
+
+[[scenario]]
+id = "ctx-proj-only-1"
+class = "context"
+split = "tune"
+folder = "billing-api"
+day = 125
+title = "Invoice PDF shows wrong tax rate"
+messages = [
+  "Customers in Ireland see 21% tax on the invoice PDF instead of 23%.",
+  "The rate table still had the temporary reduction from last year. Updated the rate for IE.",
+  "Regenerated open drafts?",
+  "Updated 14 draft invoices.",
+]
+query = "invoice PDF wrong tax"
+filter_folder = "billing-api"
+[[scenario.decoys]]
+title = "Invoice PDF logo blurry"
+messages = [
+  "The company logo on the invoice PDF looks pixelated.",
+  "Switched from PNG to vector SVG.",
+]
+
+[[scenario]]
+id = "ctx-proj-only-2"
+class = "context"
+split = "held-out"
+folder = "mobile-app"
+day = 155
+title = "Camera scanner fails in low light"
+messages = [
+  "The QR scanner cannot focus in dim rooms.",
+  "Enabled the torch toggle and continuous autofocus mode on the capture session.",
+  "Battery impact?",
+  "Only active while the scanner sheet is open.",
+]
+query = "scanner focus low light"
+filter_folder = "mobile-app"
+[[scenario.decoys]]
+title = "Camera permission prompt wording"
+messages = [
+  "The camera permission dialog needs a clearer reason string for review.",
+  "Updated NSCameraUsageDescription in Info.plist.",
+]
+
+[[scenario]]
+id = "ctx-proj-only-3"
+class = "context"
+split = "tune"
+folder = "infra-ops"
+day = 185
+title = "SSH bastion rejects new deploy key"
+messages = [
+  "The bastion host rejects the new deploy key with permission denied.",
+  "Authorized keys only allowed rsa-sha2 while the new key is ed25519. Added ssh-ed25519 to PubkeyAcceptedAlgorithms.",
+  "Deploy succeeded?",
+  "Connected cleanly.",
+]
+query = "bastion rejects deploy key"
+filter_folder = "infra-ops"
+[[scenario.decoys]]
+title = "SSH bastion idle timeout"
+messages = [
+  "Interactive SSH sessions on the bastion drop after two minutes.",
+  "Set ClientAliveInterval to 60 seconds.",
+]
+
+[[scenario]]
+id = "ctx-proj-only-4"
+class = "context"
+split = "held-out"
+folder = "search-core"
+day = 215
+title = "Autocomplete ignores hyphens"
+messages = [
+  "Typing a hyphenated product code in autocomplete returns no suggestions.",
+  "The edge-ngram tokenizer stripped hyphens at index time but not at query time. Aligned both analyzers.",
+  "Works for SKU codes now?",
+  "All sample SKUs match.",
+]
+query = "autocomplete hyphens suggestions"
+filter_folder = "search-core"
+[[scenario.decoys]]
+title = "Autocomplete dropdown z-index"
+messages = [
+  "The autocomplete suggestion box renders behind the sticky header.",
+  "Raised the dropdown z-index layer.",
+]
+
+[[scenario]]
+id = "ctx-date-only-3"
+class = "context"
+split = "tune"
+day = 240
+title = "Rate limiter blocks office VPN"
+messages = [
+  "Everyone on the office VPN hit 429 errors after lunch.",
+  "The limiter keyed only on client IP instead of user ID for authenticated requests. Keyed by user ID when signed in.",
+  "VPN users unblocked?",
+  "Cleared the bucket and verified.",
+]
+query = "rate limiter blocks VPN"
+since_day = 225
+until_day = 255
+[[scenario.decoys]]
+day = 242
+title = "Rate limiter response header"
+messages = [
+  "Clients want a Retry-After header when they hit 429.",
+  "Added Retry-After seconds to the limiter middleware.",
+]
+
+[[scenario]]
+id = "ctx-date-only-4"
+class = "context"
+split = "held-out"
+day = 270
+title = "Webhook queue backed up on Friday"
+messages = [
+  "The outbound webhook queue grew to 8,000 pending deliveries.",
+  "One slow subscriber held all worker slots with a 60-second read timeout. Lowered timeout to 8 seconds and isolated slow hosts.",
+  "Backlog drained?",
+  "Empty in six minutes.",
+]
+query = "webhook queue backed up"
+since_day = 255
+until_day = 285
+[[scenario.decoys]]
+day = 272
+title = "Webhook retry backoff schedule"
+messages = [
+  "We want exponential backoff on failed webhook deliveries.",
+  "Set retries at 1m, 5m, 30m and 2h.",
+]
+
+[[scenario]]
+id = "ctx-es-proj"
+class = "context"
+split = "tune"
+folder = "payments-web"
+day = 65
+title = "Error al guardar tarjeta nueva en Safari"
+messages = [
+  "Varios usuarios en Safari no pueden guardar una tarjeta nueva.",
+  "El iframe de pagos bloqueaba la cookie de sesión por SameSite. Ajustado a Partitioned.",
+  "¿Probado en iPhone?",
+  "Funciona en Safari de escritorio y móvil.",
+]
+query = "guardar tarjeta Safari"
+filter_folder = "payments-web"
+since_day = 50
+until_day = 80
+[[scenario.decoys]]
+title = "Botón de pagar desalineado en Safari"
+messages = [
+  "El botón de pagar se corta a la derecha en Safari.",
+  "Corregido el ancho flexible del contenedor.",
+]
+
+[[scenario]]
+id = "ctx-es-date"
+class = "context"
+split = "held-out"
+day = 165
+title = "Retraso en la sincronización de inventario"
+messages = [
+  "El inventario de la tienda tarda dos horas en actualizarse tras cada venta.",
+  "El proceso en segundo plano esperaba un lote de 500 filas antes de volcar. Bajado a 20 filas o 30 segundos.",
+  "¿Cuánto tarda ahora?",
+  "Menos de un minuto.",
+]
+query = "sincronización inventario tarda"
+since_day = 150
+until_day = 180
+[[scenario.decoys]]
+day = 167
+title = "Informe diario de inventario negativo"
+messages = [
+  "El informe diario muestra existencias negativas en tres productos.",
+  "Añadida una comprobación antes de descontar devoluciones.",
+]
+
+# --- Additional 28 scenarios (14 tune + 14 held-out) to reach 24 per split ---
+
+[[scenario]]
+id = "ctx-billing-prorate"
+class = "context"
+split = "tune"
+folder = "billing-api"
+day = 18
+title = "Seat downgrade credit calculation"
+messages = [
+  "Removing seats mid-cycle created a zero credit note on the billing service.",
+  "The credit formula checked `delta > 0` instead of `delta != 0`. Fixed and verified.",
+]
+query = "seat downgrade credit"
+filter_folder = "billing-api"
+since_day = 5
+until_day = 35
+[[scenario.decoys]]
+title = "Seat limit warning banner"
+messages = [
+  "Admins want a warning when they reach 90% of paid seats.",
+  "Added a soft threshold alert in the billing dashboard.",
+]
+
+[[scenario]]
+id = "ctx-mobile-biometric"
+class = "context"
+split = "held-out"
+folder = "mobile-app"
+day = 48
+title = "FaceID prompt loops after cancel"
+messages = [
+  "Cancelling FaceID on unlock immediately opens the prompt again in a loop.",
+  "Added a fallback PIN button when biometric auth returns userCancel.",
+]
+query = "FaceID prompt loops"
+filter_folder = "mobile-app"
+since_day = 33
+until_day = 63
+[[scenario.decoys]]
+title = "FaceID settings toggle label"
+messages = [
+  "Rename biometric unlock toggle to FaceID on supported phones.",
+  "Updated the label string.",
+]
+
+[[scenario]]
+id = "ctx-infra-swap"
+class = "context"
+split = "tune"
+folder = "infra-ops"
+day = 78
+title = "Worker host thrashing on swap"
+messages = [
+  "Build runner latency spiked whenever memory crossed 80%.",
+  "Lowered vm.swappiness from 60 to 10 on the runner image.",
+]
+query = "worker host swap"
+filter_folder = "infra-ops"
+since_day = 63
+until_day = 93
+[[scenario.decoys]]
+title = "Worker host kernel patch"
+messages = [
+  "Schedule the monthly kernel security patch on build runners.",
+  "Queued rolling reboots for Sunday night.",
+]
+
+[[scenario]]
+id = "ctx-search-stem"
+class = "context"
+split = "held-out"
+folder = "search-core"
+day = 108
+title = "Plural nouns missed singular titles"
+messages = [
+  "Searching for invoices did not match a document titled Invoice.",
+  "Enabled light plural stemming on the title analyzer.",
+]
+query = "plural nouns singular"
+filter_folder = "search-core"
+since_day = 93
+until_day = 123
+[[scenario.decoys]]
+title = "Title length truncation limit"
+messages = [
+  "Long document titles wrap to three lines in search results.",
+  "Capped displayed titles at 90 characters.",
+]
+
+[[scenario]]
+id = "ctx-payments-3ds"
+class = "context"
+split = "tune"
+folder = "payments-web"
+day = 138
+title = "3DS challenge iframe cut off on mobile"
+messages = [
+  "Bank verification popups are clipped horizontally on narrow phones.",
+  "Set max-width 100% and responsive height on the 3DS container.",
+]
+query = "3DS challenge clipped"
+filter_folder = "payments-web"
+since_day = 123
+until_day = 153
+[[scenario.decoys]]
+title = "3DS timeout error copy"
+messages = [
+  "Clarify the message shown when a user takes too long on bank verification.",
+  "Updated the timeout text.",
+]
+
+[[scenario]]
+id = "ctx-billing-vat"
+class = "context"
+split = "held-out"
+folder = "billing-api"
+day = 168
+title = "Reverse charge note missing on EU B2B"
+messages = [
+  "EU business invoices with a valid VAT ID omitted the reverse charge footnote.",
+  "Added the reverse charge line whenever tax_rate is 0 and customer is EU B2B.",
+]
+query = "reverse charge footnote"
+filter_folder = "billing-api"
+since_day = 153
+until_day = 183
+[[scenario.decoys]]
+title = "VAT ID input formatting"
+messages = [
+  "Strip spaces from customer VAT numbers on save.",
+  "Normalized VAT IDs to uppercase without spaces.",
+]
+
+[[scenario]]
+id = "ctx-mobile-deep"
+class = "context"
+split = "tune"
+folder = "mobile-app"
+day = 198
+title = "Universal link opened browser instead of app"
+messages = [
+  "Tapping an invite link on iOS opened Safari instead of launching the app.",
+  "The apple-app-site-association file was served with wrong content type. Fixed to application/json.",
+]
+query = "universal link opened Safari"
+filter_folder = "mobile-app"
+since_day = 183
+until_day = 213
+[[scenario.decoys]]
+title = "Invite link expiry duration"
+messages = [
+  "Shorten team invite link lifetime from 30 days to 7 days.",
+  "Updated token expiry.",
+]
+
+[[scenario]]
+id = "ctx-infra-ntp"
+class = "context"
+split = "held-out"
+folder = "infra-ops"
+day = 228
+title = "Clock drift broke signed URLs"
+messages = [
+  "One worker VM drifted four minutes ahead and every signed URL was rejected.",
+  "Enabled chrony sync against the local time pool and added a drift alert.",
+]
+query = "clock drift signed URLs"
+filter_folder = "infra-ops"
+since_day = 213
+until_day = 243
+[[scenario.decoys]]
+title = "Signed URL download filename"
+messages = [
+  "Pass attachment filename in signed download links.",
+  "Added response-content-disposition parameter.",
+]
+
+[[scenario]]
+id = "ctx-search-syn"
+class = "context"
+split = "tune"
+folder = "search-core"
+day = 252
+title = "Synonyms expanded inside quoted phrases"
+messages = [
+  "Exact quoted searches matched unrelated synonym terms.",
+  "Disabled synonym expansion when the query is enclosed in quotes.",
+]
+query = "synonyms quoted phrases"
+filter_folder = "search-core"
+since_day = 237
+until_day = 267
+[[scenario.decoys]]
+title = "Synonym file reload endpoint"
+messages = [
+  "Allow reloading the synonym dictionary without restarting the daemon.",
+  "Added SIGHUP reload handler.",
+]
+
+[[scenario]]
+id = "ctx-payments-sepa"
+class = "context"
+split = "held-out"
+folder = "payments-web"
+day = 276
+title = "IBAN checksum rejected valid Dutch accounts"
+messages = [
+  "Dutch customers with valid IBANs got an invalid account error.",
+  "The validator used 32-bit integer mod instead of chunked mod-97. Fixed it.",
+]
+query = "IBAN checksum Dutch"
+filter_folder = "payments-web"
+since_day = 261
+until_day = 291
+[[scenario.decoys]]
+title = "IBAN placeholder text"
+messages = [
+  "Show a country-specific IBAN placeholder in the bank form.",
+  "Added example IBAN per locale.",
+]
+
+[[scenario]]
+id = "ctx-date-only-5"
+class = "context"
+split = "tune"
+day = 62
+title = "Status webhook delayed by queue"
+messages = [
+  "Order status notifications arrived twenty minutes late on Monday.",
+  "Bulk marketing mail shared the same worker pool. Split transactional alerts into their own queue.",
+]
+query = "status notifications late"
+since_day = 47
+until_day = 77
+[[scenario.decoys]]
+day = 64
+title = "Status notification email footer"
+messages = [
+  "Update support hours in the status notification footer.",
+  "Updated the template footer.",
+]
+
+[[scenario]]
+id = "ctx-date-only-6"
+class = "context"
+split = "held-out"
+day = 112
+title = "S3 lifecycle deleted active thumbnails"
+messages = [
+  "Thumbnails older than 30 days vanished from product cards.",
+  "The temp prefix rule accidentally matched `thumbs/` too. Scoped it strictly to `tmp/`.",
+]
+query = "thumbnails vanished 30 days"
+since_day = 97
+until_day = 127
+[[scenario.decoys]]
+day = 114
+title = "Thumbnail WebP quality setting"
+messages = [
+  "Adjust thumbnail compression quality from 90 to 82.",
+  "Saved 35% bandwidth with no visible loss.",
+]
+
+[[scenario]]
+id = "ctx-proj-only-5"
+class = "context"
+split = "tune"
+folder = "billing-api"
+day = 142
+title = "Coupon code case sensitivity"
+messages = [
+  "Customers typing lowercase promo codes got an invalid code error.",
+  "Uppercased and trimmed coupon input before lookup.",
+]
+query = "lowercase promo codes"
+filter_folder = "billing-api"
+[[scenario.decoys]]
+title = "Coupon expiry banner date"
+messages = [
+  "Show the coupon expiry date in the checkout summary.",
+  "Added formatted date next to the discount line.",
+]
+
+[[scenario]]
+id = "ctx-proj-only-6"
+class = "context"
+split = "held-out"
+folder = "mobile-app"
+day = 172
+title = "Pull to refresh stuck spinning"
+messages = [
+  "The refresh spinner stayed active forever when a network request failed.",
+  "Moved `setRefreshing(false)` into a `finally` block.",
+]
+query = "refresh spinner stuck"
+filter_folder = "mobile-app"
+[[scenario.decoys]]
+title = "Pull to refresh tint color"
+messages = [
+  "Match the refresh spinner color to dark mode.",
+  "Updated the tint color.",
+]
+
+[[scenario]]
+id = "ctx-proj-only-7"
+class = "context"
+split = "tune"
+folder = "infra-ops"
+day = 202
+title = "Firewall blocked health checker IP"
+messages = [
+  "External uptime monitor reported downtime even though the site was up.",
+  "Added the monitor's new probe subnet to the edge allowlist.",
+]
+query = "uptime monitor allowlist"
+filter_folder = "infra-ops"
+[[scenario.decoys]]
+title = "Uptime monitor alert channel"
+messages = [
+  "Route uptime monitor alerts to the ops channel.",
+  "Updated the webhook target.",
+]
+
+[[scenario]]
+id = "ctx-proj-only-8"
+class = "context"
+split = "held-out"
+folder = "search-core"
+day = 232
+title = "Empty query returned 500 error"
+messages = [
+  "Submitting only spaces in the search box triggered an internal server error.",
+  "Returned an empty result list with 200 when trimmed query is empty.",
+]
+query = "empty query 500"
+filter_folder = "search-core"
+[[scenario.decoys]]
+title = "Empty search placeholder text"
+messages = [
+  "Show recent searches when the input box is empty.",
+  "Added recent items dropdown.",
+]
+
+[[scenario]]
+id = "ctx-date-only-7"
+class = "context"
+split = "tune"
+day = 264
+title = "Staging seed missed admin role"
+messages = [
+  "Fresh staging environments had no admin user to sign in with.",
+  "Added the default admin grant to the staging bootstrap script.",
+]
+query = "staging seed admin"
+since_day = 249
+until_day = 279
+[[scenario.decoys]]
+day = 266
+title = "Staging banner color"
+messages = [
+  "Make the staging environment banner orange so nobody confuses it with prod.",
+  "Updated the header bar CSS.",
+]
+
+[[scenario]]
+id = "ctx-date-only-8"
+class = "context"
+split = "held-out"
+day = 284
+title = "CSV import skipped last line without newline"
+messages = [
+  "Uploading a CSV without a trailing newline dropped the final row.",
+  "Flushed the buffered line on EOF in the streaming parser.",
+]
+query = "trailing newline dropped row"
+since_day = 269
+until_day = 299
+[[scenario.decoys]]
+day = 286
+title = "CSV import progress bar"
+messages = [
+  "Show row count progress during large CSV uploads.",
+  "Added percentage indicator.",
+]
+
+[[scenario]]
+id = "ctx-proj-only-9"
+class = "context"
+split = "tune"
+folder = "payments-web"
+day = 88
+title = "Apple Pay button hidden on iPad"
+messages = [
+  "iPad Safari users did not see the Apple Pay button at checkout.",
+  "Checked `ApplePaySession.canMakePayments()` instead of sniffing iPhone user-agent.",
+]
+query = "Apple Pay hidden iPad"
+filter_folder = "payments-web"
+[[scenario.decoys]]
+title = "Apple Pay button border radius"
+messages = [
+  "Match Apple Pay button corners to the primary checkout button.",
+  "Set border-radius to 8px.",
+]
+
+[[scenario]]
+id = "ctx-proj-only-10"
+class = "context"
+split = "held-out"
+folder = "billing-api"
+day = 118
+title = "Trial reminder sent to cancelled users"
+messages = [
+  "Users who cancelled during trial still received the trial-ending email.",
+  "Excluded cancelled subscriptions from the reminder query.",
+]
+query = "trial reminder cancelled"
+filter_folder = "billing-api"
+[[scenario.decoys]]
+title = "Trial length banner copy"
+messages = [
+  "Show remaining trial days in the top bar.",
+  "Added days-left badge.",
+]
+
+[[scenario]]
+id = "ctx-date-only-9"
+class = "context"
+split = "tune"
+day = 148
+title = "Avatar upload failed on HEIC photos"
+messages = [
+  "iPhone users uploading HEIC photos got an unsupported format error.",
+  "Added HEIC decoding via libheif and converted avatars to WebP.",
+]
+query = "avatar upload HEIC"
+since_day = 133
+until_day = 163
+[[scenario.decoys]]
+day = 150
+title = "Avatar crop circle preview"
+messages = [
+  "Show circular preview while cropping a profile picture.",
+  "Added CSS mask.",
+]
+
+[[scenario]]
+id = "ctx-date-only-10"
+class = "context"
+split = "held-out"
+day = 178
+title = "Markdown links opened in same tab"
+messages = [
+  "External links in help articles navigated away from the dashboard.",
+  "Added target=_blank and rel=noopener for external URLs.",
+]
+query = "external links same tab"
+since_day = 163
+until_day = 193
+[[scenario.decoys]]
+day = 180
+title = "Markdown code block copy button"
+messages = [
+  "Add a copy button to fenced code blocks in help articles.",
+  "Added clipboard button.",
+]
+
+[[scenario]]
+id = "ctx-es-proj-2"
+class = "context"
+split = "tune"
+folder = "billing-api"
+day = 212
+title = "Recibo mostraba fecha en formato inglés"
+messages = [
+  "Los recibos en español mostraban mes/día/año en vez de día/mes/año.",
+  "Ajustado el formateador de fecha al locale es-ES.",
+]
+query = "recibo fecha formato"
+filter_folder = "billing-api"
+since_day = 197
+until_day = 227
+[[scenario.decoys]]
+title = "Recibo con pie legal actualizado"
+messages = [
+  "Actualizar la dirección fiscal en el pie del recibo.",
+  "Cambiado el texto del pie.",
+]
+
+[[scenario]]
+id = "ctx-es-date-2"
+class = "context"
+split = "held-out"
+day = 246
+title = "Notificación push duplicada en Android"
+messages = [
+  "Algunos usuarios Android recibían cada aviso dos veces seguidas.",
+  "El dispositivo registraba dos tokens al reinstalar; desactivado el token anterior.",
+]
+query = "aviso duplicado Android"
+since_day = 231
+until_day = 261
+[[scenario.decoys]]
+day = 248
+title = "Icono de notificación en Android"
+messages = [
+  "El icono pequeño salía como cuadrado blanco en Android.",
+  "Añadido icono monocromo con canal alfa.",
+]
+
+[[scenario]]
+id = "ctx-proj-only-11"
+class = "context"
+split = "tune"
+folder = "search-core"
+day = 30
+title = "Highlight tags escaped as literal HTML"
+messages = [
+  "Search snippets showed literal `<mark>` tags instead of bold highlights.",
+  "Switched snippet rendering to structured highlight spans.",
+]
+query = "literal mark tags snippets"
+filter_folder = "search-core"
+[[scenario.decoys]]
+title = "Snippet maximum character length"
+messages = [
+  "Shorten search result snippets on mobile screens.",
+  "Reduced snippet width to 140 chars.",
+]
+
+[[scenario]]
+id = "ctx-proj-only-12"
+class = "context"
+split = "held-out"
+folder = "infra-ops"
+day = 290
+title = "Log rotation broke filebeat tailer"
+messages = [
+  "Logs stopped arriving in dashboards every midnight after rotation.",
+  "Switched logrotate from copytruncate to create with USR1 reopen.",
+]
+query = "log rotation midnight stopped"
+filter_folder = "infra-ops"
+[[scenario.decoys]]
+title = "Log retention days on staging"
+messages = [
+  "Lower staging log retention from 30 days to 7 days.",
+  "Updated retention policy.",
+]
+
+[[scenario]]
+id = "ctx-es-proj-3"
+class = "context"
+split = "tune"
+folder = "mobile-app"
+day = 122
+title = "Modo oscuro ilegible en selector de fecha"
+messages = [
+  "En modo oscuro los números del calendario salían grises sobre fondo negro.",
+  "Aplicadas las variables de tema al componente nativo de calendario.",
+]
+query = "calendario modo oscuro"
+filter_folder = "mobile-app"
+since_day = 107
+until_day = 137
+[[scenario.decoys]]
+title = "Idioma del selector de fecha"
+messages = [
+  "Mostrar los meses en español en el calendario.",
+  "Pasado el locale al componente.",
+]
+
+[[scenario]]
+id = "ctx-es-date-3"
+class = "context"
+split = "held-out"
+day = 192
+title = "Exportación de clientes cortaba tildes"
+messages = [
+  "Al descargar el listado de clientes los acentos salían mal en la hoja de cálculo.",
+  "Añadida cabecera UTF-8 BOM al archivo descargado.",
+]
+query = "listado clientes acentos"
+since_day = 177
+until_day = 207
+[[scenario.decoys]]
+day = 194
+title = "Orden alfabético del listado de clientes"
+messages = [
+  "Ordenar el listado de clientes por fecha de alta.",
+  "Cambiado el ORDER BY.",
+]
