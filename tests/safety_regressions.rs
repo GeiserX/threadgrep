@@ -1,6 +1,5 @@
-//! Failing regression tests for safety findings in `threadgrep serve`.
-//! Each test is marked `#[ignore]` with its reason until the fix lands.
-//! All names and conversations are invented.
+//! What once got past the rules of `threadgrep serve`, or was hidden without a
+//! reason. All names and conversations are invented.
 
 mod common;
 use common::Home;
@@ -27,13 +26,8 @@ fn refs(v: &Value) -> Vec<&str> {
     out
 }
 
-/// Finding 1 (High): A blocked name nested in four levels of escapes
-/// (HTML entity -> URL -> JSON \u -> JSON backslash-doubling) bypasses
-/// `Exclusions` because `unescaped()` in `src/exclude.rs` does not unescape
-/// `\\` -> `\`, leaving a stray backslash before `%` that breaks HTML entity
-/// decoding on the next round.
+/// A name below four levels: an HTML entity, a link, and JSON twice.
 #[test]
-#[ignore = "Finding 1 (High): unescaped() leaves stray backslash on \\\\uXXXX, breaking nested HTML+URL+JSONx2"]
 fn nested_four_level_escape_html_url_json_twice_is_hidden() {
     let home = Home::new();
     let open = home.path("open");
@@ -66,11 +60,8 @@ fn nested_four_level_escape_html_url_json_twice_is_hidden() {
     assert!(refs(&v).is_empty(), "blocked name leaked through 4-level escape (HTML -> URL -> JSON -> JSON): {v:#}");
 }
 
-/// Finding 1b (High, same root cause): `unescaped()` does not handle `\\` or `\/`.
-/// A JSON-escaped `\\n` (`J\\u0075\\niper Bay`) loses the `n` when `\n` is turned into a space,
-/// and `juniper\/bay` bypasses a regex pattern `juniper/bay`.
+/// A doubled backslash before `n`, and `\/` in a text that a pattern looks for.
 #[test]
-#[ignore = "Finding 1 (High): unescaped() does not handle \\\\ or \\/, eating letters and bypassing regex patterns"]
 fn json_backslash_and_slash_escapes_are_hidden() {
     let home = Home::new();
     let open = home.path("open");
@@ -102,11 +93,8 @@ fn json_backslash_and_slash_escapes_are_hidden() {
     assert!(refs(&v).is_empty(), "blocked names leaked through JSON \\\\ / \\/ escapes: {v:#}");
 }
 
-/// Finding 2 (High): HTML5 named punctuation entities (`&num;`, `&semi;`, `&percnt;`, `&bsol;`)
-/// are mapped to `' '` by `entity()` in `src/exclude.rs:133-150`, breaking nested escapes like
-/// `J&percnt;75niper Bay` or `J&amp;&num;117&semi;niper Bay`.
+/// Names of HTML for signs, such as `&percnt;`, can begin the next escape.
 #[test]
-#[ignore = "Finding 2 (High): entity() maps &percnt;/&num;/&semi;/&bsol; to space, bypassing nested escapes"]
 fn html5_named_punctuation_entities_in_nested_escapes_are_hidden() {
     let home = Home::new();
     let open = home.path("open");
@@ -135,13 +123,8 @@ fn html5_named_punctuation_entities_in_nested_escapes_are_hidden() {
     assert!(refs(&v).is_empty(), "blocked name leaked through HTML5 named entities: {v:#}");
 }
 
-/// Finding 3 (Medium): Over-hiding in strictest mode (`--strict --hide-parents --no-subagents`).
-/// A visible parent conversation whose subagent spawns a nested subagent (all in allowed folder,
-/// no excluded words) is wrongly hidden because `Gate::barred` promotes children of `mild`
-/// (subagent refused only by `--no-subagents`) into `todo`, and `--hide-parents` then walks
-/// `parents` all the way back up to the visible root.
+/// `--no-subagents` alone says nothing against the one that started them, at any depth.
 #[test]
-#[ignore = "Finding 3 (Medium): nested subagent under --no-subagents --hide-parents wrongly hides visible parent"]
 fn nested_subagent_with_no_subagents_and_hide_parents_does_not_hide_visible_parent() {
     let home = Home::new();
     let open = home.path("open");
@@ -179,12 +162,8 @@ fn nested_subagent_with_no_subagents_and_hide_parents_does_not_hide_visible_pare
     );
 }
 
-/// Finding 4 (Low): `Facts::open` (`src/facts.rs:126-128`) checks `mode & 0o022 == 0`
-/// (write bits only) instead of `mode & 0o077 == 0`, so a world-readable (`0o644`)
-/// cache file or (`0o755`) cache directory is still accepted and used, contradicting
-/// `docs/security.md` ("If another account owns them or can read them ... it is ignored").
+/// Others could read what is in such a cache, so it is not used.
 #[test]
-#[ignore = "Finding 4 (Low): facts.rs is_own() checks 0o022 instead of 0o077, accepting world-readable cache"]
 fn world_readable_cache_is_ignored() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -223,14 +202,8 @@ fn world_readable_cache_is_ignored() {
     );
 }
 
-/// Finding 5 (Medium): In folder-only mode (`--only-under`, not guarded), `search` returns
-/// a conversation with a damaged line (per `docs/security.md`: "With an exclusion list or in
-/// strict mode, the whole conversation is hidden instead"), but `show` on that exact `ref`
-/// refuses it with `not_found` because `Engine::show` runs `Gate::survey` for any restricted
-/// policy and `Gate::survey` sets `r.left = Left::Nothing` on `missed.unit`, closing the
-/// conversation in `Families::new`.
+/// A folder rule alone lets a conversation with a damaged line through, also in `show`.
 #[test]
-#[ignore = "Finding 5 (Medium): in --only-under mode, search returns damaged-line conversation but show refuses it"]
 fn folder_only_mode_search_and_show_agree_on_damaged_line() {
     let home = Home::new();
     let open = home.path("open");
@@ -251,12 +224,8 @@ fn folder_only_mode_search_and_show_agree_on_damaged_line() {
     assert_eq!(show_c, 0, "show refused a conversation that search returned: {show_v:#}");
 }
 
-/// Finding 6 (High): HTML entities without a trailing semicolon (`&#117`, `&#x75`,
-/// `&nbsp`, `&uacute`, `&amp#117;`) are ignored by `entity_end()` in `src/squeeze.rs:123-126`
-/// because it requires `rest[end] == b';'`. A blocked name written with semicolon-less HTML
-/// entities leaks through in strictest mode.
+/// HTML reads many entities also without a `;`.
 #[test]
-#[ignore = "Finding 6 (High): entity_end() requires trailing semicolon, missing HTML5 semicolon-less entities"]
 fn html_entities_without_semicolon_are_hidden() {
     let home = Home::new();
     let open = home.path("open");
@@ -287,13 +256,8 @@ fn html_entities_without_semicolon_are_hidden() {
     assert!(refs(&v).is_empty(), "blocked name leaked through semicolon-less HTML entities: {v:#}");
 }
 
-/// Finding 7 (Low): When a Pi (or Qwen) fork has a deleted origin in non-strict mode
-/// with `--exclude-file`, `Gate::check` (`src/gate.rs:551-558`) scans every file of that
-/// tool because `Pi` and `Qwen` do not implement `id_in_name()` or `owners()`. If any
-/// unrelated file of that tool has a damaged line, `is_clear()` returns false and wrongly
-/// hides the visible fork.
+/// A damaged file of another conversation says nothing about a fork whose origin is gone.
 #[test]
-#[ignore = "Finding 7 (Low): unrelated damaged Pi file hides visible Pi fork with deleted origin"]
 fn unrelated_damaged_pi_file_does_not_hide_visible_pi_fork() {
     let home = Home::new();
     let open = home.path("open");
@@ -325,12 +289,8 @@ fn unrelated_damaged_pi_file_does_not_hide_visible_pi_fork() {
     assert_eq!(refs(&v), ["pi:vis"], "unrelated damaged Pi file wrongly hid visible Pi fork: {v:#}");
 }
 
-/// Finding 8 (High):
-/// When `--hide-parents` is the ONLY rule set, `Serve::is_restricted()` in `src/config.rs`
-/// returned false, so `Engine::show` skipped `Gate` and leaked a parent conversation whose
-/// subagent was damaged even though `search` hid it.
+/// `--hide-parents` as the only rule counts in `show` too.
 #[test]
-#[ignore = "Finding 8 (High): --hide-parents alone skipped Gate in show"]
 fn hide_parents_alone_hides_in_show() {
     let home = Home::new();
     let open = home.path("open");
