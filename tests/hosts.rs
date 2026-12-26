@@ -315,6 +315,6 @@ fn an_older_computer_still_answers() {
     assert_eq!(host(&v, "desktop")["ok"], true, "{v:#}");
     assert_eq!(v["conversations"].as_array().unwrap().len(), 2);
     assert_eq!(me.run(&["show", "--host", "desktop", "claude:d1@2"]).code, 0);
-    let v = me.json(&["--set", "scoring.context_weight=0.5", "cart"]);
+    let v = me.json(&["--set", "scoring.context_weight=0.25", "cart"]);
     assert_eq!(host(&v, "desktop")["ok"], false, "a setting that it does not have is not dropped in silence");
 }

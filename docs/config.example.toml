@@ -55,7 +55,7 @@
 #: min_share = 0.4
 # If three terms match together, count other terms in the conversation at
 # this weight. Set it to 0 to score each message on its own.
-#: context_weight = 0.75
+#: context_weight = 0.5
 # Factors for a message with the exact wording, and for your own messages.
 #: phrase_boost = 1.5
 #: user_boost = 1.3

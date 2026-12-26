@@ -157,7 +157,7 @@ The caller sends one line and gets one line back. The smallest request is:
 
 Beside `search` or `show`, a request can have `rules`: the text of an [exclusion list](security.md#rules-that-come-with-a-request), which counts for this request alone. If the field is there, it must hold a valid list with at least one rule. `null` and an empty text are errors. The code is `refused` when the serving side does not accept rules, and also when the request names archive folders. It is `bad_request` when the list has a mistake.
 
-The client omits `scoring.context_weight` at its default of 0.75 so older hosts can still answer. They score each message on its own.
+The client omits `scoring.context_weight` at its default of 0.5 so older hosts can still answer. They score each message on its own.
 
 A request with a field that the serving side does not know is refused. An old version can thus not ignore a filter that a new one relies on.
 

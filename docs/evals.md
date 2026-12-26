@@ -74,19 +74,19 @@ Topics, scenarios and unanswerable queries belong to `tune` and `held-out` in ba
 | sibling | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
 | typo | 32 | 0.78 | 0.84 | 0.84 | 0.81 | 0.12 | yes |
 | order | 32 | 0.91 | 0.91 | 0.91 | 0.91 | 0.09 | yes |
-| reword | 32 | 0.94 | 0.94 | 0.94 | 0.94 | 0.06 | yes |
-| bilingual | 32 | 0.81 | 0.81 | 0.81 | 0.81 | 0.19 | yes |
-| rare | 32 | 0.66 | 0.69 | 0.69 | 0.67 | 0.28 | yes |
+| reword | 32 | 0.91 | 0.91 | 0.91 | 0.91 | 0.09 | yes |
+| bilingual | 32 | 0.78 | 0.78 | 0.78 | 0.78 | 0.22 | yes |
+| rare | 32 | 0.62 | 0.66 | 0.66 | 0.64 | 0.28 | yes |
 | split | 32 | 0.88 | 0.88 | 0.88 | 0.88 | 0.12 | yes |
 | context | 24 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
 | near_dup | 20 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
 | long | 20 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
 | subagent | 30 | 0.50 | 0.50 | 0.50 | 0.50 | 0.50 | yes |
-| cross | 32 | 0.03 | 0.03 | 0.03 | 0.03 | 0.81 | no (floor 0.00) |
-| vague | 32 | 0.00 | 0.00 | 0.00 | 0.00 | 0.81 | no (floor 0.00) |
+| cross | 32 | 0.03 | 0.03 | 0.03 | 0.03 | 0.84 | no (floor 0.00) |
+| vague | 32 | 0.00 | 0.00 | 0.00 | 0.00 | 0.84 | no (floor 0.00) |
 | tool_text | 30 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | no (floor 0.00) |
 | folder_name | 30 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | no (floor 0.00) |
-| all | 506 | 0.66 | 0.67 | 0.67 | 0.67 | 0.31 | |
+| all | 506 | 0.66 | 0.66 | 0.66 | 0.66 | 0.31 | |
 
 Top 1, 3 and 10 are the shares of queries whose conversation is among the first 1, 3 or 10 results. MRR is the mean of 1 / rank. Empty is the share of queries that returned nothing at all.
 
@@ -112,8 +112,8 @@ Real stores hold much more tool output for each conversation, so compare the siz
 - **`tool_text` (0.00):** threadgrep skips tool calls (`tool_use`/`function_call`) unless `search.hidden=true` is set. Enabling `--set search.hidden=true` raises `tool_text` from 0.00 to **1.00** on the tune split.
 - **`folder_name` (0.00):** workspace folder paths are used only for `--folder` filtering, never matched as query text. Even with `search.hidden=true`, `folder_name` only reaches 0.33 (the Codex sessions whose hidden `AGENTS.md` header happens to include the path).
 - **`subagent` (0.50):** With default `search.subagents=false`, details that were only discussed inside a spawned subagent thread are invisible, so half of the `subagent` scenarios return nothing.
-- **`rare` (0.66 top 1, 0.69 top 3) and `none_mixed` (0.60 false hits):** When a query mixes four or five common words with one rare word, more than a quarter of the queries fall below `scoring.min_share` (0.4). Queries that combine words from two unrelated topics still pass `min_share` on one topic more than half the time.
-- **`bilingual` (0.81), `split` (0.88) and `reword` (0.94):** Queries in English and Spanish lose weight on the half that is in the other language. Details in several messages [count together](configuration.md#clues-in-different-messages) only when one message matches three terms. A paraphrase with few of the same words often falls below `min_share`.
+- **`rare` (0.62 top 1, 0.66 top 3) and `none_mixed` (0.60 false hits):** When a query mixes four or five common words with one rare word, more than a quarter of the queries fall below `scoring.min_share` (0.4). Queries that combine words from two unrelated topics still pass `min_share` on one topic more than half the time.
+- **`bilingual` (0.78), `split` (0.88) and `reword` (0.91):** Queries in English and Spanish lose weight on the half that is in the other language. Details in several messages [count together](configuration.md#clues-in-different-messages) only when one message matches three terms. A paraphrase with few of the same words often falls below `min_share`.
 - **`vague` (0.00) and `cross` (0.03):** Lexical matching does not bridge synonyms ("bills" vs "invoices") or full translations ("factura" vs "invoice").
 
 **Only the common endings of a word match.** "failing" finds "fails", because `scoring.word_forms` compares words without -s, -es, -ed, -ing and -ies. "decision" does not find "decide". With `scoring.context_weight=0` on the tune split, this setting raised the order class from 0.31 to 0.81 in the top 3, without more false hits.
@@ -129,6 +129,8 @@ A message with only another form of a word counts it at `scoring.form_weight`, w
 | 0.2 | 1.00 | 1.00 | 0.09 | 0.95 |
 
 **Scattered clues can still miss.** Three terms must match in one message, including its title, before [other messages count](configuration.md#clues-in-different-messages). On the held-out split, this raised the share of queries with the right conversation in the first place from 0.62 to 0.66. The false hits of `none_mixed` went from 0.57 to 0.60.
+
+`scoring.context_weight` is 0.5. On the tune split, 0.75 gave the same first places for 1000 conversations and 0.02 more for 500, with more false hits of `none_mixed`. With 500 held-out conversations, 0.75 also returned something for 2 of the 21 `none` queries, which is over the limit.
 
 What this means for a search: give several wordings, use the words that were probably written, and add one in the other language if you work in two. If you remember only a file name or command from a tool call, try `--set search.hidden=true`. If you know the project folder, pass `--folder`. If nothing fits, try `--set scoring.min_share=0.25`.
 

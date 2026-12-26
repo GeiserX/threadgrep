@@ -51,7 +51,7 @@ When three different terms match in one message, including its title, other mess
 Only messages that pass your filters count. A misspelling in another message adds nothing.
 
 `scoring.context_weight` sets how much each extra term counts toward the score and `scoring.min_share`.
-The default is 0.75. Set it to 1 for full weight or 0 to score each message on its own.
+The default is 0.5. Set it to 1 for full weight or 0 to score each message on its own.
 
 ## Several computers
 

@@ -152,7 +152,7 @@ impl Default for Scoring {
     fn default() -> Self {
         Self {
             min_share: 0.4,
-            context_weight: 0.75,
+            context_weight: 0.5,
             phrase_boost: 1.5,
             user_boost: 1.3,
             length_penalty: 0.08,
