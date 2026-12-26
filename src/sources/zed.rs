@@ -268,7 +268,7 @@ fn rows(
         let mut c = Conversation::new(ID, id);
         c.titles.extend(text(row, 1));
         c.title = title(text(row, 1));
-        c.parent = text(row, 3).filter(|p| !p.is_empty());
+        c.parent = db::origin(row, 3, &c.key(), ctx).filter(|p| !p.is_empty());
         // One that cannot be read still belongs to the thread that started it.
         let skip = |mut c: Conversation, sink: &mut dyn FnMut(Conversation)| {
             if ctx.is_ruled {

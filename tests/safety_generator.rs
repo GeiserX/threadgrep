@@ -1681,6 +1681,83 @@ fn run_stores(is_sloppy: bool) {
     }
 }
 
+/// Threads of T3 Code whose rows in another table name them in any form that a database
+/// allows. SQLite judges which rows belong to a thread, asked for each one alone. Many
+/// threads at once are read in another way than a few, so the size of a family matters.
+#[test]
+fn random_forms_of_an_id_in_a_database_match_sqlite() {
+    use rusqlite::types::Value as Stored;
+    const TYPES: [&str; 8] =
+        ["TEXT", "INTEGER", "REAL", "NUMERIC", "BLOB", "", "TEXT COLLATE NOCASE", "TEXT COLLATE RTRIM"];
+    let stores = env_usize("THREADGREP_SAFETY_STORES", 200).div_ceil(5);
+    let mut hidden = 0;
+    for store in 0..stores {
+        let seed = base_seed() ^ (store as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let mut rng = Rng::new(seed);
+        let home = Home::new();
+        let mut db = whole_t3(&home, "human");
+        let all = db.transaction().unwrap();
+        all.execute_batch(
+            "delete from orchestration_v2_projection_threads; delete from orchestration_v2_projection_messages;
+             delete from orchestration_v2_projection_provider_threads;",
+        )
+        .unwrap();
+        let count = [1, 5, 31, 32, 33, 35, 70][rng.usize(7)];
+        // The last one is alone, and a rule for the others says nothing about it.
+        let ids: Vec<String> = (0..=count)
+            .map(|i| match rng.usize(6) {
+                0 => format!("{i:06}"),
+                1 => format!(" {i}"),
+                2 => format!("{i} "),
+                3 => format!("90071992547409{i:03}"),
+                4 => format!("{i}.0"),
+                _ => format!("Thread-{i}"),
+            })
+            .collect();
+        for (i, id) in ids.iter().enumerate() {
+            let origin =
+                if i == 0 || i == count { json!({}) } else { json!({"forkedFrom": {"threadId": ids[rng.usize(i)]}}) };
+            let sql = "insert into orchestration_v2_projection_threads values(?1, 'p1', 'Thread', null, null, ?2)";
+            all.execute(sql, [id, &origin.to_string()]).unwrap();
+            let sql = "insert into orchestration_v2_projection_messages values(?1, ?2, 'user', '2030-01-02T10:00:00.000Z', '{\"text\":\"a lantern\"}')";
+            all.execute(sql, [&format!("m-{i}"), id]).unwrap();
+        }
+        let kind = TYPES[rng.usize(TYPES.len())];
+        all.execute_batch(&format!("create table extra_events(thread_id {kind}, note TEXT)")).unwrap();
+        for note in ["a harbour", "for Juniper Bay"] {
+            let at = rng.usize(count + 1);
+            let id = &ids[at];
+            let number = id.trim().parse::<f64>().unwrap_or(at as f64);
+            let stored = match rng.usize(6) {
+                0 => Stored::Integer(number as i64),
+                1 => Stored::Real(number),
+                2 => Stored::Blob(id.clone().into_bytes()),
+                3 => Stored::Text(id.to_uppercase()),
+                4 => Stored::Text(id.trim().to_owned()),
+                _ => Stored::Text(id.clone()),
+            };
+            all.execute("insert into extra_events values(?1, ?2)", (stored, note)).unwrap();
+        }
+        let sql = "select exists(select 1 from extra_events where thread_id = ?1 and note like '%Juniper%')";
+        let is_named: Vec<bool> = ids.iter().map(|id| all.query_row(sql, [id], |r| r.get(0)).unwrap()).collect();
+        all.commit().unwrap();
+        let is_hidden = is_named[..count].contains(&true);
+        hidden += usize::from(is_hidden);
+        let mut expected = BTreeSet::new();
+        expected.extend(ids[..count].iter().filter(|_| !is_hidden).map(|id| format!("t3code:{id}")));
+        expected.extend(ids[count..].iter().filter(|_| !is_named[count]).map(|id| format!("t3code:{id}")));
+
+        let list = home.write("list.toml", EXCLUDE_RULES).display().to_string();
+        let request = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 100, "subagents": true}});
+        let (v, code) = home.serve(&["--exclude-file", &list], request.to_string().as_bytes());
+        assert_eq!(code, 0, "{v:#}");
+        let found = v["search"]["conversations"].as_array().unwrap();
+        let got: BTreeSet<String> = found.iter().map(|c| c["ref"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(got, expected, "seed=0x{seed:016x} store={store} threads={count} type={kind:?}");
+    }
+    assert!(stores < 20 || hidden > 0 && hidden < stores, "{hidden} of {stores}: a check that cannot fail");
+}
+
 /// Tests split names (across messages, across JSON fields, and across text blocks of one message).
 #[test]
 fn split_names_and_multi_block_messages() {

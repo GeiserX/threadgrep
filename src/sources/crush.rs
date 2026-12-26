@@ -203,7 +203,7 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::R
             let title: Option<String> = row.get(1).ok().flatten();
             c.titles.extend(title.clone());
             c.title = title.filter(|t| !t.trim().is_empty() && !NO_TITLE.contains(&t.as_str()));
-            let parent: Option<String> = row.get(2).ok().flatten();
+            let parent = db::origin(row, 2, &c.key(), ctx);
             c.parent = parent.filter(|p| !p.is_empty()).map(|p| format!("{ID}:{p}"));
             c.subagent = c.parent.is_some();
             c.gone = gone;

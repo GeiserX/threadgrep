@@ -88,7 +88,7 @@ impl Adapter for T3Code {
         let query = |folder: &str| {
             format!(
                 "select n.driver, case when json_valid(n.payload_json) then json_extract(n.payload_json,'$.nativeThreadRef.nativeId') end, \
-                    n.thread_id, t.title, case when json_valid(t.payload_json) then {SUBAGENT} end, \
+                    coalesce(t.thread_id, n.thread_id), t.title, case when json_valid(t.payload_json) then {SUBAGENT} end, \
                     t.archived_at is not null, case when json_valid(t.payload_json) then {folder} end, \
                     t.thread_id is null or t.deleted_at is not null, json_valid(n.payload_json) is 1, \
                     t.thread_id is null or json_valid(t.payload_json) is 1, \
@@ -287,7 +287,9 @@ fn old_titles(unit: &Unit, ask: &Ask, ctx: &Ctx) -> HashMap<String, Vec<String>>
                 let mut stmt = db.prepare_cached(&query)?;
                 let mut rows = stmt.query([&ask.id])?;
                 while let Some(row) = rows.next()? {
-                    if let (Ok(id), Ok(title)) = (row.get::<_, String>(0), lossy(row, 1)) {
+                    // SQLite has compared the id, and it can be equal in another form.
+                    let id = ask.id.clone().map_or_else(|| row.get(0), Ok);
+                    if let (Ok(id), Ok(title)) = (id, lossy(row, 1)) {
                         out.entry(id).or_default().push(title);
                     }
                 }
@@ -349,12 +351,14 @@ fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>
             if let Some(folder) = row.get::<_, Option<String>>(4).unwrap_or_default() {
                 c.add_folder(&folder);
             }
-            c.parent = row.get::<_, Option<String>>(5).unwrap_or_default().map(|p| format!("{ID}:{p}"));
+            let key = c.key();
+            let origin = |i| db::origin(row, i, &key, ctx);
+            c.parent = origin(5).map(|p| format!("{ID}:{p}"));
             for i in 6..9 {
-                row.get::<_, Option<String>>(i).unwrap_or_default().iter().for_each(|other| c.relate(other));
+                origin(i).iter().for_each(|other| c.relate(other));
             }
             // A delegated thread can name the one that started it only there.
-            let delegated = row.get::<_, Option<String>>(8).unwrap_or_default();
+            let delegated = origin(8);
             c.parent = c.parent.or(delegated.filter(|_| c.subagent).map(|p| format!("{ID}:{p}")));
             c.gone = row.get(9)?;
             c.logins.extend(row.get::<_, Option<String>>(10).unwrap_or_default());
@@ -372,7 +376,8 @@ fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>
             let mut stmt = db.prepare_cached(&query)?;
             let mut rows = stmt.query([&ask.id])?;
             while let Some(row) = rows.next()? {
-                logins.entry(row.get(0)?).or_default().push(row.get(1).unwrap_or_default());
+                let id = ask.id.clone().map_or_else(|| row.get(0), Ok)?;
+                logins.entry(id).or_default().push(row.get(1).unwrap_or_default());
             }
             out.iter_mut().for_each(|c| c.logins.extend(logins.remove(&c.id).unwrap_or_default()));
         }

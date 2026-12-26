@@ -432,8 +432,11 @@ impl Run<'_> {
         let rows = stmt.query_map(rusqlite::params![subagents, self.ask.id, self.ctx.is_ruled], |row| {
             // A value of another type reads as missing.
             let text = |i| row.get::<_, Option<String>>(i).ok().flatten();
-            let mut c = session(row.get(0)?, text(1), &text(2).unwrap_or_default(), text(3), row.get(4)?);
-            text(5).into_iter().for_each(|origin| c.relate(&origin));
+            let id: String = row.get(0)?;
+            let key = format!("{ID}:{id}");
+            let origin = |i| db::origin(row, i, &key, self.ctx);
+            let mut c = session(id, origin(1), &text(2).unwrap_or_default(), text(3), row.get(4)?);
+            origin(5).into_iter().for_each(|origin| c.relate(&origin));
             c.gone = row.get(6)?;
             Ok(c)
         })?;

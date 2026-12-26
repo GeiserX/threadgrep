@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -323,11 +324,20 @@ pub fn listen_to_many(
     if !ctx.checks() || ids.len() < FEW {
         return false;
     }
+    // Here only SQLite can say which id a row has, so these tables are asked for each
+    // conversation, like in `listen`.
+    let odd = Mutex::new(HashSet::new());
+    let odd = || odd.lock().unwrap_or_else(|e| e.into_inner());
     let plan = read(path, ctx.deadline, |db| {
         let (mut out, mut tails): (Vec<Work>, Vec<Work>) = Default::default();
         let mut known = 0;
         for (table, column, main) in tables_about(db, owners)? {
             let Some(column) = column else { return Ok(None) };
+            // Two ids that differ can be equal for this column.
+            if db.column_metadata(None, table.as_str(), column.as_str())?.1.is_none_or(|c| c != c"BINARY") {
+                odd().insert(table);
+                continue;
+            }
             if main {
                 known += db.query_row(&format!("select count(*) from {}", name(&table)), [], |r| r.get::<_, i64>(0))?;
             }
@@ -369,8 +379,18 @@ pub fn listen_to_many(
     let is_main = |table: &str| owners.main.iter().any(|(t, _)| *t == table);
     read_ahead(path, ctx);
     let is_over = AtomicBool::new(false);
+    let take = |done: Result<Ctx, String>| match done {
+        Ok(part) => {
+            ctx.absorb(&part, None);
+            let left = left(&part);
+            if left < FEW || (left as i64) < few {
+                is_over.store(true, Ordering::Relaxed);
+            }
+        }
+        Err(why) => ctx.warn(source, format!("the database {why}"), Some(path)),
+    };
     let hear_piece = |(table, column, rows): &Work| {
-        let done = read(path, ctx.deadline, |db| {
+        take(read(path, ctx.deadline, |db| {
             // `read` can start again.
             let part = ctx.one();
             let place = if rows.is_some() { " where t._rowid_ between ?1 and ?2" } else { "" };
@@ -385,23 +405,21 @@ pub fn listen_to_many(
                 if part.expired() {
                     break;
                 }
-                let Some(ValueRef::Text(id)) = own.map(|i| row.get_ref(i)).transpose()? else { continue };
+                let id = match own.map(|i| row.get_ref(i)).transpose()? {
+                    Some(ValueRef::Text(id)) => id,
+                    Some(ValueRef::Null) => continue,
+                    // The number 12345 can be equal to the text "012345".
+                    _ => {
+                        odd().insert(table.clone());
+                        continue;
+                    }
+                };
                 if let Some(id) = std::str::from_utf8(id).ok().filter(|id| ids.contains(*id)) {
                     hearer.hear(row, id, source, &part)?;
                 }
             }
             Ok(part)
-        });
-        match done {
-            Ok(part) => {
-                ctx.absorb(&part, None);
-                let left = left(&part);
-                if left < FEW || (left as i64) < few {
-                    is_over.store(true, Ordering::Relaxed);
-                }
-            }
-            Err(why) => ctx.warn(source, format!("the database {why}"), Some(path)),
-        }
+        }));
     };
     for pieces in &plan {
         let next = AtomicUsize::new(0);
@@ -416,6 +434,16 @@ pub fn listen_to_many(
                 });
             }
         });
+    }
+    let odd = std::mem::take(&mut *odd());
+    if !odd.is_empty() && !is_over.load(Ordering::Relaxed) {
+        take(read(path, ctx.deadline, |db| {
+            let part = ctx.one();
+            for about in rows_about(db, owners)?.iter().filter(|about| odd.contains(&about.table)) {
+                ids.iter().try_for_each(|id| hear(db, about, id, source, &part))?;
+            }
+            Ok(part)
+        }));
     }
     !is_over.into_inner()
 }
@@ -444,6 +472,7 @@ fn read_ahead(path: &Path, ctx: &Ctx) {
 
 /// How to read what one table has about a conversation.
 struct About {
+    table: String,
     query: String,
     /// The column with the key of the message that a row is about.
     message: Option<String>,
@@ -492,7 +521,12 @@ fn rows_about(db: &Connection, owners: &Owners) -> rusqlite::Result<Vec<About>> 
             (None, None) => continue,
         };
         let message = owners.messages.iter().find(|(t, _)| t == table).map(|(_, column)| (*column).to_owned());
-        out.extend(queries.into_iter().map(|query| About { query, message: message.clone(), is_main: *is_main }));
+        out.extend(queries.into_iter().map(|query| About {
+            table: table.clone(),
+            query,
+            message: message.clone(),
+            is_main: *is_main,
+        }));
     }
     Ok(out)
 }
@@ -598,6 +632,19 @@ impl Hearer {
             ctx.hear_about(id, &text, spot);
         }
         Ok(())
+    }
+}
+
+/// The id of another conversation in this column. One that is not a text cannot be
+/// compared with the others, so nobody knows what `key` belongs to.
+pub fn origin(row: &rusqlite::Row, column: usize, key: &str, ctx: &Ctx) -> Option<String> {
+    match row.get_ref(column) {
+        Ok(ValueRef::Null) => None,
+        Ok(ValueRef::Text(id)) => Some(String::from_utf8_lossy(id).into_owned()),
+        _ => {
+            ctx.lose(key);
+            None
+        }
     }
 }
 

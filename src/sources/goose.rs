@@ -247,7 +247,7 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
             c.title = title(text(row, 1)).or_else(|| title(text(row, 2))).or_else(|| title(text(row, 12)));
             c.subagent = row.get(4)?;
             c.archived = row.get::<_, bool>(5)? || text(row, 14).is_some();
-            c.parent = text(row, 6).filter(|p| !p.is_empty()).map(|p| format!("{ID}:{p}"));
+            c.parent = db::origin(row, 6, &c.key(), ctx).filter(|p| !p.is_empty()).map(|p| format!("{ID}:{p}"));
             for folder in [text(row, 3), text(row, 13)].into_iter().flatten() {
                 c.add_folder(&folder);
             }
