@@ -32,7 +32,7 @@ use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use threadgrep::config::{Archive, LoginOf, Serve, Settings, Source};
 use threadgrep::context::Env;
 use threadgrep::serve::{self, Options};
@@ -117,26 +117,25 @@ enum FolderKind {
     Missing,
 }
 
+/// Whether the disk of the tests takes `OPEN` and `open` for one folder. Most
+/// disks of a Mac do. On Linux, `OPEN` is a folder that does not exist.
+static IGNORES_CASE: LazyLock<bool> = LazyLock::new(|| {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("open")).unwrap();
+    dir.path().join("OPEN").exists()
+});
+
 impl FolderKind {
     fn is_under_open(self) -> bool {
-        matches!(
-            self,
-            Self::Open | Self::OpenViaSymlink | Self::OpenDotDot | Self::OpenTrailingSlash | Self::OpenUpperCase
-        )
+        match self {
+            Self::Open | Self::OpenViaSymlink | Self::OpenDotDot | Self::OpenTrailingSlash => true,
+            Self::OpenUpperCase => *IGNORES_CASE,
+            _ => false,
+        }
     }
 
     fn exists_on_disk(self) -> bool {
-        matches!(
-            self,
-            Self::Open
-                | Self::OpenViaSymlink
-                | Self::OpenDotDot
-                | Self::OpenTrailingSlash
-                | Self::OpenUpperCase
-                | Self::Secret
-                | Self::SecretViaSymlink
-                | Self::SecretDotDot
-        )
+        self.is_under_open() || matches!(self, Self::Secret | Self::SecretViaSymlink | Self::SecretDotDot)
     }
 }
 
