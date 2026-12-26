@@ -179,7 +179,7 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::R
     }
     let summary = if summary.is_empty() { "0".to_owned() } else { summary.join(" or ") };
     // Both joins read sessions first, so that skipped ones cost nothing.
-    let join = if ask.every { "left" } else { "cross" };
+    let join = if ctx.is_ruled { "left" } else { "cross" };
     let query = format!(
         "select s.id, s.title, s.parent_session_id, m.id, m.role, m.created_at, {summary}, m.parts, m.rowid is null \
          from sessions s {join} join messages m on m.session_id = s.id \
@@ -203,7 +203,7 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::R
             let title: Option<String> = row.get(1).ok().flatten();
             c.titles.extend(title.clone());
             c.title = title.filter(|t| !t.trim().is_empty() && !NO_TITLE.contains(&t.as_str()));
-            let parent: Option<String> = row.get(2).ok().flatten();
+            let parent = db::origin(row, 2, &c.key(), ctx);
             c.parent = parent.filter(|p| !p.is_empty()).map(|p| format!("{ID}:{p}"));
             c.subagent = c.parent.is_some();
             c.gone = gone;

@@ -21,6 +21,8 @@ An `[[archives]]` section names a folder with old conversations that were moved 
 
 ## Packed conversations
 
+This needs version 0.2.0 or newer. `threadgrep --version` shows yours. Version 0.1.0 accepts the pattern and skips the files.
+
 Name the files with `{name}` in the place of the name that the transcript has, without `.jsonl`:
 
 ```toml
@@ -30,12 +32,21 @@ source = "claude"
 files = ["**/{name}.*.tar.gz"]
 ```
 
-This finds `session-1.2030-01-02.tar.gz`, and reads `session-1.jsonl` in it. Such a file can be made with `tar czf session-1.2030-01-02.tar.gz session-1.jsonl session-1`. The search reads it only up to the transcript, so put that first. Nothing is written to the disk.
+This finds `session-1.2030-01-02.tar.gz` and reads `session-1.jsonl` inside it. Start in the folder that holds the transcript. Choose a new archive name to avoid overwriting a file. If there is a `session-1` folder beside it, add `session-1` after the transcript on the tar command line.
 
-- One conversation can have several files, each with a later state of it. Only one state counts. If the tool still has the conversation, that copy counts. Otherwise the state whose transcript was changed last counts, and an unpacked copy in an archive folder is one of the states.
+```sh
+mkdir -p ~/archive/packed
+tar czf ~/archive/packed/session-1.2030-01-02.tar.gz session-1.jsonl
+threadgrep sources
+threadgrep --archived only "cart empty"
+```
+
+Put the transcript first. A search reads only up to that file and extracts nothing to disk. Use words from the transcript in your search.
+
+- One conversation can have several files, each with a later state of it. They belong together by the id of the conversation, whatever the files are called. Only one state counts. If the tool still has the conversation, that copy counts. Otherwise the state whose transcript was changed last counts, and an unpacked copy in an archive folder is one of the states.
 - When a file is cut off or damaged, threadgrep reports it and leaves the conversation out. A search does not read what comes after the transcript, so it cannot see damage there. `threadgrep sources` reads each file to its end and compares the checksum.
 - Subagents in the file are not searched.
-- The [exclusion list](security.md#exclusion-list) and [strict mode](security.md#strict-mode) read the whole file, subagents and older states included. If any of them is damaged or contains a hidden word, the conversation is hidden.
+- The [exclusion list](security.md#exclusion-list) and [strict mode](security.md#strict-mode) read the whole file and every older state, subagents included. If any of them is damaged or contains a hidden word, the conversation is hidden. An older state also hides it when its folder, its login or its origin breaks a rule. A subagent in the file does that only with `--hide-parents`.
 
 For a tool that keeps a database, name the folder of the old copy as a further root instead:
 

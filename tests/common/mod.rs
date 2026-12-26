@@ -5,6 +5,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+/// Switches on the numbers that a caller does not get otherwise.
+pub const TOTALS: [&str; 2] = ["--set", "serve.totals=true"];
+
 pub struct Home {
     pub dir: tempfile::TempDir,
 }

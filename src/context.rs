@@ -3,7 +3,7 @@
 use crate::exclude::{Exclusions, Heard, Spot};
 use crate::lines::Guard;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -105,6 +105,9 @@ pub struct Lost {
     pub sources: BTreeSet<String>,
     /// Something of these conversations, as `source:id`.
     pub names: BTreeSet<String>,
+    /// Transcripts of these sources can be in a place that cannot be read. So one
+    /// that another tool names and that was not found can be there.
+    pub absent: BTreeSet<String>,
 }
 
 impl Lost {
@@ -112,6 +115,7 @@ impl Lost {
     pub fn add(&mut self, other: Lost) {
         self.sources.extend(other.sources);
         self.names.extend(other.names);
+        self.absent.extend(other.absent);
     }
 }
 
@@ -125,6 +129,12 @@ struct Notes {
     heard_by_id: HashMap<String, Heard>,
     /// Links that were followed: where each stood and where it led.
     followed: Vec<(PathBuf, PathBuf)>,
+    /// Every file that was read to its end for a conversation.
+    files: Vec<PathBuf>,
+    /// The ids of all conversations that a file with several of them names.
+    named: HashSet<String>,
+    /// Why nothing came out of a file, although nothing is wrong with it.
+    left_out: Option<&'static str>,
 }
 
 /// Passed to every adapter call.
@@ -146,8 +156,17 @@ pub struct Ctx {
     report: Arc<Report>,
     stopped: Arc<AtomicBool>,
     list: Option<Arc<Exclusions>>,
-    /// All that is stored must be readable, also without a list.
-    pub strict: bool,
+    /// Some rule that looks at more than one record is active in this request. Then
+    /// nothing may be skipped without a reason that has a name: see [`Ctx::leave_out`].
+    pub is_ruled: bool,
+    /// This pass only learns which conversations belong together. What it does not look
+    /// at, such as a long tool result, is read again for each candidate.
+    pub is_survey: bool,
+    /// The database was already heard, all at once.
+    pub is_told: bool,
+    /// Files that are checked with other conversations of the same family. The rest
+    /// of what lies in the folders of a conversation is checked with it.
+    pub checked: Arc<HashSet<PathBuf>>,
     notes: Mutex<Notes>,
 }
 
@@ -162,7 +181,10 @@ impl Ctx {
             report: Arc::default(),
             stopped: Arc::default(),
             list: None,
-            strict: false,
+            is_ruled: false,
+            is_survey: false,
+            is_told: false,
+            checked: Arc::default(),
             notes: Mutex::default(),
         }
     }
@@ -178,7 +200,10 @@ impl Ctx {
             report: self.report.clone(),
             stopped: self.stopped.clone(),
             list: self.list.clone(),
-            strict: self.strict,
+            is_ruled: self.is_ruled,
+            is_survey: self.is_survey,
+            is_told: false,
+            checked: self.checked.clone(),
             notes: Mutex::default(),
         }
     }
@@ -186,7 +211,13 @@ impl Ctx {
     /// The same limits with warnings of its own, which nobody sees. With a list,
     /// it listens for the words in it.
     pub fn quiet(&self, list: Option<Arc<Exclusions>>) -> Self {
-        Self { report: Arc::default(), stopped: Arc::default(), list, strict: false, ..self.one() }
+        let is_ruled = self.is_ruled || list.is_some();
+        Self { report: Arc::default(), stopped: Arc::default(), list, is_ruled, ..self.one() }
+    }
+
+    /// The same for the pass that only learns what belongs together.
+    pub fn survey(&self) -> Self {
+        Self { is_survey: true, ..self.quiet(None) }
     }
 
     pub fn guard(&self) -> Guard {
@@ -226,6 +257,11 @@ impl Ctx {
         self.notes().lost.sources.insert(source.to_owned());
     }
 
+    /// A folder that can hold any transcript of a source cannot be read.
+    pub fn lose_absent(&self, source: &str) {
+        self.notes().lost.absent.insert(source.to_owned());
+    }
+
     pub fn lost(&self) -> Lost {
         self.notes().lost.clone()
     }
@@ -234,10 +270,32 @@ impl Ctx {
         self.report.take()
     }
 
-    /// True when all that a tool recorded is looked at, for the words of an
-    /// exclusion list or in strict mode. An adapter that reads more than it needs asks this first.
-    pub fn listens(&self) -> bool {
-        self.list.is_some() || self.strict
+    /// True when this pass decides about a conversation, so that everything that belongs
+    /// to it is read. It does not depend on which rule is active.
+    pub fn checks(&self) -> bool {
+        self.is_ruled && !self.is_survey
+    }
+
+    /// True when nothing can depend on an older copy of a conversation, so that its
+    /// reader may skip it. Otherwise it passes the copy on as [`Conversation::gone`].
+    ///
+    /// [`Conversation::gone`]: crate::model::Conversation::gone
+    pub fn may_skip_copies(&self) -> bool {
+        !self.is_ruled
+    }
+
+    /// Nothing comes out of this file, and `why` says who checks it instead or why
+    /// nobody has to. Without a reason, the rules treat it as a file that cannot be read.
+    pub fn leave_out(&self, why: &'static str) {
+        self.notes().left_out = Some(why);
+    }
+
+    pub fn is_left_out(&self) -> bool {
+        self.notes().left_out.is_some()
+    }
+
+    pub fn named(&self) -> HashSet<String> {
+        std::mem::take(&mut self.notes().named)
     }
 
     /// Takes a record as it was stored, before anything is left out of it. It
@@ -250,8 +308,28 @@ impl Ctx {
         }
     }
 
+    /// This file was read to its end, and all of it was passed on.
+    pub fn done(&self, path: &Path) {
+        self.notes().files.push(path.to_owned());
+    }
+
+    pub fn files(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.notes().files)
+    }
+
+    /// True for a file that is checked somewhere else, or was already.
+    pub fn is_checked(&self, path: &Path) -> bool {
+        self.checked.contains(path) || self.notes().files.iter().any(|f| f == path)
+    }
+
     /// The same for one conversation in a file that holds several.
     pub fn hear_about(&self, id: &str, record: &str, spot: Spot) {
+        if self.is_ruled {
+            let mut notes = self.notes();
+            if !notes.named.contains(id) {
+                notes.named.insert(id.to_owned());
+            }
+        }
         let Some(list) = &self.list else { return };
         let mut notes = self.notes();
         let heard = match notes.heard_by_id.get(id) {
@@ -274,6 +352,27 @@ impl Ctx {
         }
     }
 
+    /// Takes over all that a file told which belongs to every conversation here.
+    pub fn adopt_all(&self, part: &Ctx) {
+        let mut all = part.notes().heard.clone();
+        part.notes().heard_by_id.values().for_each(|h| all.add(h.clone()));
+        self.notes().heard.add(all.as_whole());
+    }
+
+    /// Takes over what several conversations of a database told, or one of them.
+    pub fn absorb(&self, part: &Ctx, id: Option<&str>) {
+        let (lost, heard) = {
+            let part = part.notes();
+            let one = |id: &str| part.heard_by_id.get(id).map(|h| (id.to_owned(), h.clone()));
+            let all = || part.heard_by_id.iter().map(|(id, h)| (id.clone(), h.clone())).collect();
+            (part.lost.clone(), id.map_or_else(all, |id| one(id).into_iter().collect::<Vec<_>>()))
+        };
+        let mut notes = self.notes();
+        notes.lost.unit |= lost.unit;
+        notes.lost.add(lost);
+        heard.into_iter().for_each(|(id, h)| notes.heard_by_id.entry(id).or_default().add(h));
+    }
+
     /// The record on this line only gives a title, so it belongs to no message.
     pub fn title_at(&self, line: u64) {
         if self.list.is_some() {
@@ -291,6 +390,13 @@ impl Ctx {
     /// Only what was heard about this conversation by its id.
     pub fn heard_about(&self, id: &str) -> Heard {
         self.notes().heard_by_id.get(id).cloned().unwrap_or_default()
+    }
+
+    /// The conversations that these rules hide whatever their folders are.
+    pub fn surely_hidden(&self) -> Vec<String> {
+        let Some(list) = &self.list else { return vec![] };
+        let notes = self.notes();
+        notes.heard_by_id.iter().filter(|(_, h)| list.hides_anywhere(h)).map(|(id, _)| id.clone()).collect()
     }
 
     pub fn follow(&self, from: PathBuf, to: PathBuf) {

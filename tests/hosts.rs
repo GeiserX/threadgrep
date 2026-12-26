@@ -90,7 +90,11 @@ fn every_host_that_was_not_searched_has_a_reason() {
         ("sleep 30", "no answer in 1 s"),
         ("while :; do printf '%01000d' 1 2>/dev/null || exit; done", "larger than 1 MB"),
     ] {
-        let (me, _desktop) = fleet("[limits]\nanswer_mb = 1\n[[hosts]]\nname = \"desktop\"\ntimeout_seconds = 1\n");
+        // Only the silent host has to reach its limit. A busy computer can need a
+        // second to start the others.
+        let limit = if body == "sleep 30" { 1 } else { 5 };
+        let (me, _desktop) =
+            fleet(&format!("[limits]\nanswer_mb = 1\n[[hosts]]\nname = \"desktop\"\ntimeout_seconds = {limit}\n"));
         ssh(&me, body);
         let start = std::time::Instant::now();
         let run = me.run(&["cart"]);
@@ -236,7 +240,94 @@ fn a_host_cannot_choose_what_a_link_opens() {
     for good in ["t3-thread://v2/env-1/t1", "https://example.com/a", "HTTP://example.com"] {
         assert_eq!(link_of(good), good);
     }
-    for bad in ["javascript:alert(1)", " javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "no link"] {
+    for bad in [
+        "javascript:alert(1)",
+        " javascript:alert(1)",
+        "file:///etc/passwd",
+        "data:text/html,x",
+        "no link",
+        "t3-thread://v1/env-1/t1",
+        "t3-thread://v2/env-1/t1/x",
+        "t3-thread://v2/env-1/t1?run=x",
+    ] {
         assert!(link_of(bad).is_null(), "{bad}");
     }
+}
+
+#[test]
+fn rules_for_a_host_are_sent_on_stdin_or_it_is_not_asked() {
+    let (me, desktop) = fleet("[[hosts]]\nname = \"desktop\"\nrules = \"~/private.toml\"\n");
+    desktop.claude("d2", "/work/shop", &["cart of Juniper Bay"]);
+    let serve = format!("'{}' serve --home '{}'", env!("CARGO_BIN_EXE_threadgrep"), desktop.dir.path().display());
+    ssh(&me, &format!("case \"$*\" in *--allow-caller-rules*) exec {serve} --allow-caller-rules;; esac; exec {serve}"));
+    let run = me.run(&["cart"]);
+    assert!(run.out.contains("NOT SEARCHED: desktop: rules of this host"), "{run:?}");
+    assert!(!me.path("log").exists(), "nothing was sent");
+    me.write("private.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n");
+    let run = me.run(&["cart"]);
+    assert!(run.out.contains("claude:d1") && !run.out.contains("claude:d2"), "{run:?}");
+    assert_eq!(me.run(&["show", "--host", "desktop", "claude:d2"]).code, 1);
+    let log = std::fs::read_to_string(me.path("log")).unwrap();
+    assert!(log.contains("serve --allow-caller-rules\n") && !log.contains("uniper"), "{log}");
+    me.write("private.toml", "[[terms]]\npatterns = [\"(Juniper\"]\n");
+    let run = me.run(&["cart"]);
+    assert!(run.out.contains("NOT SEARCHED: desktop: rules: terms section 1, patterns, number 1"), "{run:?}");
+    assert!(!run.out.contains("uniper"), "{run:?}");
+}
+
+#[test]
+fn a_search_sends_the_new_weight_only_when_overridden() {
+    let (home, _desktop) = fleet(DESKTOP);
+    let request = home.path("request");
+    ssh(&home, &format!("cat > '{}'", request.display()));
+    let sent = |args: &[&str]| {
+        std::fs::remove_file(&request).ok();
+        home.run(args);
+        let v: Value = serde_json::from_slice(&std::fs::read(&request).unwrap()).unwrap();
+        assert!(v["search"]["scoring"]["min_share"].is_number());
+        v["search"]["scoring"].get("context_weight").cloned()
+    };
+    assert_eq!(sent(&["tomato"]), None);
+    assert_eq!(sent(&["--set", "scoring.context_weight=0", "tomato"]), Some(Value::from(0.0)));
+}
+
+/// A source of its own is described in the config of the computer that has it.
+#[test]
+fn another_computer_judges_the_names_of_its_own_sources() {
+    let (me, desktop) = fleet(DESKTOP);
+    let notes =
+        "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nfields = { role = \"who\", text = \"text\" }\n";
+    desktop.config(notes);
+    desktop.write("notes/n1.jsonl", "{\"who\":\"user\",\"text\":\"a cart in the notes\"}\n");
+    let refs = |v: &Value| -> Vec<String> {
+        let all = v["conversations"].as_array().unwrap();
+        all.iter().map(|c| c["ref"].as_str().unwrap().to_owned()).collect()
+    };
+    let v = me.json(&["--source", "notes", "cart"]);
+    assert_eq!(refs(&v), ["notes:n1"]);
+    assert!(host(&v, "laptop")["reason"].as_str().unwrap().contains("notes"), "{v:#}");
+    let v = me.json(&["--source", "notes", "--source", "claude", "cart"]);
+    assert_eq!(refs(&v).len(), 3, "{v:#}");
+    let run = me.run(&["--source", "notse", "cart"]);
+    assert!(run.code == 3 && run.out.contains("notse"), "nobody knows it: {run:?}");
+    let run = me.run(&["--source", "cluade", "cart"]);
+    assert!(run.out.contains("Did you mean \"claude\"?"), "{run:?}");
+    let run = me.run(&["--local", "--source", "cluade", "cart"]);
+    assert!(run.code == 2 && run.err.contains("Did you mean \"claude\"?"), "{run:?}");
+}
+
+/// A computer with version 0.1.0 refuses a field that it does not know. Run it with
+/// `THREADGREP_OLD` as the path of that version.
+#[test]
+#[ignore = "needs the program of version 0.1.0"]
+fn an_older_computer_still_answers() {
+    let (me, desktop) = fleet(DESKTOP);
+    let old = std::env::var("THREADGREP_OLD").unwrap();
+    ssh(&me, &format!("exec '{old}' serve --home '{}'", desktop.dir.path().display()));
+    let v = me.json(&["cart"]);
+    assert_eq!(host(&v, "desktop")["ok"], true, "{v:#}");
+    assert_eq!(v["conversations"].as_array().unwrap().len(), 2);
+    assert_eq!(me.run(&["show", "--host", "desktop", "claude:d1@2"]).code, 0);
+    let v = me.json(&["--set", "scoring.context_weight=0.25", "cart"]);
+    assert_eq!(host(&v, "desktop")["ok"], false, "a setting that it does not have is not dropped in silence");
 }

@@ -23,7 +23,25 @@ makepkg -si
 
 ### Download
 
-[The latest release](https://github.com/GeiserX/threadgrep/releases/latest) has an archive for macOS on Apple silicon, and for 64-bit Linux (x86_64 and aarch64). Unpack it and put `threadgrep` in a folder of your `PATH`. The programs for Linux need glibc 2.39 or newer.
+[The latest release](https://github.com/GeiserX/threadgrep/releases/latest) has an archive for macOS on Apple silicon, and for 64-bit Linux (x86_64 and aarch64). Linux needs glibc 2.39 or newer.
+
+Download the archive and `checksums.txt` from the same release into an empty folder. Open a terminal there. Set `archive` to your file name. This example is for Apple silicon.
+
+```sh
+archive=threadgrep-v0.2.0-aarch64-apple-darwin.tar.gz
+awk -v file="$archive" '$2 == file' checksums.txt | shasum -a 256 -c -
+```
+
+On Linux you can use `sha256sum -c -` in place of `shasum -a 256 -c -`. Continue only if your file says `OK`.
+
+```sh
+tar -xzf "$archive"
+cd "${archive%.tar.gz}"
+export PATH="$PWD:$PATH"
+threadgrep --version
+```
+
+This adds the folder to `PATH` for this terminal. For future sessions, copy `threadgrep` to a folder already in your `PATH`.
 
 The macOS program has no Apple signature. If macOS refuses to open it and you trust the download, run this in the folder of the program:
 
@@ -41,27 +59,32 @@ cd threadgrep
 cargo install --locked --path .
 ```
 
-The program does not hold the path of your home folder when you build it like this. `cargo install --git` cannot take care of that.
+This build keeps your home folder path out of the program. `cargo install --git` cannot do that.
 
 Windows is not supported.
 
 ## First search
 
-1. See which tools threadgrep finds on this computer, and how many conversations each one has:
+If you have no saved chats yet, try the [one-line sample](custom-sources.md#json-lines).
+
+1. Check which tools have data on this computer.
 
    ```sh
    threadgrep sources
    ```
 
-2. Search for something that you remember from a conversation. Two wordings find more than one:
+2. Search for words you remember. Try two ways to describe the same topic.
 
    ```sh
    threadgrep "cart empty after login" "session cookie expired"
    ```
 
-3. Each result has a `read:` line. Run its command to read the messages around the hit. The `continue:` line, where the tool allows it, opens the conversation again.
+3. Copy the command after `read:` to see the messages around a hit. If the tool can reopen the conversation, the `continue:` line shows how.
 
-If nothing is found, use other words. The search compares words and does not understand meaning. [Limits](usage.md#limits) says what else it cannot find.
+## If nothing turns up
+
+- `SEARCHED: nothing` means the search could not read a store. Check the warnings in `threadgrep sources`. If your tool is missing, [set its folder](configuration.md#a-tool-that-keeps-its-data-in-another-folder).
+- If you see conversation counts, try a distinctive word without filters. Check `threadgrep config show` for filters that apply to every search. The search compares words. [Limits](usage.md#limits) explains what it can miss.
 
 ## Next
 

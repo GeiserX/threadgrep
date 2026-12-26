@@ -4,9 +4,9 @@
 # change. You need no config file to search one computer.
 #
 # A flag wins over an environment variable, which wins over this file, which
-# wins over the default. The variable for search.limit is
-# THREADGREP_SEARCH_LIMIT, and so on. The flag for any setting is
-# --set search.limit=20. Lists in a variable are separated by commas.
+# wins over the default. For search.limit, use THREADGREP_SEARCH_LIMIT or
+# --set search.limit=20. Separate list items in a variable with commas.
+# Use the file for sources, custom tools, archives and hosts.
 #
 #   threadgrep config check    find mistakes in this file
 #   threadgrep config show     print what applies and where it comes from
@@ -41,7 +41,8 @@
 # everything below it. A bare name matches a folder of that name on the way.
 #: folders = ["~/projects"]
 #: exclude_folders = ["scratch"]
-# Leave out single conversations, as source:id.
+# Leave out single conversations, as source:id. These search filters still
+# allow show. Use the serve rules below to limit access over ssh.
 #: exclude_conversations = ["claude:00000000-0000-4000-8000-000000000000"]
 # Stop searching this computer after this time. 0 means never.
 #: timeout_seconds = 0
@@ -52,6 +53,9 @@
 # A message is a hit when it contains this share of a wording. Rare words count
 # more than common ones.
 #: min_share = 0.4
+# If three terms match together, count other terms in the conversation at
+# this weight. Set it to 0 to score each message on its own.
+#: context_weight = 0.5
 # Factors for a message with the exact wording, and for your own messages.
 #: phrase_boost = 1.5
 #: user_boost = 1.3
@@ -127,6 +131,19 @@
 #: strict = false
 # false: nothing about subagents and about runs without a person.
 #: subagents = true
+# true: also hide a conversation when one of its subagents is hidden for its folder,
+# its origin or its login. Otherwise it stays, with the answer of that subagent in it.
+#: hide_parents = false
+# With exclude_file, strict, logins or hide_parents, the caller does not learn how much
+# was searched and left out. true: tell it, although a number that changes can show
+# that something is hidden.
+#: totals = false
+# T3 Code makes a git worktree for a thread and can delete it later. Such a folder counts
+# as part of its project when it was in the worktree folder of T3 Code, or in one of these.
+#: worktrees = ["~/worktrees"]
+# A folder where `serve` remembers which transcripts are subagents, and where they
+# belong, so that it does not read them again while they do not change. Empty: none.
+#: cache = ""
 # Only conversations of these logins. * stands for any text. An unknown login is
 # not allowed. `login_of` is a file with lines such as "claude:<id> me@example.com"
 # or "~/.claude-work work". It can also be a command that prints such lines, as in
@@ -215,6 +232,9 @@
 # Use this when the ssh session does not find the program.
 #: command = "~/.cargo/bin/threadgrep"
 #: enabled = true
+# A file with an exclusion list, to send with each request. That computer uses it for
+# the request alone and does not store it. See docs/security.md.
+#: rules = "~/.config/threadgrep/exclude.toml"
 #: options = ["-p", "2222"]
 #: connect_seconds = 5
 #: timeout_seconds = 30

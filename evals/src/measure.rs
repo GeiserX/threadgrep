@@ -1,9 +1,9 @@
 //! Runs every query through the search engine and counts where the answer is.
 
-use crate::corpus::Corpus;
-use crate::topics::{CLASSES, Split, Suite};
+use crate::corpus::{Corpus, day_ms};
+use crate::topics::{CLASSES, EXTRA_QUERY_CLASSES, SCENARIO_CLASSES, Split, Suite, TOPIC_CLASSES};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 use threadgrep::config::Settings;
 use threadgrep::context::{Ctx, Env};
@@ -62,6 +62,7 @@ pub struct Outcome {
     pub classes: BTreeMap<&'static str, Score>,
     pub overall: Score,
     pub none: NoAnswer,
+    pub none_mixed: NoAnswer,
     pub seconds: f64,
     /// The queries whose conversation is not the first result.
     pub misses: Vec<Miss>,
@@ -91,10 +92,18 @@ pub fn run(suite: &Suite, corpus: &Corpus, settings: &Settings, split: Split, se
     let start = Instant::now();
     let env = Env { home: corpus.home.clone(), vars: BTreeMap::new() };
     // The references and the best score of one search.
-    let search = |query: &str| -> Result<(Vec<String>, Option<f64>), String> {
+    let search_with = |query: &str,
+                       folder: Option<&str>,
+                       since: Option<i64>,
+                       until: Option<i64>|
+     -> Result<(Vec<String>, Option<f64>), String> {
         let ctx = Ctx::new(env.clone(), None);
+        let filtered = folder.is_some() || since.is_some() || until.is_some();
         let request = SearchRequest {
             queries: vec![query.to_owned()],
+            folders: folder.into_iter().map(str::to_owned).collect(),
+            since,
+            until,
             role: settings.search.role,
             archived: settings.search.archived,
             subagents: settings.search.subagents,
@@ -110,17 +119,28 @@ pub fn run(suite: &Suite, corpus: &Corpus, settings: &Settings, split: Split, se
         if let Some(w) = answer.searched.warnings.first() {
             return Err(format!("the engine could not read the corpus: {}", w.message));
         }
-        if seen != corpus.conversations as u64 {
+        if filtered {
+            if seen == 0 || (!settings.search.subagents && seen > corpus.conversations as u64) {
+                return Err(format!("filtered search saw {seen} of {} conversations", corpus.conversations));
+            }
+        } else if settings.search.subagents {
+            if seen < corpus.conversations as u64 {
+                return Err(format!("the engine saw {seen} of {} conversations", corpus.conversations));
+            }
+        } else if seen != corpus.conversations as u64 {
             return Err(format!("the engine saw {seen} of {} conversations", corpus.conversations));
         }
         let best = answer.conversations.first().map(|c| c.score);
         Ok((answer.conversations.into_iter().map(|c| c.reference).collect(), best))
     };
+    let search = |query: &str| search_with(query, None, None, None);
     let targets: Vec<_> = corpus.targets.iter().filter(|(i, _)| split.admits(suite.topics[*i].split)).collect();
+    let target_by_id: HashMap<&str, &str> =
+        targets.iter().map(|(i, reference)| (suite.topics[*i].id.as_str(), reference.as_str())).collect();
     let sampled = corpus.conversations > FULL_SIZE;
     let (mut classes, mut every) = (BTreeMap::new(), Vec::new());
     let (mut best_scores, mut misses) = (Vec::new(), Vec::new());
-    for (at, class) in CLASSES.into_iter().enumerate() {
+    for (at, class) in TOPIC_CLASSES.into_iter().enumerate() {
         let mine = if sampled { evenly(targets.clone(), SAMPLE) } else { targets.clone() };
         let mut results = Vec::with_capacity(mine.len());
         for (i, reference) in mine {
@@ -137,18 +157,75 @@ pub fn run(suite: &Suite, corpus: &Corpus, settings: &Settings, split: Split, se
         classes.insert(class, score(&results));
         every.extend(results);
     }
+    for class in EXTRA_QUERY_CLASSES {
+        let mine: Vec<_> = suite
+            .topic_queries
+            .iter()
+            .filter(|q| q.class == class)
+            .filter_map(|q| target_by_id.get(q.topic.as_str()).map(|reference| (q, *reference)))
+            .collect();
+        let mine = if sampled { evenly(mine, SAMPLE) } else { mine };
+        let mut results = Vec::with_capacity(mine.len());
+        for (q, reference) in mine {
+            let (found, best) = search(&q.query)?;
+            let rank = found.iter().position(|f| f == reference).map(|p| p + 1);
+            best_scores.extend(best);
+            if rank != Some(1) {
+                misses.push(Miss {
+                    class,
+                    topic: q.topic.clone(),
+                    query: q.query.clone(),
+                    rank,
+                    returned: found.len(),
+                });
+            }
+            results.push((rank, found.len()));
+        }
+        classes.insert(class, score(&results));
+        every.extend(results);
+    }
+    for class in SCENARIO_CLASSES {
+        let mine: Vec<_> = corpus
+            .scenario_targets
+            .iter()
+            .filter(|(i, _)| {
+                let s = &suite.scenarios[*i];
+                s.class == class && split.admits(s.split)
+            })
+            .collect();
+        let mine = if sampled { evenly(mine, SAMPLE) } else { mine };
+        let mut results = Vec::with_capacity(mine.len());
+        for (i, reference) in mine {
+            let s = &suite.scenarios[*i];
+            let (found, best) =
+                search_with(&s.query, s.filter_folder.as_deref(), s.since_day.map(day_ms), s.until_day.map(day_ms))?;
+            let rank = found.iter().position(|f| f == reference).map(|p| p + 1);
+            best_scores.extend(best);
+            if rank != Some(1) {
+                misses.push(Miss { class, topic: s.id.clone(), query: s.query.clone(), rank, returned: found.len() });
+            }
+            results.push((rank, found.len()));
+        }
+        classes.insert(class, score(&results));
+        every.extend(results);
+    }
     best_scores.sort_by(f64::total_cmp);
     let median = best_scores.get(best_scores.len() / 2).copied().unwrap_or(f64::INFINITY);
-    let mut none: Vec<_> = suite.none.iter().filter(|q| split.admits(q.split)).collect();
-    if sampled {
-        none = evenly(none, SAMPLE);
-    }
-    let (mut hits, mut above) = (0, 0);
-    for query in &none {
-        let (_, best) = search(&query.text)?;
-        hits += usize::from(best.is_some());
-        above += usize::from(best.is_some_and(|b| b > median));
-    }
+    let eval_none = |all: &[crate::topics::Unanswerable]| -> Result<NoAnswer, String> {
+        let mut qs: Vec<_> = all.iter().filter(|q| split.admits(q.split)).collect();
+        if sampled {
+            qs = evenly(qs, SAMPLE);
+        }
+        let (mut hits, mut above) = (0, 0);
+        for query in &qs {
+            let (_, best) = search(&query.text)?;
+            hits += usize::from(best.is_some());
+            above += usize::from(best.is_some_and(|b| b > median));
+        }
+        Ok(NoAnswer { queries: qs.len(), false_hits: share(hits, qs.len()), above_median: share(above, qs.len()) })
+    };
+    let none = eval_none(&suite.none)?;
+    let none_mixed = eval_none(&suite.none_mixed)?;
     Ok(Outcome {
         size: corpus.conversations,
         seed,
@@ -158,11 +235,8 @@ pub fn run(suite: &Suite, corpus: &Corpus, settings: &Settings, split: Split, se
         sampled,
         classes,
         overall: score(&every),
-        none: NoAnswer {
-            queries: none.len(),
-            false_hits: share(hits, none.len()),
-            above_median: share(above, none.len()),
-        },
+        none,
+        none_mixed,
         seconds: start.elapsed().as_secs_f64(),
         misses,
     })
@@ -186,12 +260,12 @@ impl Outcome {
             out.push_str(&format!("Sampled: at most {SAMPLE} queries of each class ran, taken evenly.\n"));
         }
         out.push_str(&format!(
-            "\n{:<9}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}\n",
+            "\n{:<11}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}\n",
             "class", "queries", "top1", "top3", "top10", "MRR", "empty"
         ));
         let mut row = |name: &str, s: &Score| {
             out.push_str(&format!(
-                "{name:<9}{:>8}{:>8.2}{:>8.2}{:>8.2}{:>8.2}{:>8.2}\n",
+                "{name:<11}{:>8}{:>8.2}{:>8.2}{:>8.2}{:>8.2}{:>8.2}\n",
                 s.queries, s.top1, s.top3, s.top10, s.mrr, s.empty
             ));
         };
@@ -200,6 +274,10 @@ impl Outcome {
         out.push_str(&format!(
             "\nnone: {} queries without an answer, {:.2} returned something, {:.2} scored above the median answer\n",
             self.none.queries, self.none.false_hits, self.none.above_median
+        ));
+        out.push_str(&format!(
+            "none_mixed: {} near-miss queries without an answer, {:.2} returned something, {:.2} scored above the median answer\n",
+            self.none_mixed.queries, self.none_mixed.false_hits, self.none_mixed.above_median
         ));
         out.push_str(&format!("{:.1} s\n", self.seconds));
         out

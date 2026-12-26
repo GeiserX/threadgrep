@@ -118,11 +118,12 @@ fn imported(unit: &Unit, id: &str, ctx: &Ctx) -> bool {
 
 fn read_file(unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
     let id = stem(&unit.path);
-    // What only the file has still counts for the exclusion list.
-    if !ctx.listens() && imported(unit, &id, ctx) {
+    let is_older = imported(unit, &id, ctx);
+    if is_older && ctx.may_skip_copies() {
         return;
     }
     let mut c = Conversation::new(ID, id);
+    c.gone = is_older;
     records(ID, unit, ctx, |number, line| {
         let r: Fields = serde_json::from_str(line).ok()?;
         let get = |name: &str| r.get(name).copied();
@@ -216,7 +217,7 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
     // A schedule from before `session_type` has the type `user`.
     let subagent =
         format!("(coalesce({kind}, 'user') in ('sub_agent', 'scheduled', 'hidden') or coalesce({schedule}, '') <> '')");
-    let all = if ask.every { "left" } else { "cross" };
+    let all = if ctx.is_ruled { "left" } else { "cross" };
     // Some messages have their time in seconds and some in milliseconds.
     let query = format!(
         "select s.id, {name}, s.description, s.working_dir, {subagent}, {archived} is not null, {parent}, \
@@ -246,7 +247,7 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
             c.title = title(text(row, 1)).or_else(|| title(text(row, 2))).or_else(|| title(text(row, 12)));
             c.subagent = row.get(4)?;
             c.archived = row.get::<_, bool>(5)? || text(row, 14).is_some();
-            c.parent = text(row, 6).filter(|p| !p.is_empty()).map(|p| format!("{ID}:{p}"));
+            c.parent = db::origin(row, 6, &c.key(), ctx).filter(|p| !p.is_empty()).map(|p| format!("{ID}:{p}"));
             for folder in [text(row, 3), text(row, 13)].into_iter().flatten() {
                 c.add_folder(&folder);
             }

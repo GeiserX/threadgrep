@@ -3,7 +3,7 @@
 //! invented.
 
 mod common;
-use common::{Home, claude, whole_t3};
+use common::{Home, TOTALS, claude, whole_t3};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -79,19 +79,23 @@ fn a_file_that_cannot_be_read_hides_all_that_it_can_belong_to() {
         lock(&home, ".claude/projects/p/s1.jsonl", 0);
         assert_eq!(found(&home, TERM), rest, "the file");
         let list = home.path("exclude.toml").display().to_string();
-        let (v, _) = home.serve(&["--exclude-file", &list], &search(&["lantern"]));
+        let (v, _) = home.serve(&[&TOTALS[..], &["--exclude-file", &list]].concat(), &search(&["lantern"]));
         let warnings = v["search"]["searched"]["warnings"].to_string();
         assert!(warnings.contains("could not be read to check what may be shown"), "{warnings}");
         assert!(!warnings.contains("s1"), "a restricted caller learns no name: {warnings}");
+        // That something is there at all is only told when the owner wants it.
+        let (v, _) = home.serve(&["--exclude-file", &list], &search(&["lantern"]));
+        assert_eq!(v["search"]["searched"]["warnings"], json!([]));
         // Here, the owner sees which file it is.
         assert!(home.run(&["sources"]).out.contains("s1.jsonl"));
         lock(&home, ".claude/projects/p/s1.jsonl", 0o644);
 
-        // Nobody knows which sessions are in a folder that is closed.
+        // Nobody knows which sessions are in a folder that is closed. The ones in
+        // other folders are not.
         lock(&home, ".claude/projects/p", 0);
         let got = found(&home, TERM);
         lock(&home, ".claude/projects/p", 0o755);
-        assert_eq!(got, ["codex:rollout-1"], "the folder");
+        assert_eq!(got, ["claude:far", "codex:rollout-1"], "the folder");
     }
 
     // A line that is cut off, a link that leads nowhere, a damaged archive.
@@ -103,7 +107,7 @@ fn a_file_that_cannot_be_read_hides_all_that_it_can_belong_to() {
     symlink(home.path("nowhere"), home.path(".claude/projects/p/s9.jsonl")).unwrap();
     assert_eq!(found(&home, TERM), rest, "a link whose name tells the session");
     symlink(home.path("nowhere"), home.path(".claude/projects/r")).unwrap();
-    assert_eq!(found(&home, TERM), ["codex:rollout-1"], "a link that can be a folder");
+    assert_eq!(found(&home, TERM), rest, "a link to nothing holds nothing");
     std::fs::remove_file(home.path(".claude/projects/r")).unwrap();
     // The first line of a Codex file is lost, and with it the name.
     home.write(".codex/sessions/rollout-2.jsonl", "{\"type\":\"session_me\n");
@@ -388,6 +392,100 @@ fn a_thread_that_is_not_shown_still_hides_the_session_it_drove() {
     assert_eq!(shown, [""; 0]);
 }
 
+/// Two databases of T3 Code can know one thread. The second one has no record of it,
+/// only something that belongs to it.
+#[test]
+fn every_database_is_asked_about_a_thread() {
+    const ITEMS: &str = "create table orchestration_v2_projection_turn_items(turn_item_id text primary key, thread_id text, payload_json text);";
+    let item = |thread: &str, text: &str| {
+        format!(
+            "{ITEMS} insert into orchestration_v2_projection_turn_items values('i1','{thread}','{{\"output\":\"for {text}\"}}');"
+        )
+    };
+    let said = |thread: &str, text: &str| {
+        format!(
+            "insert into orchestration_v2_projection_messages values('m9','{thread}','user','2030-01-02T10:04:00.000Z','{{\"text\":\"for {text}\"}}');"
+        )
+    };
+    let all = ["claude:far", "claude:other", "codex:rollout-1"];
+    let mut wrong = Vec::new();
+    for (what, sql, is_open) in [
+        ("nothing", ITEMS.to_owned(), true),
+        ("another word", item("t1", "Maple Bay"), true),
+        ("the word about another thread", item("t7", "Juniper Bay"), true),
+        ("the word in a tool call", item("t1", "Juniper Bay"), false),
+        ("the word in a message", said("t1", "Juniper Bay"), false),
+        (
+            "a damaged record",
+            format!("{ITEMS} insert into orchestration_v2_projection_turn_items values('i1','t1','{{\"a');"),
+            false,
+        ),
+    ] {
+        let home = site();
+        home.claude("s1", "/w/shop", &["a lantern in the cart"]);
+        std::fs::create_dir_all(home.path("second/userdata")).unwrap();
+        let second = home.path("second/userdata/statev2.sqlite");
+        std::fs::copy(home.path(".t3/userdata/statev2.sqlite"), &second).unwrap();
+        let db = rusqlite::Connection::open(&second).unwrap();
+        db.execute_batch(
+            "delete from orchestration_v2_projection_threads; delete from orchestration_v2_projection_messages;
+             delete from orchestration_v2_projection_provider_threads;",
+        )
+        .unwrap();
+        db.execute_batch(&sql).unwrap();
+        home.config("[sources.t3code]\nroots = [\"~/second\"]\n");
+        let mut want = all.to_vec();
+        if is_open {
+            want.push("t3code:t1");
+        }
+        if found(&home, TERM) != want {
+            wrong.push(format!("a search: {what}"));
+        }
+        let list = home.write("exclude.toml", TERM).display().to_string();
+        for id in ["t3code:t1", "claude:s1"] {
+            if (home.serve(&["--exclude-file", &list], &show(id)).1 == 0) != is_open {
+                wrong.push(format!("show {id}: {what}"));
+            }
+        }
+    }
+    assert_eq!(wrong, [""; 0]);
+}
+
+/// A part of a database that only the check of an answer reads. A warning about it
+/// would tell that the words of the request are in something hidden.
+#[test]
+fn a_request_cannot_tell_that_something_unreadable_matches() {
+    let home = site();
+    threads(
+        &home,
+        "create table orchestration_v2_projection_turn_items(turn_item_id text primary key, thread_id text, payload_json text);
+         insert into orchestration_v2_projection_turn_items values('i1','t1','{}');",
+    );
+    let other = TERM.replace("Juniper", "Maple");
+    assert!(found(&home, &other).contains(&"t3code:t1".to_owned()), "the control");
+    let path = home.path(".t3/userdata/statev2.sqlite");
+    let (page, size): (u32, u32) = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "select rootpage, (select page_size from pragma_page_size) from sqlite_master where name = 'orchestration_v2_projection_turn_items'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[((page - 1) * size) as usize..(page * size) as usize].fill(0xff);
+    std::fs::write(&path, bytes).unwrap();
+    assert!(!found(&home, &other).contains(&"t3code:t1".to_owned()), "it cannot be checked");
+    let list = home.write("exclude.toml", &other).display().to_string();
+    let searched = |word: &str| {
+        let (v, _) = home.serve(&[&TOTALS[..], &["--exclude-file", &list]].concat(), &search(&[word]));
+        assert_eq!(refs(&v), [""; 0], "{word}");
+        v["search"]["searched"].clone()
+    };
+    // The first word is only in the thread that is hidden, the second one nowhere.
+    assert_eq!(searched("login"), searched("zeppelin"));
+}
+
 /// A conversation that began as a copy of another one names its origin. The
 /// word is only in the origin, in the part that was not copied.
 #[test]
@@ -536,7 +634,7 @@ fn a_deleted_thread_is_not_counted() {
     let home = site();
     threads(&home, "update orchestration_v2_projection_threads set deleted_at = '2030-01-03'");
     let list = home.write("exclude.toml", TERM).display().to_string();
-    let v = home.serve(&["--exclude-file", &list], &search(&["lantern"])).0;
+    let v = home.serve(&[&TOTALS[..], &["--exclude-file", &list]].concat(), &search(&["lantern"])).0;
     assert_eq!(v["search"]["searched"]["excluded"], 1, "only the session itself: {v:#}");
 }
 
@@ -810,12 +908,7 @@ fn the_answer_is_the_same_as_if_the_hidden_ones_did_not_exist() {
         json!({"since": 4_000_000_000_000_i64}),
         json!({"role": "assistant"}),
     ] {
-        let (mut a, mut b) = (answer(&with, RULES, more.clone()), answer(&without, RULES, more.clone()));
-        for v in [&mut a, &mut b] {
-            for key in ["excluded", "conversations", "messages", "sources"] {
-                v["search"]["searched"][key].take();
-            }
-        }
+        let (a, b) = (answer(&with, RULES, more.clone()), answer(&without, RULES, more.clone()));
         assert_eq!(a, b, "{more}");
     }
     let numbers = |v: &mut Value| v["search"]["searched"].take();

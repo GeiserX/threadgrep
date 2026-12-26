@@ -132,12 +132,21 @@ pub fn command(resume: &Resume) -> String {
     out + &resume.argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")
 }
 
-pub fn results(r: &Results, settings: &Settings) -> String {
+pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String {
     if settings.output.format == Format::Json {
         return serde_json::to_string_pretty(r).unwrap_or_default() + "\n";
     }
     let paint = Paint::new(settings);
     let mut out = String::new();
+    // Consecutive spaces can be part of a file name or reference.
+    let argument = |s: &str| shell_quote(&clean(s).replace(['\n', '\t'], " "));
+    let mut read = String::from("read: threadgrep show");
+    if let Some(path) = config {
+        let _ = write!(read, " --config {}", argument(path));
+    }
+    if settings.search.hidden {
+        read.push_str(" --include-hidden");
+    }
     for Placed { host, remote, found } in &r.conversations {
         let mut marks = String::new();
         if found.archived {
@@ -162,15 +171,21 @@ pub fn results(r: &Results, settings: &Settings) -> String {
         }
         if let Some(h) = found.hits.first() {
             let on = if *remote { format!("--host {} ", shell_quote(host)) } else { String::new() };
-            let line = format!("read: threadgrep show {on}{}", shell_quote(&clean_line(&h.reference)));
+            let line = format!("{read} {on}{}", argument(&h.reference));
             let _ = writeln!(out, "      {}", paint.dim(&line));
         }
     }
     if r.conversations.is_empty() && r.hosts.iter().any(|h| h.ok) {
-        out.push_str("No match on the computers searched.\n");
+        out.push_str("No match on the computers searched. Try fewer filters or different words.\n");
     }
     out.push('\n');
     out.push_str(&coverage(&r.hosts, &paint));
+    for h in &r.hosts {
+        if h.code == Some(Code::NothingToSearch) {
+            let place = if h.host == settings.name { "here".to_owned() } else { format!("on {}", h.host) };
+            let _ = writeln!(out, "Run `threadgrep sources` {place} to check the data folders.");
+        }
+    }
     out
 }
 
@@ -180,7 +195,11 @@ fn coverage(hosts: &[HostReport], paint: &Paint) -> String {
         .iter()
         .filter_map(|h| {
             let c = h.coverage.as_ref()?;
-            Some(format!("{} ({} conversations, {} messages)", h.host, c.conversations, c.messages))
+            Some(if c.totals_withheld {
+                format!("{} (it does not tell how much)", h.host)
+            } else {
+                format!("{} ({} conversations, {} messages)", h.host, c.conversations, c.messages)
+            })
         })
         .collect();
     let list = if searched.is_empty() { "nothing".into() } else { searched.join(", ") };
@@ -300,15 +319,15 @@ pub fn survey(s: &Survey, settings: &Settings) -> String {
             let _ = writeln!(out, "      {}", paint.dim(&clean_line(root)));
         }
     }
-    if !absent.is_empty() {
+    if let Some(first) = absent.first() {
         let names: Vec<_> = absent.iter().map(|i| i.source.as_str()).collect();
         let _ = writeln!(out, "\nNo data found for: {}", names.join(", "));
-        // The tool with a hint that fits is one that somebody expected here.
-        let example = names.iter().find(|n| **n == "t3code").or(names.first()).copied().unwrap_or_default();
+        let example = first.source.as_str();
+        let section = if settings.custom.contains_key(example) { "custom" } else { "sources" };
         let _ = writeln!(
             out,
-            "If one of them keeps its data in another folder, name it in the config of this computer:\n    \
-             [sources.{example}]\n    roots = [\"~/path/to/folder\"]\n\
+            "Run `threadgrep config check` to find the config file. Set roots under the tool name, for example:\n    \
+             [{section}.{example}]\n    roots = [\"~/path/to/folder\"]\n\
              A search over ssh does not see the variables of your shell, such as T3CODE_HOME."
         );
     }

@@ -131,6 +131,19 @@ fn strings(json: &str, each: &mut dyn FnMut(std::ops::Range<usize>, bool, bool))
     is_outside(&bytes[at..])
 }
 
+/// True when a string with escapes also holds a character that JSON does not allow
+/// there, such as a line break. [`texts`] then passes it on with its escapes.
+pub fn has_raw_control(json: &str) -> bool {
+    let is_control = |b: u8| b < b' ';
+    // Without a branch, because nearly every record has none.
+    let any = json.bytes().fold(false, |any, b| any | is_control(b));
+    let mut found = false;
+    any && {
+        strings(json, &mut |place, _, escapes| found |= escapes && json[place].bytes().any(is_control));
+        found
+    }
+}
+
 /// True when the texts in it are all inside its strings.
 pub fn is_json(text: &str) -> bool {
     strings(text, &mut |_, _, _| {})
@@ -154,16 +167,19 @@ pub fn message_id(record: &str) -> Option<String> {
 }
 
 /// Passes on every text in a JSON document, at any depth. A field name counts
-/// when it is more than a name. False when this is not JSON.
-pub fn texts(json: &str, each: &mut dyn FnMut(&str)) -> bool {
+/// when it is more than a name. `each` also gets the name of the field that a text is
+/// in. False when this is not JSON.
+pub fn texts(json: &str, each: &mut dyn FnMut(&str, &str)) -> bool {
+    let mut field = "";
     strings(json, &mut |place, is_name, escapes| {
         let inner = &json[place.start + 1..place.end - 1];
+        let of = if is_name { std::mem::replace(&mut field, inner) } else { field };
         if is_name && inner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return;
         }
         match escapes.then(|| parse::<String>(&json[place])).flatten() {
-            Some(text) => each(&text),
-            None => each(inner),
+            Some(text) => each(of, &text),
+            None => each(of, inner),
         }
     })
 }

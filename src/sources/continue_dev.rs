@@ -8,7 +8,7 @@
 //! older versions the first three at tags v0.8.20-vscode and v0.9.200-vscode.
 
 use super::cline::{Memo, load, load_own};
-use super::{Adapter, Ask, Unit, stem};
+use super::{Adapter, Ask, Listing, Unit, stem};
 use crate::context::{Ctx, Env};
 use crate::injected;
 use crate::json::{self, Raw};
@@ -115,7 +115,7 @@ struct Reasoning<'a> {
 type Entry = (Option<i64>, Option<String>);
 
 /// The list of all sessions, and whether all of it was valid.
-static LISTS: Memo<(HashMap<String, Entry>, bool)> = Memo::new();
+static LISTS: Memo<(HashMap<String, Listing<Entry>>, bool)> = Memo::new();
 
 impl Adapter for Continue {
     fn id(&self) -> &str {
@@ -161,6 +161,7 @@ impl Adapter for Continue {
         // Continue goes by the name of the file as well, not by the id in it.
         let id = stem(&unit.path);
         if id == "sessions" {
+            ctx.leave_out("it is the list of the sessions, and each session is checked with it");
             return;
         }
         let Some(text) = load_own(ID, &unit.path, ctx) else { return };
@@ -215,7 +216,11 @@ fn in_list(path: &Path, id: &str, ctx: &Ctx) -> Entry {
             for raw in entries.unwrap_or_default() {
                 let entry = object::<Listed>(raw.get());
                 match entry.and_then(|e| Some((json::string(e.session_id)?, e))) {
-                    Some((id, e)) => _ = known.insert(id, (date(e.date_created), json::string(e.title))),
+                    Some((id, e)) => {
+                        let all = known.entry(id).or_insert_with(Listing::default);
+                        all.about = (date(e.date_created), json::string(e.title));
+                        all.raw.push(raw.get().to_owned());
+                    }
                     None => whole = false,
                 }
             }
@@ -225,7 +230,7 @@ fn in_list(path: &Path, id: &str, ctx: &Ctx) -> Entry {
         if !whole && !known.contains_key(id) {
             ctx.warn(ID, "sessions.json is damaged, so messages may have no time", Some(&list));
         }
-        return known.get(id).cloned().unwrap_or_default();
+        return known.get(id).map(|all| all.hear(ctx)).unwrap_or_default();
     }
     Entry::default()
 }

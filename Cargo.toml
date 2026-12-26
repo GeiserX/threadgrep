@@ -1,6 +1,6 @@
 [package]
 name = "threadgrep"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Find old AI coding-agent conversations by what was said in them, on this computer and over ssh"
@@ -15,8 +15,9 @@ publish = false
 clap = { version = "4.6.10", features = ["derive"] }
 flate2 = "1.1.11"
 memchr = "2.8.4"
-nix = { version = "0.32.0", default-features = false, features = ["user"] }
+nix = { version = "0.32.0", default-features = false, features = ["signal", "user"] }
 regex = { version = "1.12", default-features = false, features = ["std", "perf", "unicode"] }
+regex-syntax = "0.8.12"
 rusqlite = { version = "0.44.0", features = ["bundled", "hooks", "limits"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }

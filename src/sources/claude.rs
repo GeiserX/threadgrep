@@ -1,14 +1,14 @@
 //! Claude Code: one JSONL file per session, and one per subagent below it.
 //! There is no published format. This follows the files that versions 2.x write.
 
-use super::{Adapter, Ask, Unit, records, stem};
+use super::{Adapter, Ask, BESIDE, Unit, is_member, records, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
 use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct Claude;
 
@@ -135,6 +135,10 @@ impl Adapter for Claude {
         Some("CLAUDE_CONFIG_DIR")
     }
 
+    fn is_one_file(&self) -> bool {
+        true
+    }
+
     fn id_in_name(&self, unit: &Unit) -> Option<String> {
         Some(stem(&unit.path))
     }
@@ -150,10 +154,25 @@ impl Adapter for Claude {
         Some(vec![own, format!("{ID}:{}", folder.file_name()?.to_string_lossy())])
     }
 
+    fn beside(&self, unit: &Unit, _id: &str, ctx: &Ctx) -> Vec<PathBuf> {
+        let mut out = vec![unit.path.with_file_name(stem(&unit.path))];
+        // Without its session, nobody else checks what lies beside a subagent.
+        let sessions = unit.path.ancestors().filter(|a| a.ends_with("subagents")).filter_map(Path::parent);
+        out.extend(sessions.filter(|s| !is_member(s, ctx)).map(Path::to_owned));
+        out
+    }
+
+    /// `projects/<project>/<session>/...`
+    fn owners_in(&self, folder: &str) -> Option<Vec<String>> {
+        let mut parts = folder.split('/').skip_while(|part| *part != "projects").skip(2);
+        Some(parts.next().map(|session| format!("{ID}:{}", stem(Path::new(session)))).into_iter().collect())
+    }
+
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let name = stem(&unit.path);
         // A workflow keeps its bookkeeping beside the agents' files.
         if name == "journal" {
+            ctx.leave_out(BESIDE);
             return;
         }
         let subagent = name.starts_with("agent-");
@@ -208,7 +227,7 @@ impl Adapter for Claude {
                     c.messages[first..].iter_mut().for_each(|m| m.sidechain = side);
                 }
                 // It says what the whole session is about, not one message.
-                "pr-link" => ctx.hear(line, Spot::Whole),
+                "pr-link" => ctx.hear(line, Spot::About),
                 _ => {}
             }
             Some(())

@@ -68,6 +68,7 @@ Ship an adapter only for a format that you can confirm in the published source c
 The [exclusion list](security.md#exclusion-list) of `serve` hides conversations. It can only do that if your adapter tells it everything that is stored, and everything that could not be read.
 
 - **Let it hear every record before you leave anything out.** `records` does this for text files. `records_of_many` is for a file with several conversations. For a database, call `db::listen` first with the columns that hold the id of a conversation. For anything else, call `ctx.hear` for the whole file or `ctx.hear_about` for one conversation. Both take a `Spot`, which says to which message a record belongs. `Spot::Whole` is always safe.
+- **Let it hear shared files too.** A list of titles or a second database can say something about many conversations. For each entry or row about yours, pass on all of it, also the fields that you do not use. `Listing` does this for a list that is read once.
 - **Honour `ask.id`.** The list reads each conversation that would be returned once more, by its id. With an index this must not read the whole database.
 - **Report what was not read.** Choose the call by what can be missing:
 
@@ -79,9 +80,12 @@ The [exclusion list](security.md#exclusion-list) of `serve` hides conversations.
   | `ctx.note` alone | The problem hides no text, title or folder |
 
   When in doubt, use `ctx.warn`.
-- **Read other files with the helpers.** `side_file` reads a file beside the conversation, and `names_in` lists a folder. Both report what they cannot read.
+- **Read other files with the helpers.** `side_file` reads a file beside the conversation, and `names_in` lists a folder. Both report what they cannot read. If the files of a conversation are not in a folder with the name of its transcript, say in `beside` where they are. Everything there counts for the exclusion list. The test in `tests/beside.rs` fails for a new source until it names these folders.
 - **Name the relatives.** Call `c.relate` with the id of every other conversation that this one was copied from or belongs to. Set `parent` for the one that started it. If the tool does not record the origin of a fork, say so in the [table of forks](security.md#forks).
-- **Return what nobody sees.** When `ask.every` is set, also return conversations that the tool deleted and those without a message, with `gone` set. A rule can hide them, and then it also hides their relatives.
+- **Return what nobody sees.** When `ctx.is_ruled` is set, also return conversations that the tool deleted and those without a message, with `gone` set. A rule can hide them, and then it also hides their relatives.
+- **Let SQLite compare ids.** A database can store an id as a number or ignore capitals. Ask with `where id = ?1`, and do not compare the ids again in Rust. Read the id of an origin with `db::origin`, which hides the conversation when the origin cannot be compared.
+- **Account for every file.** When rules are active, each file that your adapter lists must lead to a conversation, a warning or a reason. If nothing comes out of a file on purpose, call `ctx.leave_out` with the reason. If you say nothing, a test stops and names the tool and the file. A released build treats the file as one that cannot be read, so the rules hide what it can be about.
+- **Pass on older copies.** A tool can leave an older copy of a conversation beside a newer one. Skip it only when `ctx.may_skip_copies()` is true. Otherwise return it with `gone` set. Nobody sees it then, but a word in it still hides the conversation.
 - **Set every title.** Use `retitle` when a later record changes the title, so that the old one still counts. If old titles take more reading, do it only when `ask.old_titles` is set.
 
 ## Tests

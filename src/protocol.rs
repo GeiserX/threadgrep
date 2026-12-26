@@ -16,10 +16,19 @@ pub const MAX_QUERY_CHARS: usize = 1000;
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub version: u32,
+    /// An exclusion list for this request alone, in the format of `docs/security.md`.
+    /// It is added to the rules of the serving side. `null` is an error: the caller
+    /// wanted rules and has none.
+    #[serde(default, deserialize_with = "text", skip_serializing_if = "Option::is_none")]
+    pub rules: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<SearchRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show: Option<ShowRequest>,
+}
+
+fn text<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(from).map(Some)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -165,9 +174,13 @@ pub struct Coverage {
     /// Left out by a folder rule of the serving side.
     pub outside_folder: u64,
     pub unknown_folder: u64,
+    /// The serving side does not tell how much it searched and left out, or that
+    /// something could not be read. The numbers are then 0.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub totals_withheld: bool,
     /// With an exclusion list: all conversations that were left out, wholly or
-    /// in part, without those that only their tool text hides. The two numbers
-    /// above are then 0. It is the same for every request, because a number that
+    /// in part, without those that only their tool text hides. `outside_folder` and
+    /// `unknown_folder` are then 0. It is the same for every request, because a number that
     /// follows the query would tell what is hidden.
     #[serde(default)]
     pub excluded: u64,

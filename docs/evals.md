@@ -1,6 +1,6 @@
 # Search quality
 
-`evals/` measures how well threadgrep finds a conversation that somebody half remembers. It writes a corpus of invented conversations as real store files, runs 490 queries through the search engine and counts where the right conversation lands.
+`evals/` measures how well threadgrep finds a conversation that somebody half remembers. It writes a corpus of invented conversations as real store files, runs 1,114 queries across 17 classes plus two unanswerable sets (`none` and `none_mixed`) through the search engine, and counts where the right conversation lands.
 
 ## Run it
 
@@ -14,61 +14,86 @@ cargo build --release && cargo run --release -p threadgrep-evals -- --perf
 
 `--size` sets the number of conversations, `--seed` writes another corpus, and `--split` takes `tune`, `held-out` or `all`. Your own config file and environment variables have no effect on the results.
 
-`--check` ends with exit code 1 and names each result that is below the floor. Size, split and seed come from `evals/floor.toml` unless you give a flag. The floors belong to that seed: another seed writes other conversations and can move a class by two or three queries.
+`--check` ends with exit code 1 and names each result that is below the floor. It also prints any unguarded classes whose floor is `0.00`, so near-zero classes are never mistaken for passing checks. Size, split and seed come from `evals/floor.toml` unless you give a flag. The floors belong to that seed: another seed writes other conversations and can move a class by one to three queries.
 
 ## What is in the corpus
 
 - **64 topics**, written by hand: web, databases, mobile, CI, servers, data, games, hardware, planning, office work and everyday subjects. 50 are in English, 10 in Spanish, 2 in French, 1 in German and 1 in Portuguese.
 - **A sibling for each topic**: a second conversation on the same subject with another outcome. A search that returns the sibling and not the topic is a miss.
-- **Distractors** up to the wanted size. They are built from sentence templates and share common words with the topics. A test checks that no distractor answers a query.
+- **308 structural scenarios** (154 `tune`, 154 `held-out`) in `evals/scenarios/`: conversations with tool calls (`tool_text`), custom project folder names (`folder_name`), rough-date/project filters with same-context decoys (`context`), near-duplicate forks and copies (`near_dup`), 40 to 60 message multi-task sessions with one buried exchange (`long`), and parent/subagent pairs (`subagent`).
+- **Distractors** up to the wanted size. They are built from sentence templates, share common words with the topics, and share the named project pool with `context` scenarios so filters alone cannot identify the answer. Tests check that no distractor answers a query.
 - **Noise**, as in real files: tool output, thinking, injected instructions and subagent files.
 
-The conversations are spread evenly over Claude Code, Codex and T3 Code. The same seed always writes the same text files.
+The conversations are spread over Claude Code, Codex and T3 Code. The same seed always writes the same text files.
 
-A corpus of fewer than 192 conversations cannot hold all topics, so it gets an even part of them. The output says so. Above 1000 conversations, at most 16 queries of each class run, and the output says that too.
+A corpus of fewer than 750 conversations cannot hold all topics and scenarios, so it gets an even part of them. Above 1000 conversations, at most 16 queries of each class run, and the output says so.
 
 ## The queries
 
-Each topic has one query of each class:
+Each of the 64 topics has one query of each core class and each of the four extra query-shape classes (`reword`, `bilingual`, `rare`, `split`). The 308 standalone scenarios cover six structural classes:
 
-| Class | What the person remembers |
-| --- | --- |
-| exact | words that occur in the conversation |
-| phrase | 3 to 7 words exactly as they were written |
-| vague | the subject, in mostly different words |
-| typo | the right words with one or more misspellings |
-| order | the right words in another order or another form, such as "failing" for "fails" |
-| cross | the subject in another language |
-| sibling | the detail that tells the topic from its sibling |
+| Class | Queries (per split) | What the person remembers |
+| --- | --: | --- |
+| exact | 32 | words that occur in the conversation |
+| phrase | 32 | 3 to 7 words exactly as they were written |
+| vague | 32 | the subject, in mostly different words |
+| typo | 32 | the right words with one or more misspellings |
+| order | 32 | the right words in another order or another form, such as "failing" for "fails" |
+| cross | 32 | the subject in another language |
+| sibling | 32 | the detail that tells the topic from its sibling |
+| reword | 32 | a half-remembered paraphrase: 1 or 2 real words mixed with 3 to 5 different words |
+| bilingual | 32 | English and Spanish mixed in one query |
+| rare | 32 | 4 or 5 common words plus one rare word |
+| split | 32 | words spread across 2 or 3 different messages, none in the title |
+| tool_text | 30 | a file name, command or flag that appears only in tool calls, never in prose |
+| folder_name | 30 | a project or repo name that appears only in the workspace folder path, never in prose |
+| context | 24 | a short, broad query plus a rough date window (20 to 30 days) and/or a project folder |
+| near_dup | 20 | the detail that separates a branch or continuation from near-duplicate forks or copies |
+| long | 20 | one relevant exchange buried in a 40 to 60 message session whose title is about an unrelated task |
+| subagent | 30 | a parent conversation with a spawned subagent (15 with the detail in the parent, 15 only in the subagent) |
 
-There are also 42 queries that no conversation answers. They sound like the corpus. Any result for them is a false hit.
+There are also two separate unanswerable sets:
 
-The queries were written before their author read the scoring code.
+- **`none`** (21 per split, strict limit `0.05`): queries on subjects that do not exist in the corpus.
+- **`none_mixed`** (30 per split, separate limit `0.62`): near-miss queries that combine real corpus terms from two unrelated topics so no single conversation answers them.
 
-The classes do not measure what orders two good matches: the factors for an exact phrase, for your own messages and for the length, and the date. `tests/ranking.rs` checks each of them with one pair of conversations.
+The classes do not measure what orders two good matches on every individual factor. `tests/ranking.rs` checks each factor with one pair of conversations.
 
 ## The two splits
 
-Topics belong to `tune` and `held-out` in turns, so both have the same mix of languages. Use `tune` to try settings. Use `held-out` only to report a result and for `--check`. If you choose a setting by its held-out result, that result no longer says how the search does on new queries.
+Topics, scenarios and unanswerable queries belong to `tune` and `held-out` in balanced halves, with the same language mix in both. Use `tune` to try settings. Use `held-out` only to report a result and for `--check`. If you choose a setting by its held-out result, that result no longer says how the search does on new queries.
 
 ## Results
 
 **Measured with the current defaults**, held-out split, 1000 conversations, seed 1:
 
-| Class | Queries | Top 1 | Top 3 | Top 10 | MRR | Empty |
-| --- | --: | --: | --: | --: | --: | --: |
-| exact | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 |
-| phrase | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 |
-| sibling | 32 | 0.88 | 1.00 | 1.00 | 0.94 | 0.00 |
-| typo | 32 | 0.72 | 0.84 | 0.84 | 0.78 | 0.12 |
-| order | 32 | 0.78 | 0.81 | 0.84 | 0.80 | 0.16 |
-| cross | 32 | 0.03 | 0.03 | 0.03 | 0.03 | 0.91 |
-| vague | 32 | 0.00 | 0.00 | 0.00 | 0.00 | 0.88 |
-| all | 224 | 0.63 | 0.67 | 0.67 | 0.65 | 0.29 |
+| Class | Queries | Top 1 | Top 3 | Top 10 | MRR | Empty | Guarded |
+| --- | --: | --: | --: | --: | --: | --: | --- |
+| exact | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
+| phrase | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
+| sibling | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
+| typo | 32 | 0.78 | 0.84 | 0.84 | 0.81 | 0.12 | yes |
+| order | 32 | 0.91 | 0.91 | 0.91 | 0.91 | 0.09 | yes |
+| reword | 32 | 0.91 | 0.91 | 0.91 | 0.91 | 0.09 | yes |
+| bilingual | 32 | 0.78 | 0.78 | 0.78 | 0.78 | 0.22 | yes |
+| rare | 32 | 0.62 | 0.66 | 0.66 | 0.64 | 0.28 | yes |
+| split | 32 | 0.88 | 0.88 | 0.88 | 0.88 | 0.12 | yes |
+| context | 24 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
+| near_dup | 20 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
+| long | 20 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
+| subagent | 30 | 0.50 | 0.50 | 0.50 | 0.50 | 0.50 | yes |
+| cross | 32 | 0.03 | 0.03 | 0.03 | 0.03 | 0.84 | no (floor 0.00) |
+| vague | 32 | 0.00 | 0.00 | 0.00 | 0.00 | 0.84 | no (floor 0.00) |
+| tool_text | 30 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | no (floor 0.00) |
+| folder_name | 30 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | no (floor 0.00) |
+| all | 506 | 0.66 | 0.66 | 0.66 | 0.66 | 0.31 | |
 
 Top 1, 3 and 10 are the shares of queries whose conversation is among the first 1, 3 or 10 results. MRR is the mean of 1 / rank. Empty is the share of queries that returned nothing at all.
 
-Of the 21 held-out queries without an answer, none returned anything.
+Unanswerable queries (held-out, size 1000, seed 1):
+
+- **`none`**: 21 queries, **0.05** false hits (limit `0.05`), 0.00 above median. Lowering `scoring.min_share` to `0.30` raises `none` false hits to **0.57** and fails `--check`.
+- **`none_mixed`**: 30 near-miss queries, **0.60** false hits (limit `0.62`), 0.00 above median.
 
 Time and memory of the program for one search with three wordings, median of three runs, on an Apple silicon Mac that was busy with other work:
 
@@ -82,24 +107,33 @@ Real stores hold much more tool output for each conversation, so compare the siz
 
 ## Where it is weak
 
-**Vague and cross-language queries find almost nothing.** threadgrep compares words. It does not know that "bills" and "invoices" mean the same, or that "factura" is an invoice. The floor for these two classes is 0, so `--check` does not protect them.
+**Four classes are near zero, and `--check` does not guard them:** `vague` (0.00), `cross` (0.03), `tool_text` (0.00) and `folder_name` (0.00). Their floors in `evals/floor.toml` are `0.00`, so `--check` cannot fail on them. They stay in the table as diagnostic benchmarks so future changes can be measured against them.
 
-**Only the common endings of a word match.** "failing" finds "fails", because `scoring.word_forms` compares words without -s, -es, -ed, -ing and -ies. "decision" does not find "decide". On the tune split this setting raised the order class from 0.31 to 0.81 in the top 3, without more false hits.
+- **`tool_text` (0.00):** threadgrep skips tool calls (`tool_use`/`function_call`) unless `search.hidden=true` is set. Enabling `--set search.hidden=true` raises `tool_text` from 0.00 to **1.00** on the tune split.
+- **`folder_name` (0.00):** workspace folder paths are used only for `--folder` filtering, never matched as query text. Even with `search.hidden=true`, `folder_name` only reaches 0.33 (the Codex sessions whose hidden `AGENTS.md` header happens to include the path).
+- **`subagent` (0.50):** With default `search.subagents=false`, details that were only discussed inside a spawned subagent thread are invisible, so half of the `subagent` scenarios return nothing.
+- **`rare` (0.62 top 1, 0.66 top 3) and `none_mixed` (0.60 false hits):** When a query mixes four or five common words with one rare word, more than a quarter of the queries fall below `scoring.min_share` (0.4). Queries that combine words from two unrelated topics still pass `min_share` on one topic more than half the time.
+- **`bilingual` (0.78), `split` (0.88) and `reword` (0.91):** Queries in English and Spanish lose weight on the half that is in the other language. Details in several messages [count together](configuration.md#clues-in-different-messages) only when one message matches three terms. A paraphrase with few of the same words often falls below `min_share`.
+- **`vague` (0.00) and `cross` (0.03):** Lexical matching does not bridge synonyms ("bills" vs "invoices") or full translations ("factura" vs "invoice").
 
-A message with only another form of a word counts it at `scoring.form_weight`, which is 0.9. On the tune split, every value from 0.5 to 1.0 gave the same results with three seeds, so the corpus does not decide this value. At 0, the order class fell from 0.81 to 0.72 in the first place. The setting is there so that a message with the word itself comes first when two are otherwise equal.
+**Only the common endings of a word match.** "failing" finds "fails", because `scoring.word_forms` compares words without -s, -es, -ed, -ing and -ies. "decision" does not find "decide". With `scoring.context_weight=0` on the tune split, this setting raised the order class from 0.31 to 0.81 in the top 3, without more false hits.
 
-**Most misses are empty answers, not wrong ones.** A message must hold 40% of a wording (`scoring.min_share`), and rare words count more. A lower limit finds more and also returns more for queries without an answer. On the tune split:
+A message with only another form of a word counts it at `scoring.form_weight`, which is 0.9. With `scoring.context_weight=0` on the tune split, every value from 0.5 to 1.0 gave the same results with three seeds, so the corpus does not decide this value. At 0, the order class fell from 0.81 to 0.72 in the first place. The setting is there so that a message with the word itself comes first when two are otherwise equal.
+
+**Most misses are empty answers, not wrong ones.** A message must hold 40% of a wording (`scoring.min_share`), and rare words count more. A lower limit finds more and also returns more for queries without an answer. The tune split gave these results with `scoring.context_weight=0`.
 
 | `scoring.min_share` | order, top 3 | typo, top 3 | vague, top 3 | False hits |
 | --: | --: | --: | --: | --: |
-| 0.4 (default) | 0.81 | 0.97 | 0.00 | 0.05 |
-| 0.3 | 0.94 | 0.97 | 0.09 | 0.33 |
-| 0.2 | 1.00 | 1.00 | 0.12 | 0.71 |
+| 0.4 (default) | 0.81 | 0.94 | 0.00 | 0.05 |
+| 0.3 | 0.94 | 0.97 | 0.09 | 0.43 |
+| 0.2 | 1.00 | 1.00 | 0.09 | 0.95 |
 
-**Details from different messages do not add up.** A conversation scores as high as its best single message. When a query takes one word from the question and one from an answer, the sibling can come first.
+**Scattered clues can still miss.** Three terms must match in one message, including its title, before [other messages count](configuration.md#clues-in-different-messages). On the held-out split, this raised the share of queries with the right conversation in the first place from 0.62 to 0.66. The false hits of `none_mixed` went from 0.57 to 0.60.
 
-What this means for a search: give several wordings, use the words that were probably written, and add one in the other language if you work in two. If nothing fits, try `--set scoring.min_share=0.25`.
+`scoring.context_weight` is 0.5. On the tune split, 0.75 gave the same first places for 1000 conversations and 0.02 more for 500, with more false hits of `none_mixed`. With 500 held-out conversations, 0.75 also returned something for 2 of the 21 `none` queries, which is over the limit.
+
+What this means for a search: give several wordings, use the words that were probably written, and add one in the other language if you work in two. If you remember only a file name or command from a tool call, try `--set search.hidden=true`. If you know the project folder, pass `--folder`. If nothing fits, try `--set scoring.min_share=0.25`.
 
 ## What the numbers do not say
 
-The conversations are invented and tidier than real ones. One person wrote the topics and the queries. With 32 queries in a class, one query moves a result by 0.03. Use the numbers to compare two versions of threadgrep, not as a promise about your own history.
+The conversations are invented and tidier than real ones. With 20 to 32 queries in a class, one query moves a result by 0.03 to 0.05. Use the numbers to compare two versions of threadgrep, not as a promise about your own history.
