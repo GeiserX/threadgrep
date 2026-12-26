@@ -699,3 +699,38 @@ fn db_listen_to_many_integer_stored_id_is_checked() {
     assert_eq!(code, 0, "{v:#}");
     assert!(refs(&v).is_empty(), "db::listen_to_many leaked t3code:012345 with INTEGER-stored id: {v:#}");
 }
+
+/// Finding 18 (High / Blocker): 3-level correct encoding (`\u`/`\x` -> JSON `\u`/`\x`
+/// -> HTML/URL on a hex digit of level 2) produces `\\\u&#48;0750063reek`. `is_ambiguous`
+/// (`src/exclude.rs:345`) does not recognize unfinished `\u`/`\x` escapes after a doubled backslash,
+/// so `Step::Backslashes` runs first and eats the inner backslash before `&#48;` decodes.
+#[test]
+fn escaped_hex_digit_inside_doubled_backslash_unicode_escape_is_hidden() {
+    let home = Home::new();
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let open_str = open.canonicalize().unwrap().display().to_string();
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Cedar Creek\"]\n").display().to_string();
+    home.claude("s1", &open_str, &["a lantern", r"cedar \\\u&#48;0750063reek"]);
+
+    let (v, code) = home.serve(&["--exclude-file", &list, "--set", "sources.t3code.enabled=false"], &search_lantern());
+    assert_eq!(code, 0, "{v:#}");
+    assert!(refs(&v).is_empty(), "3-level escaped-digit \\\\\\u leaked claude:s1: {v:#}");
+}
+
+/// Finding 19 (High / Blocker): `is_unfinished` (`src/exclude.rs:302`) caps `&` at
+/// 32 characters, so an HTML numeric entity with >=33 leading zeros whose digit is escaped after
+/// a backslash (`\&#000...00012&#48;;2F`) is treated as unambiguous and leaks.
+#[test]
+fn leading_zero_html_entity_with_escaped_digit_after_backslash_is_hidden() {
+    let home = Home::new();
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let open_str = open.canonicalize().unwrap().display().to_string();
+    let list = home.write("list.toml", "[[terms]]\npatterns = ['cedar/creek']\n").display().to_string();
+    home.claude("s1", &open_str, &["a lantern", r"cedar\&#00000000000000000000000000000000012&#48;;2Fcreek"]);
+
+    let (v, code) = home.serve(&["--exclude-file", &list, "--set", "sources.t3code.enabled=false"], &search_lantern());
+    assert_eq!(code, 0, "{v:#}");
+    assert!(refs(&v).is_empty(), "33-leading-zero HTML entity after backslash leaked claude:s1: {v:#}");
+}
