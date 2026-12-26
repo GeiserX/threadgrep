@@ -131,6 +131,19 @@ fn strings(json: &str, each: &mut dyn FnMut(std::ops::Range<usize>, bool, bool))
     is_outside(&bytes[at..])
 }
 
+/// True when a string with escapes also holds a character that JSON does not allow
+/// there, such as a line break. [`texts`] then passes it on with its escapes.
+pub fn has_raw_control(json: &str) -> bool {
+    let is_control = |b: u8| b < b' ';
+    // Without a branch, because nearly every record has none.
+    let any = json.bytes().fold(false, |any, b| any | is_control(b));
+    let mut found = false;
+    any && {
+        strings(json, &mut |place, _, escapes| found |= escapes && json[place].bytes().any(is_control));
+        found
+    }
+}
+
 /// True when the texts in it are all inside its strings.
 pub fn is_json(text: &str) -> bool {
     strings(text, &mut |_, _, _| {})

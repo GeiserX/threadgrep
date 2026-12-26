@@ -833,6 +833,22 @@ pub fn side_file(source: &str, path: &Path, ctx: &Ctx) -> Option<Vec<u8>> {
     }
 }
 
+/// What a list that all conversations of a tool share says about one of them.
+#[derive(Default)]
+pub struct Listing<T> {
+    pub about: T,
+    /// Each of its entries as it was stored.
+    pub raw: Vec<String>,
+}
+
+impl<T: Clone> Listing<T> {
+    /// The list is read once, and the rules hear its entries each time.
+    pub fn hear(&self, ctx: &Ctx) -> T {
+        self.raw.iter().for_each(|raw| ctx.hear(raw, Spot::Whole));
+        self.about.clone()
+    }
+}
+
 /// The names in a folder. That it does not exist is normal.
 pub fn names_in(source: &str, folder: &Path, ctx: &Ctx) -> Vec<String> {
     let read = || -> std::io::Result<Vec<String>> {
@@ -1054,7 +1070,7 @@ pub mod testing {
     /// Reads one root with one adapter. The conversations are sorted by id.
     /// Each warning is returned as `count message`.
     pub fn read_root(adapter: &dyn Adapter, root: &Path, ask: &Ask) -> (Vec<Conversation>, Vec<String>) {
-        let ctx = Ctx::new(Env { home: "/home/me".into(), ..Env::default() }, None);
+        let ctx = Ctx::new(Env { home: "/nowhere/me".into(), ..Env::default() }, None);
         let source = configured(&Settings::default(), &ctx.env).into_iter().find(|c| c.adapter.id() == adapter.id());
         let mut source = source.expect("the adapter is in builtin()");
         source.roots = vec![(root.to_owned(), Place::Default)];
@@ -1069,7 +1085,7 @@ pub mod testing {
     /// Reads one root as the exclusion list does. Returns the conversations in
     /// which the word "Juniper Bay" was heard, and what was lost.
     pub fn listen_to(adapter: &dyn Adapter, root: &Path) -> (Vec<String>, Lost) {
-        let env = Env { home: "/home/me".into(), ..Env::default() };
+        let env = Env { home: "/nowhere/me".into(), ..Env::default() };
         let list = root.join("exclude.toml");
         std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]").unwrap();
         let list = Arc::new(Exclusions::load(Some(list.to_str().unwrap()), None, &env).unwrap());

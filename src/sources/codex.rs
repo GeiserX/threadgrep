@@ -4,6 +4,7 @@
 
 use super::{Adapter, Ask, Unit, records_while, side_file, stem};
 use crate::context::{Ctx, Env};
+use crate::exclude::Spot;
 use crate::injected;
 use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
@@ -264,7 +265,10 @@ fn names_of(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<String> {
     let mut names = Vec::new();
     for line in text.lines().filter(|l| l.contains(id)) {
         match serde_json::from_str::<Value>(line) {
-            Ok(entry) if entry["id"] == id => names.extend(entry["thread_name"].as_str().map(str::to_owned)),
+            Ok(entry) if entry["id"] == id => {
+                ctx.hear(line, Spot::Whole);
+                names.extend(entry["thread_name"].as_str().map(str::to_owned));
+            }
             Ok(_) => {}
             Err(_) => ctx.warn(ID, "names of sessions are not valid records and were skipped", Some(&index)),
         }
