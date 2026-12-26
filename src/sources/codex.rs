@@ -2,7 +2,7 @@
 //! Format: `codex-rs/protocol/src/protocol.rs` and `codex-rs/rollout` in
 //! <https://github.com/openai/codex>.
 
-use super::{Adapter, Ask, Unit, records_while, side_file, stem};
+use super::{Adapter, Ask, Unit, copies, records_while, side_file, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -355,22 +355,27 @@ type IndexCache = HashMap<PathBuf, (IndexStamp, Arc<SessionIndex>)>;
 
 static INDEX_CACHE: LazyLock<Mutex<IndexCache>> = LazyLock::new(Mutex::default);
 
-/// The user's names for a session are in an index file at the root. The last
-/// entry for an id counts. Cached in memory per `(path, stamp)` so reading
-/// thousands of sessions in one root parses `session_index.jsonl` once.
+/// The user's names for a session, from the index file at the root and its
+/// compressed copies. The last name counts, so the plain file comes last.
 fn names_of(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<String> {
-    let index = unit.root.join("session_index.jsonl");
-    if let Some(stamp) = index_stamp(&index) {
+    let files = copies(&unit.root.join("session_index.jsonl"));
+    files.iter().rev().flat_map(|index| names_in_index(index, id, ctx)).collect()
+}
+
+/// Cached in memory per `(path, stamp)` so reading
+/// thousands of sessions in one root parses `session_index.jsonl` once.
+fn names_in_index(index: &Path, id: &str, ctx: &Ctx) -> Vec<String> {
+    if let Some(stamp) = index_stamp(index) {
         let cached = INDEX_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&index)
+            .get(index)
             .filter(|(s, _)| *s == stamp)
             .map(|(_, idx)| idx.clone());
         let parsed = match cached {
             Some(idx) => idx,
             None => {
-                let Some(text) = side_file(ID, &index, ctx).map(json::text_of) else { return vec![] };
+                let Some(text) = side_file(ID, index, ctx).map(json::text_of) else { return vec![] };
                 let mut entries: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
                 let mut bad_lines = Vec::new();
                 for line in text.lines() {
@@ -388,14 +393,17 @@ fn names_of(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<String> {
                     }
                 }
                 let idx = Arc::new(SessionIndex { entries, bad_lines });
-                if index_stamp(&index) == Some(stamp) {
-                    INDEX_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(index.clone(), (stamp, idx.clone()));
+                if index_stamp(index) == Some(stamp) {
+                    INDEX_CACHE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(index.to_owned(), (stamp, idx.clone()));
                 }
                 idx
             }
         };
         for _ in parsed.bad_lines.iter().filter(|l| l.contains(id)) {
-            ctx.warn(ID, "names of sessions are not valid records and were skipped", Some(&index));
+            ctx.warn(ID, "names of sessions are not valid records and were skipped", Some(index));
         }
         if let Some((names, lines)) = parsed.entries.get(id) {
             for line in lines {
@@ -405,7 +413,7 @@ fn names_of(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<String> {
         }
         return vec![];
     }
-    let Some(text) = side_file(ID, &index, ctx).map(json::text_of) else { return vec![] };
+    let Some(text) = side_file(ID, index, ctx).map(json::text_of) else { return vec![] };
     let mut names = Vec::new();
     for line in text.lines().filter(|l| l.contains(id)) {
         match serde_json::from_str::<Value>(line) {
@@ -414,7 +422,7 @@ fn names_of(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<String> {
                 names.extend(entry["thread_name"].as_str().map(str::to_owned));
             }
             Ok(_) => {}
-            Err(_) => ctx.warn(ID, "names of sessions are not valid records and were skipped", Some(&index)),
+            Err(_) => ctx.warn(ID, "names of sessions are not valid records and were skipped", Some(index)),
         }
     }
     names

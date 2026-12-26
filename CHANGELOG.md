@@ -53,6 +53,7 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - A name that was escaped four times or more, or with several kinds of escapes inside each other, was not seen. The same goes for a name with an HTML entity such as `&percnt;`, or with one that has no `;`.
 - A word in a path of 200 characters or more without a dot, or in a database text with a zero byte, was not seen.
 - A word in a transcript that somebody compressed in the folder of its tool was not seen, except in a `.zst` file of Codex. The thread in T3 Code that ran the session, and other conversations that belong to it, stayed visible.
+- A word that was only in a compressed copy of the list of names of Codex, or of the list of tasks or sessions of Cline or Continue, was not seen.
 - A word that is only in an older copy of a conversation was not seen, when the tool keeps that copy beside a newer one. This was so for Goose, OpenCode, Gemini CLI and Qwen Code.
 - What a list or a database says that many conversations share was not checked, except for a few fields. This was so for the lists of Cline, Codex and Continue, and for the sidebar of Zed. A title there was not checked either in Zed.
 - A session of Cline that continues an old task was judged without the folder of that task.

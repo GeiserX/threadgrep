@@ -208,6 +208,7 @@ pub struct Found {
     pub link: Option<String>,
     pub resume: Option<Resume>,
     /// The compressed file that must be unpacked before `resume` works.
+    /// Only its ending, such as `.zst`, when that computer has restrictions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unpack: Option<String>,
     /// Marks the first message. Some tools give the same id to different
@@ -243,6 +244,7 @@ pub struct ShowAnswer {
     pub link: Option<String>,
     pub resume: Option<Resume>,
     /// The compressed file that must be unpacked before `resume` works.
+    /// Only its ending, such as `.zst`, when that computer has restrictions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unpack: Option<String>,
     pub messages: Vec<Shown>,

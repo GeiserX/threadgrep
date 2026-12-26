@@ -930,6 +930,12 @@ pub fn existing(path: PathBuf) -> PathBuf {
     if path.is_file() { path } else { ["zst", "gz"].map(with).into_iter().find(|p| p.is_file()).unwrap_or(path) }
 }
 
+/// The path of a plain file, and of the compressed ones that can be beside it.
+pub fn copies(path: &Path) -> [PathBuf; 3] {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    ["", ".zst", ".gz"].map(|end| path.with_file_name(format!("{name}{end}")))
+}
+
 /// The file name without its folder and its known endings.
 pub fn stem(path: &Path) -> String {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

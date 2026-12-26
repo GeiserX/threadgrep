@@ -78,6 +78,15 @@ impl Policy {
         self.is_restricted
     }
 
+    /// What the caller learns about a compressed file. With restrictions it is only the
+    /// ending, because the folder can be one that a rule hides.
+    pub fn unpack(&self, file: String) -> String {
+        if !self.is_restricted {
+            return file;
+        }
+        if file.ends_with(".gz") { ".gz" } else { ".zst" }.to_owned()
+    }
+
     /// True when a conversation can be hidden for what another one says.
     pub fn is_guarded(&self) -> bool {
         self.exclusions.is_some() || self.strict || self.logins.is_some() || self.hide_parents

@@ -118,6 +118,9 @@ fn title(title: &str, link: Option<&str>, paint: &Paint) -> String {
 /// How to continue a conversation on `host`. A tool does not find a compressed file.
 fn continued(resume: &Resume, unpack: Option<&str>, on: &str) -> String {
     let Some(file) = unpack else { return format!("continue{on}: {}", command(resume)) };
+    if matches!(file, ".gz" | ".zst") {
+        return format!("continue{on}, unpack its {file} file first: {}", command(resume));
+    }
     let tool = if file.ends_with(".gz") { "gzip -dk" } else { "zstd -d --long=27" };
     format!("continue{on}, unpack it first: {tool} {} && {}", shell_quote(&clean_line(file)), command(resume))
 }

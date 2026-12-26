@@ -373,3 +373,87 @@ fn an_excluded_file_stays_excluded_when_it_is_compressed() {
     home.write(".claude/projects/p/s2.jsonl.zst", zstd(claude("/w", &[CLEAN])));
     assert_eq!(asked(&home, NOBODY), ["claude:s2"]);
 }
+
+/// Some tools keep the names or folders of all conversations in one list. A word in a
+/// compressed copy of it hides the conversation, with and without the plain list.
+#[test]
+fn a_word_in_a_compressed_list_hides_the_conversation() {
+    type List = fn(&str, &str) -> String;
+    let codex: List = |id, t| lines(&[json!({"id": id, "thread_name": t})]);
+    let cline: List = |id, t| json!([{"id": id, "ts": 1893578400000i64, "task": t}]).to_string();
+    let list_of_continue: List = |id, t| json!([{"sessionId": id, "title": t}]).to_string();
+    let lists = [
+        ("codex:", ID, ".codex/session_index.jsonl", codex),
+        ("cline:", CLINE, ".cline/data/state/taskHistory.json", cline),
+        ("continue:", "s1", ".continue/sessions/sessions.json", list_of_continue),
+    ];
+    let mut wrong = Vec::new();
+    for (source, id, path, list) in lists {
+        let tool = TOOLS.iter().find(|t| t.id.starts_with(source) && !t.path.contains("sessions/1893")).unwrap();
+        for (end, pack) in PACKS {
+            for plain in [None, Some(id), Some("another")] {
+                for (title, count) in [("Cart", 1), ("Cart for Juniper Bay", 0)] {
+                    let home = Home::new();
+                    home.write(tool.path, (tool.text)(CLEAN));
+                    if let Some(id) = plain {
+                        home.write(path, list(id, "Basket"));
+                    }
+                    home.write(&format!("{path}.{end}"), pack(list(id, title).as_bytes()));
+                    let (open, got) = (asked(&home, NOBODY), asked(&home, RULES));
+                    if open != [tool.id] || got.len() != count {
+                        wrong.push(format!("{path}.{end}, plain {plain:?}, {title}: {open:?} {got:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The plain list is the current one, and a compressed copy gives a name that it lacks.
+#[test]
+fn the_name_in_the_plain_list_counts() {
+    let tool = TOOLS.iter().find(|t| t.id.starts_with("codex:")).unwrap();
+    let list = |id: &str, name: &str| lines(&[json!({"id": id, "thread_name": name})]);
+    for (id, title) in [(ID, "New name"), ("another", "Old name")] {
+        let home = Home::new();
+        home.write(tool.path, (tool.text)(CLEAN));
+        home.write(".codex/session_index.jsonl", list(id, "New name"));
+        home.write(".codex/session_index.jsonl.gz", gzip(list(ID, "Old name").as_bytes()));
+        assert_eq!(home.json(&["lantern"])["conversations"][0]["title"], title);
+    }
+}
+
+/// A caller with restrictions learns that the file is compressed, and not where it is.
+#[test]
+fn a_restricted_answer_does_not_tell_where_a_compressed_file_is() {
+    for (end, pack) in PACKS {
+        let home = Home::new();
+        home.write("shop/cart.txt", "");
+        let shop = home.path("shop").canonicalize().unwrap().display().to_string();
+        let text = claude(&shop, &[CLEAN]);
+        let file = home.write(&format!(".claude/projects/p/s1.jsonl.{end}"), pack(text.as_bytes()));
+        let list = home.write("list.toml", NOBODY).display().to_string();
+        let whole = file.canonicalize().unwrap().display().to_string();
+        let ending = format!(".{end}");
+        let restricted: [&[&str]; 5] = [
+            &["--only-under", &shop],
+            &["--only-source", "claude"],
+            &["--no-hidden"],
+            &["--exclude-file", &list],
+            &["--no-subagents"],
+        ];
+        let all = restricted.iter().map(|args| (*args, &ending)).chain([(&[][..], &whole)]);
+        for (args, unpack) in all {
+            let search = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+            let found = home.serve(args, search.as_bytes()).0["search"]["conversations"][0].clone();
+            let show = json!({"version": 1, "show": {"ref": "claude:s1"}}).to_string();
+            let shown = home.serve(args, show.as_bytes()).0["show"].clone();
+            for answer in [found, shown] {
+                assert_eq!(answer["unpack"], **unpack, "{args:?}: {answer:#}");
+                assert!(answer["resume"].is_object(), "{args:?}: {answer:#}");
+                assert_eq!(answer.to_string().contains(".claude/projects"), args.is_empty(), "{args:?}: {answer:#}");
+            }
+        }
+    }
+}

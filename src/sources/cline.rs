@@ -25,7 +25,7 @@
 //! `packages/types/src/history.ts`, `packages/types/src/message.ts`,
 //! `packages/vscode-shim/src/utils/paths.ts`.
 
-use super::{Adapter, Ask, Listing, Place, Unit, existing, plain};
+use super::{Adapter, Ask, Listing, Place, Unit, copies, existing, plain};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -436,7 +436,7 @@ fn task(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
 }
 
 fn about(folder: &Path, id: &str, ctx: &Ctx) -> About {
-    let own = folder.join("history_item.json");
+    let own = existing(folder.join("history_item.json"));
     if own.is_file() {
         let text = load_own(ID, &own, ctx);
         let item = text.as_deref().and_then(object::<Item>);
@@ -452,29 +452,35 @@ fn about(folder: &Path, id: &str, ctx: &Ctx) -> About {
     let Some(list) = folder.ancestors().nth(2).map(|h| h.join("state/taskHistory.json")) else {
         return About::default();
     };
-    let known = LISTS.get(ID, &list, ctx, || {
-        let mut known = HashMap::new();
-        let text = load(ID, &list, ctx);
-        let items = text.as_deref().and_then(|t| serde_json::from_str::<Vec<&RawValue>>(t).ok());
-        let mut whole = items.is_some();
-        for raw in items.unwrap_or_default() {
-            let item = object::<Item>(raw.get());
-            match item.and_then(|i| Some((json::string(i.id)?, About::from(&i)))) {
-                Some((id, about)) => {
-                    let all = known.entry(id).or_insert_with(Listing::default);
-                    all.about = about;
-                    all.raw.push(raw.get().to_owned());
+    // The plain list counts before a compressed copy, and the rules hear all of them.
+    let mut found = None;
+    for list in copies(&list) {
+        let known = LISTS.get(ID, &list, ctx, || {
+            let mut known = HashMap::new();
+            let text = load(ID, &list, ctx);
+            let items = text.as_deref().and_then(|t| serde_json::from_str::<Vec<&RawValue>>(t).ok());
+            let mut whole = items.is_some();
+            for raw in items.unwrap_or_default() {
+                let item = object::<Item>(raw.get());
+                match item.and_then(|i| Some((json::string(i.id)?, About::from(&i)))) {
+                    Some((id, about)) => {
+                        let all = known.entry(id).or_insert_with(Listing::default);
+                        all.about = about;
+                        all.raw.push(raw.get().to_owned());
+                    }
+                    None => whole = false,
                 }
-                None => whole = false,
             }
+            (known, whole)
+        });
+        let Some((known, whole)) = known.as_deref() else { continue };
+        if !whole && !known.contains_key(id) {
+            ctx.warn(ID, "taskHistory.json is damaged, so the folders of tasks may be missing", Some(&list));
         }
-        (known, whole)
-    });
-    let Some((known, whole)) = known.as_deref() else { return About::default() };
-    if !whole && !known.contains_key(id) {
-        ctx.warn(ID, "taskHistory.json is damaged, so the folders of tasks may be missing", Some(&list));
+        let about = known.get(id).map(|all| all.hear(ctx));
+        found = found.or(about);
     }
-    known.get(id).map(|all| all.hear(ctx)).unwrap_or_default()
+    found.unwrap_or_default()
 }
 
 /// The folder as the first request told it to the model. Versions that kept the

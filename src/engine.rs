@@ -856,7 +856,8 @@ impl Engine<'_> {
         let link = links.get(&c.key());
         hide_not_typed(&mut c, link);
         c.messages.retain(|m| (hidden || !m.hidden) && !(m.sidechain && self.policy.no_subagents));
-        let head = head(i, &all[i], &unit, &c, link, 200, left);
+        let mut head = head(i, &all[i], &unit, &c, link, 200, left);
+        head.unpack = head.unpack.map(|file| self.policy.unpack(file));
         // Several messages can share one line of a file.
         let first = message.and_then(|key| c.messages.iter().position(|m| m.key == key));
         if message.is_some() && first.is_none() {
@@ -1151,6 +1152,7 @@ impl Filter<'_> {
         if !matches.is_empty() {
             let mut head = head(source, &self.sources[source], unit, &c, link, self.request.title_chars, left);
             head.latest = latest;
+            head.unpack = head.unpack.map(|file| self.policy.unpack(file));
             head.mark = format!("{mark:016x}");
             head.subagent = subagent;
             part.talks.push(Talk { head, matches, undated, messages: count });

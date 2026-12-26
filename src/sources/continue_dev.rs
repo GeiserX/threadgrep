@@ -8,7 +8,7 @@
 //! older versions the first three at tags v0.8.20-vscode and v0.9.200-vscode.
 
 use super::cline::{Memo, load, load_own};
-use super::{Adapter, Ask, Listing, Unit, stem};
+use super::{Adapter, Ask, Listing, Unit, copies, stem};
 use crate::context::{Ctx, Env};
 use crate::injected;
 use crate::json::{self, Raw};
@@ -201,10 +201,11 @@ impl Adapter for Continue {
     }
 }
 
+/// The plain list counts before a compressed copy, and the rules hear all of them.
 fn in_list(path: &Path, id: &str, ctx: &Ctx) -> Entry {
     let folder = path.parent().unwrap_or(Path::new(""));
-    let lists = ["", ".zst", ".gz"].map(|end| folder.join(format!("sessions.json{end}")));
-    for list in lists {
+    let mut found = None;
+    for list in copies(&folder.join("sessions.json")) {
         let known = LISTS.get(ID, &list, ctx, || {
             let mut known = HashMap::new();
             let text = load(ID, &list, ctx);
@@ -230,9 +231,10 @@ fn in_list(path: &Path, id: &str, ctx: &Ctx) -> Entry {
         if !whole && !known.contains_key(id) {
             ctx.warn(ID, "sessions.json is damaged, so messages may have no time", Some(&list));
         }
-        return known.get(id).map(|all| all.hear(ctx)).unwrap_or_default();
+        let entry = known.get(id).map(|all| all.hear(ctx));
+        found = found.or(entry);
     }
-    Entry::default()
+    found.unwrap_or_default()
 }
 
 /// Milliseconds since 1970, written as a string.

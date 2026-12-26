@@ -95,7 +95,7 @@ raise SystemExit(run.returncode)
 | `score` | Higher is better. Compare scores only within one search |
 | `link` | Opens the conversation in its tool |
 | `resume` | A command that continues the conversation. `argv` is a list of words, `folder` is where to run it, and `env`, when present, holds variables to set. Quote the words before you give them to a shell |
-| `unpack` | Present when `resume` works only after somebody unpacks the transcript. It is the shell command for that, on the computer that has the file |
+| `unpack` | Present when `resume` works only after somebody unpacks the transcript. It is the path of the compressed file on the computer that has it. When that computer has [restrictions](security.md#restrictions), it is only the ending of the file, `.zst` or `.gz` |
 | `mark` | A checksum of the first message and its time. It helps distinguish conversations with the same reference |
 | `also` | Other records of the same conversation |
 | `role` | `user`, `assistant`, `system` or `tool`. The last two appear only with `--include-hidden` |
