@@ -72,6 +72,8 @@ Replace the phrases with words you remember. Copy the `read:` command under a re
 
 threadgrep runs on your own computers and needs no paid service. If you self-host other tools, these may be useful:
 
+- **[Raycast](https://raycast.com/?via=sergio-fernandez)** — **10% off** Raycast Pro, a fast macOS launcher to trigger `threadgrep` searches and developer scripts from anywhere.
+- **[Webdock](https://webdock.io/?via=d447af)** — fast European Linux VPS for remote coding-agent boxes you search over SSH.
 - **[CashPilot](https://github.com/GeiserX/CashPilot)** — another project by the same author: a self-hosted dashboard that puts idle homelab hardware to work.
 - More tools and discounts across GeiserX projects: **[geiserx.github.io/referrals](https://geiserx.github.io/referrals/)**.
 
