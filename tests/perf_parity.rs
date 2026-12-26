@@ -154,12 +154,12 @@ fn build_random_store(root: &Path, rng: &mut Rng) -> Vec<String> {
         };
         if rng.chance(1, 6) {
             user_msg.push(' ');
-            user_msg.push_str(rng.pick(LEAKS));
+            user_msg.push_str(rng.pick::<&str>(LEAKS));
         }
         let mut tool_text = rng.pick(CLEAN_TEXTS).to_string();
         if rng.chance(1, 4) {
             tool_text.push(' ');
-            tool_text.push_str(rng.pick(LEAKS));
+            tool_text.push_str(rng.pick::<&str>(LEAKS));
         }
         let has_bad_title = rng.chance(1, 8);
 
@@ -201,7 +201,7 @@ fn build_random_store(root: &Path, rng: &mut Rng) -> Vec<String> {
                     let mut sub_tool = rng.pick(CLEAN_TEXTS).to_string();
                     if rng.chance(1, 5) {
                         sub_tool.push(' ');
-                        sub_tool.push_str(rng.pick(LEAKS));
+                        sub_tool.push_str(rng.pick::<&str>(LEAKS));
                     }
                     let sub_lines = [
                         json!({"type": "user", "sessionId": id, "cwd": open.to_str().unwrap(), "timestamp": sub_ts, "message": {"role": "user", "content": [{"type": "text", "text": format!("Subagent {s} task")}]}}).to_string(),
