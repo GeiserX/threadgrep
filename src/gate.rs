@@ -296,7 +296,7 @@ impl<'a> Gate<'a> {
                         }
                         // Only now everything in the file is known.
                         let missed = self.missed(&**adapter, unit, &ctx);
-                        if missed.unit {
+                        if missed.unit && self.is_guarded {
                             records[first..].iter_mut().for_each(|r| r.left = Left::Nothing);
                         }
                         if missed != Lost::default() {
@@ -549,11 +549,15 @@ impl<'a> Gate<'a> {
         for (at, family) in families.iter().enumerate() {
             let own = self.members.get(family).into_iter().flatten();
             work.extend(own.map(|(job, id)| (at, *job, id.as_str())));
-            // A database can have something about a conversation without a record.
+            // A database can have something about a conversation without a record. A
+            // file of one conversation speaks for itself alone.
             for (source, id) in self.absent.get(family).into_iter().flatten().filter_map(|n| n.split_once(':')) {
                 let holds = |(i, u): &&Job| {
                     let adapter = &self.all[*i].adapter;
-                    adapter.id() == source && adapter.id_in_name(u).is_none() && adapter.owners(u).is_none()
+                    adapter.id() == source
+                        && adapter.archive_files().is_none()
+                        && adapter.id_in_name(u).is_none()
+                        && adapter.owners(u).is_none()
                 };
                 let jobs = self.jobs.iter().enumerate().filter(|(_, job)| holds(job));
                 work.extend(jobs.map(|(job, _)| (at, job, id)));

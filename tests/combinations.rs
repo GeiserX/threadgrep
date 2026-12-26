@@ -442,6 +442,34 @@ fn a_broken_link_hides_only_its_own_conversation() {
     }
 }
 
+/// With a folder rule alone, a damaged line hides nothing, in a search and in `show`.
+#[test]
+fn a_damaged_line_counts_the_same_for_show() {
+    let s = site();
+    s.write(".claude/projects/p/s1.jsonl", &(s.lines("open", json!({}), "a lantern") + "{\"type\n"));
+    let open = s.at("open");
+    assert_eq!(s.found(&["--only-under", &open]), ["claude:s1"]);
+    assert_eq!(s.ask(&["--only-under", &open], &show("claude:s1")).1, 0);
+    assert_eq!(s.found(&["--only-under", &open, "--strict"]), [""; 0]);
+    assert_eq!(s.ask(&["--only-under", &open, "--strict"], &show("claude:s1")).1, 2);
+}
+
+/// A fork of a deleted conversation has nothing to do with another damaged file.
+#[test]
+fn a_damaged_file_says_nothing_about_a_deleted_origin() {
+    let s = site();
+    let pi = |id: &str, more: Value, end: &str| {
+        let mut first = json!({"type": "session", "version": 3, "id": id, "cwd": s.at("open")});
+        first.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let said = json!({"type": "message", "timestamp": "2030-01-02T10:00:00.000Z", "message": {"role": "user", "content": "a lantern"}});
+        s.write(&format!(".pi/agent/sessions/2030-01-02T10-00-00-000Z_{id}.jsonl"), &format!("{first}\n{said}\n{end}"));
+    };
+    pi("fork", json!({"parentSession": "/x/2030-01-02T10-00-00-000Z_deleted.jsonl"}), "");
+    pi("other", json!({}), "{\"type\n");
+    assert_eq!(s.found(&["--exclude-file", &s.list()]), ["pi:fork"]);
+    assert_eq!(s.found(&["--exclude-file", &s.list(), "--strict"]), [""; 0], "its origin is not known");
+}
+
 /// What is there and cannot be read hides everything that can be in it.
 #[test]
 fn an_unreadable_folder_hides_what_can_be_in_it() {
