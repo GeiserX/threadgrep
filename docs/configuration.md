@@ -3,10 +3,8 @@
 threadgrep needs no config. Every setting has a default, and each layer wins over the next: a flag, an environment variable, the config file, the default.
 
 ```sh
-mkdir -p ~/.config/threadgrep
-threadgrep config example > ~/.config/threadgrep/config.toml
-threadgrep config check    # names mistakes with their line
-threadgrep config show     # every value, and where it comes from
+threadgrep config check    # check the file and environment
+threadgrep config show     # see each value and where it came from
 ```
 
 [The example](https://github.com/GeiserX/threadgrep/blob/main/docs/config.example.toml) describes every setting. `--config FILE` or the variable `THREADGREP_CONFIG` names another file. `NO_COLOR` switches colours off. The example covers sources and their folders, archives of old conversations, scoring, languages, filters, exclusions, links, limits and output.
