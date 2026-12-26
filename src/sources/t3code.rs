@@ -185,6 +185,11 @@ impl Adapter for T3Code {
         read.unwrap_or_default()
     }
 
+    fn worktree_folder(&self, unit: &Unit) -> Option<PathBuf> {
+        // `<home>/userdata/statev2.sqlite` and `<home>/worktrees`.
+        Some(unit.path.ancestors().nth(2)?.join("worktrees"))
+    }
+
     fn projects(&self, unit: &Unit, ctx: &Ctx) -> Vec<String> {
         let query = "select workspace_root from projection_projects where workspace_root is not null";
         let read = db::read(&unit.path, ctx.deadline, |db| {

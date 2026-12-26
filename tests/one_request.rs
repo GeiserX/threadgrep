@@ -397,7 +397,8 @@ fn trees() -> Trees {
     std::fs::create_dir_all(home.path("shop")).unwrap();
     std::fs::create_dir_all(home.path("bank")).unwrap();
     let base = home.dir.path().canonicalize().unwrap();
-    let (root, tree) = (base.join("shop").display().to_string(), base.join("trees/shop/t-1").display().to_string());
+    let (root, tree) =
+        (base.join("shop").display().to_string(), base.join(".t3/worktrees/shop/t-1").display().to_string());
     let db = whole_t3(&home, "human");
     db.execute("update projection_projects set workspace_root = ?1", [&root]).unwrap();
     db.execute("insert into projection_projects values('p2', ?1)", [base.join("bank").display().to_string()]).unwrap();
@@ -450,6 +451,22 @@ fn a_worktree_without_proof_stays_hidden() {
     assert_eq!(change(&|t| t.thread("t8", "p2", json!({"worktreePath": t.tree}))), 0, "it served two projects");
     assert_eq!(change(&|t| t.thread("t8", "p9", json!({"worktreePath": t.tree}))), 0, "a project that is not known");
     assert_eq!(change(&|t| t.thread("t8", "p1", json!({"worktreePath": t.tree}))), 1, "the same project again");
+    // The same in a folder that the tool did not make, until the config names it.
+    let elsewhere = |config: &str| {
+        let t = trees();
+        t.home.config(config);
+        let tree = t.tree.replace(".t3/worktrees", "trees");
+        t.db.execute(
+            "update orchestration_v2_projection_threads set payload_json = replace(payload_json, ?1, ?2)",
+            [&t.tree, &tree],
+        )
+        .unwrap();
+        t.home.claude("s1", &format!("{tree}/web"), &["a lantern"]);
+        t.found(&[])
+    };
+    assert_eq!(elsewhere(""), 0, "it is not known what was there");
+    assert_eq!(elsewhere("[serve]\nworktrees = [\"~/trees\"]\n"), 1);
+    assert_eq!(elsewhere("[serve]\nworktrees = [\"~/trees/shop/t-1\"]\n"), 0, "the folder itself is no worktree");
     let project = |t: &Trees, id: &str, path: &str| {
         t.db.execute("insert into projection_projects values(?1, ?2)", [id, path]).unwrap();
     };

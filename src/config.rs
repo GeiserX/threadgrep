@@ -282,6 +282,9 @@ pub struct Serve {
     /// With `exclude_file`, `strict`, `logins` or `hide_parents`: tell the caller how much was
     /// searched and left out, although this can show that something is hidden.
     pub totals: bool,
+    /// Further folders in which T3 Code makes its worktrees. One that was deleted there
+    /// counts as part of its project.
+    pub worktrees: Vec<String>,
     /// A folder where facts about unchanged transcripts are kept. Empty means none.
     pub cache: String,
     /// Patterns for the logins that a caller may see. Empty means all.
@@ -336,6 +339,7 @@ impl Default for Serve {
             subagents: true,
             hide_parents: false,
             totals: false,
+            worktrees: vec![],
             cache: String::new(),
             logins: vec![],
             login_of: LoginOf::default(),
@@ -779,6 +783,9 @@ impl Loaded {
         }
         if !(s.serve.cache.is_empty() || s.serve.cache.starts_with(['/', '~'])) {
             bad("serve.cache", "must start with / or ~".into());
+        }
+        if s.serve.worktrees.iter().any(|path| !path.starts_with(['/', '~'])) {
+            bad("serve.worktrees", "each folder must start with / or ~".into());
         }
         if s.serve.logins.iter().any(|l| l.trim().is_empty()) {
             bad("serve.logins", "has an empty name".into());

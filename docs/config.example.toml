@@ -138,6 +138,9 @@
 # was searched and left out. true: tell it, although a number that changes can show
 # that something is hidden.
 #: totals = false
+# T3 Code makes a git worktree for a thread and can delete it later. Such a folder counts
+# as part of its project when it was in the worktree folder of T3 Code, or in one of these.
+#: worktrees = ["~/worktrees"]
 # A folder where `serve` remembers which transcripts are subagents, and where they
 # belong, so that it does not read them again while they do not change. Empty: none.
 #: cache = ""

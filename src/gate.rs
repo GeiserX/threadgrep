@@ -155,16 +155,28 @@ fn is_known(folder: &str) -> bool {
 }
 
 /// The worktrees that are gone and whose project is still there and beyond doubt:
-/// every record of the path names the same one, and no project was in it.
-fn deleted_worktrees(adapter: &dyn Adapter, units: &[Unit], ctx: &Ctx) -> BTreeMap<PathBuf, String> {
+/// every record of the path names the same one, and no project was in it. The path must
+/// be in a folder where the tool makes its worktrees, or in one that the config names.
+/// Elsewhere, something else can have been there.
+fn deleted_worktrees(adapter: &dyn Adapter, units: &[Unit], named: &[String], ctx: &Ctx) -> BTreeMap<PathBuf, String> {
     let mut all: BTreeMap<PathBuf, HashSet<Option<String>>> = BTreeMap::new();
     for (path, root) in units.iter().flat_map(|u| adapter.worktrees(u, ctx)) {
         all.entry(path.into()).or_default().insert(root);
     }
+    let made: Vec<PathBuf> = units
+        .iter()
+        .filter_map(|u| adapter.worktree_folder(u))
+        .chain(named.iter().map(|path| ctx.env.expand(path)))
+        .flat_map(|folder| [crate::policy::resolve(&folder), Some(folder)])
+        .flatten()
+        .collect();
+    let is_made = |path: &Path| made.iter().any(|folder| path != folder && path.starts_with(folder));
     let projects: Vec<PathBuf> = units.iter().flat_map(|u| adapter.projects(u, ctx)).map(PathBuf::from).collect();
     let is_gone = |path: &Path| path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
     let is_plain = |path: &Path| path.is_absolute() && !path.components().any(|c| c == Component::ParentDir);
-    all.retain(|path, _| is_plain(path) && is_gone(path) && !projects.iter().any(|p| p.starts_with(path)));
+    all.retain(|path, _| {
+        is_plain(path) && is_made(path) && is_gone(path) && !projects.iter().any(|p| p.starts_with(path))
+    });
     let only = |roots: HashSet<Option<String>>| {
         let mut roots = roots.into_iter();
         roots.next().flatten().filter(|root| roots.next().is_none() && is_known(root))
@@ -232,7 +244,12 @@ impl<'a> Gate<'a> {
                 for link in units.iter().flat_map(|u| s.adapter.links(u, &ctx)) {
                     gate.links.entry(link.inner.clone()).or_default().push(link);
                 }
-                gate.worktrees.append(&mut deleted_worktrees(&*s.adapter, &units, &ctx));
+                gate.worktrees.append(&mut deleted_worktrees(
+                    &*s.adapter,
+                    &units,
+                    &engine.settings.serve.worktrees,
+                    &ctx,
+                ));
             }
             gate.older.push(sources::take_older(s, &mut units, &ctx));
             let missed = ctx.lost();

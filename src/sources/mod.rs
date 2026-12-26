@@ -193,6 +193,11 @@ pub trait Adapter: Send + Sync {
         vec![]
     }
 
+    /// The folder in which the tool itself makes the worktrees of this database.
+    fn worktree_folder(&self, _unit: &Unit) -> Option<PathBuf> {
+        None
+    }
+
     /// The folders of all projects.
     fn projects(&self, _unit: &Unit, _ctx: &Ctx) -> Vec<String> {
         vec![]
