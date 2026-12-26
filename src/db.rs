@@ -4,6 +4,7 @@ use crate::context::Ctx;
 use crate::exclude::Spot;
 use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::{Connection, OpenFlags};
+use std::cell::RefCell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,7 +36,26 @@ fn uri(path: &Path, immutable: bool) -> Option<String> {
     Some(out)
 }
 
-/// Runs `read` on a read-only connection.
+fn open(path: &Path, immutable: bool) -> Result<Connection, String> {
+    let uri = uri(path, immutable).ok_or("the path is not UTF-8")?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let db = Connection::open_with_flags(uri, flags).map_err(explain)?;
+    db.busy_timeout(Duration::from_secs(5)).map_err(explain)?;
+    db.pragma_update(None, "query_only", true).map_err(explain)?;
+    // Sorting must not write to a folder that a variable names.
+    db.pragma_update(None, "temp_store", "memory").map_err(explain)?;
+    db.set_prepared_statement_cache_capacity(200);
+    Ok(db)
+}
+
+thread_local! {
+    /// The last connection of this thread. A database with a large schema takes
+    /// longer to open than to ask about one conversation.
+    static LAST: RefCell<Option<(PathBuf, Connection)>> = const { RefCell::new(None) };
+}
+
+/// Runs `read` on a read-only connection. It may be used again, so `read` leaves
+/// no setting behind.
 ///
 /// A write-ahead-log database with no log beside it has no writer. SQLite would
 /// still create the log files to read it, so it is opened as immutable instead.
@@ -53,17 +73,16 @@ pub fn read<T>(
     })?;
     let log = side_file(path, "-wal");
     let mut run = |immutable: bool| -> Result<T, String> {
-        let uri = uri(path, immutable).ok_or("the path is not UTF-8")?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut db = Connection::open_with_flags(uri, flags).map_err(explain)?;
-        db.busy_timeout(Duration::from_secs(5)).map_err(explain)?;
-        db.pragma_update(None, "query_only", true).map_err(explain)?;
-        // Sorting must not write to a folder that a variable names.
-        db.pragma_update(None, "temp_store", "memory").map_err(explain)?;
-        if let Some(deadline) = deadline {
-            db.progress_handler(10_000, Some(move || Instant::now() >= deadline)).map_err(explain)?;
+        // One that takes the file for unchanging must not outlive this call.
+        let kept = LAST.take().filter(|(of, _)| !immutable && of == path);
+        let mut db = kept.map_or_else(|| open(path, immutable), |(_, db)| Ok(db))?;
+        let late = deadline.map(|deadline| move || Instant::now() >= deadline);
+        db.progress_handler(10_000, late).map_err(explain)?;
+        let out = read(&mut db).map_err(explain)?;
+        if !immutable {
+            LAST.set(Some((path.to_owned(), db)));
         }
-        read(&mut db).map_err(explain)
+        Ok(out)
     };
     if wal && !log.exists() {
         let result = run(true);
@@ -88,7 +107,7 @@ pub fn read_each<I: Sync, T: Send>(
     let work = || {
         let mut own: Vec<usize> = Vec::new();
         read(path, ctx.deadline, |db| {
-            let mut stmt = db.prepare(query)?;
+            let mut stmt = db.prepare_cached(query)?;
             let mut out = Vec::new();
             // `read` can start again, and then it needs the same items.
             while let Some(i) = own.get(out.len()).copied().or_else(|| {
@@ -101,8 +120,11 @@ pub fn read_each<I: Sync, T: Send>(
             Ok(out)
         })
     };
+    if items.len() < 2 {
+        return Ok(work()?.into_iter().map(|(_, found)| found).collect());
+    }
     let parts: Vec<_> = std::thread::scope(|scope| {
-        let all: Vec<_> = (0..ctx.threads.min(items.len())).map(|_| scope.spawn(work)).collect();
+        let all: Vec<_> = (0..ctx.threads.clamp(1, items.len())).map(|_| scope.spawn(work)).collect();
         all.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
     });
     let mut out = Vec::with_capacity(items.len());
@@ -137,7 +159,7 @@ pub fn read_guarded(
     deadline: Option<Instant>,
     mut each: impl FnMut(&rusqlite::Row) -> rusqlite::Result<bool>,
 ) -> Result<(), String> {
-    read(path, deadline, |db| {
+    let result = read(path, deadline, |db| {
         guard(db)?;
         let mut stmt = single(db, query)?;
         let mut rows = stmt.query([])?;
@@ -147,7 +169,10 @@ pub fn read_guarded(
             }
         }
         Ok(())
-    })
+    });
+    // Its rules would hold for the next one too.
+    LAST.set(None);
+    result
 }
 
 /// Prepares a query that must be one reading statement and nothing after it.
@@ -282,7 +307,7 @@ struct About {
 
 /// Queries that together give every row about the conversation `?1`.
 fn rows_about(db: &Connection, owners: &Owners) -> rusqlite::Result<Vec<About>> {
-    let mut stmt = db.prepare("select name from sqlite_master where type = 'table' and name not like 'sqlite!_%' escape '!' and sql not like 'create virtual%'")?;
+    let mut stmt = db.prepare_cached("select name from sqlite_master where type = 'table' and name not like 'sqlite!_%' escape '!' and sql not like 'create virtual%'")?;
     let tables: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
     let mut out = Vec::new();
     for table in &tables {
@@ -322,7 +347,7 @@ fn name(name: &str) -> String {
 /// on its own, and the largest table can have only such an index.
 pub fn is_about(db: &Connection, table: &str, column: &str) -> rusqlite::Result<Vec<String>> {
     let own = format!("t.{} = ?1", name(column));
-    let mut stmt = db.prepare(
+    let mut stmt = db.prepare_cached(
         "select group_concat(c.name, char(0)) from (select name from pragma_index_list(?1) where partial = 0) i, \
          pragma_index_info(i.name) c where c.seqno < 2 group by i.name",
     )?;
@@ -353,7 +378,7 @@ pub fn is_about(db: &Connection, table: &str, column: &str) -> rusqlite::Result<
 
 fn hear(db: &Connection, about: &About, id: &str, source: &str, ctx: &Ctx) -> rusqlite::Result<()> {
     use rusqlite::types::ValueRef;
-    let mut stmt = db.prepare(&about.query)?;
+    let mut stmt = db.prepare_cached(&about.query)?;
     let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     let key = about.message.as_ref().and_then(|m| columns.iter().position(|c| c == m));
     let mut rows = stmt.query([id])?;
@@ -398,7 +423,7 @@ fn hear(db: &Connection, about: &About, id: &str, source: &str, ctx: &Ctx) -> ru
 /// first and reports an unknown version instead of a confusing SQL error.
 pub fn has_columns(db: &Connection, wanted: &[(&str, &[&str])]) -> rusqlite::Result<bool> {
     for (table, columns) in wanted {
-        let mut stmt = db.prepare("select name from pragma_table_info(?1)")?;
+        let mut stmt = db.prepare_cached("select name from pragma_table_info(?1)")?;
         let have: Vec<String> = stmt.query_map([table], |r| r.get(0))?.collect::<Result<_, _>>()?;
         if !columns.iter().all(|c| have.iter().any(|h| h == c)) {
             return Ok(false);

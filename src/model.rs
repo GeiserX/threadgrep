@@ -64,6 +64,10 @@ pub struct Conversation {
     pub folders: Vec<String>,
     pub archived: bool,
     pub subagent: bool,
+    /// Another program started it, although a person can have typed in it.
+    pub driven: bool,
+    /// The accounts that it ran on, when the tool records them.
+    pub logins: Vec<String>,
     /// The conversation that started this one, as `source:id`.
     pub parent: Option<String>,
     /// Other names of the same conversation, as `source:id`.

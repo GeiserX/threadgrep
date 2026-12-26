@@ -4,10 +4,11 @@ use crate::config::{self, Archived, Color, Format, Host, Loaded, Override, RoleF
 use crate::context::{Ctx, Env};
 use crate::engine::{Engine, join_hosts};
 use crate::exclude::Exclusions;
+use crate::logins::Logins;
 use crate::output::{self, HostReport, JSON_VERSION, Placed, Results, Survey};
 use crate::policy::Policy;
 use crate::protocol::{Code, Failure, Request, SearchRequest, ShowRequest, VERSION};
-use crate::{remote, serve, sources, time};
+use crate::{gate, remote, serve, sources, time};
 use clap::{Args, Parser, Subcommand};
 use std::io::Write;
 use std::path::PathBuf;
@@ -173,6 +174,20 @@ struct ServeArgs {
     /// Leave out what this exclusion list names. See docs/security.md
     #[arg(long, value_name = "FILE")]
     exclude_file: Option<String>,
+    /// Leave out every conversation about which something is not known, such as
+    /// its folder or the one that started it. See docs/security.md
+    #[arg(long)]
+    strict: bool,
+    /// Never answer about subagents and runs without a person
+    #[arg(long)]
+    no_subagents: bool,
+    /// Answer only about conversations of this login. * stands for any text. Can
+    /// be repeated
+    #[arg(long, value_name = "LOGIN")]
+    only_login: Vec<String>,
+    /// A file that says which login a conversation belongs to
+    #[arg(long, value_name = "FILE")]
+    login_of: Option<String>,
     /// End every request after this time
     #[arg(long, value_name = "N")]
     max_seconds: Option<u64>,
@@ -303,6 +318,11 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
                 if !loaded.settings.serve.exclude_file.is_empty() {
                     Exclusions::load(&loaded.settings.serve.exclude_file, &env)?;
                 }
+                Logins::load(&loaded.settings.serve, &env)?;
+                let missing = gate::missing(&loaded.settings, &context(&loaded.settings, &env));
+                if !missing.is_empty() {
+                    return Err(format!("serve.strict: `serve` refuses every request:\n{}", missing.join("\n")));
+                }
                 for doubt in loaded.doubts(&env) {
                     out.push_str(&format!("NOTE: {doubt}\n"));
                 }
@@ -320,6 +340,10 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             flags.on(a.no_archive, "serve.archive", false, "--no-archive");
             flags.on(a.no_hidden, "serve.hidden", false, "--no-hidden");
             flags.word(a.exclude_file.as_ref(), "serve.exclude_file", "--exclude-file");
+            flags.on(a.strict, "serve.strict", true, "--strict");
+            flags.on(a.no_subagents, "serve.subagents", false, "--no-subagents");
+            flags.list(&a.only_login, "serve.logins", "--only-login");
+            flags.word(a.login_of.as_ref(), "serve.login_of", "--login-of");
             flags.word(a.max_seconds.map(|n| n as i64), "serve.max_seconds", "--max-seconds");
             flags.list(&a.variable, "serve.variables", "--variable");
             // From here on, nothing that the caller can set decides where to look.
@@ -332,11 +356,7 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             }
             if let Ok(l) = &loaded
                 && a.allow_caller_roots
-                && !(l.settings.serve.only_under.is_empty()
-                    && l.settings.serve.sources.is_empty()
-                    && l.settings.serve.archive
-                    && l.settings.serve.hidden
-                    && l.settings.serve.exclude_file.is_empty())
+                && l.settings.serve.is_restricted()
             {
                 return Err("--allow-caller-roots cannot be used together with a restriction".into());
             }

@@ -9,11 +9,16 @@ use crate::model::{Conversation, Message, Role};
 use crate::policy::resolve;
 use crate::squeeze::{entity_end, is_accent, may_have, squeeze};
 use crate::{glob, json, text};
+use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use unicode_normalization::UnicodeNormalization;
+
+const MAX_GIT_CONFIG: u64 = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -36,7 +41,10 @@ struct File {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TermsSection {
+    #[serde(default)]
     words: Vec<String>,
+    #[serde(default)]
+    patterns: Vec<String>,
     #[serde(default)]
     hide: Hide,
     #[serde(default)]
@@ -326,6 +334,7 @@ fn main_of_worktree(folder: &Path) -> Option<PathBuf> {
 
 struct TermRule {
     terms: Vec<Term>,
+    patterns: Vec<Regex>,
     hide: Hide,
     /// Only in these folders.
     only: Option<Folders>,
@@ -340,8 +349,89 @@ impl TermRule {
     }
 
     fn is_in(&self, readings: &[(Cow<str>, String)]) -> bool {
-        readings.iter().any(|(text, low)| self.terms.iter().any(|t| t.is_in(text, low)))
+        readings.iter().any(|(text, low)| {
+            self.terms.iter().any(|t| t.is_in(text, low)) || !self.patterns.is_empty() && self.has_pattern(text)
+        })
     }
+
+    /// In the text as it is, and with plain letters.
+    fn has_pattern(&self, text: &str) -> bool {
+        let plain = (!text.is_ascii()).then(|| text::normalize(&text.nfkc().collect::<String>(), true));
+        self.patterns.iter().any(|p| p.is_match(text) || plain.as_ref().is_some_and(|t| p.is_match(t)))
+    }
+}
+
+/// The engine takes a time that is proportional to the text, whatever the
+/// pattern. The limit is for the memory of a large one.
+fn pattern(text: &str) -> Result<Regex, String> {
+    let made = RegexBuilder::new(text).case_insensitive(true).size_limit(1 << 20).build();
+    let made = made.map_err(|e| format!("\"{text}\" is not a valid pattern: {e}"))?;
+    if made.is_match("") {
+        return Err(format!("\"{text}\" matches an empty text, so it would hide everything"));
+    }
+    Ok(made)
+}
+
+/// The addresses in the configuration of the repository around a folder, with
+/// the names of the remotes. Empty without a repository. `None` when there is one
+/// that cannot be read.
+fn remotes_of(folder: &Path) -> Option<Vec<String>> {
+    let is_absent = |e: &std::io::Error| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
+    let mut found = None;
+    for git in folder.ancestors().map(|a| a.join(".git")) {
+        match std::fs::metadata(&git) {
+            Ok(meta) => {
+                found = Some((git, meta));
+                break;
+            }
+            Err(e) if is_absent(&e) => {}
+            Err(_) => return None,
+        }
+    }
+    let Some((git, meta)) = found else { return Some(vec![]) };
+    let read = |path: &Path| {
+        let mut text = Vec::new();
+        std::fs::File::open(path)?.take(MAX_GIT_CONFIG + 1).read_to_end(&mut text)?;
+        if text.len() as u64 > MAX_GIT_CONFIG {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        Ok(String::from_utf8_lossy(&text).into_owned())
+    };
+    let common = if meta.is_dir() {
+        git
+    } else {
+        // A worktree or a submodule. Only a worktree shares the configuration.
+        let own = git.parent()?.join(read(&git).ok()?.strip_prefix("gitdir:")?.trim());
+        match read(&own.join("commondir")) {
+            Ok(common) => own.join(common.trim()),
+            Err(e) if is_absent(&e) => own,
+            Err(_) => return None,
+        }
+    };
+    let config = match read(&common.join("config")) {
+        Ok(config) => config,
+        Err(e) if is_absent(&e) => return Some(vec![]),
+        Err(_) => return None,
+    };
+    let mut inside = false;
+    let mut out = Vec::new();
+    for line in config.lines().map(str::trim) {
+        if line.starts_with('[') {
+            let head = line.to_ascii_lowercase();
+            // `[url "x"]` replaces the start of an address.
+            inside = head.starts_with("[remote") || head.starts_with("[url");
+        }
+        if inside {
+            out.push(line.to_owned());
+        }
+    }
+    Some(out)
+}
+
+/// The parts of an address of a remote, as if they were folders.
+fn as_folder(line: &str) -> String {
+    let address = line.split_once('=').map_or(line, |(_, address)| address).trim().trim_matches('"');
+    comparable(Path::new(&address.trim_end_matches('/').trim_end_matches(".git").replace(':', "/")))
 }
 
 pub struct Exclusions {
@@ -352,6 +442,8 @@ pub struct Exclusions {
     hidden_text: bool,
     /// Folders are looked up on disk, and many conversations share one.
     known: Mutex<HashMap<String, Option<Vec<String>>>>,
+    /// The same for the remotes of their repositories.
+    remotes: Mutex<HashMap<String, Option<Arc<Vec<String>>>>>,
 }
 
 impl std::fmt::Debug for Exclusions {
@@ -400,7 +492,7 @@ impl Exclusions {
         let mut rules = Vec::new();
         for (i, section) in file.terms.iter().enumerate() {
             let at = |what: &str| format!("terms section {}, {what}", i + 1);
-            if section.words.is_empty() {
+            if section.words.is_empty() && section.patterns.is_empty() {
                 return Err(format!("{}: is empty", at("words")));
             }
             if section.folders.as_ref().is_some_and(Vec::is_empty) {
@@ -413,6 +505,12 @@ impl Exclusions {
                     .map(|w| Term::new(w, section.whole_words))
                     .collect::<Result<_, _>>()
                     .map_err(|e| format!("{}: {e}", at("words")))?,
+                patterns: section
+                    .patterns
+                    .iter()
+                    .map(|p| pattern(p))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| format!("{}: {e}", at("patterns")))?,
                 hide: section.hide,
                 only: section.folders.as_ref().map(|f| folders(&at("folders"), f)).transpose()?,
                 except: folders(&at("except_folders"), &section.except_folders)?,
@@ -425,6 +523,7 @@ impl Exclusions {
             rules,
             hidden_text: file.hidden_text.unwrap_or(true),
             known: Mutex::default(),
+            remotes: Mutex::default(),
         })
     }
 
@@ -452,6 +551,28 @@ impl Exclusions {
         place
     }
 
+    /// What the repositories of these folders say about where they came from.
+    /// `None` when one of them cannot be read.
+    fn remotes(&self, folders: &[String]) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        for folder in folders {
+            let known = self.remotes.lock().unwrap_or_else(|e| e.into_inner()).get(folder).cloned();
+            let found = known.unwrap_or_else(|| {
+                let real = resolve(Path::new(folder));
+                let found = real.map_or(Some(vec![]), |real| remotes_of(&real)).map(Arc::new);
+                self.remotes.lock().unwrap_or_else(|e| e.into_inner()).insert(folder.clone(), found.clone());
+                found
+            });
+            out.extend(found?.iter().cloned());
+        }
+        Some(out)
+    }
+
+    /// True when a rule needs a comparison that the quick look cannot replace.
+    fn is_slow(rules: &[&TermRule]) -> bool {
+        rules.iter().any(|r| !r.patterns.is_empty())
+    }
+
     /// Looks for the words in a record as a tool stored it. `known` is what was
     /// heard before, so that a rule that hides everything is not asked again.
     pub fn listen(&self, record: &str, spot: Spot, known: &Heard) -> Heard {
@@ -463,8 +584,12 @@ impl Exclusions {
             })
             .collect();
         let words: Vec<_> = open.iter().flat_map(|i| &self.rules[*i].terms).map(|t| &t.find).collect();
+        let rules: Vec<&TermRule> = open.iter().map(|i| &self.rules[*i]).collect();
         // Most records end here. Everything after this is exact and slow.
-        if !self.hidden_text || open.is_empty() || !may_have(record, json::is_json(record), &words) {
+        if !self.hidden_text
+            || open.is_empty()
+            || !Self::is_slow(&rules) && !may_have(record, json::is_json(record), &words)
+        {
             return heard;
         }
         let place = match spot {
@@ -567,6 +692,15 @@ impl Exclusions {
         if !self.folders.0.is_empty() && places.as_ref().is_none_or(|p| p.iter().any(|p| self.folders.has(p))) {
             return Left::Nothing;
         }
+        // Without its address, nobody knows whose repository it is.
+        let Some(remotes) =
+            (if self.folders.0.is_empty() && self.rules.is_empty() { Some(vec![]) } else { self.remotes(&c.folders) })
+        else {
+            return Left::Nothing;
+        };
+        if !self.folders.0.is_empty() && remotes.iter().any(|r| self.folders.has(&[as_folder(r)])) {
+            return Left::Nothing;
+        }
         let in_root = |file: &PathBuf| self.place(&file.to_string_lossy()).is_none_or(|p| self.roots.has(&p));
         if !self.roots.0.is_empty() && files.iter().any(in_root) {
             return Left::Nothing;
@@ -588,8 +722,9 @@ impl Exclusions {
             return Left::All;
         }
         let words: Vec<_> = rules.iter().flat_map(|r| &r.terms).map(|t| &t.find).collect();
+        let is_slow = Self::is_slow(&rules);
         let hit = |hide: Hide, text: &str| {
-            if !may_have(text, false, &words) {
+            if !is_slow && !may_have(text, false, &words) {
                 return false;
             }
             let readings = squeezed(text);
@@ -597,6 +732,7 @@ impl Exclusions {
         };
         let files: Vec<Cow<str>> = files.iter().map(|f| f.to_string_lossy()).collect();
         let folders = || c.folders.iter().map(String::as_str).chain(files.iter().map(AsRef::as_ref));
+        let folders = || folders().chain(remotes.iter().map(String::as_str));
         if names.iter().copied().chain(folders()).any(|t| hit(Hide::Conversation, t))
             || hit(Hide::Conversation, &c.id)
             || hit(Hide::Messages, &c.id)
@@ -611,7 +747,7 @@ impl Exclusions {
             if whole {
                 return true;
             }
-            if !may_have(&m.text, false, &words) {
+            if !is_slow && !may_have(&m.text, false, &words) {
                 return true;
             }
             let readings = squeezed(&m.text);

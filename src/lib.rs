@@ -15,6 +15,7 @@ pub mod glob;
 pub mod injected;
 pub mod json;
 pub mod lines;
+mod logins;
 pub mod model;
 pub mod output;
 pub mod policy;
