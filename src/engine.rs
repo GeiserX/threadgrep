@@ -402,7 +402,8 @@ impl Engine<'_> {
         let read: BTreeMap<usize, (u64, u64)> = jobs.iter().map(|(i, _)| (*i, (0, 0))).collect();
         // The number of refused conversations must not follow the date, because it
         // would tell when each of them changed.
-        if let Some(since) = request.since.filter(|_| !self.policy.is_restricted()) {
+        let since = request.since.filter(|_| !self.policy.is_restricted());
+        if let Some(since) = since {
             // A date in the future says nothing about files.
             if since < time::now() {
                 jobs.retain(|(i, u)| may_be_since(&*all[*i].adapter, u, since));
@@ -420,7 +421,7 @@ impl Engine<'_> {
         }
         let hidden = self.policy.hidden(request.hidden);
         let filter = self.filter(request, &links, &all, false);
-        let ask = Ask { hidden, subagents: request.subagents, since: request.since, ..Ask::default() };
+        let ask = Ask { hidden, subagents: request.subagents, since, ..Ask::default() };
 
         let kept = std::sync::Arc::new(AtomicUsize::new(0));
         let next = AtomicUsize::new(0);
@@ -814,8 +815,10 @@ impl Engine<'_> {
                 missing()
             });
         };
+        let link = links.get(&c.key());
+        hide_not_typed(&mut c, link);
         c.messages.retain(|m| (hidden || !m.hidden) && !(m.sidechain && self.policy.no_subagents));
-        let head = head(i, &all[i], &unit, &c, links.get(&c.key()), 200, left);
+        let head = head(i, &all[i], &unit, &c, link, 200, left);
         // Several messages can share one line of a file.
         let first = message.and_then(|key| c.messages.iter().position(|m| m.key == key));
         if message.is_some() && first.is_none() {
@@ -990,14 +993,7 @@ impl Filter<'_> {
         {
             return;
         }
-        if let Some(link) = link.filter(|l| !l.not_typed.is_empty()) {
-            for m in c.messages.iter_mut().filter(|m| m.role == Role::User) {
-                if link.not_typed.contains(&sources::mark(&m.text)) {
-                    m.role = Role::System;
-                    m.hidden = true;
-                }
-            }
-        }
+        hide_not_typed(&mut c, link);
         let dated = self.request.since.is_some() || self.request.until.is_some();
         let mut undated = 0;
         let said = |m: &Message| {
@@ -1111,6 +1107,17 @@ impl Filter<'_> {
 
 /// The title that is searched and shown: the conversation's own, or that of the
 /// conversation in another tool that drives it.
+/// Another agent wrote these in the user's name.
+fn hide_not_typed(c: &mut Conversation, link: Option<&Link>) {
+    let Some(link) = link.filter(|l| !l.not_typed.is_empty()) else { return };
+    for m in c.messages.iter_mut().filter(|m| m.role == Role::User) {
+        if link.not_typed.contains(&sources::mark(&m.text)) {
+            m.role = Role::System;
+            m.hidden = true;
+        }
+    }
+}
+
 fn title_of<'a>(c: &'a Conversation, link: Option<&'a Link>, left: Left) -> Option<&'a str> {
     if matches!(left, Left::Some { title: false, .. }) {
         return None;
