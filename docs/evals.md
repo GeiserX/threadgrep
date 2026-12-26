@@ -63,7 +63,7 @@ Each of the 64 topics has one query of each core class and each of the four extr
 | reword | 32 | a half-remembered paraphrase: 1 or 2 real words mixed with 3 to 5 different words |
 | bilingual | 32 | English and Spanish mixed in one query |
 | rare | 32 | 4 or 5 common words plus one rare word |
-| split | 32 | words spread across 2 or 3 different messages, none in the title |
+| split | 32 | words spread across 2 or 3 different messages. No message has them all, also not together with the title |
 | tool_text | 30 | a file name, command or flag that appears only in tool calls, never in prose |
 | folder_name | 30 | a project or repo name that appears only in the workspace folder path, never in prose |
 | context | 24 | a short, broad query plus a rough date window (20 to 30 days) and/or a project folder |
