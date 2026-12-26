@@ -128,7 +128,9 @@ pub fn entity_end(rest: &[u8]) -> Option<usize> {
 
 /// Squeezes a whole record at once, with its field names and punctuation. An
 /// error when it has an escape that only [`super::exclude`] resolves. The other
-/// value says whether two backslashes in a row came before a letter.
+/// value says whether two backslashes in a row came before a letter. A text
+/// inside of which escapes have different depths or kinds has more readings than [`Escapes`]
+/// tells apart, so that is an error too.
 fn record(text: &str, is_json: bool, escapes: Escapes, out: &mut Vec<u8>) -> Result<bool, ()> {
     let bytes = text.as_bytes();
     let hex = |at: usize, len: usize| u32::from_str_radix(text.get(at..at + len)?, 16).ok();
@@ -141,7 +143,7 @@ fn record(text: &str, is_json: bool, escapes: Escapes, out: &mut Vec<u8>) -> Res
             || text.get(at..).is_some_and(|rest| entities::open(rest).is_some())
     };
     let is_code = |at: usize| hex(at, 2).is_some() || bytes.get(at) == Some(&b'u') && hex(at + 1, 4).is_some();
-    let (mut at, mut doubled) = (0, false);
+    let (mut at, mut depth, mut doubled) = (0, None, false);
     loop {
         at += plain(&bytes[at..], out);
         let Some(b) = bytes.get(at) else { return Ok(doubled) };
@@ -174,6 +176,12 @@ fn record(text: &str, is_json: bool, escapes: Escapes, out: &mut Vec<u8>) -> Res
                     _ => continue,
                 };
                 doubled |= run > 1;
+                // JSON itself takes away one level.
+                let inside = if is_json { run / 2 } else { run };
+                let kind = (inside, len > 1);
+                if inside > 0 && *depth.get_or_insert(kind) != kind {
+                    return Err(());
+                }
                 let is_escape = match escapes {
                     Escapes::Drop => true,
                     // JSON has no `\x`.

@@ -1234,6 +1234,7 @@ mod tests {
     }
 
     proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig { cases: 5_000, ..Default::default() })]
         /// The quick look may only skip what the exact comparison cannot find.
         #[test]
         fn the_quick_look_misses_nothing(
@@ -1242,7 +1243,7 @@ mod tests {
                 "\\u0026", "nbsp;", "&nbsp;", "&#110;", "&", "&&", "%20", "%6e", "%", "\\x6e", "&#00000000000110;", "\\ud835", "\\udc27", "\\x1b", "\"", "ú", "u\u{301}",
                 "\u{ff4e}", "ⓝ", "𝐧", "\u{200b}", "é", "/", "u", "0", "006e", "[", "{", ":", "true ",
             ]), 1..14),
-            depth in 0..3,
+            depth in 0..4,
         ) {
             let list = list("[[terms]]\nwords = [\"Juniper Bay\", \"nbay\", \"utrue\"]");
             let words: Vec<_> = list.rules[0].terms.iter().map(|t| &t.find).collect();
