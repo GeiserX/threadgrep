@@ -1028,7 +1028,7 @@ mod tests {
     use super::*;
 
     const ALL: Ask =
-        Ask { hidden: true, subagents: true, since: None, id: None, old_titles: false, every: false, whole: false };
+        Ask { hidden: true, subagents: true, since: None, id: None, old_titles: false, whole: false, only_id: false };
 
     const SESSION_FILE: &str = r#"{"version":1,"updated_at":"2030-01-02T10:01:00.000Z","agent":"lead","sessionId":"1893578400000_abcde",
 "origin":{"source":"cli","mode":"user","sessionId":"1893578400000_abcde"},"messages":[

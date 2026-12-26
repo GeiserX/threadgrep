@@ -186,7 +186,7 @@ impl CustomSource {
             };
             let key = string("key").unwrap_or_else(|| number.to_string());
             let (title, folder) = (column("title"), column("folder"));
-            for i in (0..stmt.column_count()).filter(|_| ctx.listens()) {
+            for i in (0..stmt.column_count()).filter(|_| ctx.checks()) {
                 if let ValueRef::Text(t) | ValueRef::Blob(t) = row.get_ref(i)? {
                     let spot = match Some(i) {
                         at if at == title => Spot::About,

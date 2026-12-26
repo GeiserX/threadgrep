@@ -42,12 +42,10 @@ pub struct Ask {
     pub id: Option<String>,
     /// Also fill [`Conversation::titles`] when that takes more reading.
     pub old_titles: bool,
-    /// Also return conversations that are never shown, with
-    /// [`Conversation::gone`]: deleted ones, and ones without a message. A rule
-    /// can hide them, and then it hides what belongs to them.
-    pub every: bool,
-    /// Read a pack to its end, only to find damage.
+    /// Read a pack to its end without rules, only to find damage.
     pub whole: bool,
+    /// Stop after the transcript of a pack, because only its id is asked.
+    pub only_id: bool,
 }
 
 /// One file or database to read.
@@ -352,7 +350,7 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
     let Some(packed) = unit.pack.as_ref().filter(|p| p.open.is_none()) else {
         let mut ids: Vec<String> = Vec::new();
         adapter.read(unit, ask, ctx, &mut |c| {
-            ids.extend(Some(&c.id).filter(|id| ctx.listens() && !ids.contains(id)).cloned());
+            ids.extend(Some(&c.id).filter(|id| ctx.checks() && !ids.contains(id)).cloned());
             sink(c);
         });
         // One file or folder can hold several conversations, and then it counts for all.
@@ -385,10 +383,10 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
                     is_damaged = true;
                     return Ok(());
                 }
-                if !ctx.listens() && !ask.whole {
+                if ask.only_id || !ctx.is_ruled && !ask.whole {
                     return Ok(());
                 }
-            } else if !ctx.listens() || entry.kind == pack::Kind::Folder {
+            } else if !ctx.is_ruled || entry.kind == pack::Kind::Folder {
                 continue;
             } else if entry.kind == pack::Kind::Other {
                 ctx.warn(id, "a link in a packed conversation cannot be followed", Some(&packed.file));
@@ -405,7 +403,7 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
                 let own = &found[before..];
                 if own.is_empty() || own.iter().any(|c| c.parent.is_none() && c.family.is_empty()) {
                     // Nothing says that it is a subagent, so it is a file like the others.
-                    if ctx.listens() && part.files().is_empty() {
+                    if part.files().is_empty() {
                         ctx.warn(id, "a file in a packed conversation cannot be read", Some(&packed.file));
                     }
                     ctx.adopt_all(&part);
@@ -430,7 +428,7 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
         ctx.warn(id, NO_TRANSCRIPT, Some(&packed.file));
     }
     // Who checks what may be shown needs the names in it.
-    if !is_damaged || ask.every {
+    if !is_damaged || ctx.is_ruled {
         found.into_iter().for_each(sink);
     }
 }
@@ -439,8 +437,10 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
 fn id_of(adapter: &dyn Adapter, unit: &Unit, ctx: &Ctx) -> Option<String> {
     adapter.state_id(unit).or_else(|| {
         // Whoever reads it later reports what is wrong with it.
-        let (ctx, mut id) = (ctx.quiet(None), None);
-        read(adapter, unit, &Ask { subagents: true, every: true, ..Ask::default() }, &ctx, &mut |c| id = Some(c.id));
+        let (mut ctx, mut id) = (ctx.survey(), None);
+        // A damaged pack still tells whose it is.
+        ctx.is_ruled = true;
+        read(adapter, unit, &Ask { subagents: true, only_id: true, ..Ask::default() }, &ctx, &mut |c| id = Some(c.id));
         id
     })
 }
@@ -967,7 +967,7 @@ struct Beside {
 impl Beside {
     fn new(source: &str, unit: &Unit, ctx: &Ctx) -> Self {
         let folder = unit.path.with_file_name(stem(&unit.path));
-        let is_there = ctx.listens() && unit.pack.is_none() && folder != unit.path;
+        let is_there = ctx.checks() && unit.pack.is_none() && folder != unit.path;
         let files = if is_there { files_below(source, &folder, ctx) } else { vec![] };
         let files = files.into_iter().map(|(path, name)| (path, name, None)).collect();
         Self { folder: format!("{}/", stem(&unit.path)), files }
@@ -1008,14 +1008,21 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
         }
     };
     let (mut bad, mut long, mut half) = (0, 0, 0);
+    let mut is_empty = true;
     loop {
         if ctx.expired() {
             break;
         }
         match lines.next_line() {
-            Ok(None) => break,
+            Ok(None) => {
+                if is_empty {
+                    ctx.leave_out("it is empty, as a tool can leave it when nothing was said");
+                }
+                break;
+            }
             Ok(Some(Line::TooLong { .. })) => long += 1,
             Ok(Some(Line::Text { number, bytes, ended })) => {
+                is_empty &= bytes.trim_ascii().is_empty();
                 match crate::json::with_record(bytes, |text| each(number, text)) {
                     Some(true) => {}
                     Some(false) => break,

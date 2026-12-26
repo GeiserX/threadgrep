@@ -229,8 +229,7 @@ impl<'a> Gate<'a> {
             excluded: 0,
             counts: BTreeMap::new(),
         };
-        gate.quiet.strict = policy.strict;
-        gate.quiet.keeps_account = is_guarded;
+        gate.quiet.is_ruled = is_guarded;
         for (i, s) in gate.all.iter().enumerate() {
             let ctx = gate.quiet.one();
             let mut seen = HashSet::new();
@@ -285,13 +284,13 @@ impl<'a> Gate<'a> {
         visit: impl Fn(&Job, Conversation, Left, &mut T) + Sync,
     ) -> Result<Vec<T>, Failure> {
         self.shows_hidden = hidden;
-        let ask = Ask { hidden, subagents: true, every: self.is_guarded, ..Ask::default() };
+        let ask = Ask { hidden, subagents: true, ..Ask::default() };
         let next = AtomicUsize::new(0);
         let results = Mutex::new((Vec::new(), std::mem::take(&mut self.lost), false, false));
         let more = Mutex::new(HashMap::new());
         let mentioned = Mutex::new(HashMap::<String, Vec<usize>>::new());
         // Nothing listens here: that is the work of `check`.
-        let quiet = self.quiet.quiet(None);
+        let quiet = self.quiet.survey();
         std::thread::scope(|scope| {
             for _ in 0..self.threads.min(self.jobs.len()).max(1) {
                 scope.spawn(|| {
@@ -716,6 +715,10 @@ impl<'a> Gate<'a> {
     /// Whether the survey must have learned something from this file: a conversation,
     /// the name of one, a problem or a reason why nothing comes out of it. All of
     /// these lead to a check. A file that gives none of them could hide a word.
+    ///
+    /// The limit: a file that gives one conversation and says nothing about another one
+    /// in it passes. Only its adapter can know that, so an adapter for such files names
+    /// the conversation of every record with [`Ctx::hear_about`] before it leaves one out.
     fn needs_account(&self, job: &Job) -> bool {
         self.is_guarded && !self.is_shared(job)
     }
@@ -757,7 +760,6 @@ impl<'a> Gate<'a> {
             hidden: self.shows_hidden || self.policy.strict || self.list.as_ref().is_none_or(|l| l.needs_hidden_text()),
             subagents: true,
             old_titles: self.list.as_ref().is_some_and(|l| l.needs_old_titles()),
-            every: true,
             id: Some(id.to_owned()),
             ..Ask::default()
         };

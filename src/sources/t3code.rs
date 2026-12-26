@@ -224,7 +224,7 @@ impl Adapter for T3Code {
                     ctx.note(ID, "messages are damaged or have no text and were skipped", Some(&unit.path), damaged);
                 }
                 c.messages = texts.into_iter().flatten().collect();
-                all.extend(Some(c).filter(|c| ask.every || !c.gone));
+                all.extend(Some(c).filter(|c| ctx.is_ruled || !c.gone));
             }
             Ok(true)
         });
@@ -239,7 +239,7 @@ impl Adapter for T3Code {
         for c in &mut all {
             c.titles.extend(titles.remove(&c.id).unwrap_or_default());
         }
-        if ask.every {
+        if ctx.is_ruled {
             // The log can know a thread that has no record any more.
             all.extend(titles.into_iter().map(|(id, titles)| Conversation {
                 titles,
@@ -339,7 +339,7 @@ fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>
             folder(db)?
         );
         let mut stmt = db.prepare_cached(&query)?;
-        let mut rows = stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id, ask.every])?;
+        let mut rows = stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id, ctx.is_ruled])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let mut c = Conversation::new(ID, row.get::<_, String>(0)?);
@@ -361,7 +361,7 @@ fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>
             c.titles.extend(row.get::<_, Option<String>>(11).unwrap_or_default());
             out.push(c);
         }
-        if ask.every && db::has_columns(db, &[(NATIVE, &["thread_id", "payload_json"])])? {
+        if ctx.is_ruled && db::has_columns(db, &[(NATIVE, &["thread_id", "payload_json"])])? {
             // A thread can have moved from one account to another.
             let own = if ask.id.is_some() { "thread_id = ?1" } else { "?1 is null" };
             let query = format!(
@@ -376,7 +376,7 @@ fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>
             }
             out.iter_mut().for_each(|c| c.logins.extend(logins.remove(&c.id).unwrap_or_default()));
         }
-        let shown = if ask.every { "" } else { "deleted_at is null and" };
+        let shown = if ctx.is_ruled { "" } else { "deleted_at is null and" };
         let query = format!(
             "select t.thread_id from {THREADS} t where {shown} json_valid(t.payload_json) is not 1 and {}",
             own.replace("?2", "?1")

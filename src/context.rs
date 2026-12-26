@@ -156,10 +156,12 @@ pub struct Ctx {
     report: Arc<Report>,
     stopped: Arc<AtomicBool>,
     list: Option<Arc<Exclusions>>,
-    /// All that is stored must be readable, also without a list.
-    pub strict: bool,
-    /// Rules are active, so every file must be accounted for.
-    pub keeps_account: bool,
+    /// Some rule that looks at more than one record is active in this request. Then
+    /// nothing may be skipped without a reason that has a name: see [`Ctx::leave_out`].
+    pub is_ruled: bool,
+    /// This pass only learns which conversations belong together. What it does not look
+    /// at, such as a long tool result, is read again for each candidate.
+    pub is_survey: bool,
     /// The database was already heard, all at once.
     pub is_told: bool,
     /// Files that are checked with other conversations of the same family. The rest
@@ -179,8 +181,8 @@ impl Ctx {
             report: Arc::default(),
             stopped: Arc::default(),
             list: None,
-            strict: false,
-            keeps_account: false,
+            is_ruled: false,
+            is_survey: false,
             is_told: false,
             checked: Arc::default(),
             notes: Mutex::default(),
@@ -198,8 +200,8 @@ impl Ctx {
             report: self.report.clone(),
             stopped: self.stopped.clone(),
             list: self.list.clone(),
-            strict: self.strict,
-            keeps_account: self.keeps_account,
+            is_ruled: self.is_ruled,
+            is_survey: self.is_survey,
             is_told: false,
             checked: self.checked.clone(),
             notes: Mutex::default(),
@@ -209,7 +211,13 @@ impl Ctx {
     /// The same limits with warnings of its own, which nobody sees. With a list,
     /// it listens for the words in it.
     pub fn quiet(&self, list: Option<Arc<Exclusions>>) -> Self {
-        Self { report: Arc::default(), stopped: Arc::default(), list, strict: false, ..self.one() }
+        let is_ruled = self.is_ruled || list.is_some();
+        Self { report: Arc::default(), stopped: Arc::default(), list, is_ruled, ..self.one() }
+    }
+
+    /// The same for the pass that only learns what belongs together.
+    pub fn survey(&self) -> Self {
+        Self { is_survey: true, ..self.quiet(None) }
     }
 
     pub fn guard(&self) -> Guard {
@@ -262,10 +270,10 @@ impl Ctx {
         self.report.take()
     }
 
-    /// True when all that a tool recorded is looked at, for the words of an
-    /// exclusion list or in strict mode. An adapter that reads more than it needs asks this first.
-    pub fn listens(&self) -> bool {
-        self.list.is_some() || self.strict
+    /// True when this pass decides about a conversation, so that everything that belongs
+    /// to it is read. It does not depend on which rule is active.
+    pub fn checks(&self) -> bool {
+        self.is_ruled && !self.is_survey
     }
 
     /// True when nothing can depend on an older copy of a conversation, so that its
@@ -273,7 +281,7 @@ impl Ctx {
     ///
     /// [`Conversation::gone`]: crate::model::Conversation::gone
     pub fn may_skip_copies(&self) -> bool {
-        !self.keeps_account && !self.listens()
+        !self.is_ruled
     }
 
     /// Nothing comes out of this file, and `why` says who checks it instead or why
@@ -316,7 +324,7 @@ impl Ctx {
 
     /// The same for one conversation in a file that holds several.
     pub fn hear_about(&self, id: &str, record: &str, spot: Spot) {
-        if self.keeps_account {
+        if self.is_ruled {
             let mut notes = self.notes();
             if !notes.named.contains(id) {
                 notes.named.insert(id.to_owned());

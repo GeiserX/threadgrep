@@ -271,7 +271,7 @@ fn rows(
         c.parent = text(row, 3).filter(|p| !p.is_empty());
         // One that cannot be read still belongs to the thread that started it.
         let skip = |mut c: Conversation, sink: &mut dyn FnMut(Conversation)| {
-            if ask.every {
+            if ctx.is_ruled {
                 c.gone = true;
                 c.parent = c.parent.map(|p| format!("{ID}:{p}"));
                 sink(c);

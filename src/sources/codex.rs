@@ -173,7 +173,7 @@ impl Adapter for Codex {
                         c.driven = json::cow(p.originator).is_some_and(|o| !o.to_lowercase().starts_with("codex"));
                         c.parent = parent(p.source);
                         // A run without a person can have written gigabytes.
-                        is_wanted = !c.subagent || ask.subagents || ctx.listens();
+                        is_wanted = !c.subagent || ask.subagents || ctx.is_ruled;
                     }
                     if own && let Some(cwd) = json::cow(p.cwd) {
                         c.add_folder(&cwd);

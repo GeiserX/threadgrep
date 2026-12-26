@@ -429,7 +429,7 @@ impl Run<'_> {
         );
         let mut stmt = self.db.prepare(&query)?;
         let subagents = self.ask.subagents || self.ask.id.is_some();
-        let rows = stmt.query_map(rusqlite::params![subagents, self.ask.id, self.ask.every], |row| {
+        let rows = stmt.query_map(rusqlite::params![subagents, self.ask.id, self.ctx.is_ruled], |row| {
             // A value of another type reads as missing.
             let text = |i| row.get::<_, Option<String>>(i).ok().flatten();
             let mut c = session(row.get(0)?, text(1), &text(2).unwrap_or_default(), text(3), row.get(4)?);

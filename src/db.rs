@@ -297,7 +297,7 @@ pub struct Owners<'a> {
 /// in any table and column. It does not depend on what an adapter knows. Without
 /// a list, or without an id, it does nothing.
 pub fn listen(source: &str, path: &Path, owners: &Owners, id: Option<&str>, ctx: &Ctx) {
-    let Some(id) = id.filter(|_| ctx.listens() && !ctx.is_told) else { return };
+    let Some(id) = id.filter(|_| ctx.checks() && !ctx.is_told) else { return };
     let result =
         read(path, ctx.deadline, |db| rows_about(db, owners)?.iter().try_for_each(|q| hear(db, q, id, source, ctx)));
     if let Err(why) = result {
@@ -320,7 +320,7 @@ pub fn listen_to_many(
 ) -> bool {
     /// A table, its column with the id, and a range of rows.
     type Work = (String, String, Option<(i64, i64)>);
-    if !ctx.listens() || ids.len() < FEW {
+    if !ctx.checks() || ids.len() < FEW {
         return false;
     }
     let plan = read(path, ctx.deadline, |db| {
