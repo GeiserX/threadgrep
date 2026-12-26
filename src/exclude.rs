@@ -134,6 +134,8 @@ impl Heard {
 enum Step {
     /// Those that begin with a backslash and stand for one character.
     Backslashes,
+    /// Of those, only the ones with a number, also right after a backslash.
+    Numbers,
     /// `%4A`, as in a link.
     Links,
     /// HTML entities, by number or by name.
@@ -150,6 +152,19 @@ enum Step {
     Spaces { names: bool, letters: bool },
 }
 
+/// The character of an entity by number without `;`, from its `#` on. One below 32 can
+/// be the start of a number whose next digits are escaped themselves. So it waits, and
+/// is a space in the end.
+fn open_number(rest: &str) -> Option<(usize, char)> {
+    let number = rest.strip_prefix('#')?;
+    let is_hex = number.starts_with(['x', 'X']);
+    let digits = &number[usize::from(is_hex)..];
+    let is_digit = |b: &u8| if is_hex { b.is_ascii_hexdigit() } else { b.is_ascii_digit() };
+    let len = digits.bytes().take_while(is_digit).count();
+    let code = u32::from_str_radix(&digits[..len], if is_hex { 16 } else { 10 }).ok()?;
+    Some((1 + usize::from(is_hex) + len, char::from_u32(code)?))
+}
+
 /// The length of the escape at the start of a text, and what it stands for.
 fn escape(text: &str, step: Step) -> Option<(usize, Cow<'static, str>)> {
     let hex = |digits: Option<&str>| u32::from_str_radix(digits?, 16).ok();
@@ -158,23 +173,19 @@ fn escape(text: &str, step: Step) -> Option<(usize, Cow<'static, str>)> {
     let rest = &text[1..];
     match (text.as_bytes()[0], step) {
         (b'&', Step::Ands | Step::Open) => escape(text, Step::Entities).or_else(|| {
-            let Some(number) = rest.strip_prefix('#') else {
-                let found = entities::open(rest).filter(|(_, text)| step == Step::Open || *text == "&");
-                return found.map(|(len, text)| (len + 1, Cow::Borrowed(text)));
-            };
-            if step == Step::Ands {
-                return None;
+            if rest.starts_with('#') {
+                let (len, c) = open_number(rest).filter(|(_, c)| step == Step::Open && *c >= ' ')?;
+                return one(len + 1, c);
             }
-            let is_hex = number.starts_with(['x', 'X']);
-            let digits = &number[usize::from(is_hex)..];
-            let is_digit = |b: &u8| if is_hex { b.is_ascii_hexdigit() } else { b.is_ascii_digit() };
-            let len = digits.bytes().take_while(is_digit).count();
-            let code = u32::from_str_radix(&digits[..len], if is_hex { 16 } else { 10 }).ok()?;
-            one(2 + usize::from(is_hex) + len, char::from_u32(code)?)
+            let (len, text) = entities::open(rest).filter(|(_, text)| step == Step::Open || *text == "&")?;
+            Some((len + 1, Cow::Borrowed(text)))
         }),
         (b'&', Step::Entities | Step::Codes | Step::Spaces { names: true, .. }) => {
-            let end = entity_end(rest.as_bytes())?;
-            let (name, len, is_exact) = (&rest[..end], end + 2, !matches!(step, Step::Spaces { .. }));
+            let is_exact = !matches!(step, Step::Spaces { .. });
+            let Some(end) = entity_end(rest.as_bytes()) else {
+                return open_number(rest).filter(|(_, c)| !is_exact && *c < ' ').and_then(|(len, _)| space(len + 1));
+            };
+            let (name, len) = (&rest[..end], end + 2);
             if let Some(number) = name.strip_prefix('#') {
                 let digits = number.strip_prefix(['x', 'X']);
                 let code = digits.map_or_else(|| number.parse().ok(), |h| hex(Some(h)));
@@ -198,9 +209,9 @@ fn escape(text: &str, step: Step) -> Option<(usize, Cow<'static, str>)> {
             one(len, std::str::from_utf8(&bytes).ok()?.chars().next()?)
         }
         (b'\\', Step::Spaces { letters: true, .. }) if rest.starts_with(['n', 't', 'r', 'b', 'f']) => space(2),
-        (b'\\', Step::Backslashes) => match *rest.as_bytes().first()? {
+        (b'\\', Step::Backslashes | Step::Numbers) => match *rest.as_bytes().first()? {
             // A second backslash too.
-            c if c.is_ascii_punctuation() => one(2, c.into()),
+            c if c.is_ascii_punctuation() && step == Step::Backslashes => one(2, c.into()),
             b'x' => one(4, char::from_u32(hex(rest.get(1..3))?)?),
             b'u' => {
                 let code = hex(rest.get(1..5))?;
@@ -243,10 +254,10 @@ fn unescaped(text: &str, step: Step) -> Option<String> {
 
 /// True when the order in which the kinds of escapes are resolved can matter:
 ///
-/// - An entity by number has no `;`, which can also be escaped itself.
+/// - An entity by number or `&amp` has no `;`, which can also be escaped itself.
 /// - A backslash, also an escaped one, is right before another escape. `\%75` can be
 ///   `u` with a useless backslash, or the backslash belongs to what is below, as in
-///   `\u004a`.
+///   `\u004a`. In the same way, `\\x75` can begin with a second backslash.
 /// - One of several kinds stands for the sign of an escape. All that is below must
 ///   then be resolved at the same time.
 fn is_ambiguous(text: &str) -> bool {
@@ -256,8 +267,12 @@ fn is_ambiguous(text: &str) -> bool {
     while let Some(next) = next_sign(text, at) {
         let (here, kind) = (&text[next..], text.as_bytes()[next]);
         let is_raw = kind == b'\\';
-        if here.starts_with("&#") && escape(here, Step::Entities).is_none() && escape(here, Step::Open).is_some() {
-            return true;
+        if kind == b'&' && escape(here, Step::Entities).is_none() {
+            // Other names without `;` stand for no sign, so they can wait.
+            let found = escape(here, Step::Open);
+            if found.is_some_and(|(_, piece)| here.starts_with("&#") || piece == "&") {
+                return true;
+            }
         }
         let Some((len, piece)) = any(here).or_else(|| escape(here, Step::Backslashes)) else {
             at = next + 1;
@@ -272,6 +287,9 @@ fn is_ambiguous(text: &str) -> bool {
         }
         at = next + if is_raw && len == 2 { 1 } else { len };
         let after = text.as_bytes().get(at).filter(|b| matches!(b, b'%' | b'&' | b'\\') && **b != kind);
+        if is_raw && escape(&text[next + 1..], Step::Numbers).is_some() {
+            return true;
+        }
         if (is_raw && len == 2 || piece == "\\") && after.is_some_and(|b| *b == b'\\' || any(&text[at..]).is_some()) {
             return true;
         }
@@ -311,7 +329,9 @@ fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
         };
         let before = open.len();
         if is_ambiguous(&at) {
-            open.extend([Step::Open, Step::Ands, Step::Entities, Step::Links].into_iter().filter_map(level));
+            open.extend(
+                [Step::Open, Step::Ands, Step::Entities, Step::Links, Step::Numbers].into_iter().filter_map(level),
+            );
             open.extend(backslashes());
         } else {
             open.extend(backslashes().or_else(|| level(Step::Codes)));
@@ -1439,6 +1459,9 @@ mod tests {
             "J&amp;&num;117&semi;niper Bay".into(),
             "J&amp&num;117;niper&ensp;Bay".into(),
             "&#74uniper&nbsp&#66ay".into(),
+            "Juniper&#10Bay".into(),
+            "&#7&#52;uniper&#32&#6&#54;ay".into(),
+            r"\\x4&#65;uniper Bay".into(),
             "J&uacuteniper&lowbar;Bay".into(),
             "J&uacute;ni&shy;per&hyphen;B&ZeroWidthSpace;ay".into(),
             "?a=1&copy=2&#38;#74;uniper+Bay".into(),
