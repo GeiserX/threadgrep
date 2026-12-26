@@ -7,6 +7,7 @@
 use crate::config::{Loaded, Settings};
 use crate::context::{Ctx, Env};
 use crate::engine::Engine;
+use crate::exclude::Exclusions;
 use crate::logins::COMMAND_TIME;
 use crate::policy::Policy;
 use crate::protocol::{ArchiveRoot, Code, Request, Response, VERSION};
@@ -108,19 +109,16 @@ pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) ->
     if request.rules.is_some() && !options.allow_caller_rules {
         return Response::failure(Code::Refused, "this side does not accept rules from the caller");
     }
-    let policy = match Policy::new(&settings.serve, &env) {
+    // Alone first, so that only a mistake of the caller is told. These errors name the
+    // place in the list and quote nothing.
+    if let Some(Err(why)) = request.rules.as_deref().map(|rules| Exclusions::load(None, Some(rules), &env)) {
+        return Response::failure(Code::BadRequest, format!("rules: {why}"));
+    }
+    let policy = match Policy::with(&settings.serve, request.rules.as_deref(), &env) {
         Ok(policy) => policy,
         Err(_) => {
             return Response::failure(Code::Broken, "a rule of the serving side is not valid");
         }
-    };
-    let policy = match &request.rules {
-        None => policy,
-        // These errors name the place in the list and quote nothing.
-        Some(rules) => match Policy::with(&settings.serve, Some(rules), &env) {
-            Ok(policy) => policy,
-            Err(why) => return Response::failure(Code::BadRequest, format!("rules: {why}")),
-        },
     };
     let has_roots = |archives: &[ArchiveRoot]| !archives.is_empty();
     // The check of an exclusion list knows only the archives in the config.

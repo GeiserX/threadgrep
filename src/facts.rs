@@ -173,8 +173,9 @@ impl Facts {
         let head = format!("{FORMAT} {version} {:?} {limits:?}", stamp(&program));
         let file = folder.join("facts.json");
         let read = || {
-            let is_good = file.symlink_metadata().is_ok_and(|m| m.is_file() && is_own(&m));
-            let stored: Stored = serde_json::from_slice(&std::fs::read(&file).ok().filter(|_| is_good)?).ok()?;
+            // To open a pipe would wait for a writer.
+            file.symlink_metadata().ok().filter(|m| m.is_file() && is_own(m))?;
+            let stored: Stored = serde_json::from_slice(&std::fs::read(&file).ok()?).ok()?;
             (stored.head == head).then_some(stored.files)
         };
         let old = read().unwrap_or_default().into_iter().map(|(k, v)| (k, (v, AtomicBool::new(false)))).collect();

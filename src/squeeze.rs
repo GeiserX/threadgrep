@@ -5,7 +5,7 @@
 use crate::{entities, json};
 use std::cell::RefCell;
 use std::sync::LazyLock;
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{UnicodeNormalization, char::canonical_combining_class};
 
 /// What a character becomes. It depends on nothing around the character, so a
 /// text can be compared in pieces.
@@ -18,8 +18,9 @@ fn of_char(c: char, out: &mut Vec<u8>) {
     }
     let mut add = |c: char| out.extend(c.encode_utf8(&mut [0; 4]).as_bytes());
     for part in std::iter::once(c).nfkd().flat_map(char::to_lowercase) {
-        // Accents, and the marks that turn one Japanese letter into another.
-        if part.is_alphanumeric() && !is_accent(part) {
+        // Accents, the marks that turn one Japanese letter into another, and all other
+        // marks that can be stored in any order on one letter, such as Hebrew points.
+        if part.is_alphanumeric() && !is_accent(part) && canonical_combining_class(part) == 0 {
             add(part);
         }
     }
@@ -312,6 +313,19 @@ mod tests {
             ("—…\u{200b}", ""),
         ] {
             assert_eq!(squeeze(text), low, "{text}");
+        }
+    }
+
+    proptest::proptest! {
+        /// All ways to store the same text have one squeezed form.
+        #[test]
+        fn the_order_and_the_form_of_marks_do_not_matter(
+            s in "([a-cé한\u{5e9}\u{fb2a}\u{628}\u{e1b}]|[\u{301}\u{323}\u{338}\u{5b0}\u{5b7}\u{5bc}\u{64e}\u{651}\u{e38}\u{e48}\u{94d}\u{3099}]|\\PC){0,12}"
+        ) {
+            let forms = [s.nfc().collect::<String>(), s.nfd().collect(), s.nfkc().collect(), s.nfkd().collect()];
+            for form in forms {
+                proptest::prop_assert_eq!(squeeze(&form), squeeze(&s));
+            }
         }
     }
 }

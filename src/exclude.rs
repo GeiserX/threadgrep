@@ -19,6 +19,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use unicode_normalization::UnicodeNormalization;
 
 const MAX_GIT_CONFIG: u64 = 1 << 20;
 /// In how many ways a text can be read. A link that went through several tools has a
@@ -518,7 +519,8 @@ impl Term {
                 true => usize::from(c.is_ascii_alphanumeric()),
                 false => squeeze(c.encode_utf8(&mut [0; 4])).len(),
             };
-            if len == before && !is_accent(c) && gaps.last() != Some(&before) {
+            // A mark that counts as a letter was left out, but it ends no word.
+            if len == before && !is_accent(c) && !c.is_alphanumeric() && gaps.last() != Some(&before) {
                 gaps.push(before);
             }
         }
@@ -883,6 +885,11 @@ impl Exclusions {
             for (n, text) in section.patterns.iter().enumerate() {
                 pattern(text).map_err(|e| format!("{}, number {}: {e}", at("patterns"), n + 1))?;
                 patterns.push(text.clone());
+                // Also with each accent in one form. After a backslash, that can be no pattern.
+                let composed: String = text.nfc().collect();
+                if composed != *text && pattern(&composed).is_ok() {
+                    patterns.push(composed);
+                }
             }
             let terms = section.words.iter().enumerate().map(|(n, w)| {
                 Term::new(w, section.whole_words).map_err(|e| format!("{}, number {}: {e}", at("words"), n + 1))
@@ -991,10 +998,13 @@ impl Exclusions {
                 found.extend(rules.iter().filter(|i| self.rules[**i].terms.iter().any(|t| t.is_in(text, &low))));
             }
             if has_patterns && (is_near || self.needles.is_none()) {
-                // In the text as it is, and with plain letters.
-                let plain = (!text.is_ascii())
-                    .then(|| text::normalize(&text::plain_letters(text), true).replace(is_invisible, ""));
-                for text in std::iter::once(text).chain(plain.as_deref()) {
+                // In the text as it is, with each accent in one form or as a sign of its own,
+                // and with plain letters.
+                let composed = (!text.is_ascii()).then(|| text::plain_letters(text));
+                let plain = composed.as_ref().map(|c| text::normalize(c, true).replace(is_invisible, ""));
+                let apart: Option<String> = composed.as_ref().map(|c| c.nfd().collect());
+                let forms = [Some(text), composed.as_deref(), apart.as_deref(), plain.as_deref()];
+                for text in forms.into_iter().flatten() {
                     if self.patterns_fast.as_ref().is_some_and(|fast| !fast.is_match(text)) {
                         continue;
                     }

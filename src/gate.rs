@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use unicode_normalization::UnicodeNormalization;
 
 /// What the survey learned about one record of a conversation.
 struct Record {
@@ -430,7 +431,8 @@ impl<'a> Gate<'a> {
         }
         self.has_unknown |= has_unknown;
         self.has_holes |= holes;
-        let pairs: Vec<_> = self.links.values().flatten().map(|l| [l.inner.clone(), l.outer.clone()]).collect();
+        let mut pairs: Vec<_> = self.links.values().flatten().map(|l| [l.inner.clone(), l.outer.clone()]).collect();
+        pairs.extend(other_forms(records.iter().flat_map(|r| &r.names).chain(pairs.iter().flatten())));
         self.families = Families::new(&records, &pairs, &lost);
         let barred = self.barred(&records, &pairs);
         self.families.open.retain(|name| !barred.contains(name.as_str()));
@@ -864,10 +866,11 @@ impl<'a> Gate<'a> {
             {
                 return false;
             }
-            // Its folder or its login can have gone since the survey. What belongs to it
-            // was judged by them.
+            // Its folder or its login can have gone or changed since the survey. What belongs
+            // to it was judged by them.
             let key = c.key();
-            if self.is_open(&key) && (is_barred || is_nobody && !self.nameless.contains(&key)) {
+            let is_outside = self.policy.check_folders(&judged).is_err();
+            if self.is_open(&key) && (is_barred || is_outside || is_nobody && !self.nameless.contains(&key)) {
                 return false;
             }
             // Asked again, because it can have moved since the survey, and before a
@@ -901,6 +904,19 @@ impl<'a> Gate<'a> {
         }
         true
     }
+}
+
+/// The names that differ only in how their accents are stored. They are one name.
+fn other_forms<'a>(names: impl Iterator<Item = &'a String>) -> Vec<[String; 2]> {
+    let mut first: HashMap<String, &String> = HashMap::new();
+    let mut out = Vec::new();
+    for name in names.filter(|n| !n.is_ascii()) {
+        let one = *first.entry(name.nfc().collect()).or_insert(name);
+        if one != name {
+            out.push([one.clone(), name.clone()]);
+        }
+    }
+    out
 }
 
 /// Every path that leads to a file, with the links on the way.
@@ -1125,6 +1141,47 @@ mod tests {
             let family = gate.family(&key).unwrap();
             let got = gate.check(&[family], || 0, |_, _, _, n| *n += 1);
             assert_eq!(got[0].is_some(), what == "nothing", "{what}");
+        }
+    }
+
+    /// The folder of a subagent can change between the survey and the check. Its parent
+    /// was judged by it.
+    #[test]
+    fn a_subagent_that_moves_after_the_survey_hides_its_parent() {
+        for (to, hide_parents) in [("first", true), ("second", true), ("second", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            ["first", "second", ".claude/projects/p/s1/subagents"]
+                .iter()
+                .for_each(|f| std::fs::create_dir_all(home.join(f)).unwrap());
+            let write = |file: &str, more: &str, folder: &str| {
+                let cwd = home.join(folder).display().to_string();
+                let line = format!(
+                    r#"{{"type":"user","sessionId":"s1","cwd":"{cwd}"{more},"timestamp":"2030-01-02T10:00:00.000Z","message":{{"role":"user","content":"a lantern"}}}}"#
+                );
+                std::fs::write(home.join(".claude/projects/p").join(file), line + "\n").unwrap();
+            };
+            let agent = |folder| write("s1/subagents/agent-a.jsonl", r#","agentId":"a","isSidechain":true"#, folder);
+            write("s1.jsonl", "", "first");
+            agent("first");
+            let mut settings = Settings::default();
+            settings.search.threads = 1;
+            settings.serve =
+                Serve { only_under: vec![home.join("first").display().to_string()], hide_parents, ..Serve::default() };
+            // A guard, so that the check happens at all.
+            settings.serve.strict = true;
+            settings.sources.insert("t3code".into(), crate::config::Source { enabled: false, ..Default::default() });
+            let env = Env { home: home.clone(), ..Env::default() };
+            let policy = Policy::new(&settings.serve, &env).unwrap();
+            let ctx = Ctx::new(env, None);
+            let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+            let mut gate = Gate::new(&engine, None).unwrap();
+            gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+            assert!(gate.is_open("claude:s1") && gate.is_open("claude:agent-a"));
+            agent(to);
+            let family = gate.family("claude:s1").unwrap();
+            let got = gate.check(&[family], || 0, |_, _, _, n| *n += 1);
+            assert_eq!(got[0].is_some(), to == "first", "{to}, hide_parents {hide_parents}: {got:?}");
         }
     }
 

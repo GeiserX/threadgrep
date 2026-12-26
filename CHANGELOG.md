@@ -48,6 +48,8 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - A subagent of Cline without the usual header counted as a conversation of its own, and stayed visible when its session was hidden.
 - A word in a database text that is almost JSON was not seen, when an escape or a line break in the same text is not valid.
 - An older title of a thread in T3 Code was not seen when the database stores the id of the thread as a number.
+- A word was not seen when one letter has several marks, as in Hebrew or Arabic, and the text stores them in another order than the list.
+- A subagent or a fork stayed visible when it stores the id of the hidden conversation with an accent in another form.
 - A word in a database table was not seen when SQLite generates the id column of that table, or when the name of the column has other capitals.
 - `show` with `--no-hidden` returned messages that another agent wrote in the name of the user through T3 Code.
 - The number of conversations in other folders followed the date in a request, so a caller could learn when one of them changed.
@@ -62,7 +64,7 @@ The time that an answer takes can still differ. [docs/security.md](https://githu
 ### Changed
 
 - When three search terms match together, words in other messages of the same conversation also count. Set `scoring.context_weight = 0` to score each message on its own.
-- With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, `serve` no longer tells how much it searched, how much it left out and whether something could not be read. Set `serve.totals = true` to tell it again. `--json` has `totals_withheld: true` for such a computer.
+- With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, `serve` no longer tells how much it searched, how much it left out and whether something could not be read. Set `serve.totals = true` to tell it again. `--json` has `totals_withheld: true` for such a computer. Update the computer that asks too: 0.1.0 does not know this field and shows the zeros as real numbers.
 - An empty search, an unknown computer and an unknown `THREADGREP_` variable now say what to do next. A mistyped source name also suggests your custom sources.
 - `excluded` counts what a title, a folder, a store or a visible message hides. Conversations that only their tool text hides are not mentioned.
 

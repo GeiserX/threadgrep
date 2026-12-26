@@ -292,3 +292,119 @@ fn half_a_check_is_a_refusal() {
     let request = ShowRequest { reference: "claude:open".into(), ..ShowRequest::default() };
     assert_eq!(engine.show(&request).unwrap_err().code, Code::Broken);
 }
+
+/// Marks on one letter can be stored in any order, and all orders are the same text.
+#[test]
+fn the_order_of_the_marks_on_a_letter_does_not_matter() {
+    let orders = [
+        ("Hebrew", "\u{5e9}\u{5b8}\u{5bc}\u{5dc}\u{5d5}\u{5dd}", "\u{5e9}\u{5bc}\u{5b8}\u{5dc}\u{5d5}\u{5dd}"),
+        ("Arabic", "\u{628}\u{64e}\u{651}\u{62a}\u{631}", "\u{628}\u{651}\u{64e}\u{62a}\u{631}"),
+        ("Thai", "\u{e1b}\u{e38}\u{e48}\u{e19}\u{e01}", "\u{e1b}\u{e48}\u{e38}\u{e19}\u{e01}"),
+        ("Latin", "a\u{323}\u{307}bc", "a\u{307}\u{323}bc"),
+    ];
+    let mut wrong = Vec::new();
+    for (script, one, two) in orders {
+        for (rule, text) in [(one, two), (one, one), (two, one)] {
+            let home = Home::new();
+            home.claude("named", "/w/shop", &["a lantern", &format!("for {text} today")]);
+            home.claude("other", "/w/shop", &["a lantern", "for nobody"]);
+            let kinds = [("words", ""), ("words", "\nwhole_words = true"), ("patterns", "")];
+            for (kind, more) in &kinds {
+                let list = home.write("list.toml", format!("[[terms]]\n{kind} = [\"{rule}\"]{more}\n"));
+                let args = ["--exclude-file", &list.display().to_string()];
+                let v = home.serve(&args, &search(json!({}))).0;
+                assert!(v["search"].is_object(), "{script} {kind}{more}: {v:#}");
+                let got = refs(&v);
+                if got != ["claude:other"] {
+                    wrong.push(format!("{script} {kind}{more}, same order {}: {got:?}", rule == text));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Some marks end a word, as they always did. The points of Hebrew do not.
+#[test]
+fn a_mark_that_ends_a_word_still_ends_it() {
+    let hindi = "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}";
+    let hebrew = "\u{5e9}\u{5dc}\u{5b8}\u{5dd}";
+    for (word, text, is_hidden) in
+        [("\u{928}\u{92e}\u{938}", hindi, true), ("\u{5e9}\u{5dc}", hebrew, false), (hebrew, hebrew, true)]
+    {
+        let home = Home::new();
+        home.claude("named", "/w/shop", &["a lantern", &format!("for {text} today")]);
+        let list = home.write("list.toml", format!("[[terms]]\nwords = [\"{word}\"]\nwhole_words = true\n"));
+        let got = refs(&home.serve(&["--exclude-file", &list.display().to_string()], &search(json!({}))).0);
+        assert_eq!(got.is_empty(), is_hidden, "{word} in {text}");
+    }
+}
+
+/// An accent can be a part of its letter or a character of its own.
+#[test]
+fn it_does_not_matter_how_an_accent_is_stored() {
+    let (whole, apart) = ("Caf\u{e9} Bay", "Cafe\u{301} Bay");
+    let mut wrong = Vec::new();
+    for text in [whole, apart] {
+        let home = Home::new();
+        let folder = home.path(text).display().to_string();
+        home.claude("word", "/w/shop", &["a lantern", &format!("for {text}")]);
+        home.claude("title", "/w/shop", &[&format!("{text} lantern")]);
+        home.claude("folder", &folder, &["a lantern"]);
+        home.claude("other", "/w/shop", &["a lantern for a cafe"]);
+        // A title counts for the first message, and a word for all.
+        let (bay, both) = (vec!["claude:other"], vec!["claude:other", "claude:word"]);
+        let mut lists = vec![(r"[[terms]]\npatterns = ['Cafe\x{301}\sBay']".replace(r"\n", "\n"), &bay)];
+        for rule in [whole, apart] {
+            lists.push((format!("[[terms]]\nwords = [\"{rule}\"]"), &bay));
+            lists.push((format!("[[terms]]\nwhole_words = true\nwords = [\"{rule}\"]"), &bay));
+            lists.push((format!("[[terms]]\npatterns = ['{rule}']"), &bay));
+            lists.push((format!("titles = [\"{rule}*\"]"), &both));
+        }
+        for class in ["[\u{e9}]", "[e\u{301}]", "[\u{e8}-\u{ea}]", "[\u{c9}x]"] {
+            lists.push((format!("[[terms]]\npatterns = ['caf{class} bay']"), &bay));
+        }
+        for (list, want) in lists {
+            let file = home.write("list.toml", format!("{list}\n")).display().to_string();
+            let v = home.serve(&["--exclude-file", &file], &search(json!({}))).0;
+            let got = refs(&v);
+            // The folder of one of them also has the name.
+            let got: Vec<&str> = got.iter().map(String::as_str).filter(|r| *r != "claude:folder").collect();
+            if got != *want {
+                wrong.push(format!("{text:?} {list:?}: {got:?}"));
+            }
+        }
+        for rule in [whole, apart] {
+            let file = home.write("list.toml", format!("folders = [\"{rule}\"]\n")).display().to_string();
+            let got = refs(&home.serve(&["--exclude-file", &file], &search(json!({}))).0);
+            if got.contains(&"claude:folder".to_owned()) || got.len() != 3 {
+                wrong.push(format!("{text:?} folder {rule:?}: {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A subagent can store the id of its session in another form than the session.
+#[test]
+fn an_id_with_an_accent_is_one_id_however_it_is_stored() {
+    for (own, told) in [("caf\u{e9}", "cafe\u{301}"), ("cafe\u{301}", "caf\u{e9}"), ("caf\u{e9}", "caf\u{e9}")] {
+        for (folder, text) in [("open", "for Juniper Bay"), ("closed", "for nobody"), ("open", "for nobody")] {
+            let home = Home::new();
+            ["open", "closed"].iter().for_each(|f| std::fs::create_dir_all(home.path(f)).unwrap());
+            let place = |f: &str| home.path(f).canonicalize().unwrap().display().to_string();
+            home.claude(own, &place(folder), &["a lantern", text]);
+            let agent = claude(&place("open"), &["a lantern"]).replacen(
+                '{',
+                &format!("{{\"isSidechain\":true,\"sessionId\":\"{told}\",\"agentId\":\"x\","),
+                1,
+            );
+            home.write(".claude/projects/p/agent-x.jsonl", agent);
+            let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+            let args = ["--only-under", &place("open"), "--exclude-file", &list];
+            let got = refs(&home.serve(&args, &search(json!({}))).0);
+            let count = if (folder, text) == ("open", "for nobody") { 2 } else { 0 };
+            assert_eq!(got.len(), count, "{own:?} {told:?} {folder} {text}: {got:?}");
+        }
+    }
+}
