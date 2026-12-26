@@ -1449,7 +1449,7 @@ fn random_stores_match_independent_reference_judge() {
 }
 
 /// The known limit that docs/security.md names: encoders that do not escape their own
-/// sign. No decoder can read all that they write, so about 1 of 1,500 stores fails.
+/// sign. No decoder can read all that they write, so about 1 of 600 stores fails.
 /// `THREADGREP_SAFETY_STORES=6000 THREADGREP_SAFETY_REPORT=1` measures it.
 #[test]
 #[ignore = "a known limit: an encoder that leaves its own sign raw can destroy the name"]
@@ -1500,6 +1500,10 @@ fn run_stores(is_sloppy: bool) {
     // Every option alone and in pairs: a rule must not need a stricter one beside it.
     for one in 0..6 {
         modes.extend((one..6).map(|two| Mode::of(1 << one | 1 << two)));
+    }
+    if is_sloppy {
+        // The limit is one of the list, so without a list it cannot show.
+        modes.retain(|mode| mode.exclude);
     }
     let req = search_req();
 

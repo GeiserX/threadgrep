@@ -36,7 +36,7 @@ A version tag starts [the release workflow](../.github/workflows/release.yml). I
      cargo test --locked --test safety_generator random_stores_with_encoders -- --ignored --nocapture
    ```
 
-   Look at `Total failing stores`. About 4 of 6,000 are normal. Do not release if there are more than 12, or if the report has a line with `UNKNOWN`.
+   Look at `Total failing stores`. About 10 of 6,000 are normal. Do not release if there are more than 20, or if the report has a line with `UNKNOWN`.
 
    `cargo test --workspace -- --ignored --list` shows all ignored tests. If there is a third one, add it here.
 6. Merge this in a pull request.
