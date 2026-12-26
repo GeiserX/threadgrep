@@ -82,8 +82,8 @@ pub struct Gate<'a> {
     families: Families,
     /// For each family, its records as a job and an id.
     members: HashMap<usize, Vec<(usize, String)>>,
-    /// For each family, the names of which there is no record.
-    absent: HashMap<usize, Vec<String>>,
+    /// For each family, the names of its conversations, also of those without a record.
+    names: HashMap<usize, Vec<String>>,
     /// Conversations that the survey left out, wholly or in part.
     pub excluded: u64,
     /// Conversations and messages that it did not leave out, for each source.
@@ -195,7 +195,7 @@ impl<'a> Gate<'a> {
                 .and_then(|folder| Facts::open(folder, ctx)),
             families: Families::default(),
             members: HashMap::new(),
-            absent: HashMap::new(),
+            names: HashMap::new(),
             excluded: 0,
             counts: BTreeMap::new(),
         };
@@ -370,11 +370,8 @@ impl<'a> Gate<'a> {
                 members.push((r.job, id));
             }
         }
-        let own: HashSet<&str> = records.iter().map(|r| r.names[0].as_str()).collect();
         for (name, family) in self.families.names() {
-            if !own.contains(name) {
-                self.absent.entry(family).or_default().push(name.to_owned());
-            }
+            self.names.entry(family).or_default().push(name.to_owned());
         }
         self.excluded = out.len() as u64;
         Ok(())
@@ -545,22 +542,23 @@ impl<'a> Gate<'a> {
         new: impl Fn() -> T + Sync,
         visit: impl Fn(&Job, Conversation, Left, &mut T) + Sync,
     ) -> Vec<Option<Vec<T>>> {
+        // A database can have something about a conversation whose record is in another
+        // one or nowhere. A file of one conversation speaks for itself alone.
+        let mut shared: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (job, (source, unit)) in self.jobs.iter().enumerate() {
+            let adapter = &self.all[*source].adapter;
+            if adapter.archive_files().is_none() && adapter.id_in_name(unit).is_none() && adapter.owners(unit).is_none()
+            {
+                shared.entry(adapter.id()).or_default().push(job);
+            }
+        }
         let mut work: Vec<(usize, usize, &str)> = Vec::new();
         for (at, family) in families.iter().enumerate() {
             let own = self.members.get(family).into_iter().flatten();
             work.extend(own.map(|(job, id)| (at, *job, id.as_str())));
-            // A database can have something about a conversation without a record. A
-            // file of one conversation speaks for itself alone.
-            for (source, id) in self.absent.get(family).into_iter().flatten().filter_map(|n| n.split_once(':')) {
-                let holds = |(i, u): &&Job| {
-                    let adapter = &self.all[*i].adapter;
-                    adapter.id() == source
-                        && adapter.archive_files().is_none()
-                        && adapter.id_in_name(u).is_none()
-                        && adapter.owners(u).is_none()
-                };
-                let jobs = self.jobs.iter().enumerate().filter(|(_, job)| holds(job));
-                work.extend(jobs.map(|(job, _)| (at, job, id)));
+            for (source, id) in self.names.get(family).into_iter().flatten().filter_map(|n| n.split_once(':')) {
+                let jobs = shared.get(source).into_iter().flatten();
+                work.extend(jobs.filter(|job| !self.is_member(*family, **job, id)).map(|job| (at, *job, id)));
             }
         }
         work.sort_by_key(|(_, job, _)| std::cmp::Reverse(self.jobs[*job].1.size));
@@ -577,15 +575,18 @@ impl<'a> Gate<'a> {
                         }
                         let mut own = new();
                         let (family, (source, unit)) = (families[*at], &self.jobs[*job]);
+                        let is_member = self.is_member(family, *job, id);
                         let mut older = self.older[*source].get(&unit.path).into_iter().flatten();
                         let is_clear = self.is_clear(
                             family,
                             *source,
                             unit,
-                            (id, told.get(job)),
+                            (id, is_member, told.get(job)),
                             Some(&mut |c, left| visit(&self.jobs[*job], c, left, &mut own)),
                         );
-                        if is_clear && older.all(|unit| self.is_clear(family, *source, unit, (id, None), None)) {
+                        if is_clear
+                            && older.all(|unit| self.is_clear(family, *source, unit, (id, is_member, None), None))
+                        {
                             done[*at].lock().unwrap_or_else(|e| e.into_inner()).push(own);
                         } else {
                             closed[*at].store(true, Ordering::Relaxed);
@@ -625,6 +626,11 @@ impl<'a> Gate<'a> {
         told
     }
 
+    /// Whether the survey saw a record of this conversation in this file.
+    fn is_member(&self, family: usize, job: usize, id: &str) -> bool {
+        self.members.get(&family).is_some_and(|own| own.iter().any(|(j, i)| *j == job && i == id))
+    }
+
     /// True when the time limit ended a check.
     pub fn was_stopped(&self) -> bool {
         self.quiet.was_stopped()
@@ -637,7 +643,7 @@ impl<'a> Gate<'a> {
         family: usize,
         source: usize,
         unit: &Unit,
-        (id, told): (&str, Option<&Ctx>),
+        (id, is_member, told): (&str, bool, Option<&Ctx>),
         mut visit: Option<&mut dyn FnMut(Conversation, Left)>,
     ) -> bool {
         let adapter = &self.all[source].adapter;
@@ -666,9 +672,7 @@ impl<'a> Gate<'a> {
         }
         if found.is_empty() {
             // Its folder is not known. A record that the survey saw is gone now.
-            let absent = self.absent.get(&family).into_iter().flatten();
-            let is_absent = absent.filter_map(|n| n.split_once(':')).any(|n| n == (adapter.id(), id));
-            return is_absent && !self.list.as_ref().is_some_and(|l| l.hides(&[], &ctx.heard_about(id)));
+            return !is_member && !self.list.as_ref().is_some_and(|l| l.hides(&[], &ctx.heard_about(id)));
         }
         let files = ways_to(unit.file(), &self.aliases[source]);
         for mut c in found {
