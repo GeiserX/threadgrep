@@ -310,3 +310,105 @@ fn hide_parents_alone_hides_in_show() {
     let (show_v, show_c) = home.serve(&args, &show_req);
     assert_eq!(show_c, 2, "show leaked parent when --hide-parents was the only rule: {show_v:#}");
 }
+
+/// Finding 9 (High): `Beside::new` (`src/sources/mod.rs:841`)
+/// skips any file matching `name.starts_with("agent-") && name.contains(".jsonl")` anywhere
+/// inside a session's side folder (not only under `subagents/`), and for ALL `records_while`
+/// tools (not only Claude). As a result:
+/// - Claude tool results at `<session>/tool-results/agent-output.jsonl` (and `agent-report.jsonl.txt`)
+///   are skipped by `Beside::new` and not linked to `<session>`.
+/// - Codex side files at `<rollout>/agent-output.jsonl` are skipped by `Beside::new` and never
+///   matched by Codex's `rollout-*.jsonl` glob, so they are never checked at all.
+#[test]
+fn beside_side_files_named_agent_jsonl_are_checked() {
+    let home = Home::new();
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let open_str = open.canonicalize().unwrap().display().to_string();
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+
+    home.claude("cr-txt", &open_str, &["a lantern"]);
+    home.write(".claude/projects/p/cr-txt/tool-results/agent-report.jsonl.txt", "secret Juniper Bay\n");
+
+    home.claude("cr-jsonl", &open_str, &["a lantern"]);
+    home.write(
+        ".claude/projects/p/cr-jsonl/tool-results/agent-output.jsonl",
+        "{\"type\":\"note\",\"text\":\"secret Juniper Bay\"}\n",
+    );
+
+    let cid = "00000000-0000-4000-8000-000000000077";
+    let codex_body = format!(
+        "{}\n{}\n",
+        json!({"type": "session_meta", "timestamp": "2030-01-02T10:00:00.000Z", "payload": {"id": cid, "cwd": open_str, "source": "cli"}}),
+        json!({"type": "response_item", "timestamp": "2030-01-02T10:00:01.000Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "a lantern"}]}}),
+    );
+    home.write(&format!(".codex/sessions/2030/01/02/rollout-2030-01-02T10-00-00-{cid}.jsonl"), codex_body);
+    home.write(
+        &format!(".codex/sessions/2030/01/02/rollout-2030-01-02T10-00-00-{cid}/agent-output.jsonl"),
+        "secret Juniper Bay\n",
+    );
+
+    let (v, code) = home.serve(
+        &[
+            "--only-under",
+            &open_str,
+            "--exclude-file",
+            &list,
+            "--strict",
+            "--hide-parents",
+            "--no-subagents",
+            "--set",
+            "sources.t3code.enabled=false",
+        ],
+        &search_lantern(),
+    );
+    assert_eq!(code, 0, "{v:#}");
+    assert!(refs(&v).is_empty(), "side files named agent-*.jsonl leaked parent conversations: {v:#}");
+}
+
+/// Finding 10 (High): `Qwen::read` (`src/sources/qwen.rs:187`)
+/// returns immediately on `name == "journal" || name.contains('.')` without reading or calling
+/// `ctx.hear`. A Qwen subagent file with a dot in its stem (e.g. `subagents/q1/agent-v1.0.jsonl`)
+/// is never checked by `Qwen::read` or `Beside::new`, leaking its parent `qwen:q1`.
+#[test]
+fn qwen_subagent_with_dot_in_stem_is_checked() {
+    let home = Home::new();
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let open_str = open.canonicalize().unwrap().display().to_string();
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+
+    let q_parent = json!({
+        "type": "user",
+        "sessionId": "q1",
+        "cwd": open_str,
+        "timestamp": "2030-01-02T10:00:00.000Z",
+        "message": {"parts": [{"text": "a lantern"}]}
+    });
+    let q_sub = json!({
+        "type": "user",
+        "sessionId": "q1",
+        "cwd": open_str,
+        "timestamp": "2030-01-02T10:01:00.000Z",
+        "message": {"parts": [{"text": "a lantern in Juniper Bay"}]}
+    });
+    home.write(".qwen/projects/-work/chats/q1.jsonl", format!("{q_parent}\n"));
+    home.write(".qwen/projects/-work/subagents/q1/agent-v1.0.jsonl", format!("{q_sub}\n"));
+
+    let (v, code) = home.serve(
+        &[
+            "--only-under",
+            &open_str,
+            "--exclude-file",
+            &list,
+            "--strict",
+            "--hide-parents",
+            "--no-subagents",
+            "--set",
+            "sources.t3code.enabled=false",
+        ],
+        &search_lantern(),
+    );
+    assert_eq!(code, 0, "{v:#}");
+    assert!(refs(&v).is_empty(), "Qwen subagent with dot in stem leaked parent qwen:q1: {v:#}");
+}
