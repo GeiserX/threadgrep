@@ -293,12 +293,26 @@ fn unescaped(text: &str, step: Step) -> Option<String> {
     (from > 0).then(|| out + &text[from..])
 }
 
+/// Whether the sign at the start begins an escape whose own digits or name are escaped,
+/// as in `%7&#56;`.
+fn is_unfinished(text: &str) -> bool {
+    let (rest, most) = match text.as_bytes() {
+        [b'%', b'u', rest @ ..] => (rest, 3),
+        [b'%', rest @ ..] => (rest, 1),
+        [b'&', rest @ ..] => (rest, 32),
+        _ => return false,
+    };
+    let len = rest.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'#').count();
+    len <= most && rest.get(len).is_some_and(|b| matches!(b, b'&' | b'%' | b'\\'))
+}
+
 /// True when the order in which the kinds of escapes are resolved can matter:
 ///
 /// - An entity by number or `&amp` has no `;`, which can also be escaped itself.
 /// - A backslash, also an escaped one, is right before another escape. `\%75` can be
 ///   `u` with a useless backslash, or the backslash belongs to what is below, as in
-///   `\u004a`. In the same way, `\\x75` can begin with a second backslash.
+///   `\u004a`. In the same way, `\\x75` can begin with a second backslash. The digits of
+///   the other escape can be escaped themselves, as in `\%7&#53;`.
 /// - One of several kinds stands for the sign of an escape. All that is below must
 ///   then be resolved at the same time.
 fn is_ambiguous(text: &str) -> bool {
@@ -331,7 +345,9 @@ fn is_ambiguous(text: &str) -> bool {
         if is_raw && escape(&text[next + 1..], Step::Numbers).is_some() {
             return true;
         }
-        if (is_raw && len == 2 || piece == "\\") && after.is_some_and(|b| *b == b'\\' || any(&text[at..]).is_some()) {
+        if (is_raw && len == 2 || piece == "\\")
+            && after.is_some_and(|b| *b == b'\\' || any(&text[at..]).is_some() || is_unfinished(&text[at..]))
+        {
             return true;
         }
     }
@@ -1758,5 +1774,29 @@ mod tests {
         for bad in ["", "# nothing", "words = 1", "[[terms]]\npatterns = ['(']"] {
             assert!(load(Some(bad)).is_err(), "{bad}");
         }
+    }
+
+    /// Three correct levels, where the last one writes only a digit of the code below.
+    #[test]
+    fn a_backslash_stays_before_a_code_whose_digits_are_escaped() {
+        let ex = list("[[terms]]\nwords = [\"Cedar Creek\"]");
+        for text in [
+            r"cedar\%7&#56;2Fcreek",
+            r"cedar\%&#55;82Fcreek",
+            r"cedar\%7&#56;&#50;Fcreek",
+            r"c\%7&#56;65dar creek",
+            r"c\%&#55;5&#48;065dar creek",
+            r"c\%u00&#55;865dar creek",
+            r"c\%7\u003865dar creek",
+            r"c\&#x7&#56;;65dar creek",
+            r"c\&#12&#48;;65dar creek",
+            r"c\&#0012&#48;;65dar creek",
+            r"c\%7%3865dar creek",
+        ] {
+            assert!(!ex.listen(text, Spot::Whole, &Heard::default()).is_empty(), "{text}");
+            let record = serde_json::json!({ "a": text }).to_string();
+            assert!(!ex.listen(&record, Spot::Whole, &Heard::default()).is_empty(), "{record}");
+        }
+        assert!(ex.listen(r"cedar\%7&#56;2Fcreel", Spot::Whole, &Heard::default()).is_empty());
     }
 }
