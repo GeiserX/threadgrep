@@ -11,7 +11,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const COMMAND_TIME: Duration = Duration::from_secs(10);
 const MAX_LIST: u64 = 64 << 20;
@@ -117,25 +117,30 @@ fn output(words: &[String], env: &Env) -> Result<String, String> {
         let mut text = String::new();
         let read = stdout.take(MAX_LIST + 1).read_to_string(&mut text).map(|_| text);
         let is_large = read.as_ref().is_ok_and(|t| t.len() as u64 > MAX_LIST);
-        let ended = if is_large { Ok(false) } else { child.wait().map(|status| status.success()) };
-        let _ = tx.send((read, is_large, ended));
+        let _ = tx.send((read, is_large));
     });
-    let stop = || {
+    let deadline = Instant::now() + COMMAND_TIME;
+    let got = rx.recv_timeout(COMMAND_TIME);
+    let status = loop {
+        match child.try_wait() {
+            Ok(None) if matches!(got, Ok((_, false))) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(status) => break status,
+            Err(_) => break None,
+        }
+    };
+    if status.is_none() || !matches!(got, Ok((_, false))) {
+        // Something that it started can hold the output open.
         let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
-    };
-    let Ok((text, is_large, ended)) = rx.recv_timeout(COMMAND_TIME) else {
-        stop();
-        return Err(fail("took more than 10 seconds"));
-    };
-    if is_large {
-        stop();
-        return Err(fail("printed too much"));
+        let _ = child.wait();
     }
-    let text = text.map_err(|e| fail(&e.to_string()))?;
-    if !ended.unwrap_or(false) {
-        return Err(fail("failed"));
+    match (got, status) {
+        (Ok((_, true)), _) => Err(fail("printed too much")),
+        (Err(_), _) | (_, None) => Err(fail("took more than 10 seconds")),
+        (Ok((text, _)), Some(status)) if status.success() => text.map_err(|e| fail(&e.to_string())),
+        _ => Err(fail("failed")),
     }
-    Ok(text)
 }
 
 #[cfg(test)]

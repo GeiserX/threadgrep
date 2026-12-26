@@ -576,9 +576,13 @@ pub fn env_name(key: &str) -> String {
 }
 
 /// Reads the text of a flag or a variable as the type that the setting has.
-fn typed(sample: Option<&Value>, text: &str) -> Value {
+fn typed(key: &str, sample: Option<&Value>, text: &str) -> Value {
     let parsed = || toml::from_str::<toml::Table>(&format!("v = {text}")).ok().and_then(|mut t| t.remove("v"));
     match sample {
+        // A path, or a command as a list.
+        Some(Value::String(_)) if key == "serve.login_of" => {
+            parsed().filter(Value::is_array).unwrap_or_else(|| Value::String(text.to_owned()))
+        }
         Some(Value::String(_)) => Value::String(text.to_owned()),
         Some(Value::Array(_)) => match parsed() {
             Some(list @ Value::Array(_)) => list,
@@ -599,7 +603,7 @@ pub fn parse_set(text: &str) -> Result<Override, String> {
     let (key, value) = text.split_once('=').ok_or_else(|| format!("--set {text}: write it as key=value"))?;
     let key = key.trim();
     let singles = single_settings();
-    Ok((key.to_owned(), typed(singles.get(key), value.trim()), format!("--set {key}")))
+    Ok((key.to_owned(), typed(key, singles.get(key), value.trim()), format!("--set {key}")))
 }
 
 fn put(table: &mut toml::Table, key: &str, value: Value) -> Result<(), String> {
@@ -684,7 +688,7 @@ pub fn merge(
         for (key, sample) in &singles {
             let name = env_name(key);
             if let Some(text) = env.vars.get(&name) {
-                put(&mut table, key, typed(Some(sample), text))?;
+                put(&mut table, key, typed(key, Some(sample), text))?;
                 check_one(key, &table).map_err(|e| format!("{name}: {e}"))?;
                 origins.insert(key.clone(), Origin::Env(name));
             }
