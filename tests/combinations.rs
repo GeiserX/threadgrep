@@ -442,6 +442,22 @@ fn a_broken_link_hides_only_its_own_conversation() {
     }
 }
 
+/// A hidden fork does not hide its origin, also when there is an older state of it.
+#[test]
+fn an_older_state_of_a_hidden_fork_leaves_the_origin() {
+    let s = site();
+    let from = json!({"forkedFrom": {"sessionId": "s1"}});
+    s.session("s1", "open", json!({}));
+    s.session("fork", "open", from.clone());
+    let logins = s.write("logins", "claude:s1 me\nclaude:fork other\n");
+    let rules = ["--only-login", "me", "--login-of", &logins];
+    assert_eq!(s.found(&rules), ["claude:s1"], "the control");
+    let older = s.lines("open", from, "a lantern");
+    s.home.write("packs/fork.1.tar.gz", pack(&[("fork.jsonl", &older, 10)]));
+    assert_eq!(s.found(&rules), ["claude:s1"]);
+    assert_eq!(s.ask(&rules, &show("claude:s1")).1, 0);
+}
+
 /// With a folder rule alone, a damaged line hides nothing, in a search and in `show`.
 #[test]
 fn a_damaged_line_counts_the_same_for_show() {
@@ -763,14 +779,15 @@ fn hidden(talks: &[Talk], r: &Rules) -> Vec<bool> {
         }
         i
     };
-    let closes = |t: &Talk| {
+    let closes = |j: usize| {
+        let t = &talks[j];
         t.is_damaged
             || r.list && (t.name != Name::None || t.older == 2)
-            || t.older == 3 && (r.strict || r.under)
+            || t.older == 3 && (r.strict || r.under) && !goes_up[j]
             || t.older == 4
     };
     for (i, out) in out.iter_mut().enumerate() {
-        *out |= talks.iter().enumerate().any(|(j, t)| root(j) == root(i) && closes(t));
+        *out |= (0..talks.len()).any(|j| root(j) == root(i) && closes(j));
         *out |= r.no_agents && is_agent(i);
     }
     out

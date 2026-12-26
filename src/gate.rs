@@ -80,6 +80,8 @@ pub struct Gate<'a> {
     /// Not with totals: these count the messages.
     facts: Option<Facts>,
     families: Families,
+    /// The names that a rule about folders or logins or strict mode hides already.
+    barred: HashSet<String>,
     /// For each family, its records as a job and an id.
     members: HashMap<usize, Vec<(usize, String)>>,
     /// For each family, the names of its conversations, also of those without a record.
@@ -194,6 +196,7 @@ impl<'a> Gate<'a> {
                 .filter(|folder| is_guarded && !policy.totals && !folder.is_empty())
                 .and_then(|folder| Facts::open(folder, ctx)),
             families: Families::default(),
+            barred: HashSet::new(),
             members: HashMap::new(),
             names: HashMap::new(),
             excluded: 0,
@@ -374,6 +377,7 @@ impl<'a> Gate<'a> {
             self.names.entry(family).or_default().push(name.to_owned());
         }
         self.excluded = out.len() as u64;
+        self.barred = barred.into_iter().map(str::to_owned).collect();
         Ok(())
     }
 
@@ -684,7 +688,9 @@ impl<'a> Gate<'a> {
             let judged = self.in_projects(&c);
             let (is_barred, is_nobody) = self.is_barred(&c, known, &files);
             let is_agent = c.id != id;
-            let counts = if is_agent { self.policy.hide_parents } else { visit.is_none() };
+            // What such an older state can hide is hidden already, except above a subagent.
+            let is_settled = self.barred.contains(&c.key()) && !c.subagent && !known.iter().any(|l| l.subagent);
+            let counts = if is_agent { self.policy.hide_parents } else { visit.is_none() && !is_settled };
             if counts
                 && (is_barred
                     || is_nobody && !is_agent
