@@ -1,0 +1,119 @@
+[[topic]]
+id = "sourdough-flat"
+split = "tune"
+language = "en"
+title = "Sourdough comes out flat"
+messages = [
+  "My sourdough is flat like a pancake every time. 500 g flour, 375 g water, 100 g starter, overnight on the counter at 26 °C.",
+  "Twelve hours at 26 degrees is too long. The dough is overproofed: the gluten breaks down and cannot hold the gas any more.",
+  "How do I know when it's ready?",
+  "When it has grown by about half, not doubled. At 26 degrees that is after four to five hours. Then shape it and put it in the fridge overnight.",
+  "Much better, it has a real ear now!",
+  "Then try 350 g of water next. A slightly drier dough is easier to shape while you practise.",
+]
+[topic.sibling]
+title = "Sourdough is gummy inside"
+messages = [
+  "My sourdough rises well but is gummy inside. 500 g flour, 375 g water, 100 g starter, 35 minutes at 230 °C.",
+  "It was cut too early or baked too short. The inside should reach 97 degrees.",
+  "I cut it after ten minutes, it smells so good.",
+  "Wait two hours, as the crumb sets while it cools. And give it ten more minutes in the oven without the lid.",
+]
+[topic.queries]
+exact = "sourdough overproofed gluten fridge overnight starter"
+phrase = "cannot hold the gas any more"
+vague = "homemade bread doesn't rise and spreads out in the oven"
+typo = "sourdogh flatt overprofed"
+order = "doubling dough, shaping drier loaves, flat pancakes"
+cross = "el pan de masa madre me sale plano"
+sibling = "sourdough 26 degrees grown by about half"
+
+[[topic]]
+id = "trip-lisbon-kids"
+split = "held-out"
+language = "en"
+title = "Five days in Lisbon with two small kids"
+messages = [
+  "We go to Lisbon for five days in April with kids of 3 and 6. No car. Not more than one big thing per day, please.",
+  "Day 1 the aquarium in the morning, day 2 Belém with the big lawn and custard tarts, day 3 the train to the beach in Cascais, day 4 a tram ride and a playground, day 5 the zoo.",
+  "The hills with a pushchair?",
+  "Bring a carrier. Alfama is steps and cobbles. Take tram 28 before 9, later you stand for an hour. Stay near the Alameda metro, because that part is flat and has lifts.",
+  "Rain plan?",
+  "The science museum Pavilhão do Conhecimento, next to the aquarium. Buy both tickets together, that saves about 6 euros per adult.",
+]
+[topic.sibling]
+title = "Five days in Porto without kids"
+messages = [
+  "We go to Porto for five days in April, only the two of us. No car. We like wine and walking.",
+  "Two days in the city, one in the Douro valley by train to Pinhão, one by the sea in Foz, and one day without a plan.",
+  "Which side of the train?",
+  "On the right when you go there, since the river is on that side after Mosteirô. Taste wine at a small estate and not in the big cellars.",
+]
+[topic.queries]
+exact = "Lisbon kids aquarium tram Cascais pushchair"
+phrase = "Alfama is steps and cobbles"
+vague = "family holiday in the Portuguese capital, easy on little legs"
+typo = "lisbonn kidds aquarim"
+order = "riding trams before 9, beaches by train, playgrounds, one thing per day"
+cross = "cinco días en Lisboa con dos niños pequeños"
+sibling = "April five days no car near the Alameda metro"
+
+[[topic]]
+id = "tomato-leaves-yellow"
+split = "tune"
+language = "en"
+title = "Tomato leaves turn yellow from the bottom"
+messages = [
+  "The lower leaves of my balcony tomatoes turn yellow, the veins stay green. They are in 10 litre pots, and I water them each evening.",
+  "Yellow between green veins on old leaves is a lack of magnesium. In small pots daily watering washes it out.",
+  "Can I use Epsom salt?",
+  "Yes, one tablespoon in 5 litres of water, sprayed on the leaves every two weeks, three times. The yellow leaves will not recover, look at the new ones.",
+  "The new ones are green now.",
+  "Next year take 20 litre pots and feed them from the first fruit on. That prevents most of it.",
+]
+[topic.sibling]
+title = "Tomatoes have black bottoms"
+messages = [
+  "My balcony tomatoes have black, sunken spots at the bottom of the fruit. They are in 10 litre pots, and I water them when I think of it.",
+  "That is blossom end rot. The plant gets too little calcium because the soil dries out in between.",
+  "So more fertiliser?",
+  "No, regular water. Each morning, the same amount, with straw on top. The affected fruit can still be eaten if you cut the spot off.",
+]
+[topic.queries]
+exact = "tomatoes yellow leaves veins magnesium Epsom salt"
+phrase = "daily watering washes it out"
+vague = "vegetables on the terrace lose their colour, some nutrient is missing"
+typo = "tomatos yelow leafs magnesum"
+order = "greening of new leaves, spraying salt, watering each evening"
+cross = "las hojas de los tomates del balcón se ponen amarillas"
+sibling = "balcony tomatoes tablespoon sprayed every two weeks"
+
+[[topic]]
+id = "guitar-practice-plan"
+split = "held-out"
+language = "en"
+title = "Practice plan for fingerstyle guitar"
+messages = [
+  "I have 20 minutes a day for the guitar and want to play Blackbird by Christmas. I know the open chords.",
+  "Week 1 to 3 only the thumb: a steady alternating bass on G, C and D at 60 bpm. Week 4 to 6 add the index and middle finger on the off-beat.",
+  "When do I start with the song itself?",
+  "In week 7, two bars at a time, at half the speed. The stretch in bar 3 is the hard part. Practise it for the first five minutes, when your hand is fresh.",
+  "My ring finger hurts after ten minutes.",
+  "Then stop at once. Lower the thumb behind the neck, and ask a teacher to look at your wrist once. Pain is not part of the plan.",
+]
+[topic.sibling]
+title = "Changing chords faster on the guitar"
+messages = [
+  "I have 20 minutes a day for the guitar. My changes from C to F are too slow, the song always stops there.",
+  "Do one-minute changes: count how often you get from C to F in 60 seconds and write it down each day.",
+  "I'm at 14.",
+  "At 40 it is enough for most songs. Use the small F without the barre until then. The big one comes by itself later.",
+]
+[topic.queries]
+exact = "guitar Blackbird thumb alternating bass practice"
+phrase = "Pain is not part of the plan"
+vague = "learning to pluck a famous tune on six strings before the holidays"
+typo = "guitarr fingerstlye blakbird"
+order = "practising bars at half speed, thumbs first, hurting fingers"
+cross = "plan de práctica para tocar la guitarra con los dedos"
+sibling = "20 minutes a day guitar 60 bpm off-beat"

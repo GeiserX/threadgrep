@@ -1,0 +1,129 @@
+# Things that no conversation contains. They sound like the corpus and share
+# common words with it.
+
+[[query]]
+split = "tune"
+text = "checkout coupon stacking with loyalty points"
+[[query]]
+split = "held-out"
+text = "GraphQL subscription drops messages behind the proxy"
+[[query]]
+split = "tune"
+text = "migrate the payment service from Stripe to Adyen"
+[[query]]
+split = "held-out"
+text = "Kafka consumer lag alert keeps firing at night"
+[[query]]
+split = "tune"
+text = "why does the iPad app rotate the map upside down"
+[[query]]
+split = "held-out"
+text = "Elasticsearch shard is unassigned after the upgrade"
+[[query]]
+split = "tune"
+text = "rename the billing database in production"
+[[query]]
+split = "held-out"
+text = "signing the Windows installer with a hardware token"
+[[query]]
+split = "tune"
+text = "Bluetooth heart rate monitor disconnects from the watch"
+[[query]]
+split = "held-out"
+text = "export the customer list to Salesforce every night"
+[[query]]
+split = "tune"
+text = "drone battery swells after charging"
+[[query]]
+split = "held-out"
+text = "convert the podcast recording to text with speaker names"
+[[query]]
+split = "tune"
+text = "LDAP group sync removes administrators"
+[[query]]
+split = "held-out"
+text = "wedding seating plan for 80 guests"
+[[query]]
+split = "tune"
+text = "Kerberos ticket expired on the build server"
+[[query]]
+split = "held-out"
+text = "PDF export cuts off the last column of the table"
+[[query]]
+split = "tune"
+text = "barcode scanner types the wrong keyboard layout"
+[[query]]
+split = "held-out"
+text = "how to descale the coffee machine"
+[[query]]
+split = "tune"
+text = "Unity shader shows pink materials after an update"
+[[query]]
+split = "held-out"
+text = "RTL layout for the Arabic version of the website"
+[[query]]
+split = "tune"
+text = "gRPC deadline exceeded between two services"
+[[query]]
+split = "held-out"
+text = "price of a used electric cargo bike"
+[[query]]
+split = "tune"
+text = "Snowflake warehouse never suspends itself"
+[[query]]
+split = "held-out"
+text = "captcha solver for the ticket shop"
+[[query]]
+split = "tune"
+text = "knitting pattern for a baby blanket"
+[[query]]
+split = "held-out"
+text = "SAML login loops forever in Internet Explorer"
+[[query]]
+split = "tune"
+text = "podman rootless containers cannot bind port 80"
+[[query]]
+split = "held-out"
+text = "translate the employee handbook into Polish"
+[[query]]
+split = "tune"
+text = "solar panel inverter reports a grid fault"
+[[query]]
+split = "held-out"
+text = "Webpack bundle contains two copies of React"
+[[query]]
+split = "tune"
+text = "cómo configurar la impresora fiscal del restaurante"
+[[query]]
+split = "held-out"
+text = "el lector de huellas no reconoce a los empleados"
+[[query]]
+split = "tune"
+text = "contrato de alquiler para un local comercial"
+[[query]]
+split = "held-out"
+text = "receta de croquetas de jamón de la abuela"
+[[query]]
+split = "tune"
+text = "GDPR data export request from a former employee"
+[[query]]
+split = "held-out"
+text = "vector database for semantic search over contracts"
+[[query]]
+split = "tune"
+text = "marathon training plan with a knee injury"
+[[query]]
+split = "held-out"
+text = "Prometheus runs out of disk because of label cardinality"
+[[query]]
+split = "tune"
+text = "piano tuning app shows the wrong pitch"
+[[query]]
+split = "held-out"
+text = "cancel the gym membership by letter"
+[[query]]
+split = "tune"
+text = "quarterly tax return for a limited company"
+[[query]]
+split = "held-out"
+text = "smart lock opens by itself at three in the morning"

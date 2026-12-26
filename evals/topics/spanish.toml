@@ -1,0 +1,299 @@
+[[topic]]
+id = "es-facturas-iva"
+split = "tune"
+language = "es"
+title = "El IVA de las facturas no cuadra por un céntimo"
+messages = [
+  "Hay facturas en las que el total no coincide con la suma de las líneas por un céntimo. El cálculo está en `factura.py`.",
+  "Se redondea el IVA en cada línea y después se suma. Con tres líneas de 0,335 € el error ya llega a un céntimo.",
+  "¿Y qué es lo correcto?",
+  "Sumar primero las bases de cada tipo de IVA y redondear una sola vez al final. Además he cambiado `float` por `Decimal`, porque 0,1 no se puede representar exactamente.",
+  "¿Afecta a las facturas ya enviadas?",
+  "No las toco. Las nuevas usan el cálculo nuevo desde la serie 2026-B, y hay una prueba con las 118 facturas que fallaban.",
+]
+[topic.sibling]
+title = "El IVA reducido no se aplica a los libros"
+messages = [
+  "Las facturas de libros salen con el 21 % de IVA y debería ser el 4 %. El cálculo está en `factura.py`.",
+  "El tipo de IVA se busca por categoría, y la categoría 'Libros' lleva una tilde de más en la tabla de configuración.",
+  "¿Cuántas facturas son?",
+  "Son 26. He preparado las rectificativas y ahora la búsqueda falla con un aviso si la categoría no existe, en vez de usar el 21 %.",
+]
+[topic.queries]
+exact = "facturas IVA redondear céntimo Decimal"
+phrase = "redondear una sola vez al final"
+vague = "los importes de los recibos fallan por muy poco cuando hay varios productos"
+typo = "facutras iva redondeo centimo"
+order = "sumando líneas y redondeando el IVA, totales que no coinciden"
+cross = "invoice totals are off by one cent because VAT is rounded per line"
+sibling = "IVA factura.py serie 2026-B"
+
+[[topic]]
+id = "es-huerto-riego"
+split = "held-out"
+language = "es"
+title = "Riego automático del huerto con Raspberry Pi"
+messages = [
+  "Quiero que la Raspberry Pi riegue el huerto sola, pero no si ha llovido. Tengo una electroválvula de 24 V y un relé.",
+  "Se puede consultar la lluvia de las últimas 24 horas en una estación cercana y saltar el riego si han caído más de 5 mm.",
+  "¿Y si la Raspberry se cuelga con la válvula abierta?",
+  "Ese es el riesgo de verdad: se inundaría el huerto. He puesto un temporizador físico que corta a los 20 minutos, y una válvula que se cierra sin corriente.",
+  "Perfecto. ¿A qué hora conviene regar?",
+  "A las seis de la mañana, así se evapora menos y las hojas se secan pronto. Está en `riego.timer`.",
+]
+[topic.sibling]
+title = "La Raspberry Pi del huerto pierde la conexión"
+messages = [
+  "La Raspberry Pi del huerto pierde el WiFi casi todas las tardes, y entonces no veo el riego en el móvil.",
+  "La caja está al sol y el procesador llega a 82 grados. Con ese calor baja la frecuencia y el WiFi se cae.",
+  "¿Un ventilador?",
+  "Mejor sombra y una caja blanca con rejillas. Desde que la moviste no pasa de 58 grados y no se ha vuelto a cortar.",
+]
+[topic.queries]
+exact = "Raspberry riego huerto electroválvula lluvia"
+phrase = "se inundaría el huerto"
+vague = "sistema para dar agua a las plantas solo cuando hace falta"
+typo = "rasberry riegoo huerto valbula"
+order = "regando temprano por la mañana, válvulas que cierran, lloviendo no"
+cross = "automatic garden watering that skips rainy days"
+sibling = "Raspberry huerto temporizador físico 20 minutos"
+
+[[topic]]
+id = "es-busqueda-tildes"
+split = "tune"
+language = "es"
+title = "La búsqueda no encuentra nombres con tilde"
+messages = [
+  "Si alguien busca 'garcia' en la aplicación no sale 'García'. La base de datos es Postgres 16.",
+  "`ILIKE` ignora las mayúsculas, pero no las tildes. Hace falta la extensión `unaccent` en los dos lados de la comparación.",
+  "¿Va a ser lento con 800.000 clientes?",
+  "Sin índice, sí. `unaccent` no es inmutable, así que la he envuelto en una función propia y he creado un índice GIN con trigramas. La búsqueda tarda 9 ms.",
+  "¿Y la eñe?",
+  "He sacado la ñ del diccionario, porque 'peña' y 'pena' son palabras distintas.",
+]
+[topic.sibling]
+title = "La búsqueda ordena mal los nombres"
+messages = [
+  "En la lista de clientes 'Álvarez' sale al final, después de 'Zapata'. La base de datos es Postgres 16.",
+  "La columna usa la ordenación `C`, que compara los bytes. Las letras con tilde van después de la z.",
+  "¿Hay que cambiar toda la base?",
+  "Solo esa columna: `collate \"es-x-icu\"`. Ahora Álvarez sale entre los primeros, y la ñ va después de la n.",
+]
+[topic.queries]
+exact = "búsqueda unaccent tildes índice trigramas Postgres"
+phrase = "son palabras distintas"
+vague = "al escribir un apellido sin acento no aparece la persona"
+typo = "busqeda unacent tlides"
+order = "comparando sin tildes, clientes buscados, extensiones de Postgres"
+cross = "search does not find customer names with accents"
+sibling = "búsqueda clientes la eñe fuera del diccionario"
+
+[[topic]]
+id = "es-despliegue-viernes"
+split = "held-out"
+language = "es"
+title = "Vuelta atrás automática si falla el despliegue"
+messages = [
+  "El viernes subimos una versión rota y tardamos 25 minutos en volver a la anterior. Quiero que eso sea automático.",
+  "Propongo un despliegue canario: primero el 5 % del tráfico durante diez minutos. Si los errores 5xx pasan del 1 %, se vuelve solo a la versión anterior.",
+  "¿Y las migraciones de la base de datos?",
+  "Tienen que valer para las dos versiones. Una columna se añade en una versión y la vieja se borra en la siguiente. He añadido una comprobación en CI que rechaza un `DROP COLUMN` junto con cambios de código.",
+  "¿Lo has probado?",
+  "Sí, subí a propósito una versión que siempre falla. La vuelta atrás tardó 70 segundos y la notó el 5 % de los usuarios.",
+]
+[topic.sibling]
+title = "El despliegue se queda esperando"
+messages = [
+  "El despliegue se queda parado en 'esperando' desde hace una hora. La versión anterior sigue funcionando.",
+  "El entorno de producción pide la aprobación de dos personas, y una de ellas está de vacaciones.",
+  "¿Podemos poner a un equipo?",
+  "Sí, ahora aprueba cualquiera del equipo de guardia. El despliegue terminó en cuatro minutos.",
+]
+[topic.queries]
+exact = "despliegue canario errores versión anterior tráfico"
+phrase = "una versión que siempre falla"
+vague = "publicar cambios poco a poco y deshacerlos sin intervención si algo va mal"
+typo = "desplige canarrio vuelta atras"
+order = "volviendo a versiones anteriores, errores que pasan del límite, migrando columnas"
+cross = "automatic rollback when a canary release has too many errors"
+sibling = "despliegue DROP COLUMN comprobación en CI"
+
+[[topic]]
+id = "es-declaracion-autonomo"
+split = "tune"
+language = "es"
+title = "Gastos de la oficina en casa para autónomos"
+messages = [
+  "Soy autónoma y trabajo en casa. ¿Qué parte de la luz puedo deducir? Uso una habitación de 12 m² en un piso de 80 m².",
+  "La habitación es el 15 % del piso, y de los suministros se admite el 30 % de esa parte. Es decir, el 4,5 % de la luz, del agua y de internet.",
+  "¡Qué poco! ¿Y la silla y la pantalla?",
+  "Esas sí, enteras, si solo las usas para trabajar. Lo que pasa de 300 € se amortiza en varios años. Guarda las facturas con tu NIF.",
+  "¿Me haces una hoja para el trimestre?",
+  "Está en `gastos-2T.ods`: una columna por tipo de gasto y la parte deducible ya calculada. Que la revise tu gestoría antes de presentar nada.",
+]
+[topic.sibling]
+title = "Cuota de autónomos según los ingresos"
+messages = [
+  "Soy autónoma y no sé qué cuota me toca este año. Gano unos 1.400 € netos al mes.",
+  "La cuota va por tramos según los ingresos netos. Se elige una previsión y al año siguiente se regulariza.",
+  "¿Y si me equivoco?",
+  "Si pagaste de menos, te piden la diferencia, sin recargo. Se puede cambiar de tramo seis veces al año, así que mira tus ingresos cada dos meses.",
+]
+[topic.queries]
+exact = "autónoma deducir luz habitación suministros"
+phrase = "la parte deducible ya calculada"
+vague = "qué puedo descontar de impuestos por trabajar desde mi piso"
+typo = "autonoma deduccir suminstros"
+order = "deduciendo gastos, trabajando en casa, sillas y pantallas amortizadas"
+cross = "home office expenses a freelancer can deduct from taxes"
+sibling = "autónoma 12 m² piso gastos-2T.ods"
+
+[[topic]]
+id = "es-app-bateria-gps"
+split = "held-out"
+language = "es"
+title = "La app de senderismo gasta mucha batería"
+messages = [
+  "La app de senderismo gasta un 18 % de batería por hora mientras graba la ruta. En iPhone y en Android.",
+  "Pide la posición cada segundo con la máxima precisión, y la pantalla del mapa se redibuja aunque esté apagada.",
+  "¿Cada cuánto haría falta?",
+  "Andando basta un punto cada 10 metros. He puesto `distanceFilter: 10` y el mapa se detiene cuando la app pasa a segundo plano.",
+  "¿Se pierde precisión en las curvas?",
+  "En la ruta de prueba, de 14 km, la diferencia fue de 90 metros. El consumo bajó al 5 % por hora.",
+]
+[topic.sibling]
+title = "La app de senderismo exagera el desnivel"
+messages = [
+  "La app de senderismo dice que he subido 1.900 metros en una ruta casi llana. En iPhone y en Android.",
+  "La altura del GPS baila unos metros en cada punto, y la app suma todas esas subidas pequeñas.",
+  "¿Hay algo mejor?",
+  "El barómetro del móvil, y contar solo cambios de más de 5 metros. La misma ruta sale ahora con 210 metros.",
+]
+[topic.queries]
+exact = "senderismo batería distanceFilter ruta mapa"
+phrase = "el mapa se detiene cuando la app"
+vague = "el móvil se queda sin carga cuando grabo una caminata por el monte"
+typo = "senderimso bateira gps"
+order = "grabando rutas, puntos cada pocos metros, mapas que se redibujan"
+cross = "hiking app drains the battery while recording a track"
+sibling = "app de senderismo consumo bajó 14 km 90 metros"
+
+[[topic]]
+id = "es-carta-comunidad"
+split = "tune"
+language = "es"
+title = "Carta a la comunidad por el ruido del ascensor"
+messages = [
+  "El ascensor hace un ruido horrible por la noche y mi dormitorio está al lado. Quiero escribir al presidente de la comunidad sin enfadar a nadie.",
+  "Empieza por los hechos: 'Desde el 3 de marzo el ascensor vibra al parar en el cuarto. Entre las 23:00 y las 7:00 lo he anotado 41 veces'. Después, una petición concreta.",
+  "¿Qué pido?",
+  "Que el técnico revise las guías y los topes de goma antes de fin de mes, y que se incluya en el orden del día de la próxima junta. Adjunta la lista con las horas.",
+  "¿Menciono la ley del ruido?",
+  "Todavía no. En la primera carta suena a amenaza. Guárdala para una segunda si no responden.",
+]
+[topic.sibling]
+title = "Carta a la comunidad por las placas solares"
+messages = [
+  "Quiero poner placas solares en el tejado y tengo que escribir al presidente de la comunidad.",
+  "Para una instalación de uso privado basta avisar antes. Explica dónde van, cuánto pesan y que el tejado no se perfora.",
+  "¿Y si los vecinos quieren participar?",
+  "Entonces hace falta el voto de un tercio en la junta. Ofrécelo en la carta: reparto por coeficiente y gastos comunes más bajos.",
+]
+[topic.queries]
+exact = "ascensor ruido comunidad carta junta técnico"
+phrase = "En la primera carta suena a amenaza"
+vague = "quejarme con educación a los vecinos porque no me deja dormir una máquina del edificio"
+typo = "carta comunidda asensor ruidoo"
+order = "anotando horas, vibraciones al parar, pidiendo que revisen las guías"
+cross = "polite letter to the building association about the noisy lift"
+sibling = "carta al presidente topes de goma 41 veces"
+
+[[topic]]
+id = "es-cola-mensajes-duplicados"
+split = "held-out"
+language = "es"
+title = "Mensajes duplicados en la cola de pedidos"
+messages = [
+  "El almacén recibe algunos pedidos dos veces. Usamos RabbitMQ y el consumidor está escrito en Kotlin.",
+  "El consumidor confirma el mensaje al terminar. Si tarda más de 30 minutos, RabbitMQ cierra el canal y lo entrega otra vez a otro consumidor.",
+  "¿Qué pedido tarda media hora?",
+  "Los que esperan a la impresora de etiquetas. Ahora se confirma en cuanto el pedido está guardado, con una clave única por número de pedido. Si llega otra vez, se ignora.",
+  "¿Y la impresión?",
+  "Tiene su propia cola, `etiquetas`, con reintentos. Llevamos 12.000 pedidos sin ningún duplicado.",
+]
+[topic.sibling]
+title = "Mensajes perdidos en la cola de pedidos"
+messages = [
+  "Ayer se perdieron 60 pedidos al reiniciar el servidor de RabbitMQ. El consumidor está escrito en Kotlin.",
+  "La cola es duradera, pero los mensajes se publican sin `deliveryMode = 2`. Solo estaban en memoria.",
+  "¿Se pueden recuperar?",
+  "Sí, de la tabla de pedidos web. Los he enviado de nuevo, y ahora los mensajes se guardan en disco y el que publica espera la confirmación.",
+]
+[topic.queries]
+exact = "RabbitMQ consumidor pedidos dos veces Kotlin confirma"
+phrase = "el canal y lo entrega otra vez"
+vague = "a la nave le llegaba la misma compra repetida"
+typo = "rabitmq mensages duplicdos"
+order = "confirmando mensajes al guardar, claves únicas, consumidores que tardan"
+cross = "warehouse gets some orders twice from the message queue"
+sibling = "RabbitMQ pedidos impresora de etiquetas media hora"
+
+[[topic]]
+id = "es-examen-oposicion"
+split = "tune"
+language = "es"
+title = "Plan de estudio para la oposición de bibliotecas"
+messages = [
+  "Me presento a la oposición de auxiliar de biblioteca en noviembre. Son 40 temas y tengo dos horas al día. ¿Cómo me organizo?",
+  "Tres temas nuevos por semana hasta septiembre y dos meses solo para repasar. Cada tema se repite al día siguiente, a la semana y al mes.",
+  "Los de catalogación se me dan fatal.",
+  "Ponlos los lunes, cuando estás descansada, y haz fichas con ejemplos reales en vez de leer la norma. Diez registros MARC por semana.",
+  "¿Y los test?",
+  "Uno completo cada domingo, con el tiempo del examen. Apunta por qué fallas cada pregunta: no lo sabías, dudaste o leíste mal. Las que leíste mal son puntos gratis.",
+]
+[topic.sibling]
+title = "Nervios antes del examen de la oposición"
+messages = [
+  "El sábado es el examen de la oposición de biblioteca y no duermo. Me sé los temas, pero me bloqueo.",
+  "Esta semana nada nuevo. Haz un simulacro el miércoles en otro sitio, por ejemplo en la sala de estudio, para acostumbrarte.",
+  "¿Y si me quedo en blanco?",
+  "Pasa a la siguiente pregunta y marca la hoja. Respira contando hasta cuatro. Al volver suele salir sola.",
+]
+[topic.queries]
+exact = "oposición biblioteca temas repasar catalogación"
+phrase = "Las que leíste mal son puntos gratis"
+vague = "cómo repartir el temario hasta el día de la prueba para la plaza pública"
+typo = "opsicion bibloteca plan estudo"
+order = "repasando temas cada semana, fallando preguntas, fichas de catalogar"
+cross = "study schedule for a public library job exam"
+sibling = "oposición biblioteca registros MARC lunes"
+
+[[topic]]
+id = "es-permisos-s3"
+split = "held-out"
+language = "es"
+title = "Las fotos subidas dan error 403"
+messages = [
+  "Las fotos que suben los usuarios dan un 403 al abrirlas, pero solo las de la app móvil. Están en un bucket de S3.",
+  "La app sube con las credenciales de otra cuenta, así que el dueño del objeto es esa cuenta y no la nuestra. La política del bucket no se aplica a esos objetos.",
+  "¿Cómo lo arreglamos?",
+  "Con `BucketOwnerEnforced` en el bucket. Todo lo que se sube pasa a ser nuestro y las ACL dejan de contar.",
+  "¿Y las 3.200 fotos que ya están?",
+  "Las he copiado sobre sí mismas con el rol correcto y ya se abren. Las direcciones no cambian.",
+]
+[topic.sibling]
+title = "Las fotos subidas caducan a los siete días"
+messages = [
+  "Las fotos del boletín dan un 403 a la semana de enviarlo. Están en un bucket de S3.",
+  "El boletín lleva direcciones firmadas, y una firma dura como máximo siete días.",
+  "¿Las hacemos públicas?",
+  "Solo la carpeta `boletin/`, y a través de la CDN. Las demás siguen siendo privadas y con firma.",
+]
+[topic.queries]
+exact = "403 bucket S3 fotos app móvil dueño objeto"
+phrase = "las ACL dejan de contar"
+vague = "imágenes que la gente manda desde el teléfono y luego no se pueden ver"
+typo = "fotso 403 bukcet permisos"
+order = "subiendo con otra cuenta, objetos y dueños, políticas que no se aplican"
+cross = "photos uploaded from the mobile app return 403 because another account owns them"
+sibling = "fotos S3 BucketOwnerEnforced 3.200"
