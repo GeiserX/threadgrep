@@ -122,9 +122,9 @@ pub struct Facts {
     new: Mutex<(HashMap<String, Entry>, bool)>,
 }
 
-/// Only this account may have written it.
+/// Only this account may have written it, and may read it.
 fn is_own(meta: &Metadata) -> bool {
-    meta.uid() == nix::unistd::getuid().as_raw() && meta.mode() & 0o022 == 0
+    meta.uid() == nix::unistd::getuid().as_raw() && meta.mode() & 0o077 == 0
 }
 
 fn key(source: &str, unit: &Unit) -> Option<String> {

@@ -308,6 +308,9 @@ fn a_memory_that_cannot_be_trusted_is_not_used() {
     // Others could have written it.
     write(&forged, 0o622);
     assert_eq!(r.found(), 2);
+    // Others can read which folders there are.
+    write(&forged, 0o644);
+    assert_eq!(r.found(), 2);
     // From another version of the program.
     write(&forged.replacen("\"head\":\"", "\"head\":\"0", 1), 0o600);
     assert_eq!(r.found(), 2);
@@ -317,8 +320,10 @@ fn a_memory_that_cannot_be_trusted_is_not_used() {
         assert_eq!(std::fs::read_to_string(r.file()).unwrap().len(), good.len(), "it is written again");
     }
     write(&forged, 0o600);
-    std::fs::set_permissions(r.home.path("cache"), std::fs::Permissions::from_mode(0o777)).unwrap();
-    assert_eq!(r.found(), 2);
+    for mode in [0o777, 0o755] {
+        std::fs::set_permissions(r.home.path("cache"), std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(r.found(), 2, "{mode:o}");
+    }
 }
 
 #[test]

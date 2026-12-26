@@ -303,7 +303,7 @@ The list has the format of the [exclusion list](#exclusion-list). It goes over s
 - For each transcript, the file holds its path, the id, the folders, the logins and the ids of the conversations that it belongs to. It holds no title, no message, no rule and no decision about what may be shown.
 - An entry counts only while the file is the same: its device, inode, size, and the times of its last change, to the nanosecond. A transcript that changed in the last two seconds is not remembered. Another version of threadgrep starts again.
 - The rules are applied anew for each request. Before a conversation is returned, everything that belongs to it is read from the real files.
-- The folder and the file are open to your account only. If another account owns them or can read them, or if the file is damaged, it is ignored.
+- `serve` makes the folder and the file so that only your account can open them. If another account owns them or can read them, or if the file is damaged, the cache is not used. For a folder that you make yourself, run `chmod 700` on it.
 - The cache is not used with `totals = true`, because the totals need every message.
 
 ## How the folder rule decides
