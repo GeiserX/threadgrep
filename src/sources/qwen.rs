@@ -15,7 +15,7 @@
 //! Until December 2025 it wrote the files of Gemini CLI, below `tmp/`.
 
 use super::gemini::{self, Family, Said};
-use super::{Adapter, Ask, Unit, is_member, names_in, records, stem};
+use super::{Adapter, Ask, Unit, copies, is_member, names_in, records, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::json::{self, Raw};
@@ -474,13 +474,15 @@ fn working_folders(home: &Path, whole: &mut bool) -> Vec<String> {
 }
 
 /// True when a session file holds the same session as the list of typed messages.
-fn recorded(home: &Path, folder: Option<&str>, id: &str) -> bool {
-    let Some(folder) = folder.filter(|_| !id.contains('/')) else { return false };
+fn recorded(home: &Path, folder: &str, id: &str) -> bool {
+    if id.contains('/') {
+        return false;
+    }
     // JavaScript counts a character outside the basic plane as two.
     let dash = |c: char| if c.is_ascii_alphanumeric() { c.to_string() } else { "-".repeat(c.len_utf16()) };
     let chats = home.join("projects").join(folder.chars().map(dash).collect::<String>()).join("chats");
     let name = format!("{id}.jsonl");
-    chats.join(&name).exists() || chats.join("archive").join(&name).exists()
+    [chats.join(&name), chats.join("archive").join(&name)].iter().any(|path| copies(path).iter().any(|p| p.exists()))
 }
 
 #[cfg(test)]

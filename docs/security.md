@@ -94,7 +94,7 @@ A rule about folders or sources alone looks at each conversation by itself. The 
 - A store that holds only hidden conversations gives the same answer as an empty one.
 - `serve` ignores the time limit in a request, and uses its own. If the time passes before everything is checked, it answers with an error and returns nothing. That error can come from hidden conversations that take long to read. If you see it, raise `max_seconds`.
 
-With any restriction, the answer also does not tell where a compressed transcript is. It says only that `resume` needs the file unpacked.
+With any restriction, `unpack` does not give the path of a compressed transcript, only its ending. `resume.env` still names the folder of the tool when that is not the usual one, as the config or the tool sets it.
 
 **The time of an answer can still show something.** A conversation can be hidden only by its tool text, its attachments or an older state. It is a candidate until these are read. A search for words in its visible messages, or `show` with its id, then takes longer than it would without the conversation. With many megabytes beside a transcript, that can be a large part of a second or more. Rules about folders, titles and visible messages decide earlier, and their difference is much smaller. The total time also grows with everything that is stored, hidden or not. threadgrep does not hide these differences.
 

@@ -343,6 +343,8 @@ struct SessionIndex {
     /// For each session id: `(thread_names, raw_lines)` so `ctx.hear` sees every line.
     entries: HashMap<String, (Vec<String>, Vec<String>)>,
     bad_lines: Vec<String>,
+    /// The length of the text, which a compressed file does not tell.
+    size: usize,
 }
 
 fn index_stamp(path: &Path) -> Option<IndexStamp> {
@@ -370,7 +372,8 @@ fn names_in_index(index: &Path, id: &str, ctx: &Ctx) -> Vec<String> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(index)
-            .filter(|(s, _)| *s == stamp)
+            // With a smaller limit, the file is refused as if it was never read.
+            .filter(|(s, idx)| *s == stamp && idx.size <= ctx.max_line)
             .map(|(_, idx)| idx.clone());
         let parsed = match cached {
             Some(idx) => idx,
@@ -392,7 +395,7 @@ fn names_in_index(index: &Path, id: &str, ctx: &Ctx) -> Vec<String> {
                         Err(_) => bad_lines.push(line.to_owned()),
                     }
                 }
-                let idx = Arc::new(SessionIndex { entries, bad_lines });
+                let idx = Arc::new(SessionIndex { entries, bad_lines, size: text.len() });
                 if index_stamp(index) == Some(stamp) {
                     INDEX_CACHE
                         .lock()
@@ -514,7 +517,7 @@ fn event(p: &Payload) -> Option<(Role, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::*;
+    use super::super::{Place, testing::*};
     use super::*;
 
     const UUID: &str = "00000000-0000-4000-8000-000000000001";
@@ -651,5 +654,31 @@ mod tests {
     #[test]
     fn damage_is_survived() {
         survives_damage(&Codex, NAME, SESSION.as_bytes());
+    }
+
+    /// The text counts and not the file, which can be much smaller.
+    #[test]
+    fn a_smaller_limit_counts_for_an_index_that_was_read_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let line = format!("{{\"id\":\"{UUID}\",\"thread_name\":\"Cart\"}}{}\n", " ".repeat(5000));
+        for (end, bytes) in [("", line.clone().into_bytes()), (".zst", zstd::encode_all(line.as_bytes(), 3).unwrap())] {
+            let index = root.join(format!("session_index.jsonl{end}"));
+            std::fs::write(&index, bytes).unwrap();
+            let unit = Unit {
+                path: root.join(NAME),
+                root: root.clone(),
+                place: Place::Default,
+                size: 0,
+                changed: 0,
+                pack: None,
+            };
+            let mut ctx = Ctx::new(Env::default(), None);
+            assert_eq!(names_of(&unit, UUID, &ctx), ["Cart"]);
+            ctx.max_line = line.len() - 1;
+            assert!(names_of(&unit, UUID, &ctx).is_empty(), "{end:?}");
+            assert_eq!(ctx.warnings().len(), 1);
+            std::fs::remove_file(index).unwrap();
+        }
     }
 }

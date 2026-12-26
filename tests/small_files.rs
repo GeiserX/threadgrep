@@ -1,0 +1,599 @@
+//! Every small file that an adapter opens by a fixed name, plain and compressed, and every
+//! field of an answer that can hold a path.
+//!
+//! All names and conversations are invented.
+
+mod common;
+
+use common::{Home, claude, gzip};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+const ID: &str = "11111111-aaaa-4bbb-8ccc-000000000001";
+const TASK: &str = "1893578400000";
+const SAID: &str = "a lantern for nobody";
+const WORD: &str = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+const NOBODY: &str = "[[terms]]\nwords = [\"Maple Bay\"]\n";
+/// MD5 of `/w/open`, `/w/shut` and `/w/Juniper Bay`: Kimi names its folders like this.
+const HASHES: [(&str, &str); 3] = [
+    ("/w/open", "4672653f52965249f8b1d1033daccf70"),
+    ("/w/shut", "55c78fd42c1740b0b527e48d06cdae0e"),
+    ("/w/Juniper Bay", "5551bf912a39fce4cd4ae571ecd21f25"),
+];
+
+fn zst(b: &[u8]) -> Vec<u8> {
+    zstd::encode_all(b, 3).unwrap()
+}
+
+fn lines(all: &[Value]) -> String {
+    all.iter().map(|v| format!("{v}\n")).collect()
+}
+
+/// What a small file says. A plain one says `/w/open` and `Cart`.
+#[derive(Clone, Copy)]
+struct Says {
+    folder: &'static str,
+    title: &'static str,
+    note: &'static str,
+    archived: bool,
+}
+
+/// The file of the task says what is shown, and the list counts for the rules.
+const TWO_LISTS: &str = "cline taskHistory.json beside history_item.json";
+
+const GOOD: Says = Says { folder: "/w/open", title: "Cart", note: "nothing", archived: false };
+
+struct Row {
+    name: &'static str,
+    id: &'static str,
+    files: fn(Says) -> Vec<(String, String)>,
+    path: fn(Says) -> String,
+    text: fn(Says) -> String,
+    has: &'static str,
+}
+
+fn cline_task(_: Says) -> Vec<(String, String)> {
+    let said = json!([{"ts": 1893578400000i64, "type": "say", "say": "text", "text": SAID}]);
+    vec![(format!(".cline/data/tasks/{TASK}/ui_messages.json"), said.to_string())]
+}
+
+fn cline_session(_: Says) -> Vec<(String, String)> {
+    let said = json!({"version": 1, "sessionId": TASK, "messages": [{"role": "user", "content": SAID, "ts": 1893578400000i64}]});
+    vec![(format!(".cline/data/sessions/{TASK}/{TASK}.messages.json"), said.to_string())]
+}
+
+fn cline_both(s: Says) -> Vec<(String, String)> {
+    [cline_session(s), cline_task(s)].concat()
+}
+
+fn continued(_: Says) -> Vec<(String, String)> {
+    let said = json!({"sessionId": "s1", "title": "", "history": [{"message": {"role": "user", "content": SAID}}]});
+    vec![(".continue/sessions/s1.json".into(), said.to_string())]
+}
+
+fn codex(_: Says) -> Vec<(String, String)> {
+    let text = lines(&[
+        json!({"type": "session_meta", "payload": {"id": ID, "cwd": "/w/open"}}),
+        json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": SAID}]}}),
+    ]);
+    vec![(format!(".codex/sessions/2030/01/02/rollout-2030-01-02T10-00-00-{ID}.jsonl"), text)]
+}
+
+fn gemini_like(home: &str) -> Vec<(String, String)> {
+    let said = json!([{"sessionId": ID, "messageId": 0, "type": "user", "message": SAID, "timestamp": "2030-01-02T10:00:01Z"}]);
+    vec![(format!("{home}/tmp/g/logs.json"), said.to_string())]
+}
+
+fn hash(folder: &str) -> &'static str {
+    HASHES.iter().find(|(f, _)| *f == folder).unwrap().1
+}
+
+fn kimi(text: &str) -> String {
+    lines(&[json!({"role": "user", "content": text})])
+}
+
+fn kimi_known(s: Says) -> String {
+    json!({"work_dirs": [{"path": s.folder, "kaos": "local"}]}).to_string()
+}
+
+fn kimi_session(s: Says) -> Vec<(String, String)> {
+    let known = Says { folder: "/w/open", ..s };
+    vec![
+        (format!(".kimi/sessions/{}/s1/context.jsonl", hash("/w/open")), kimi(SAID)),
+        (".kimi/kimi.json".into(), kimi_known(known)),
+    ]
+}
+
+fn kimi_agent(s: Says) -> Vec<(String, String)> {
+    let agent = (format!(".kimi/sessions/{}/s1/subagents/a1/context.jsonl", hash("/w/open")), kimi("a lantern too"));
+    [kimi_session(s), vec![agent]].concat()
+}
+
+fn item(s: Says) -> Value {
+    json!({"id": TASK, "ts": 1, "cwdOnTaskInitialization": s.folder, "task": s.title, "note": s.note})
+}
+
+/// `has` tells what a file can say: a note (n), a folder (f), a title (t), an archive mark (a).
+const ROWS: &[Row] = &[
+    Row {
+        name: "codex session_index.jsonl",
+        id: "codex:11111111-aaaa-4bbb-8ccc-000000000001",
+        files: codex,
+        path: |_| ".codex/session_index.jsonl".into(),
+        text: |s| lines(&[json!({"id": ID, "thread_name": s.title, "note": s.note})]),
+        has: "nt",
+    },
+    Row {
+        name: "cline history_item.json",
+        id: "cline:1893578400000",
+        files: cline_task,
+        path: |_| format!(".cline/data/tasks/{TASK}/history_item.json"),
+        text: |s| item(s).to_string(),
+        has: "nft",
+    },
+    Row {
+        name: "cline taskHistory.json",
+        id: "cline:1893578400000",
+        files: cline_task,
+        path: |_| ".cline/data/state/taskHistory.json".into(),
+        text: |s| json!([item(s)]).to_string(),
+        has: "nft",
+    },
+    Row {
+        name: TWO_LISTS,
+        id: "cline:1893578400000",
+        files: |s| {
+            [cline_task(s), vec![(format!(".cline/data/tasks/{TASK}/history_item.json"), item(GOOD).to_string())]]
+                .concat()
+        },
+        path: |_| ".cline/data/state/taskHistory.json".into(),
+        text: |s| json!([item(s)]).to_string(),
+        has: "n",
+    },
+    Row {
+        name: "cline manifest",
+        id: "cline:1893578400000",
+        files: cline_session,
+        path: |_| format!(".cline/data/sessions/{TASK}/{TASK}.json"),
+        text: |s| {
+            json!({"version": 1, "session_id": TASK, "cwd": s.folder, "note": s.note, "metadata": {"title": s.title}})
+                .to_string()
+        },
+        has: "nft",
+    },
+    Row {
+        name: "cline history_item.json of a continued task",
+        id: "cline:1893578400000",
+        files: cline_both,
+        path: |_| format!(".cline/data/tasks/{TASK}/history_item.json"),
+        text: |s| item(s).to_string(),
+        has: "nft",
+    },
+    Row {
+        name: "cline taskHistory.json of a continued task",
+        id: "cline:1893578400000",
+        files: cline_both,
+        path: |_| ".cline/data/state/taskHistory.json".into(),
+        text: |s| json!([item(s)]).to_string(),
+        has: "nft",
+    },
+    Row {
+        name: "continue sessions.json",
+        id: "continue:s1",
+        files: continued,
+        path: |_| ".continue/sessions/sessions.json".into(),
+        text: |s| {
+            json!([{"sessionId": "s1", "title": s.title, "workspaceDirectory": s.folder, "note": s.note}]).to_string()
+        },
+        has: "nt",
+    },
+    Row {
+        name: "gemini projects.json",
+        id: "gemini:11111111-aaaa-4bbb-8ccc-000000000001",
+        files: |_| gemini_like(".gemini"),
+        path: |_| ".gemini/projects.json".into(),
+        text: |s| json!({"projects": {s.folder: "g"}}).to_string(),
+        has: "f",
+    },
+    Row {
+        name: "gemini tmp .project_root",
+        id: "gemini:11111111-aaaa-4bbb-8ccc-000000000001",
+        files: |_| gemini_like(".gemini"),
+        path: |_| ".gemini/tmp/g/.project_root".into(),
+        text: |s| s.folder.into(),
+        has: "f",
+    },
+    Row {
+        name: "gemini history .project_root",
+        id: "gemini:11111111-aaaa-4bbb-8ccc-000000000001",
+        files: |_| gemini_like(".gemini"),
+        path: |_| ".gemini/history/g/.project_root".into(),
+        text: |s| s.folder.into(),
+        has: "f",
+    },
+    Row {
+        name: "qwen projects.json",
+        id: "qwen:11111111-aaaa-4bbb-8ccc-000000000001",
+        files: |_| gemini_like(".qwen"),
+        path: |_| ".qwen/projects.json".into(),
+        text: |s| json!({"projects": {s.folder: "g"}}).to_string(),
+        has: "f",
+    },
+    Row {
+        name: "qwen .project_root",
+        id: "qwen:11111111-aaaa-4bbb-8ccc-000000000001",
+        files: |_| gemini_like(".qwen"),
+        path: |_| ".qwen/tmp/g/.project_root".into(),
+        text: |s| s.folder.into(),
+        has: "f",
+    },
+    Row {
+        name: "kimi state.json",
+        id: "kimi:s1",
+        files: kimi_session,
+        path: |_| format!(".kimi/sessions/{}/s1/state.json", hash("/w/open")),
+        text: |s| {
+            json!({"custom_title": s.title, "archived": s.archived, "additional_dirs": [s.folder], "note": s.note})
+                .to_string()
+        },
+        has: "nfta",
+    },
+    Row {
+        name: "kimi metadata.json",
+        id: "kimi:s1",
+        files: kimi_session,
+        path: |_| format!(".kimi/sessions/{}/s1/metadata.json", hash("/w/open")),
+        text: |s| json!({"title": s.title, "archived": s.archived, "note": s.note}).to_string(),
+        has: "nta",
+    },
+    Row {
+        name: "kimi meta.json of a subagent",
+        id: "kimi:a1",
+        files: kimi_agent,
+        path: |_| format!(".kimi/sessions/{}/s1/subagents/a1/meta.json", hash("/w/open")),
+        text: |s| json!({"description": s.title, "note": s.note}).to_string(),
+        has: "nt",
+    },
+    Row {
+        name: "kimi kimi.json",
+        id: "kimi:s1",
+        files: |s| vec![(format!(".kimi/sessions/{}/s1/context.jsonl", hash(s.folder)), kimi(SAID))],
+        path: |_| ".kimi/kimi.json".into(),
+        text: kimi_known,
+        has: "f",
+    },
+];
+
+/// The state of each copy: `""` is the plain file.
+type Layout = &'static [(&'static str, bool)];
+const LAYOUTS: &[Layout] = &[
+    &[("", true)],
+    &[(".zst", true)],
+    &[(".gz", true)],
+    &[("", false), (".zst", true)],
+    &[("", false), (".gz", true)],
+    &[("", true), (".zst", false)],
+    &[("", true), (".gz", false)],
+    &[(".zst", false), (".gz", true)],
+    &[(".zst", true), (".gz", false)],
+    &[("", false), (".zst", false), (".gz", true)],
+];
+
+fn pack(end: &str, text: &str) -> Vec<u8> {
+    match end {
+        ".zst" => zst(text.as_bytes()),
+        ".gz" => gzip(text.as_bytes()),
+        _ => text.as_bytes().to_vec(),
+    }
+}
+
+fn found(home: &Home, args: &[&str]) -> BTreeSet<String> {
+    let ask = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 50, "subagents": true}});
+    let (v, _) = home.serve(args, ask.to_string().as_bytes());
+    let all = v["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{v:#}"));
+    all.iter().map(|c| c["ref"].as_str().unwrap().to_owned()).collect()
+}
+
+fn store(row: &Row, layout: Layout, bad: Says) -> Home {
+    let home = Home::new();
+    for (path, text) in (row.files)(bad) {
+        home.write(&path, text);
+    }
+    for (end, is_bad) in layout {
+        let says = if *is_bad { bad } else { GOOD };
+        home.write(&format!("{}{end}", (row.path)(bad)), pack(end, &(row.text)(says)));
+    }
+    home
+}
+
+fn is_shown(home: &Home, rules: &str, more: &[&str], id: &str) -> bool {
+    let list = home.write("list.toml", rules).display().to_string();
+    let args = [&["--exclude-file", list.as_str()][..], more].concat();
+    let shown = found(home, &args).contains(id);
+    let show = json!({"version": 1, "show": {"ref": id, "hidden": true}}).to_string();
+    let (v, _) = home.serve(&args, show.as_bytes());
+    assert_eq!(v["error"].is_null(), shown, "search and show differ for {id}: {v:#}");
+    shown
+}
+
+fn judge(kind: char, bad: Says, rules: &str, more: &[&str], is_expected: fn(Layout) -> bool) -> Vec<String> {
+    judge_rows(|r| r.name != TWO_LISTS && r.has.contains(kind), bad, rules, more, is_expected)
+}
+
+fn judge_rows(
+    which: impl Fn(&Row) -> bool,
+    bad: Says,
+    rules: &str,
+    more: &[&str],
+    is_expected: fn(Layout) -> bool,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for row in ROWS.iter().filter(|r| which(r)) {
+        for layout in LAYOUTS {
+            let home = store(row, layout, bad);
+            if !is_shown(&home, NOBODY, &[], row.id) {
+                wrong.push(format!("{}, {layout:?}: hidden without a reason", row.name));
+            }
+            if is_expected(layout) && is_shown(&home, rules, more, row.id) {
+                wrong.push(format!("{}, {layout:?}: SHOWN", row.name));
+            }
+        }
+        for good in [&[("", false)][..], &[(".zst", false)], &[(".gz", false)], &[("", false), (".zst", false)]] {
+            let home = store(row, good, GOOD);
+            if !is_shown(&home, rules, more, row.id) {
+                wrong.push(format!("{}, {good:?}: hidden without a reason by {rules}", row.name));
+            }
+        }
+    }
+    wrong
+}
+
+/// The copy that the tool itself would use, or the only one there is.
+fn counts(layout: Layout) -> bool {
+    layout[0].1
+}
+
+#[test]
+fn a_word_in_any_copy_of_a_small_file_hides_its_conversation() {
+    let wrong = judge('n', Says { note: "at Juniper Bay", ..GOOD }, WORD, &[], |_| true);
+    let named = judge('t', Says { title: "At Juniper Bay", ..GOOD }, WORD, &[], |_| true);
+    assert!(wrong.is_empty() && named.is_empty(), "{}\n--- titles\n{}", wrong.join("\n"), named.join("\n"));
+}
+
+#[test]
+fn a_word_in_the_list_of_cline_counts_beside_the_file_of_the_task() {
+    let bad = Says { note: "at Juniper Bay", ..GOOD };
+    let wrong = judge_rows(|r| r.name == TWO_LISTS, bad, WORD, &[], |_| true);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_folder_a_title_or_an_archive_mark_in_the_copy_that_counts_decides() {
+    let mut wrong = judge('f', Says { folder: "/w/shut", ..GOOD }, "folders = [\"/w/shut\"]\n", &[], counts);
+    wrong.extend(judge('f', Says { folder: "/w/Juniper Bay", ..GOOD }, WORD, &[], counts));
+    wrong.extend(judge('t', Says { title: "Cedar plan", ..GOOD }, "titles = [\"*Cedar*\"]\n", &[], counts));
+    wrong.extend(judge('a', Says { archived: true, ..GOOD }, NOBODY, &["--no-archive"], counts));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_folder_or_a_title_in_a_further_copy_counts_too() {
+    let mut wrong = judge('f', Says { folder: "/w/shut", ..GOOD }, "folders = [\"/w/shut\"]\n", &[], |_| true);
+    wrong.extend(judge('f', Says { folder: "/w/Juniper Bay", ..GOOD }, WORD, &[], |_| true));
+    wrong.extend(judge('t', Says { title: "Cedar plan", ..GOOD }, "titles = [\"*Cedar*\"]\n", &[], |_| true));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_copy_that_cannot_be_read_hides_and_a_link_to_nowhere_does_not_leak() {
+    let bad = Says { note: "at Juniper Bay", folder: "/w/shut", ..GOOD };
+    let rules = "folders = [\"/w/shut\"]\n[[terms]]\nwords = [\"Juniper Bay\"]\n";
+    let mut wrong = Vec::new();
+    for row in ROWS.iter().filter(|r| r.name != TWO_LISTS) {
+        for end in [".zst", ".gz"] {
+            for with_plain in [false, true] {
+                for harm in ["cut", "text", "mode", "nowhere", "folder"] {
+                    let home = store(row, if with_plain { &[("", false)] } else { &[] }, bad);
+                    let path = format!("{}{end}", (row.path)(bad));
+                    let long = format!("{}{}", (row.text)(bad), " ".repeat(200_000));
+                    let whole = pack(end, &long);
+                    match harm {
+                        "cut" => _ = home.write(&path, &whole[..whole.len() / 2]),
+                        "text" => _ = home.write(&path, (row.text)(bad)),
+                        "mode" => {
+                            let file = home.write(&path, &whole);
+                            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000)).unwrap();
+                        }
+                        "nowhere" => {
+                            let at = home.path(&path);
+                            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                            symlink(home.path("gone"), at).unwrap();
+                        }
+                        _ => std::fs::create_dir_all(home.path(&path)).unwrap(),
+                    }
+                    // A link to nowhere and a folder say no more than a file that was deleted.
+                    let shown = is_shown(&home, rules, &[], row.id);
+                    let must_hide = !matches!(harm, "nowhere" | "folder");
+                    if shown && must_hide {
+                        wrong.push(format!("{}{end}, plain {with_plain}, {harm}: SHOWN", row.name));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A plain list was started afresh, and only the compressed copy names the folder of an
+/// older conversation. The word is in that folder.
+#[test]
+fn a_word_in_a_folder_that_only_the_compressed_list_names_hides_with_a_fresh_plain_list() {
+    const SHA: &str = "f5f4f6291ee80c90d631d89fdf4e86ffc7e48b8929add3f2d1d1ce32aaee7274";
+    let word = "/w/Juniper Bay";
+    let lists: [(&str, &str, String, String, String, String); 5] = [
+        (
+            "kimi kimi.json",
+            "kimi:s1",
+            format!(".kimi/sessions/{}/s1/context.jsonl", hash(word)),
+            ".kimi/kimi.json".into(),
+            kimi_known(GOOD),
+            kimi_known(Says { folder: word, ..GOOD }),
+        ),
+        (
+            "gemini projects.json",
+            ROWS[8].id,
+            ".gemini/tmp/g/logs.json".into(),
+            ".gemini/projects.json".into(),
+            json!({"projects": {"/w/open": "other"}}).to_string(),
+            json!({"projects": {word: "g"}}).to_string(),
+        ),
+        (
+            "gemini trustedFolders.json",
+            ROWS[8].id,
+            format!(".gemini/tmp/{SHA}/logs.json"),
+            ".gemini/trustedFolders.json".into(),
+            json!({"/w/open": "TRUST_FOLDER"}).to_string(),
+            json!({word: "TRUST_FOLDER"}).to_string(),
+        ),
+        (
+            "qwen projects.json",
+            ROWS[11].id,
+            ".qwen/tmp/g/logs.json".into(),
+            ".qwen/projects.json".into(),
+            json!({"projects": {"/w/open": "other"}}).to_string(),
+            json!({"projects": {word: "g"}}).to_string(),
+        ),
+        (
+            "qwen trustedFolders.json",
+            ROWS[11].id,
+            format!(".qwen/tmp/{SHA}/logs.json"),
+            ".qwen/trustedFolders.json".into(),
+            json!({"/w/open": "TRUST_FOLDER"}).to_string(),
+            json!({word: "TRUST_FOLDER"}).to_string(),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, id, talk, list, fresh, old) in lists {
+        for (end, plain) in [("", false), (".zst", false), (".gz", false), (".zst", true), (".gz", true)] {
+            let home = Home::new();
+            let text = if name.starts_with("kimi") { kimi(SAID) } else { gemini_like("x").remove(0).1 };
+            home.write(&talk, text);
+            if plain {
+                home.write(&list, &fresh);
+            }
+            home.write(&format!("{list}{end}"), pack(end, &old));
+            assert!(is_shown(&home, NOBODY, &[], id), "{name}");
+            if is_shown(&home, WORD, &[], id) {
+                wrong.push(format!("{name}{end}, fresh plain list {plain}: SHOWN"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Every text in an answer, with the way to it.
+fn texts(v: &Value, at: &str, out: &mut Vec<(String, String)>) {
+    match v {
+        Value::String(s) => out.push((at.to_owned(), s.clone())),
+        Value::Array(all) => all.iter().for_each(|v| texts(v, at, out)),
+        Value::Object(all) => all.iter().for_each(|(k, v)| {
+            out.push((format!("{at}.key"), k.clone()));
+            texts(v, &format!("{at}.{k}"), out)
+        }),
+        _ => {}
+    }
+}
+
+#[test]
+fn no_field_tells_a_restricted_caller_where_a_transcript_is() {
+    let mut wrong = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for (end, is_extra) in [("", false), (".zst", false), (".gz", false), ("", true), (".zst", true), (".gz", true)] {
+        let home = Home::new();
+        let shop = home.path("shop");
+        std::fs::create_dir_all(&shop).unwrap();
+        let shop = shop.canonicalize().unwrap().display().to_string();
+        let store = if is_extra { "vault/keep" } else { ".claude" };
+        home.write(&format!("{store}/projects/p/s1.jsonl{end}"), pack(end, &claude(&shop, &[SAID])));
+        let cut = pack(".zst", &claude(&shop, &[&"a lantern and more ".repeat(5000)]));
+        home.write(&format!("{store}/projects/p/s2.jsonl.zst"), &cut[..cut.len() / 2]);
+        home.write(&format!("{store}/projects/p/s3.jsonl"), "{\"type\":\"user\",\"message\":\n");
+        home.write("logins.txt", "claude:s1 me@example.com\n");
+        home.write("list.toml", NOBODY);
+        if is_extra {
+            home.config(&format!("[sources.claude]\nroots = [\"{}\"]\n", home.path(store).display()));
+        }
+        let (list, logins) =
+            (home.path("list.toml").display().to_string(), home.path("logins.txt").display().to_string());
+        let cases: [(&str, Vec<&str>); 9] = [
+            ("only-under", vec!["--only-under", &shop]),
+            ("only-source", vec!["--only-source", "claude"]),
+            ("no-hidden", vec!["--no-hidden"]),
+            ("no-archive", vec!["--no-archive"]),
+            ("exclude-file", vec!["--exclude-file", &list]),
+            ("no-subagents", vec!["--no-subagents"]),
+            ("strict", vec!["--strict"]),
+            ("hide-parents", vec!["--hide-parents"]),
+            ("logins", vec!["--only-login", "me@example.com", "--login-of", &logins]),
+        ];
+        for (name, args) in cases {
+            for ask in [
+                json!({"version": 1, "search": {"queries": ["lantern"], "hidden": true}}),
+                json!({"version": 1, "show": {"ref": "claude:s1", "hidden": true}}),
+                json!({"version": 1, "show": {"ref": "claude:s2"}}),
+                json!({"version": 1, "show": {"ref": "claude:nobody"}}),
+                json!({"version": 1, "search": {"queries": ["lantern"], "archives": [{"path": "/nowhere", "source": "claude"}]}}),
+                json!({"version": 1, "rules": "folders = 1", "search": {"queries": ["lantern"]}}),
+                json!({"version": 1, "search": {"queries": ["lantern"], "sources": ["codex"]}}),
+            ] {
+                for more in [&[][..], &["--set", "serve.totals=true"]] {
+                    let (v, _) = home.serve(&[&args[..], more].concat(), ask.to_string().as_bytes());
+                    let mut all = Vec::new();
+                    texts(&v, "", &mut all);
+                    for (at, text) in all {
+                        if text.contains('/') {
+                            seen.insert(at.clone());
+                        }
+                        let base = home.path("").display().to_string();
+                        let tells = [".claude", "vault", "projects/p", "list.toml", "logins.txt"];
+                        // The caller needs it to continue the conversation.
+                        if at.ends_with("resume.env.CLAUDE_CONFIG_DIR") {
+                            assert!(is_extra);
+                            continue;
+                        }
+                        if tells.iter().any(|t| text.contains(t))
+                            || text.contains(base.trim_end_matches('/')) && !text.contains("/shop")
+                        {
+                            wrong.insert(format!("{name}, extra root {is_extra}, {end:?}: {at}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("fields with a path: {seen:?}");
+    assert!(wrong.is_empty(), "{}", wrong.into_iter().collect::<Vec<_>>().join("\n"));
+}
+
+/// Qwen Code goes on with an old conversation in a new file. The old one does not come back
+/// when somebody archived and compressed the new one.
+#[test]
+fn an_old_file_of_qwen_knows_a_compressed_session() {
+    let word = "/w/open";
+    for end in ["", ".zst", ".gz"] {
+        for (place, count) in [("", 1), ("archive/", 0)] {
+            let home = Home::new();
+            for (path, text) in gemini_like(".qwen") {
+                home.write(&path, text);
+            }
+            home.write(".qwen/tmp/g/.project_root", word);
+            let message = json!({"role": "user", "parts": [{"text": SAID}]});
+            let session = lines(&[
+                json!({"uuid": "a", "sessionId": ID, "timestamp": "2030-01-02T10:00:00Z", "type": "user", "cwd": word, "message": message}),
+            ]);
+            home.write(&format!(".qwen/projects/-w-open/chats/{place}{ID}.jsonl{end}"), pack(end, &session));
+            assert_eq!(found(&home, &["--no-archive"]).len(), count, "{place:?} {end:?}");
+        }
+    }
+}

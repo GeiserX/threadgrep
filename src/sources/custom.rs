@@ -275,6 +275,11 @@ impl Adapter for CustomSource {
         }
     }
 
+    /// With an id in each record, one file can hold several conversations.
+    fn is_one_state(&self, _unit: &Unit) -> bool {
+        self.config.fields.id.is_none()
+    }
+
     fn archive_files(&self) -> Option<Vec<String>> {
         (self.config.kind == Kind::Jsonl).then(|| self.files())
     }

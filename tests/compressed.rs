@@ -550,3 +550,60 @@ fn a_warning_about_a_compressed_file_does_not_tell_where_it_is() {
         }
     }
 }
+
+/// The file of a task says what is shown. When it is compressed, the common list still counts.
+#[test]
+fn the_list_of_cline_counts_beside_a_compressed_file_of_the_task() {
+    let tool = TOOLS.iter().find(|t| t.id.starts_with("cline:")).unwrap();
+    let item =
+        |folder: &str, title: &str| json!({"id": CLINE, "ts": 1, "cwdOnTaskInitialization": folder, "task": title});
+    let rules = "titles = [\"*Cedar*\"]\nfolders = [\"/w/shut\"]\n[[terms]]\nwords = [\"Juniper Bay\"]\n";
+    for end in ["", ".zst", ".gz"] {
+        let bytes = item("/w/shop", "Cart").to_string().into_bytes();
+        let own = PACKS.iter().find(|(e, _)| end.ends_with(e)).map_or(bytes.clone(), |(_, pack)| pack(&bytes));
+        for (listed, count) in [
+            (item("/w/shop", "Cart"), 1),
+            (item("/w/shop", "Cart for Juniper Bay"), 0),
+            (item("/w/shop", "Cedar plan"), 0),
+            (item("/w/shut", "Cart"), 0),
+        ] {
+            let home = Home::new();
+            home.write(tool.path, (tool.text)(CLEAN));
+            home.write(&format!(".cline/data/tasks/{CLINE}/history_item.json{end}"), &own);
+            home.write(".cline/data/state/taskHistory.json", json!([listed]).to_string());
+            assert_eq!(asked(&home, rules).len(), count, "{end:?} {listed}");
+        }
+    }
+}
+
+/// A file of a source from the config can hold several conversations, so a compressed file
+/// beside it can have others.
+#[test]
+fn a_compressed_file_of_a_custom_source_can_have_other_conversations() {
+    let said = |id: &str| json!({"id": id, "who": "me", "text": CLEAN});
+    for (fields, all) in [(", id = \"id\"", vec!["notes:a", "notes:b", "notes:c"]), ("", vec!["notes:talk"])] {
+        let home = Home::new();
+        home.config(&format!(
+            "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nroles = {{ user = [\"me\"], assistant = [] }}\nfields = {{ role = \"who\", text = \"text\"{fields} }}\n"
+        ));
+        home.write("notes/talk.jsonl", lines(&[said("a"), said("b")]));
+        home.write("notes/talk.jsonl.gz", gzip(lines(&[said("b"), said("c")]).as_bytes()));
+        let mut got = asked(&home, NOBODY);
+        got.sort();
+        assert_eq!(got, all);
+    }
+}
+
+/// The command must name the file that was found.
+#[test]
+fn two_spaces_in_a_path_stay_in_the_command() {
+    let home = Home::new();
+    let text = claude("/w/my  shop", &[CLEAN]);
+    let file = home.write("chat  store/projects/p/s1.jsonl.gz", gzip(text.as_bytes()));
+    home.config(&format!("[sources.claude]\nroots = [\"{}\"]\n", home.path("chat  store").display()));
+    for args in [&["lantern"][..], &["show", "claude:s1"]] {
+        let run = home.run(args);
+        let command = format!("gzip -dk -- '{}' && cd '/w/my  shop'", file.canonicalize().unwrap().display());
+        assert!(run.out.contains(&command), "{args:?}: {}", run.out);
+    }
+}

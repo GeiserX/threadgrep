@@ -122,24 +122,28 @@ fn continued(resume: &Resume, unpack: Option<&str>, on: &str) -> String {
         return format!("continue{on}, unpack its {file} file first: {}", command(resume));
     }
     let tool = if file.ends_with(".gz") { "gzip -dk --" } else { "zstd -d --long=27 --" };
-    format!("continue{on}, unpack it first: {tool} {} && {}", shell_quote(&clean_line(file)), command(resume))
+    format!("continue{on}, unpack it first: {tool} {} && {}", argument(file), command(resume))
+}
+
+/// One word of a command. Its spaces stay, because a path can have two in a row.
+fn argument(word: &str) -> String {
+    shell_quote(&clean(word).replace(['\n', '\t'], " "))
 }
 
 /// The command as one line for a POSIX shell.
 pub fn command(resume: &Resume) -> String {
-    let quote = |s: &str| shell_quote(&clean_line(s));
     let mut out = String::new();
     if let Some(folder) = &resume.folder {
-        let _ = write!(out, "cd {} && ", quote(folder));
+        let _ = write!(out, "cd {} && ", argument(folder));
     }
     for (name, value) in &resume.env {
         // A name from another computer is not trusted to be only a name.
         let may_start = |c: char| c.is_ascii_alphabetic() || c == '_';
         if name.starts_with(may_start) && name.chars().all(|c| may_start(c) || c.is_ascii_digit()) {
-            let _ = write!(out, "{name}={} ", quote(value));
+            let _ = write!(out, "{name}={} ", argument(value));
         }
     }
-    out + &resume.argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")
+    out + &resume.argv.iter().map(|a| argument(a)).collect::<Vec<_>>().join(" ")
 }
 
 pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String {
@@ -149,7 +153,6 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
     let paint = Paint::new(settings);
     let mut out = String::new();
     // Consecutive spaces can be part of a file name or reference.
-    let argument = |s: &str| shell_quote(&clean(s).replace(['\n', '\t'], " "));
     let mut read = String::from("read: threadgrep show");
     if let Some(path) = config {
         let _ = write!(read, " --config {}", argument(path));
