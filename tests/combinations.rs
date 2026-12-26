@@ -452,10 +452,23 @@ fn an_older_state_of_a_hidden_fork_leaves_the_origin() {
     let logins = s.write("logins", "claude:s1 me\nclaude:fork other\n");
     let rules = ["--only-login", "me", "--login-of", &logins];
     assert_eq!(s.found(&rules), ["claude:s1"], "the control");
-    let older = s.lines("open", from, "a lantern");
+    let older = s.lines("open", from.clone(), "a lantern");
     s.home.write("packs/fork.1.tar.gz", pack(&[("fork.jsonl", &older, 10)]));
     assert_eq!(s.found(&rules), ["claude:s1"]);
     assert_eq!(s.ask(&rules, &show("claude:s1")).1, 0);
+
+    // The same when only the older state breaks a rule, for its folder.
+    let s = site();
+    s.session("s1", "open", json!({}));
+    s.session("fork", "open", from.clone());
+    let (open, list) = (s.at("open"), s.list());
+    let rules = ["--only-under", &open, "--exclude-file", &list];
+    assert_eq!(s.found(&rules), ["claude:fork", "claude:s1"], "the control");
+    s.home.write("packs/fork.1.tar.gz", pack(&[("fork.jsonl", &s.lines("secret", from.clone(), "a lantern"), 10)]));
+    assert_eq!(s.found(&rules), ["claude:s1"]);
+    // A name in it hides both.
+    s.home.write("packs/fork.1.tar.gz", pack(&[("fork.jsonl", &s.lines("open", from, "for Juniper Bay"), 10)]));
+    assert_eq!(s.found(&rules), [""; 0]);
 }
 
 /// With a folder rule alone, a damaged line hides nothing, in a search and in `show`.
@@ -755,6 +768,7 @@ fn hidden(talks: &[Talk], r: &Rules) -> Vec<bool> {
         // A subagent has the login of its parent when nothing tells its own.
         is_lost
             || r.under && (t.place != 0 || t.thread != 0)
+            || t.older == 3 && (r.strict || r.under)
             || r.logins && (t.login == 1 || t.login == 2 && !is_agent(i))
     };
     let is_archived = |i: usize| r.no_archive && talks[i].form == Form::Packed;
@@ -781,10 +795,7 @@ fn hidden(talks: &[Talk], r: &Rules) -> Vec<bool> {
     };
     let closes = |j: usize| {
         let t = &talks[j];
-        t.is_damaged
-            || r.list && (t.name != Name::None || t.older == 2)
-            || t.older == 3 && (r.strict || r.under) && !goes_up[j]
-            || t.older == 4
+        t.is_damaged || r.list && (t.name != Name::None || t.older == 2) || t.older == 4
     };
     for (i, out) in out.iter_mut().enumerate() {
         *out |= (0..talks.len()).any(|j| root(j) == root(i) && closes(j));
