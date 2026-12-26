@@ -543,7 +543,10 @@ fn links_and_cache_messages(
                         while !ctx.expired()
                             && let Some(range) = pieces.get(next.fetch_add(1, Ordering::Relaxed))
                         {
+                            let kept = local_rows.len();
                             db::read(path, ctx.deadline, |db| {
+                                // `read` can start again.
+                                local_rows.truncate(kept);
                                 let (sql, has_range) = match range {
                                     Some(_) => (
                                         format!(
@@ -764,7 +767,10 @@ fn messages_by_scan(path: &Path, ctx: &Ctx, threads: &[&str]) -> Result<Vec<Vec<
                         while !ctx.expired()
                             && let Some(range) = pieces.get(next.fetch_add(1, Ordering::Relaxed))
                         {
+                            let kept = local.len();
                             db::read(path, ctx.deadline, |db| {
+                                // `read` can start again.
+                                local.truncate(kept);
                                 let (sql, has_range) = match range {
                                     Some(_) => (
                                         format!(

@@ -273,7 +273,7 @@ pub fn may_have(text: &str, is_json: bool, matches: impl Fn(&str) -> bool) -> bo
         let mut has = |escapes, drop_codes| {
             out.clear();
             let flags = record(text, is_json, escapes, drop_codes, out)?;
-            let matched = std::str::from_utf8(out).is_ok_and(&matches);
+            let matched = std::str::from_utf8(out).map_or(true, &matches);
             if matched { Err(()) } else { Ok(flags) }
         };
         let Ok((doubled, coded)) = has(Escapes::Drop, true) else { return true };
