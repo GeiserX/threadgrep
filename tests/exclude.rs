@@ -1,0 +1,284 @@
+//! The exclusion list of `threadgrep serve`, against a caller who looks for
+//! what it hides. All names are invented.
+
+mod common;
+use common::{Home, claude, whole_t3};
+use serde_json::{Value, json};
+
+const LIST: &str = r#"
+folders = ["quarry"]
+titles = ["pay roll*"]
+roots = ["~/.claude-work"]
+
+[[terms]]
+words = ["Juniper Bay"]
+except_folders = ["/w/shop"]
+
+[[terms]]
+words = ["Juniper Bay"]
+hide = "messages"
+folders = ["/w/shop"]
+"#;
+
+fn site() -> Home {
+    let home = Home::new();
+    home.config(
+        "[sources.claude]\nroots = [\"~/.claude-work\"]\n[[archives]]\npath = \"~/attic\"\nsource = \"claude\"\n",
+    );
+    home.claude("open", "/w/shop", &["the lantern is open", "an answer"]);
+    home.claude("partly", "/w/shop", &["the lantern again", "said JUNIPER-BAY lantern", "a last lantern"]);
+    home.claude("term", "/w/other", &["a lantern one", "for juniperbay"]);
+    home.claude("folder", "/w/Quarry/api", &["a lantern two"]);
+    home.claude("nofolder", "", &["a lantern three"]);
+    home.claude("title", "/w/shop", &["Payroll lantern four"]);
+    home.write(".claude-work/projects/p/work.jsonl", claude("/w/shop", &["a lantern five"]));
+    home.write("attic/old.jsonl", claude("/w/other", &["a lantern six", "Juniper  Bay"]));
+    // Only the tool output names it.
+    let tool = json!({"type": "user", "cwd": "/w/other", "timestamp": "2030-01-02T11:00:00.000Z",
+        "message": {"role": "user", "content": [{"type": "tool_result", "content": "juniper_bay"}]}});
+    home.write(".claude/projects/p/tool.jsonl", claude("/w/other", &["a lantern seven"]) + &format!("{tool}\n"));
+    // A subagent does not say what its parent is about, and the other way round.
+    let agent = claude("/w/other", &["a lantern eight"]).replacen(
+        '{',
+        "{\"isSidechain\":true,\"sessionId\":\"term\",\"agentId\":\"x\",",
+        1,
+    );
+    home.write(".claude/projects/p/term/subagents/agent-x.jsonl", agent);
+    home.write(".codex/sessions/rollout-1.jsonl", format!(
+        "{}\n{}\n",
+        json!({"type": "session_meta", "payload": {"id": "cx", "cwd": "/w/quarry"}}),
+        json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "a lantern nine"}]}})
+    ));
+    home.write("exclude.toml", LIST);
+    home
+}
+
+fn list(home: &Home) -> String {
+    home.path("exclude.toml").display().to_string()
+}
+
+fn search(more: Value) -> Vec<u8> {
+    let mut search = json!({"queries": ["lantern", "Juniper Bay"], "limit": 100, "subagents": true, "hits": 50});
+    search.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    json!({"version": 1, "search": search}).to_string().into_bytes()
+}
+
+fn refs(v: &Value) -> Vec<String> {
+    let all = v["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{v:#}"));
+    let mut out: Vec<String> = all.iter().map(|c| c["ref"].as_str().unwrap().into()).collect();
+    out.sort();
+    out
+}
+
+/// The control: without the list, everything is found. Every other test here
+/// fails when the list has no effect.
+#[test]
+fn without_the_list_everything_is_found() {
+    let (v, code) = site().serve(&[], &search(json!({})));
+    assert_eq!((code, refs(&v).len()), (0, 11), "{v:#}");
+    assert!(v.to_string().to_lowercase().contains("juniper"));
+}
+
+#[test]
+fn what_the_list_names_is_not_found_in_any_source() {
+    let home = site();
+    let (v, code) = home.serve(&["--exclude-file", &list(&home)], &search(json!({"hidden": true})));
+    assert_eq!(code, 0, "{v:#}");
+    assert_eq!(refs(&v), ["claude:open", "claude:partly"], "{v:#}");
+    let text = v.to_string().to_lowercase();
+    for word in ["juniper", "quarry", "payroll", "claude-work", "attic", "nine"] {
+        assert!(!text.contains(word), "{word}: {text}");
+    }
+    let c = &v["search"]["searched"];
+    assert_eq!((c["conversations"].as_u64(), c["messages"].as_u64()), (Some(2), Some(4)), "{c:#}");
+    assert_eq!(c["excluded"], 10, "nine hidden and one in part: {c:#}");
+    assert_eq!((c["outside_folder"].as_u64(), c["unknown_folder"].as_u64()), (Some(0), Some(0)));
+}
+
+#[test]
+fn each_rule_works_alone() {
+    for (rule, gone) in [
+        ("folders = [\"/w/quarry\"]", vec!["claude:folder", "claude:nofolder", "codex:rollout-1"]),
+        ("titles = [\"payroll\"]", vec!["claude:title"]),
+        ("roots = [\"~/.claude-work\"]", vec!["claude:work"]),
+        ("[[terms]]\nwords = [\"juniper bay\"]\nhidden_text = 1", vec![]),
+    ] {
+        let home = site();
+        let (all, _) = home.serve(&[], &search(json!({})));
+        home.write("exclude.toml", rule);
+        let (v, code) = home.serve(&["--exclude-file", &list(&home)], &search(json!({})));
+        if gone.is_empty() {
+            assert_eq!((code, v["error"]["code"].as_str()), (2, Some("broken")), "{rule}");
+            continue;
+        }
+        let want: Vec<String> = refs(&all).into_iter().filter(|r| !gone.contains(&r.as_str())).collect();
+        assert_eq!(refs(&v), want, "{rule}");
+        assert_eq!(v["search"]["searched"]["excluded"], gone.len(), "{rule}");
+    }
+}
+
+#[test]
+fn the_number_does_not_tell_what_is_hidden() {
+    let home = site();
+    let args = ["--exclude-file", &list(&home)];
+    for more in [
+        json!({"queries": ["Juniper Bay"]}),
+        json!({"queries": ["nothing like it"]}),
+        json!({"sources": ["codex"]}),
+        json!({"folders": ["quarry"]}),
+        json!({"since": 4_000_000_000_000_i64}),
+        json!({"archived": "only"}),
+        json!({"subagents": false}),
+        json!({"role": "assistant"}),
+    ] {
+        let (v, _) = home.serve(&args, &search(more.clone()));
+        assert_eq!(v["search"]["searched"]["excluded"], 10, "{more} {v:#}");
+        assert!(refs(&v).iter().all(|r| r == "claude:open" || r == "claude:partly"), "{more}");
+    }
+}
+
+#[test]
+fn show_follows_the_list() {
+    let home = site();
+    let file = list(&home);
+    let args = ["--exclude-file", file.as_str()];
+    let show = |id: &str, args: &[&str]| {
+        let r = json!({"version": 1, "show": {"ref": id, "before": 100, "after": 100, "hidden": true}});
+        home.serve(args, r.to_string().as_bytes())
+    };
+    let (never, _) = show("claude:never", &args);
+    assert_eq!(never["error"]["code"], "not_found");
+    let ids = ["claude:term", "claude:folder", "claude:nofolder", "claude:title", "claude:work", "claude:old"];
+    for id in ids.iter().chain(&["claude:tool", "claude:agent-x", "codex:rollout-1"]) {
+        assert_eq!(show(id, &[]).1, 0, "the control: {id}");
+        let (v, code) = show(id, &args);
+        assert_eq!((code, &v), (2, &never), "{id}");
+    }
+    let (v, code) = show("claude:partly", &args);
+    assert_eq!((code, v["show"]["messages"].as_array().unwrap().len()), (0, 2), "{v:#}");
+    assert!(!v.to_string().to_lowercase().contains("juniper"));
+    assert_eq!(show("claude:partly", &[]).0["show"]["messages"].as_array().unwrap().len(), 3, "the control");
+}
+
+#[test]
+fn a_caller_cannot_loosen_it() {
+    let home = site();
+    let file = list(&home);
+    for more in [json!({"exclude_file": ""}), json!({"excluded": 0}), json!({"exclusions": []})] {
+        let (v, code) = home.serve(&["--exclude-file", &file], &search(more));
+        assert_eq!((code, v["error"]["code"].as_str()), (2, Some("bad_request")));
+    }
+    let (v, _) =
+        home.serve(&["--exclude-file", &file], &search(json!({"archives": [{"path": "~/attic", "source": "claude"}]})));
+    assert_eq!(v["error"]["code"], "refused");
+    let run = home.run(&[
+        "serve",
+        "--home",
+        home.dir.path().to_str().unwrap(),
+        "--exclude-file",
+        &file,
+        "--allow-caller-roots",
+    ]);
+    assert_eq!(run.code, 2, "{run:?}");
+}
+
+#[test]
+fn a_list_that_cannot_be_used_stops_every_request() {
+    let home = site();
+    home.write("bad.toml", "folders = [\"Juniper Bay\"");
+    home.write("typo.toml", "folder = [\"Juniper Bay\"]");
+    home.write("empty.toml", "");
+    home.write("locked.toml", LIST);
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(home.path("locked.toml"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let show = br#"{"version":1,"show":{"ref":"claude:open"}}"#.to_vec();
+    for name in ["bad.toml", "typo.toml", "empty.toml", "missing.toml", "locked.toml", ""] {
+        // Root reads a locked file, for example in a container.
+        if name == "locked.toml" && std::fs::read(home.path(name)).is_ok() {
+            continue;
+        }
+        let file = if name.is_empty() { String::new() } else { home.path(name).display().to_string() };
+        for request in [search(json!({})), show.clone()] {
+            let (v, code) = home.serve(&["--exclude-file", &file], &request);
+            assert_eq!((code, v["error"]["code"].as_str()), (2, Some("broken")), "{name}: {v:#}");
+            assert!(v["search"].is_null() && v["show"].is_null());
+        }
+        if name.is_empty() {
+            continue; // In the config, an empty name is the default: no list.
+        }
+        // The same from the config file. ssh hands stderr to the caller.
+        home.config(&format!("[serve]\nexclude_file = \"{file}\"\n"));
+        use std::io::Write;
+        let mut child = home
+            .serve_command(&[])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(&search(json!({})));
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{name}");
+        assert!(out.stderr.is_empty() && !String::from_utf8_lossy(&out.stdout).contains("Juniper"), "{out:?}");
+        // The owner can see the reason.
+        let check = home.run(&["config", "check"]);
+        assert_eq!(check.code, 2, "{name} {check:?}");
+        home.config("");
+    }
+}
+
+/// The title is known to one tool only, and the text is in both.
+#[test]
+fn a_hidden_title_also_hides_the_copy_in_another_tool() {
+    let home = Home::new();
+    home.claude("s1", "/w/shop", &["Why is the cart empty after login?"]);
+    whole_t3(&home, "human");
+    home.write("exclude.toml", "titles = [\"Cart BUG\"]");
+    let request = search(json!({"queries": ["cart empty"]}));
+    let (v, _) = home.serve(&[], &request);
+    assert_eq!(v["search"]["conversations"][0]["also"].as_array().map(Vec::len), Some(1), "the control: {v:#}");
+    let file = list(&home);
+    for more in [&["--exclude-file", &file][..], &["--exclude-file", &file, "--only-source", "claude"]] {
+        let (v, code) = home.serve(more, &request);
+        assert_eq!((code, refs(&v)), (0, vec![]), "{more:?} {v:#}");
+        assert_eq!(v["search"]["searched"]["excluded"], 2);
+    }
+    // Without that database nobody can say what its titles hide.
+    home.write(".t3/userdata/statev2.sqlite", "this is not a database, whatever its name says");
+    let (v, _) = home.serve(&["--exclude-file", &file], &request);
+    assert_eq!(v["error"]["code"], "broken", "{v:#}");
+}
+
+/// The term is only in the native record. T3 Code's record looks harmless.
+#[test]
+fn a_hidden_native_record_also_hides_the_thread_that_drives_it() {
+    let home = Home::new();
+    home.claude("s1", "/w/shop", &["Why is the cart empty after login?", "it is for Juniper Bay"]);
+    whole_t3(&home, "human");
+    home.write("exclude.toml", "[[terms]]\nwords = [\"juniper bay\"]");
+    let request = search(json!({"queries": ["cart empty"]}));
+    assert_eq!(refs(&home.serve(&["--only-source", "t3code"], &request).0), ["t3code:t1"], "the control");
+    let file = list(&home);
+    for more in [&["--exclude-file", &file][..], &["--exclude-file", &file, "--only-source", "t3code"]] {
+        let (v, _) = home.serve(more, &request);
+        assert_eq!(refs(&v), Vec::<String>::new(), "{more:?} {v:#}");
+    }
+}
+
+#[test]
+fn half_a_check_is_a_refusal() {
+    use threadgrep::context::{Ctx, Env};
+    use threadgrep::protocol::{Code, SearchRequest, ShowRequest};
+    use threadgrep::{config::Settings, engine::Engine, policy::Policy};
+    let home = site();
+    let env = Env { home: home.dir.path().into(), ..Env::default() };
+    let mut settings = Settings::default();
+    settings.serve.exclude_file = list(&home);
+    let policy = Policy::new(&settings.serve, &env).unwrap();
+    let ctx = Ctx::new(env, Some(std::time::Instant::now()));
+    let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+    let request = SearchRequest { queries: vec!["lantern".into()], ..SearchRequest::default() };
+    assert!(engine.search(&request).is_err());
+    let request = ShowRequest { reference: "claude:open".into(), ..ShowRequest::default() };
+    assert_eq!(engine.show(&request).unwrap_err().code, Code::Broken);
+}

@@ -1,0 +1,69 @@
+# Add a tool with config only
+
+If a tool keeps its conversations as JSON lines or in a SQLite database, you can describe it in `~/.config/threadgrep/config.toml`. It then works like a built-in source, with its own name in results, filters and references.
+
+After each change, run `threadgrep config check`. Then run `threadgrep sources`, which shows how many conversations and messages were found.
+
+## JSON lines
+
+Say that a tool writes one file per chat, with lines like this one:
+
+```json
+{"kind": "message", "chat": {"dir": "/home/me/projects/shop"}, "at": "2030-01-02T10:00:00Z", "who": "human", "body": [{"text": "Why is the cart empty?"}]}
+```
+
+This section reads it:
+
+```toml
+[custom.notes]
+kind = "jsonl"
+name = "Notes"
+roots = ["~/.notes/chats"]
+only = { "kind" = ["message"] }
+fields = { folder = "chat.dir", time = "at", role = "who", text = "body[].text" }
+resume = "notes open {id}"
+```
+
+- A field is a path into the line. `a.b` goes into an object, and `a[].b` takes `b` from each item of a list and joins the texts.
+- `text` and `role` are required. `id`, `title`, `folder` and `time` are optional.
+- Without `id`, each file is one conversation, and its name is the path below the root without the ending.
+- `time` can be an ISO 8601 text, or a number of seconds, milliseconds, microseconds or nanoseconds since 1970.
+- `only` reads just the lines whose field has one of the listed values.
+- `files` selects the files below each root. The default is every `.jsonl`, `.jsonl.zst` and `.jsonl.gz` file.
+
+## SQLite
+
+Write one `select` that returns a row for each message, in the order of the conversation:
+
+```toml
+[custom.chatdb]
+kind = "sqlite"
+roots = ["~/.chatdb/chat.db"]
+query = """
+select c.id, c.title, c.folder, m.created_at as time, m.role, m.text, m.id as key
+from messages m join chats c on c.id = m.chat_id
+order by m.created_at
+"""
+```
+
+The names of the columns matter. `id`, `role` and `text` are required. `title`, `folder`, `time` and `key` are optional. `key` names the message in references. Without it, threadgrep uses the number of the row, which can change when older messages are deleted.
+
+SQLite runs the query on a connection that can only read. A query that tries to write, to attach another database or to run a second statement is refused.
+
+When a root is a folder, every `.db`, `.sqlite` and `.sqlite3` file below it is read. `files` selects others.
+
+## Roles
+
+These names mean you: `user`, `human`. These mean the agent: `assistant`, `agent`, `ai`, `model`. Messages with any other role are hidden text, which `--include-hidden` searches. If your tool uses other names, list them:
+
+```toml
+roles = { user = ["me"], assistant = ["bot"] }
+```
+
+## Links and commands
+
+`link` and `resume` are templates. They can use `{id}`, `{source}`, `{folder}`, `{title}` and `{root}`. In `resume`, write the command as you would type it. A value that is filled in always stays one word, whatever it contains.
+
+## When this is not enough
+
+One conversation per JSON file, binary formats, or a folder name that is stored in another file need [an adapter](adding-a-source.md).

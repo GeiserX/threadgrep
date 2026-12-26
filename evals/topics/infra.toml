@@ -1,0 +1,179 @@
+[[topic]]
+id = "tls-cert-expired-staging"
+split = "tune"
+language = "en"
+title = "TLS certificate expired although renewal ran"
+messages = [
+  "Staging shows `certificate has expired` since this morning. The renewal cron job reports success every night.",
+  "The new certificate is on disk and is valid until March. Nginx still holds the old one in memory, because nothing reloads it after a renewal.",
+  "Reload it now, please.",
+  "Done. I added `--deploy-hook 'systemctl reload nginx'` to certbot, so it reloads only when a certificate really changed.",
+  "Would we notice next time?",
+  "Yes. A probe now connects from outside and warns when fewer than 14 days are left. It looks at the served certificate and not at the file.",
+]
+[topic.sibling]
+title = "TLS certificate renewal is refused"
+messages = [
+  "Staging will show an expired certificate next week. The renewal cron job fails every night with a 403.",
+  "Certbot puts its challenge file under `/.well-known/`, but Nginx redirects that path to the login page.",
+  "Add an exception?",
+  "Added, before the redirect. The renewal went through and Nginx serves a certificate that is valid for 90 days.",
+]
+[topic.queries]
+exact = "certificate has expired certbot deploy-hook nginx reload"
+phrase = "still holds the old one in memory"
+vague = "https broke on the test environment even though the nightly job said everything was fine"
+typo = "certificat expird nginx relaod"
+order = "reloading after renewals, expired certificates in staging"
+cross = "el certificado TLS caducó aunque la renovación funcionaba"
+sibling = "TLS staging probe served certificate not the file"
+
+[[topic]]
+id = "k8s-oom-java"
+split = "held-out"
+language = "en"
+title = "Java pods killed with exit code 137"
+messages = [
+  "The billing pods restart every few hours with exit code 137. The memory limit is 1 GiB and the heap is set to 1 GiB.",
+  "137 means that the kernel killed the process for using too much memory. The JVM needs room outside the heap for threads, metaspace and direct buffers, here about 280 MB.",
+  "So raise the limit or lower the heap?",
+  "I replaced `-Xmx1g` by `-XX:MaxRAMPercentage=70`, so the heap follows the limit. With a limit of 1.5 GiB the heap is about 1 GiB as before.",
+  "Any leak behind it?",
+  "No. Native memory tracking is flat over 48 hours. No restarts since Monday.",
+]
+[topic.sibling]
+title = "Java pods killed by the liveness probe"
+messages = [
+  "The billing pods restart every few hours. Exit code is 143, and memory looks fine.",
+  "143 is a polite stop. The liveness probe has a timeout of one second, and a long garbage collection takes 1.4 seconds.",
+  "Longer timeout?",
+  "Five seconds and three failures in a row. The probe also no longer asks the database, as that is a job for readiness.",
+]
+[topic.queries]
+exact = "exit code 137 JVM heap memory limit pods"
+phrase = "so the heap follows the limit"
+vague = "invoicing service kept dying since it used more RAM than allowed"
+typo = "exti code 137 jvm hepa"
+order = "restarting billing pods, kernel killing processes, metaspace and buffers"
+cross = "los pods de facturación se reinician porque se quedan sin memoria"
+sibling = "billing pods restart MaxRAMPercentage"
+
+[[topic]]
+id = "terraform-state-lock"
+split = "tune"
+language = "en"
+title = "Terraform wanted to delete the production bucket"
+messages = [
+  "terraform plan says it will destroy `media-prod` and create it again. I only renamed a module!",
+  "Terraform knows a resource by its address. After the rename the old address is gone, so it plans a delete and a create. Do not apply this.",
+  "I did not. How do I tell it that this is the same thing?",
+  "With a `moved` block from `module.media` to `module.assets`. The plan then shows 0 to add, 0 to change, 0 to destroy.",
+  "That scared me. Can we make it impossible?",
+  "`prevent_destroy = true` is now on the four buckets with customer files, and CI refuses a plan with any delete unless the pull request has the label `allow-destroy`.",
+]
+[topic.sibling]
+title = "Terraform state is locked"
+messages = [
+  "terraform plan says `Error acquiring the state lock`. Nobody else is running it.",
+  "A CI job was cancelled in the middle of an apply and left the lock behind. Its id is in the message.",
+  "Safe to unlock?",
+  "Yes, that job is gone. I ran `terraform force-unlock` with the id, and the plan is clean. CI no longer cancels a running apply.",
+]
+[topic.queries]
+exact = "terraform plan destroy renamed module moved block"
+phrase = "knows a resource by its address"
+vague = "infrastructure tool nearly wiped customer files after a harmless refactor"
+typo = "teraform moved blok destory bucket"
+order = "renaming modules, buckets destroyed and created again in plans"
+cross = "Terraform quería borrar el bucket de producción al renombrar un módulo"
+sibling = "terraform prevent_destroy allow-destroy label"
+
+[[topic]]
+id = "dns-ttl-cutover"
+split = "held-out"
+language = "en"
+title = "Moving the website to a new host"
+messages = [
+  "We move the website to a new host on Saturday. How do we avoid that some visitors still land on the old one?",
+  "Lower the TTL of the A record from 86400 to 300 at least a day before. On Saturday change the record, and keep the old server running for two days.",
+  "Last time some offices still saw the old site after a week.",
+  "Some company resolvers ignore a short TTL. For them the old server acts as a proxy to the new one, so they see the new site either way.",
+  "And email?",
+  "MX records are not touched. I checked that the SPF entry does not name the old web server. It did, so I corrected it.",
+]
+[topic.sibling]
+title = "Website is slow after moving to the new host"
+messages = [
+  "Since we moved the website to a new host on Saturday it is slower, about one second more per page.",
+  "The new server has no HTTP/2 and sends the pictures without a cache header, so each visit loads all of them again.",
+  "Easy to repair?",
+  "Two lines in the Caddyfile. The start page is at 0.8 seconds, faster than on the old host.",
+]
+[topic.queries]
+exact = "TTL A record old server proxy new host Saturday"
+phrase = "company resolvers ignore a short TTL"
+vague = "plan for switching providers so nobody sees the previous version of our homepage"
+typo = "dns tll cutover websiet"
+order = "lowering TTLs a day before, visitors landing on old hosts"
+cross = "cambiar la web de servidor sin que las visitas lleguen al antiguo"
+sibling = "website new host SPF entry MX records"
+
+[[topic]]
+id = "backup-restore-drill"
+split = "tune"
+language = "en"
+title = "First restore test of the nightly backups"
+messages = [
+  "We have backups for two years and have never restored one. Let's try it with last night's.",
+  "The restore stopped after 20 minutes: the dump needs the extension `pg_trgm`, and the empty server did not have it. After installing it the rest took 1 h 50 min.",
+  "Is the data complete?",
+  "Row counts match in 212 of 213 tables. `audit_log` is missing, because somebody excluded it from the dump when it was large. I put it back.",
+  "So we would have lost the audit log.",
+  "Yes. The restore now runs on the first of each month on a throwaway machine, compares the counts and posts the result. Our real recovery time is about two hours, not the 30 minutes in the handbook.",
+]
+[topic.sibling]
+title = "Nightly backups fill the disk"
+messages = [
+  "The disk with the nightly backups is 97% full. We keep one per night for two years.",
+  "Each dump is 38 GB. Nobody has needed one that was older than a month.",
+  "What would you keep?",
+  "Seven daily, five weekly and twelve monthly ones. `restic forget` does that, and the disk went down to 31%.",
+]
+[topic.queries]
+exact = "restore backups audit_log missing row counts extension"
+phrase = "real recovery time is about two hours"
+vague = "we practised disaster recovery and discovered something was never being saved"
+typo = "bakcup restor test pg_trgm"
+order = "testing restores monthly, comparing counts of tables, excluded logs"
+cross = "probamos a restaurar la copia de seguridad y faltaba una tabla"
+sibling = "nightly backups throwaway machine first of each month"
+
+[[topic]]
+id = "log-bill-explosion"
+split = "held-out"
+language = "en"
+title = "Logging bill went from 300 to 4,200 dollars"
+messages = [
+  "The logging bill was 4,200 dollars in June, normally it is about 300. What happened?",
+  "One service wrote 93% of the volume: `geo-lookup` logs the full request body at debug level. The debug flag was switched on for an incident on June 4 and never switched off.",
+  "Can we get the money back?",
+  "I asked for a one-time credit, and they often agree. For the future, debug level now ends by itself after two hours, and the shipper drops lines above 16 KB.",
+  "Do we have an alarm on cost?",
+  "Now yes: a daily budget of 25 dollars per service, with a message to the team that owns it.",
+]
+[topic.sibling]
+title = "Logs are missing for the payment service"
+messages = [
+  "I cannot find any logs of the payment service from June 12, although the service was running.",
+  "The shipper dropped them. The service wrote a new field named `amount` as text, but the index expects a number, so each line was rejected.",
+  "Are they lost?",
+  "They are still on the machines for three more days. I sent them in again under `amount_raw`, and rejected lines are now counted on the dashboard.",
+]
+[topic.queries]
+exact = "logging bill debug level geo-lookup request body"
+phrase = "never switched off"
+vague = "observability costs exploded since somebody forgot verbose mode after an outage"
+typo = "loging bil june debgu"
+order = "switching on debug flags for incidents, bills of thousands of dollars"
+cross = "la factura de los registros se multiplicó por catorce en junio"
+sibling = "logs June daily budget 25 dollars per service"

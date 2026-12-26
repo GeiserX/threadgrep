@@ -1,0 +1,207 @@
+# threadgrep: every setting, with its default value.
+#
+# Copy this file to ~/.config/threadgrep/config.toml and keep only what you
+# change. You need no config file to search one computer.
+#
+# A flag wins over an environment variable, which wins over this file, which
+# wins over the default. The variable for search.limit is
+# THREADGREP_SEARCH_LIMIT, and so on. The flag for any setting is
+# --set search.limit=20. Lists in a variable are separated by commas.
+#
+#   threadgrep config check    find mistakes in this file
+#   threadgrep config show     print what applies and where it comes from
+#
+# A line that starts with "#: " is an example. Remove that mark to use it.
+
+# What to call this computer in results. When one config file is shared by
+# several computers, each one skips the [[hosts]] entry with its own name.
+#: name = "laptop"
+
+[search]
+# Conversations to print, and messages to print for each.
+#: limit = 10
+#: hits = 3
+# Only messages of the last N days. 0 means all.
+#: days = 0
+# any, user or assistant.
+#: role = "any"
+# Archived conversations: include, exclude or only.
+#: archived = "include"
+# Also search subagents and headless runs, such as `claude -p` in a script.
+#: subagents = false
+# Also search injected instructions, thinking and tool input and output.
+#: hidden = false
+# Also search the conversation that threadgrep is started from.
+#: current = false
+# Search only this computer.
+#: local = false
+# Search only these sources. Empty means all.
+#: only_sources = ["claude", "codex"]
+# Search only conversations in these folders, or never in those. A path covers
+# everything below it. A bare name matches a folder of that name on the way.
+#: folders = ["~/projects"]
+#: exclude_folders = ["scratch"]
+# Leave out single conversations, as source:id.
+#: exclude_conversations = ["claude:00000000-0000-4000-8000-000000000000"]
+# Stop searching this computer after this time. 0 means never.
+#: timeout_seconds = 0
+# Files to read at the same time. 0 means half of the processors.
+#: threads = 0
+
+[scoring]
+# A message is a hit when it contains this share of a wording. Rare words count
+# more than common ones.
+#: min_share = 0.4
+# Factors for a message with the exact wording, and for your own messages.
+#: phrase_boost = 1.5
+#: user_boost = 1.3
+# Longer messages score lower: score / (1 + penalty * ln(1 + length / unit)).
+#: length_penalty = 0.08
+#: length_unit = 500.0
+# A search word with fewer letters must be a whole word, so that "mit" does not
+# match "commit". Longer words also match inside other words.
+#: whole_word_below = 4
+# Let "failing" also find "fails", "failed" and "fail". It covers the endings
+# -s, -es, -ed, -ing and -ies.
+#: word_forms = true
+# A message that has only another form of a word counts it at this weight. It
+# comes after a message with the word itself, and is found just as well.
+#: form_weight = 0.9
+# When a search word appears nowhere, accept words that are one slip away, and
+# count them at this weight. Shorter words are never treated as misspelled.
+#: typos = true
+#: typo_min_length = 5
+#: typo_weight = 0.85
+# Let "cancion" match "canción", in both directions.
+#: fold_accents = true
+
+[language]
+# Which common words to ignore in a wording. "auto" ignores English ones, and
+# those of one more language when the wording is clearly written in it.
+# Lists: en, es, fr, de, pt, it. An empty list ignores no words.
+#: languages = ["auto"]
+#: extra_stop_words = ["please"]
+#: keep_words = ["will"]
+
+[output]
+# text or json.
+#: format = "text"
+# auto, always or never.
+#: color = "auto"
+#: snippet_chars = 260
+#: title_chars = 100
+# Messages that `threadgrep show` prints before and after a hit.
+#: context = 3
+
+[limits]
+# A longer line in a text file is skipped with a warning.
+#: line_mb = 64
+# A compressed file that unpacks to more than this is read up to there, with a
+# warning.
+#: unpacked_mb = 4096
+# The largest answer to accept from another computer.
+#: answer_mb = 16
+
+[ssh]
+#: program = "ssh"
+# More options for every host, as separate words.
+#: options = ["-o", "ServerAliveInterval=5"]
+#: connect_seconds = 8
+#: timeout_seconds = 60
+# Computers to ask at the same time.
+#: parallel = 8
+
+# What others may see when they ask this computer through `threadgrep serve`.
+# The caller cannot change any of this. Environment variables do not change it
+# either. The flags of `threadgrep serve` do. See docs/security.md.
+[serve]
+#: only_under = ["~/projects"]
+#: sources = ["claude", "codex"]
+#: archive = true
+#: hidden = true
+# What no caller may see. docs/security.md describes the file. When it is
+# missing or not valid, every request is refused.
+#: exclude_file = "~/.config/threadgrep/exclude.toml"
+# `serve` ignores the variables of the tools, such as CODEX_HOME, because an ssh
+# session can bring its own. Name the ones that count here. Better, write the
+# folders under `roots` below.
+#: variables = []
+#: max_seconds = 50
+#: max_results = 100
+#: request_kb = 64
+
+# One section for each source you want to change. `threadgrep sources` lists
+# their names.
+#: [sources.claude]
+#: enabled = true
+# Also look where the tool keeps its data by default.
+#: default_roots = true
+# More folders of the same kind, for tools with several profiles. * and ? stand
+# for a part of one folder name, so "~/.claude-*" covers all profiles.
+#: roots = ["~/.claude-work"]
+# Which files to read below each root, instead of the usual ones, and which to
+# skip. * stays inside a folder name, ** crosses folders.
+#: files = ["projects/**/*.jsonl"]
+#: exclude_files = ["projects/*-scratch/**"]
+# Templates. They can use {id}, {source}, {folder}, {title}, {root} and, for T3
+# Code, {environment}. An empty text switches the line off.
+#: link = "https://example.com/open/{id}"
+#: resume = "claude --resume {id}"
+
+# A tool that threadgrep does not know, as JSON lines. A field is a path such as
+# message.content[].text. Only `text` and `role` are required. Without `id`,
+# each file is one conversation.
+#: [custom.notes]
+#: kind = "jsonl"
+#: name = "Notes"
+#: enabled = true
+#: roots = ["~/.notes"]
+#: files = ["**/*.jsonl"]
+#: exclude_files = ["old/**"]
+#: fields = { id = "chat.id", title = "chat.name", folder = "chat.dir", time = "at", role = "who", text = "body[].text" }
+#: only = { "kind" = ["message"] }
+#: roles = { user = ["user", "human"], assistant = ["assistant", "bot"] }
+#: link = "notes://{id}"
+#: resume = "notes open {id}"
+
+# The same for a SQLite database. The query must be one select. It names its
+# columns id, role and text, and, if it can, title, folder, time and key.
+#: [custom.chatdb]
+#: kind = "sqlite"
+#: roots = ["~/.chatdb/chat.db"]
+#: query = """
+#: select c.id, c.title, c.folder, m.created_at as time, m.role, m.text, m.id as key
+#: from messages m join chats c on c.id = m.chat_id
+#: order by m.created_at
+#: """
+
+# Folders with old conversations that were moved away. Not every tool can be
+# read that way, and some need their original folders: see docs/archives.md.
+# A file keeps its original name. It can be plain, .zst or .gz.
+#: [[archives]]
+#: path = "~/archive/claude"
+#: source = "claude"
+#: files = ["**/*.jsonl.zst"]
+
+# The same on another computer. That computer must allow it: see "serve".
+#: [[archives]]
+#: path = "/data/old-sessions"
+#: source = "codex"
+#: host = "desktop"
+
+# Other computers to search. threadgrep must be installed there.
+#: [[hosts]]
+#: name = "desktop"
+# The names to try with ssh, in this order. Without it, the name above.
+#: ssh = ["desktop", "desktop-vpn"]
+# Use this when the ssh session does not find the program.
+#: command = "~/.cargo/bin/threadgrep"
+#: enabled = true
+#: options = ["-p", "2222"]
+#: connect_seconds = 5
+#: timeout_seconds = 30
+
+# A computer that you reach through another one (ssh -J).
+#: [[hosts]]
+#: name = "workshop"
+#: via = "desktop"

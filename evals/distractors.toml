@@ -1,0 +1,336 @@
+# Vocabulary for the conversations that nobody searches for. A distractor takes
+# one theme and fills sentence templates with its words. The words overlap with
+# the topics on purpose; the facts that tell a topic apart must not be here.
+# A test checks that.
+#
+# Slots: {thing} {part} {problem} {cause} {fix} {file} from the theme,
+# {n} a small number, {big} a large one, {day} a weekday, {month} a month.
+
+[[phrases]]
+language = "en"
+open = [
+  "{problem}. Can you look at it?",
+  "Since {day} {problem}. The code is in `{file}`.",
+  "I think {problem}, but only for some users. Where do I start?",
+  "Can you explain how the {thing} works together with the {part}?",
+  "Please add a test for the {thing}. Last week {problem} and nobody noticed.",
+  "We want to replace the {thing}. What do you suggest?",
+  "Before the release in {month} I want to clean up the {thing} and the {part}.",
+  "How long would it take to change the {thing}? Right now {problem}.",
+  "Review `{file}` please, mostly the part with the {part}.",
+  "Two things: {problem}, and the {part} needs a better name.",
+]
+answer = [
+  "{cause}. The simplest repair: {fix}.",
+  "I read `{file}`. {cause}, and that is why {problem}.",
+  "There are two ways. We could {fix}, or we leave the {thing} as it is and only change the {part}. I would do the first.",
+  "Done. I had to {fix}, and I added a test with {n} cases. All of them pass.",
+  "Not the {part}, as I thought at first. {cause}.",
+  "The {thing} is used in {n} places. {cause}, so I would {fix} before anything else.",
+  "I measured it: {big} calls per hour before the change and {n} after it. The {part} is no longer the slow step.",
+  "That works for the {thing}. For the {part} there is one open question: who may change it?",
+  "I would not touch the {part} now. First {fix}, then look at the numbers for {n} days.",
+  "It took {n} minutes. The {thing} is updated, and the old version of `{file}` is still there in case we need it again.",
+]
+reply = [
+  "OK, do it.",
+  "And the {part}?",
+  "Why did it work before {month}?",
+  "Is that safe on a {day}?",
+  "I see. Does it also explain why {problem}?",
+  "Good. Please write down in the README what changed.",
+  "How many users does it hit?",
+  "Can we do it without touching the {thing}?",
+  "Looks right to me. Anything left to do?",
+  "That is more than I wanted. Only the {thing}, please.",
+  "Try it with `{file}` first.",
+  "Hm, still the same after a reload.",
+]
+long = [
+  "Summary of what I changed:\n\n1. The {thing}: {cause}, so I had to {fix}.\n2. The {part}: renamed in {n} files, no change in behaviour.\n3. Tests: {n} new ones, all in `{file}`.\n\nNot changed: the settings, the database and the old data. The next step would be a release on {day}.",
+  "Here is the plan.\n\nFirst I {fix}. That needs about {n} hours and no downtime. Then the {part} moves into its own module, because {cause}. At the end we remove the old {thing}.\n\nRisks: a user with an old version may see an error for a short time. We can switch back within {n} minutes.",
+  "I checked {n} possible reasons:\n\n- the network: no errors, latency is normal\n- the {part}: the values are correct\n- the {thing}: {cause}\n- memory and CPU: below {n}% all day\n\nSo the third one it is. I would {fix} and then watch it until {day}.",
+]
+
+[[phrases]]
+language = "es"
+open = [
+  "{problem}. ¿Puedes mirarlo?",
+  "Desde el {day} {problem}. El código está en `{file}`.",
+  "¿Cómo funciona {thing} junto con {part}?",
+  "Quiero cambiar {thing} antes de {month}. ¿Qué me recomiendas?",
+  "Creo que {problem}, pero solo a veces.",
+]
+answer = [
+  "{cause}. Lo más sencillo es {fix}.",
+  "He leído `{file}`. {cause}, y por eso {problem}.",
+  "Hecho. He añadido una prueba con {n} casos y pasan todos.",
+  "Hay dos opciones: {fix}, o dejarlo como está y cambiar solo {part}.",
+  "Afecta a {n} usuarios. Yo empezaría por {fix}.",
+]
+reply = ["Vale, hazlo.", "¿Y {part}?", "¿Es seguro hacerlo un {day}?", "¿Por qué funcionaba antes?", "Perfecto, gracias. ¿Queda algo pendiente?"]
+long = [
+  "Resumen de los cambios:\n\n1. {cause}, así que ha habido que {fix}.\n2. {n} pruebas nuevas en `{file}`.\n3. No he tocado la base de datos ni la configuración.\n\nEl siguiente paso sería publicar la versión el {day}.",
+]
+
+[[phrases]]
+language = "fr"
+open = ["{problem}. Tu peux regarder ?", "Depuis {day}, {problem}. Le code est dans `{file}`.", "Comment améliorer {thing} avant {month} ?"]
+answer = ["{cause}. Le plus simple est de {fix}.", "C'est fait, avec {n} tests en plus.", "J'ai lu `{file}`. {cause}."]
+reply = ["D'accord, vas-y.", "Et {part} ?", "C'est risqué un {day} ?"]
+long = ["Résumé :\n\n- {cause}\n- il a fallu {fix}\n- {n} tests ajoutés dans `{file}`\n\nLa base de données n'a pas changé."]
+
+[[phrases]]
+language = "de"
+open = ["{problem}. Kannst du nachsehen?", "Seit {day}: {problem}. Der Code steht in `{file}`.", "Wie verbessern wir {thing} bis {month}?"]
+answer = ["{cause}. Am einfachsten ist es, {fix}.", "Erledigt, mit {n} neuen Tests.", "Ich habe `{file}` gelesen. {cause}."]
+reply = ["Gut, mach das.", "Und {part}?", "Geht das auch an einem {day}?"]
+long = ["Zusammenfassung:\n\n- {cause}\n- nötig war, {fix}\n- {n} Tests in `{file}`\n\nDie Datenbank ist unverändert."]
+
+[[theme]]
+name = "shop"
+thing = ["product page", "cart badge", "wish list", "size filter", "gift card form", "order history"]
+part = ["price label", "stock counter", "address field", "payment icon", "delivery date"]
+problem = ["the cart shows an old price", "customers cannot change the address of an order", "the size filter forgets the colour", "the order history is empty on the phone", "a gift card is refused on the payment page"]
+cause = ["The page reads the price from the cache", "The form sends an empty field", "The server answers with the old order", "The customer is not signed in at that moment"]
+fix = ["load the price again when the page is shown", "make the field required", "move the filter into the address of the page", "show a clear error next to the button"]
+file = ["ProductPage.tsx", "cart/badge.ts", "orders/history.ts", "GiftCard.tsx"]
+
+[[theme]]
+name = "dashboard"
+thing = ["bar chart", "sidebar", "date picker", "export button", "user table", "start page"]
+part = ["tooltip", "colour scale", "column header", "empty state", "loading spinner"]
+problem = ["the dashboard loads all charts twice", "the sidebar jumps when I scroll", "the table is slow with many rows", "the date picker starts on Sunday", "the dark theme has white borders"]
+cause = ["The component renders again after each request", "The style is loaded after the script", "The browser keeps the old file", "Two requests ask for the same data"]
+fix = ["load the data once and pass it down", "set a fixed height for the header", "show only one page of rows", "remove the second request"]
+file = ["Dashboard.tsx", "charts/bar.ts", "layout/sidebar.css", "UserTable.vue"]
+
+[[theme]]
+name = "postgres"
+thing = ["orders table", "nightly import", "users index", "read replica", "migration script", "report query"]
+part = ["foreign key", "connection pool", "sort order", "default value", "unique constraint"]
+problem = ["the report query takes two minutes", "the import stops with a duplicate key", "the replica is ten seconds behind", "a migration waits for a lock", "the connection pool is empty in the morning"]
+cause = ["The query reads the whole table", "There is no index on the date column", "One long transaction holds the lock", "The import runs at the same time as the backup"]
+fix = ["add an index on the date column", "split the import into small batches", "set a statement timeout", "run the job one hour later"]
+file = ["migrations/0042_orders.sql", "db/report.sql", "import/users.py", "db/pool.go"]
+
+[[theme]]
+name = "cache"
+thing = ["page cache", "rate limiter", "session store", "job queue", "token refresh"]
+part = ["cache key", "retry count", "TTL", "lock name", "worker pool"]
+problem = ["the cache returns the page of another language", "jobs run in the wrong order", "the rate limiter blocks our own monitoring", "users wait for the first page after a deploy"]
+cause = ["The key does not contain the language", "Redis restarts and all keys are gone", "Two workers take the same job", "The limit counts requests of the load balancer"]
+fix = ["put the language into the key", "warm up the cache before the switch", "give each job a number", "allow the address of the monitoring"]
+file = ["cache/pages.go", "queue/worker.py", "limits.yaml", "session.ts"]
+
+[[theme]]
+name = "android"
+thing = ["settings screen", "photo upload", "login screen", "search field", "widget", "map view"]
+part = ["back button", "toolbar", "permission dialog", "app icon", "language switch"]
+problem = ["the app crashes on Android 12 when the photo is large", "the back button closes the app", "the map stays grey", "the text is cut off in German", "push messages arrive two times"]
+cause = ["The picture is decoded in full size", "The activity is created again after a rotation", "The API key belongs to the debug build", "The label has a fixed width"]
+fix = ["scale the picture before the upload", "keep the state in the view model", "use one key for each build", "let the label wrap"]
+file = ["SettingsActivity.kt", "UploadWorker.kt", "map/MapScreen.dart", "strings.xml"]
+
+[[theme]]
+name = "ios"
+thing = ["share sheet", "profile screen", "paywall", "onboarding", "video player"]
+part = ["status bar", "swipe gesture", "haptic feedback", "launch screen", "font size"]
+problem = ["the profile screen is empty after an update", "the video stops when the phone is locked", "the swipe gesture does not work on an iPad", "the build is refused because of a missing icon"]
+cause = ["The view is loaded before the user is known", "The audio session has the wrong category", "The gesture is only set up for iPhone", "The asset catalogue has no large icon"]
+fix = ["wait for the user before the first request", "set the category to playback", "add the gesture to the container", "add the icon and build again"]
+file = ["ProfileView.swift", "PlayerController.swift", "Info.plist", "Onboarding.swift"]
+
+[[theme]]
+name = "ci"
+thing = ["build job", "lint step", "test matrix", "release workflow", "nightly run", "coverage report"]
+part = ["cache step", "secret", "timeout", "runner label", "artifact"]
+problem = ["CI takes 25 minutes", "the lint step fails only on main", "the coverage report is empty", "the release workflow starts twice", "a test passes locally and fails in CI"]
+cause = ["All tests run one after another", "The secret is not available for forks", "The tag and the push both start the workflow", "The runner has an older Node version"]
+fix = ["split the tests over four jobs", "start the workflow only for tags", "pin the Node version", "upload the report also when a test fails"]
+file = [".github/workflows/ci.yml", "scripts/lint.sh", "release.yml", "jest.config.js"]
+
+[[theme]]
+name = "docker"
+thing = ["base image", "compose file", "entry script", "health check", "registry"]
+part = ["volume", "environment file", "network name", "user id", "port"]
+problem = ["the container stops right after the start", "files in the volume belong to root", "the image is built for the wrong architecture", "compose starts the API before the database"]
+cause = ["The entry script ends after the first command", "The user id in the image is not the one on the host", "The build runs on an ARM laptop", "Nothing waits for the health check"]
+fix = ["use exec in the entry script", "build for both architectures", "add a health check and wait for it", "set the user id at build time"]
+file = ["Dockerfile", "compose.yaml", "entrypoint.sh", ".env.example"]
+
+[[theme]]
+name = "kubernetes"
+thing = ["ingress", "deployment", "autoscaler", "config map", "cron job", "service account"]
+part = ["memory request", "node pool", "namespace", "rollout", "label"]
+problem = ["pods stay in pending", "the autoscaler never scales down", "a rollout is stuck at 50%", "the ingress answers with a 502", "the cron job runs an hour late"]
+cause = ["No node has enough memory left", "The readiness check fails on the new pods", "The service points to an old label", "The cluster uses UTC"]
+fix = ["lower the memory request", "correct the label in the service", "add a node pool for the jobs", "write the schedule in UTC"]
+file = ["deploy/api.yaml", "charts/values.yaml", "ingress.yaml", "jobs/cleanup.yaml"]
+
+[[theme]]
+name = "cloud"
+thing = ["bucket policy", "load balancer", "firewall rule", "network module", "DNS zone", "monitoring"]
+part = ["tag", "region", "access role", "budget", "variable file"]
+problem = ["the load balancer marks one server as unhealthy", "terraform wants to change every tag", "a firewall rule blocks the office", "the monthly cost is 20% higher", "the alarm rings each night at two"]
+cause = ["The health check asks for a page that needs a login", "The provider has new default tags", "The rule still has the old range", "The backup traffic goes through the public network"]
+fix = ["give the health check its own page", "ignore the default tags", "update the range", "send the backup through the private network"]
+file = ["network/main.tf", "modules/lb.tf", "alarms.yaml", "variables.tf"]
+
+[[theme]]
+name = "nginx"
+thing = ["proxy", "login page", "static files", "error page", "access log"]
+part = ["header", "redirect", "body limit", "gzip setting", "server name"]
+problem = ["large uploads fail with a 413", "the redirect loops on the login page", "static files are not compressed", "the access log fills the disk", "the server shows the certificate of another domain"]
+cause = ["The body limit is 1 MB by default", "The proxy does not pass on the protocol", "The type is missing in the list", "The log is never rotated"]
+fix = ["raise the body limit for this path", "pass on the protocol header", "rotate the log each day", "name the domain in its own server block"]
+file = ["nginx.conf", "sites/app.conf", "Caddyfile", "logrotate.d/web"]
+
+[[theme]]
+name = "pandas"
+thing = ["sales report", "customer table", "notebook", "price history", "weekly forecast"]
+part = ["date column", "missing values", "group by", "chart title", "output folder"]
+problem = ["the notebook runs out of memory", "the weekly forecast is far too high", "the date column is read as text", "the chart has two lines for one store", "the CSV has broken letters"]
+cause = ["The whole file is read at once", "The holidays are not in the data", "The file has two date formats", "The file is not UTF-8"]
+fix = ["read the file in parts", "add a column for holidays", "parse the dates with a fixed format", "open the file with the right encoding"]
+file = ["analysis.ipynb", "clean.py", "forecast.py", "data/prices.csv"]
+
+[[theme]]
+name = "ml"
+thing = ["image classifier", "training run", "ranking model", "label set", "evaluation script"]
+part = ["learning rate", "batch size", "validation split", "random seed", "checkpoint"]
+problem = ["the loss does not go down", "the classifier calls every picture a cat", "the training stops after one epoch", "the evaluation differs between two runs"]
+cause = ["The learning rate is too high", "One class has ten times more pictures", "The checkpoint is written to a full disk", "The random seed is not set"]
+fix = ["lower the learning rate", "weight the classes", "keep only the last three checkpoints", "set the seed in each worker"]
+file = ["train.py", "eval/metrics.py", "model/classifier.py", "configs/base.yaml"]
+
+[[theme]]
+name = "game"
+thing = ["inventory screen", "enemy path", "save file", "score board", "camera", "level editor"]
+part = ["sound effect", "collision box", "sprite sheet", "pause menu", "health bar"]
+problem = ["the enemy gets stuck in a corner", "the camera shakes when the player runs", "a save file from the old version crashes the game", "the score board sorts by name", "the health bar is behind the wall"]
+cause = ["The path ignores the size of the enemy", "The camera moves before the player", "The new field is missing in the old file", "The layer order is wrong"]
+fix = ["make the walls thicker for the path", "move the camera after the player", "fill in a default when the field is missing", "draw the bar on its own layer"]
+file = ["enemy.gd", "Camera.cs", "save.rs", "ui/inventory.gd"]
+
+[[theme]]
+name = "maker"
+thing = ["temperature sensor", "stepper motor", "LED strip", "display", "power supply", "case"]
+part = ["resistor", "connector", "ground wire", "firmware", "screw hole"]
+problem = ["the display flickers when the motor runs", "the temperature is always two degrees too high", "the LED strip shows the wrong colour at the end", "the motor loses steps", "the board does not start after a reset"]
+cause = ["The motor and the display share one supply", "The sensor sits next to the regulator", "The wire is too thin for that length", "The boot pin is pulled low"]
+fix = ["add a capacitor of 470 µF", "move the sensor out of the case", "feed the strip from both ends", "put a resistor on the boot pin"]
+file = ["firmware/main.cpp", "platformio.ini", "case.scad", "sensor.py"]
+
+[[theme]]
+name = "home-server"
+thing = ["photo library", "media server", "router", "backup disk", "smart plug"]
+part = ["user account", "share", "fan", "network cable", "update"]
+problem = ["the media server stops during a film", "the photo library does not show new pictures", "the router restarts twice a day", "the backup disk is not found after a reboot"]
+cause = ["The film is converted because the TV cannot play it", "The folder is only scanned once a week", "The router gets too hot", "The disk has another name after each start"]
+fix = ["turn off the subtitles that are burned in", "scan the folder each hour", "put the router in the open", "mount the disk by its id"]
+file = ["docker-compose.yml", "/etc/fstab", "scan.timer", "smb.conf"]
+
+[[theme]]
+name = "docs"
+thing = ["user guide", "changelog", "style guide", "README", "tutorial", "FAQ"]
+part = ["table of contents", "screenshot", "code block", "link check", "glossary"]
+problem = ["the user guide describes a menu that is gone", "half of the links in the tutorial are dead", "nobody finds the FAQ", "the screenshots show the old logo"]
+cause = ["The guide was written for version 2", "The pages were moved without a redirect", "The FAQ is only linked from the footer", "The pictures were made by hand"]
+fix = ["go through the guide menu by menu", "add redirects for the moved pages", "put the link into the header", "make the pictures with a script"]
+file = ["docs/guide.md", "README.md", "mkdocs.yml", "docs/faq.md"]
+
+[[theme]]
+name = "planning"
+thing = ["sprint board", "quarterly plan", "hiring plan", "customer survey", "release date"]
+part = ["estimate", "owner", "priority", "budget", "deadline"]
+problem = ["the board has 200 open tickets", "nobody knows who owns the survey", "the plan has no room for bugs", "two teams wait for each other"]
+cause = ["Old tickets are never closed", "The owner changed to another team", "Every week is full from the start", "The order of the work was never written down"]
+fix = ["close everything older than six months", "name one owner for each item", "keep one day a week free", "write the order into the plan"]
+file = ["planning/q3.md", "roadmap.md", "survey.csv", "hiring.md"]
+
+[[theme]]
+name = "office"
+thing = ["expense sheet", "customer letter", "price list", "holiday calendar", "contract draft", "monthly report"]
+part = ["header", "sum", "signature", "date format", "second page"]
+problem = ["the sum in the expense sheet is wrong", "the letter sounds too stiff", "the price list has two columns with the same name", "the calendar shows the wrong week", "the monthly report is too long"]
+cause = ["The formula leaves out the last row", "Each sentence begins with 'we'", "Somebody copied the column by hand", "The week starts on Sunday in this template"]
+fix = ["extend the range to the whole column", "begin with what the reader needs", "delete the copy", "change the first day of the week"]
+file = ["expenses.xlsx", "letter.docx", "prices.ods", "report.md"]
+
+[[theme]]
+name = "kitchen"
+thing = ["pizza dough", "vegetable soup", "birthday cake", "shopping plan", "rice"]
+part = ["salt", "oven temperature", "baking time", "amount of flour", "sauce"]
+problem = ["the cake sinks in the middle", "the pizza dough tears", "the soup tastes of nothing", "the rice sticks to the pot"]
+cause = ["The oven was opened too early", "The dough is too cold", "The onions were not roasted", "There is too little water"]
+fix = ["leave the oven closed for 30 minutes", "let the dough rest for an hour", "roast the onions first", "wash the rice before you cook it"]
+file = ["recipes/cake.md", "recipes/soup.md", "menu.txt", "shopping.txt"]
+
+[[theme]]
+name = "garden-travel"
+thing = ["balcony plan", "packing list", "train trip", "compost", "raised bed", "museum day"]
+part = ["watering", "budget", "weather", "luggage", "soil"]
+problem = ["the basil dies after two weeks", "the packing list is far too long", "the train leaves too early for the kids", "the compost smells", "snails eat the salad"]
+cause = ["The pot has no hole", "Every day has its own shoes on the list", "The next train is full in April", "There is too much grass in it"]
+fix = ["use a pot with a hole", "take clothes for four days and wash once", "book seats one month ahead", "mix in dry leaves"]
+file = ["garden.md", "trip/list.md", "trip/budget.ods", "balcony.txt"]
+
+[[theme]]
+name = "security"
+thing = ["password reset", "audit report", "admin page", "API token", "webhook", "invite link"]
+part = ["role", "expiry", "login limit", "signature", "email text"]
+problem = ["an invite link can be used by two people", "the admin page is open to every user", "a webhook is accepted without a signature", "tokens never expire"]
+cause = ["The check only looks at the login and not at the role", "The link is not marked as used", "The signature is compared after the work is done", "The expiry is optional in the form"]
+fix = ["check the role on the server", "mark the link when the account is created", "refuse the request before anything is read", "set an expiry of 90 days"]
+file = ["auth/roles.go", "webhooks.py", "admin/routes.ts", "invite.rb"]
+
+[[theme]]
+name = "web-es"
+language = "es"
+thing = ["el formulario de contacto", "la lista de clientes", "el menú del móvil", "el buscador", "la página de inicio"]
+part = ["el botón de enviar", "la cabecera", "el filtro por fecha", "la traducción"]
+problem = ["el formulario no envía el correo", "la lista de clientes tarda mucho en cargar", "el menú se queda abierto en el móvil", "la página de inicio sale en inglés"]
+cause = ["La consulta lee toda la tabla", "Falta la dirección del servidor de correo", "El idioma se guarda solo en la sesión", "El evento se registra dos veces"]
+fix = ["añadir un índice por fecha", "poner la dirección en la configuración", "guardar el idioma en el perfil", "quitar el segundo evento"]
+file = ["contacto.php", "clientes.py", "menu.js", "inicio.vue"]
+
+[[theme]]
+name = "servidor-es"
+language = "es"
+thing = ["la copia de seguridad", "el servidor de pruebas", "la base de datos", "el despliegue", "la tarea nocturna"]
+part = ["el certificado", "el registro de errores", "la versión de Python", "el usuario de la base de datos"]
+problem = ["el despliegue falla los lunes", "el servidor de pruebas se queda sin disco", "la tarea nocturna no termina", "la aplicación no conecta con la base de datos"]
+cause = ["Los registros no se borran nunca", "La contraseña cambió la semana pasada", "Dos tareas usan el mismo archivo", "La versión de Python es distinta"]
+fix = ["borrar los registros de más de un mes", "actualizar la contraseña", "separar las dos tareas", "fijar la versión"]
+file = ["deploy.sh", "tareas.cron", "config.toml", "backup.sh"]
+
+[[theme]]
+name = "casa-es"
+language = "es"
+thing = ["la lista de la compra", "el presupuesto del mes", "el viaje de agosto", "la carta al casero", "el plan de comidas"]
+part = ["la fecha", "el precio", "el tono", "la segunda semana"]
+problem = ["el presupuesto no cuadra a fin de mes", "la carta suena demasiado seca", "el viaje sale muy caro", "siempre sobra comida el domingo"]
+cause = ["Faltan los pagos anuales", "Cada frase empieza igual", "Los trenes suben de precio en agosto", "Se compra para siete días y se come fuera dos"]
+fix = ["repartir los pagos anuales entre doce", "empezar por lo importante", "salir un martes", "comprar para cinco días"]
+file = ["presupuesto.ods", "carta.md", "viaje.md", "comidas.txt"]
+
+[[theme]]
+name = "web-fr"
+language = "fr"
+thing = ["la page d'accueil", "le panier", "le blog", "la recherche"]
+part = ["le bouton", "la date", "le pied de page"]
+problem = ["le panier se vide tout seul", "la recherche ne trouve rien", "la page d'accueil est lente"]
+cause = ["La session expire trop tôt", "L'index n'est plus à jour", "Les images sont trop lourdes"]
+fix = ["prolonger la session", "reconstruire l'index chaque nuit", "réduire les images"]
+file = ["panier.ts", "recherche.php", "accueil.vue"]
+
+[[theme]]
+name = "buero-de"
+language = "de"
+thing = ["die Rechnungsliste", "den Kalender", "die Anmeldung", "den Bericht"]
+part = ["das Datum", "die Summe", "die Kopfzeile"]
+problem = ["die Summe stimmt nicht", "der Bericht kommt zu spät", "die Anmeldung schlägt manchmal fehl"]
+cause = ["Eine Zeile wird doppelt gezählt", "Der Auftrag läuft erst um neun", "Das Kennwort ist abgelaufen"]
+fix = ["die doppelte Zeile zu entfernen", "den Auftrag früher zu starten", "vor dem Ablauf zu warnen"]
+file = ["rechnungen.py", "bericht.sql", "login.ts"]

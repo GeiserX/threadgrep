@@ -1,0 +1,119 @@
+[[topic]]
+id = "godot-jump-feel"
+split = "tune"
+language = "en"
+title = "Jumping feels unfair in my platformer"
+messages = [
+  "Testers of my Godot platformer say that the jump 'does not register' when they run off a ledge. The code only checks `is_on_floor()`.",
+  "People press a little late, when the character has already left the ledge. Give them 0.1 seconds of coyote time, in which a jump still counts.",
+  "And when they press too early, before landing?",
+  "The same idea the other way round: a jump buffer keeps the press for 0.12 seconds and jumps on landing. Both are in `player.gd`.",
+  "Wow, that feels completely different.",
+  "Of 20 recorded falls, 16 were presses within 80 ms after the edge. Those are all jumps now.",
+]
+[topic.sibling]
+title = "Jump height changes with the frame rate"
+messages = [
+  "Testers of my Godot platformer jump higher on fast computers. The code is in `player.gd`.",
+  "Gravity is added in `_process`, which runs once per picture and without `delta`. More pictures per second mean another curve.",
+  "So move it?",
+  "Into `_physics_process`, which runs 60 times a second everywhere. The jump is 3.2 tiles high on each machine now.",
+]
+[topic.queries]
+exact = "coyote time jump buffer Godot ledge"
+phrase = "character has already left the ledge"
+vague = "players complained the controls ignored them at the edge of a platform"
+typo = "coyotte tiem jmup godot"
+order = "pressing late or early, ledges, jumps still counting"
+cross = "el salto del juego no responde al borde de la plataforma"
+sibling = "Godot platformer testers 20 recorded falls within 80 ms"
+
+[[topic]]
+id = "chess-engine-hash"
+split = "held-out"
+language = "en"
+title = "Chess engine plays an illegal move once in a while"
+messages = [
+  "My chess engine in Rust plays an illegal move in about one of 2,000 games. I can't reproduce it.",
+  "The transposition table returns a move from another position with the same hash. En passant rights are not part of your Zobrist key, so two different positions look equal.",
+  "And if two keys collide anyway?",
+  "That is rare with 64 bits, but possible, so a move from the table is now checked for legality before it is played. That costs less than 1% speed.",
+  "How sure are we?",
+  "50,000 fast games against itself, no illegal move. Before the change there were 23.",
+]
+[topic.sibling]
+title = "Chess engine repeats moves in a won game"
+messages = [
+  "My chess engine in Rust has a queen more and then repeats moves until it is a draw.",
+  "The transposition table says 'winning' for the old position and knows nothing about repetition. So each move looks equally good.",
+  "Score a repetition as zero?",
+  "Yes, a position that was already on the board counts as a draw inside the search. It won 98 of 100 endgames, before it was 61.",
+]
+[topic.queries]
+exact = "Zobrist en passant transposition table illegal move"
+phrase = "so two different positions look equal"
+vague = "computer opponent broke the rules of the board game very rarely"
+typo = "ches engine ilegal move zorbist"
+order = "colliding keys, checking legality of moves, positions with equal hashes"
+cross = "el motor de ajedrez hace a veces una jugada ilegal"
+sibling = "chess engine Rust 50,000 fast games against itself"
+
+[[topic]]
+id = "dungeon-seed-sharing"
+split = "tune"
+language = "en"
+title = "Same seed, different dungeon"
+messages = [
+  "Players want to share dungeon seeds, but seed 4711 gives another map on the Switch than on the PC.",
+  "The generator walks over a dictionary of rooms, and its order is not the same on both. The random numbers are equal, but they are handed out to different rooms.",
+  "Sort the rooms?",
+  "Sorted by id, yes. I also gave loot its own random stream, so that a new item in the shop no longer changes the walls.",
+  "Will old seeds still work?",
+  "No, so the version is part of the code players share: `v2-4711`. An old code shows a friendly message.",
+]
+[topic.sibling]
+title = "Dungeons without an exit"
+messages = [
+  "About one dungeon in 300 has no way to the exit. Players have to start over.",
+  "The generator places the lava last and does not look whether it blocks the only corridor.",
+  "Check it afterwards?",
+  "Yes, with a flood fill from the start room. If the exit cannot be reached, the lava is placed again. 100,000 seeds, all of them can be finished.",
+]
+[topic.queries]
+exact = "dungeon seed Switch PC rooms order random"
+phrase = "they are handed out to different rooms"
+vague = "level generation wasn't the same on console and computer with an identical starting number"
+typo = "dungon sede sharring"
+order = "sharing seeds between players, sorting rooms, loot has its own stream"
+cross = "la misma semilla genera mazmorras distintas en la consola y en el PC"
+sibling = "dungeon v2-4711 friendly message old code"
+
+[[topic]]
+id = "multiplayer-lag-comp"
+split = "held-out"
+language = "en"
+title = "Shots miss although the target was in the crosshair"
+messages = [
+  "In our multiplayer shooter people with a ping of 120 ms say that they hit, but the server says miss.",
+  "The server checks the shot against where the target is now. The player saw it where it was 120 ms ago, plus 50 ms of interpolation.",
+  "So rewind?",
+  "Yes, the server keeps 250 ms of past positions and tests the hit at the time the player saw. Above 250 ms the shooter has to aim ahead.",
+  "Then I get hit behind a wall, don't I?",
+  "Sometimes, by up to a quarter of a second. That is the known price. In the test round the complaints about misses went from 34 to 3, and four people noticed the wall effect.",
+]
+[topic.sibling]
+title = "Players jump back while running"
+messages = [
+  "In our multiplayer shooter people with a ping of 120 ms jump back a step while they run.",
+  "The client guesses the next position, but it uses another friction value than the server. Each correction pulls the player back.",
+  "Which value is right?",
+  "The one on the server, 0.85. Both now read the same file, `movement.json`. Corrections went from nine per second to almost none.",
+]
+[topic.queries]
+exact = "multiplayer server rewind positions ping hit miss"
+phrase = "where the target is now"
+vague = "bullets didn't count for gamers with a slow connection"
+typo = "multiplyer lag compensaton shoter"
+order = "rewinding past positions, targets seen 120 ms ago, hits behind walls"
+cross = "los disparos fallan en el multijugador aunque apuntes bien"
+sibling = "shooter ping 120 ms interpolation 250 ms aim ahead"
