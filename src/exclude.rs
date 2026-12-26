@@ -293,63 +293,71 @@ fn unescaped(text: &str, step: Step) -> Option<String> {
     (from > 0).then(|| out + &text[from..])
 }
 
-/// Whether the sign at the start begins an escape whose own digits or name are escaped,
-/// as in `%7&#56;`.
-fn is_unfinished(text: &str) -> bool {
-    let (rest, most) = match text.as_bytes() {
-        [b'%', b'u', rest @ ..] => (rest, 3),
-        [b'%', rest @ ..] => (rest, 1),
-        [b'&', rest @ ..] => (rest, 32),
-        _ => return false,
+/// How far the start of a text can belong to one escape, without what is escaped itself.
+fn body(text: &[u8]) -> usize {
+    let is_hex = |b: &u8| b.is_ascii_hexdigit();
+    let (skip, most) = match text {
+        [b'&', rest @ ..] => {
+            return 1 + rest.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'#').count();
+        }
+        [_, b'u', ..] => (2, 4),
+        [b'\\', b'x', ..] | [b'%', ..] => (usize::from(text[0] == b'\\') + 1, 2),
+        _ => return 1,
     };
-    let len = rest.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'#').count();
-    len <= most && rest.get(len).is_some_and(|b| matches!(b, b'&' | b'%' | b'\\'))
+    skip + text[skip..].iter().take(most).take_while(|b| is_hex(b)).count()
 }
 
-/// True when the order in which the kinds of escapes are resolved can matter:
+/// True unless it is sure that the order in which the kinds of escapes are resolved does
+/// not matter. It is sure when there is only one kind, or when these two hold:
 ///
-/// - An entity by number or `&amp` has no `;`, which can also be escaped itself.
-/// - A backslash, also an escaped one, is right before another escape. `\%75` can be
-///   `u` with a useless backslash, or the backslash belongs to what is below, as in
-///   `\u004a`. In the same way, `\\x75` can begin with a second backslash. The digits of
-///   the other escape can be escaped themselves, as in `\%7&#53;`.
-/// - One of several kinds stands for the sign of an escape. All that is below must
-///   then be resolved at the same time.
+/// - No escape stands for the sign of another one. One with parts that are escaped
+///   themselves can stand for anything, as in `%7&#53;`.
+/// - No backslash is right before another escape. `\%75` can be `u` with a useless
+///   backslash, or the backslash belongs to what is below, as in `\u004a`.
+///
+/// Two are never sure: two backslashes before a number, because `\\x75` can begin with the
+/// second, and `&#..` or `&amp` without a `;`, which can also be escaped itself.
 fn is_ambiguous(text: &str) -> bool {
-    let any = |text: &str| escape(text, Step::Open).or_else(|| escape(text, Step::Links));
-    let (mut kinds, mut has_sign) = (Vec::new(), false);
-    let mut at = 0;
-    while let Some(next) = next_sign(text, at) {
-        let (here, kind) = (&text[next..], text.as_bytes()[next]);
+    let bytes = text.as_bytes();
+    let (mut kinds, mut has_sign, mut end) = ([false; 3], false, bytes.len());
+    // From the end, because an escape is open when the next one is in it. This is the
+    // place of the next one, and whether it is a backslash with a number.
+    let mut last: Option<(usize, bool)> = None;
+    while let Some(at) = memchr::memrchr3(b'&', b'%', b'\\', &bytes[..end]) {
+        end = at;
+        let (here, kind) = (&text[at..], bytes[at]);
+        let is_next = |place: usize| last.is_some_and(|(next, _)| next == place);
         let is_raw = kind == b'\\';
-        if kind == b'&' && escape(here, Step::Entities).is_none() {
-            // Other names without `;` stand for no sign, so they can wait.
-            let found = escape(here, Step::Open);
-            if found.is_some_and(|(_, piece)| here.starts_with("&#") || piece == "&") {
-                return true;
-            }
-        }
-        let Some((len, piece)) = any(here).or_else(|| escape(here, Step::Backslashes)) else {
-            at = next + 1;
-            continue;
+        let (class, step) = match kind {
+            b'%' => (0, Step::Links),
+            b'&' => (1, Step::Open),
+            _ => (2, Step::Backslashes),
         };
-        if !kinds.contains(&kind) {
-            kinds.push(kind);
+        let found = escape(here, step);
+        // Other names without `;` stand for no sign, so they can wait.
+        let is_no_end = kind == b'&'
+            && found.as_ref().is_some_and(|(_, piece)| here.starts_with("&#") || piece == "&")
+            && escape(here, Step::Entities).is_none();
+        let is_open = found.is_none() && is_next(at + body(&bytes[at..]));
+        if found.is_none() && !is_open {
+            continue;
         }
-        has_sign |= len > 2 && matches!(&*piece, "\\" | "%" | "&");
-        if has_sign && kinds.len() > 1 {
-            return true;
-        }
-        at = next + if is_raw && len == 2 { 1 } else { len };
-        let after = text.as_bytes().get(at).filter(|b| matches!(b, b'%' | b'&' | b'\\') && **b != kind);
-        if is_raw && escape(&text[next + 1..], Step::Numbers).is_some() {
-            return true;
-        }
-        if (is_raw && len == 2 || piece == "\\")
-            && after.is_some_and(|b| *b == b'\\' || any(&text[at..]).is_some() || is_unfinished(&text[at..]))
+        let (len, piece) = found.unwrap_or_default();
+        let is_short = is_raw && len == 2;
+        let is_number = is_raw && !is_short;
+        has_sign |= is_open || len > 2 && matches!(&*piece, "\\" | "%" | "&");
+        kinds[class] = true;
+        let after = at + if is_short { 1 } else { len };
+        if is_no_end
+            || has_sign && kinds.iter().filter(|k| **k).count() > 1
+            || is_short && last == Some((at + 1, true))
+            || (is_short || piece == "\\")
+                && is_next(after)
+                && (bytes[after] != kind || !is_raw && bytes[after] == b'\\')
         {
             return true;
         }
+        last = Some((at, is_number));
     }
     false
 }
@@ -1798,5 +1806,117 @@ mod tests {
             assert!(!ex.listen(&record, Spot::Whole, &Heard::default()).is_empty(), "{record}");
         }
         assert!(ex.listen(r"cedar\%7&#56;2Fcreel", Spot::Whole, &Heard::default()).is_empty());
+    }
+
+    /// The ways to write one character, and the sign that each has to escape itself.
+    const FORMS: [(char, fn(char) -> String); 11] = [
+        ('%', |c| format!("%{:02X}", u32::from(c))),
+        ('%', |c| format!("%u{:04x}", u32::from(c))),
+        ('&', |c| format!("&#{};", u32::from(c))),
+        ('&', |c| format!("&#{:040};", u32::from(c))),
+        ('&', |c| format!("&#x{:x};", u32::from(c))),
+        ('&', |c| match c {
+            '&' => "&amp;".into(),
+            '%' => "&percnt;".into(),
+            '#' => "&num;".into(),
+            ';' => "&semi;".into(),
+            '\\' => "&bsol;".into(),
+            ' ' => "&nbsp;".into(),
+            _ => format!("&#X{:06X};", u32::from(c)),
+        }),
+        ('\\', |c| format!("\\u{:04x}", u32::from(c))),
+        ('\\', |c| format!("\\x{:02X}", u32::from(c))),
+        // Such as JSON: a short form for the sign and other punctuation.
+        ('\\', |c| if c.is_ascii_punctuation() { format!("\\{c}") } else { format!("\\u{:04X}", u32::from(c)) }),
+        ('\\', |c| if c == '\\' { "\\\\".into() } else { format!("\\x{:02x}", u32::from(c)) }),
+        ('\\', |c| if c == '\\' { "\\\\".into() } else { format!("\\u{:04x}", u32::from(c)) }),
+    ];
+
+    /// One level of a correct encoder. It always escapes its own sign, and the
+    /// characters that `is_chosen` names.
+    fn level(text: &str, form: usize, is_chosen: impl Fn(usize) -> bool) -> String {
+        let (sign, write) = FORMS[form];
+        let chars = text.chars().enumerate();
+        chars.map(|(i, c)| if c == sign || is_chosen(i) { write(c) } else { c.into() }).collect()
+    }
+
+    /// Two levels, without exception: each form in each other one, and each choice of
+    /// characters of the inner escape and of its neighbours.
+    #[test]
+    fn every_mix_of_two_levels_is_read() {
+        let ex = list("[[terms]]\nwords = [\"cedar creek\"]");
+        let (mut count, mut missed) = (0, vec![]);
+        for (form, (_, write)) in FORMS.iter().enumerate() {
+            for (before, c, after) in [("ce", 'd', "ar creek"), ("cedar", ' ', "creek")] {
+                let one = write(c);
+                // Of forty digits, the last ones stand for all zeros before them.
+                let hidden = one.len().saturating_sub(10);
+                for outer in 0..FORMS.len() {
+                    for which in 0..1u32 << (one.len() - hidden + 2) {
+                        let first = before.len() - 1;
+                        let place = |i: usize| match i.checked_sub(first) {
+                            Some(0) => Some(0),
+                            Some(i) if i > hidden => Some(i - hidden),
+                            _ => None,
+                        };
+                        let text = level(&format!("{before}{one}{after}"), outer, |i| {
+                            place(i).is_some_and(|at| at < 32 && which >> at & 1 == 1)
+                        });
+                        count += 1;
+                        if ex.listen(&text, Spot::Whole, &Heard::default()).is_empty() {
+                            missed.push((form, outer, text));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(missed.is_empty(), "{} of {count}: {:?}", missed.len(), &missed[..missed.len().min(5)]);
+    }
+
+    /// Three levels, with choices by chance. The last one also writes single digits of
+    /// the codes below it.
+    #[test]
+    fn mixes_of_three_levels_are_read() {
+        let ex = list("[[terms]]\nwords = [\"cedar creek\"]");
+        let total: u64 = std::env::var("THREADGREP_LEVELS").ok().and_then(|n| n.parse().ok()).unwrap_or(20_000);
+        let depth: usize = std::env::var("THREADGREP_DEPTH").ok().and_then(|n| n.parse().ok()).unwrap_or(3);
+        let mut state = 0x5eed_c0de_u64;
+        let mut next = |most: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % most
+        };
+        let mut missed = vec![];
+        for _ in 0..total {
+            let mut text = String::from("cedar creek");
+            let mut forms = vec![];
+            for _ in 0..depth {
+                let (form, rate) = (next(FORMS.len()), [3, 8, 20, 60][next(4)]);
+                let len = text.chars().count();
+                let chosen: Vec<bool> = (0..len).map(|_| next(100) < rate).collect();
+                text = level(&text, form, |i| chosen[i]);
+                forms.push(form);
+            }
+            if ex.listen(&text, Spot::Whole, &Heard::default()).is_empty() {
+                missed.push((forms, text));
+            }
+        }
+        missed.sort_by_key(|(_, text)| text.len());
+        assert!(missed.is_empty(), "{} of {total}: {:?}", missed.len(), &missed[..missed.len().min(5)]);
+    }
+
+    /// Found by an independent list of three levels: digits that are escaped behind two
+    /// backslashes, and a number with many zeros.
+    #[test]
+    fn escaped_digits_have_no_limit() {
+        let ex = list("[[terms]]\nwords = [\"cedar creek\"]");
+        let zeros = "0".repeat(500);
+        for text in [
+            r"cedar \\\u&#48;0750063reek".to_owned(),
+            r"cedar \\\x&#54;3reek".into(),
+            format!(r"cedar\&#{zeros}12&#48;;2Fcreek"),
+            format!(r"cedar\&#{zeros}9&#50;;x2Fcreek"),
+        ] {
+            assert!(!ex.listen(&text, Spot::Whole, &Heard::default()).is_empty(), "{text}");
+        }
     }
 }
