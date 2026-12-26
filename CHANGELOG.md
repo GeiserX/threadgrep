@@ -56,6 +56,7 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - A word that was only in a compressed copy of a list or a small file of the tool was not seen. This was so for the names of Codex, the tasks or sessions of Cline and Continue, and the project folders of Kimi CLI, Gemini CLI and Qwen Code. An archived conversation of Kimi CLI stayed visible with `--no-archive` when that mark was only in a compressed file.
 - A word, title or folder that was only in the common task list of Cline was not seen, when the task also had its own file `history_item.json`.
 - A word that is only in an older copy of a conversation was not seen, when the tool keeps that copy beside a newer one. This was so for Goose, OpenCode, Gemini CLI and Qwen Code.
+- An older copy of a conversation of OpenCode 2 stayed visible after the conversation was archived or moved to another folder, although `--no-archive` or `--only-under` hides the newer copy.
 - What a list or a database says that many conversations share was not checked, except for a few fields. This was so for the lists of Cline, Codex and Continue, and for the sidebar of Zed. A title there was not checked either in Zed.
 - A session of Cline that continues an old task was judged without the folder of that task.
 - A subagent of Cline without the usual header counted as a conversation of its own, and stayed visible when its session was hidden.

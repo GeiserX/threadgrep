@@ -686,11 +686,26 @@ fn in_database(data: &Path, id: &str, ctx: &Ctx) -> bool {
         name.starts_with("opencode")
             && name.ends_with(".db")
             && db::read(&data.join(&name), ctx.deadline, |db| {
-                let wanted: [(&str, &[&str]); 3] =
-                    [("session", SESSION), ("message", &["session_id", "data"]), ("part", &["message_id", "data"])];
-                let sql = "select exists(select 1 from session where id = ?1) \
-                           and exists(select 1 from message where session_id = ?1)";
-                Ok(db::has_columns(db, &wanted)? && db.query_row(sql, [id], |r| r.get(0))?)
+                let parts: (&str, &[&str]) = ("part", &["message_id", "data"]);
+                let said: (&str, &[&str]) = ("message", &["session_id", "data"]);
+                // The same pairs of tables as in `database`.
+                for (table, messages, more) in [
+                    ("session_v2", ("session_message", PROJECTED), None),
+                    ("session", said, Some(parts)),
+                    ("session", ("session_message", PROJECTED), None),
+                    ("session", (PARKED, PROJECTED), None),
+                ] {
+                    let wanted: Vec<_> = [(table, SESSION), messages].into_iter().chain(more).collect();
+                    let sql = format!(
+                        "select exists(select 1 from {table} where id = ?1) \
+                         and exists(select 1 from {} where session_id = ?1)",
+                        messages.0
+                    );
+                    if db::has_columns(db, &wanted)? && db.query_row(&sql, [id], |r| r.get(0))? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             })
             .unwrap_or(false)
     })

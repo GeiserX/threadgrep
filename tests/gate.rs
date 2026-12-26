@@ -1072,3 +1072,24 @@ fn a_whole_match_is_found_behind_many_partial_ones() {
     let more = json!({"queries": ["lantern harbour kettle"], "limit": 1, "scoring": scoring});
     assert_eq!(refs(&answer(&home, TERM, more)), ["claude:whole"]);
 }
+
+/// Nobody can read a pipe that has the name of a transcript, so it is like a damaged one.
+#[test]
+fn a_pipe_with_the_name_of_a_transcript_hides_its_conversation() {
+    let home = Home::new();
+    common::whole_t3(&home, "human");
+    home.claude("s2", "/work/shop", &["a lantern"]);
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+    let ask = |id: &str| {
+        let ask = serde_json::json!({"version": 1, "show": {"ref": id}}).to_string();
+        home.serve(&["--exclude-file", &list], ask.as_bytes()).1 == 0
+    };
+    assert!(ask("t3code:t1") && ask("claude:s2"), "without the pipe");
+    let pipe = home.path(".claude/projects/p/s1.jsonl");
+    std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    assert!(!ask("t3code:t1"), "the thread that ran the session");
+    assert!(ask("claude:s2"), "another session");
+    let run = home.run(&["lantern"]);
+    assert!(run.err.contains("not a regular file") || run.out.contains("not a regular file"), "{run:?}");
+}

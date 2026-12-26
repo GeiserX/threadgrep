@@ -301,7 +301,8 @@ Where the answer is no, a fork is judged by its own text, title and folder. The 
 - It does not check sources that are switched off, or files that `exclude_files` skips. The caller gets nothing from them either, but a title or a word that is only there hides no copy elsewhere.
 - It cannot know that a damaged line said which other conversation started this one. That other conversation stays visible.
 - A conversation that a hidden one only mentions stays visible. So does text that somebody copied from a hidden conversation, unless it contains one of the words.
-- What belongs together is decided at the start of a request, and the text is read once more just before it is returned. A new subagent or fork that arrives in between, usually within seconds, can be missed for one answer.
+- What belongs together is decided at the start of a request, and the text is read once more just before it is returned. A new subagent or fork that arrives in between, usually within seconds, can be missed for one answer. Just before the answer, `serve` reads the side tables of each changed database again for the conversations that it is about to return. A word that arrives there after that second look is missed for one answer.
+- It cannot check a conversation file that was deleted, or that was renamed or moved so that threadgrep does not find it. Another record of the same conversation, such as its thread in T3 Code, then stays visible, also in strict mode.
 - Someone with two copies of an answer, from before and after a change, can see that something changed. The size of an answer and [the time that it takes](#what-the-caller-learns) can also show this.
 
 ## Rules that come with a request

@@ -15,7 +15,7 @@
 //! Until December 2025 it wrote the files of Gemini CLI, below `tmp/`.
 
 use super::gemini::{self, Family, Said};
-use super::{Adapter, Ask, Unit, copies, is_member, names_in, records, stem};
+use super::{Adapter, Ask, Unit, copies, is_member, names_in, plain, records, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::json::{self, Raw};
@@ -459,7 +459,12 @@ fn working_folders(home: &Path, whole: &mut bool) -> Vec<String> {
     let mut out = Vec::new();
     for name in gemini::names(&projects, whole) {
         let chats = projects.join(name).join("chats");
-        let Some(file) = gemini::names(&chats, whole).into_iter().find(|n| n.ends_with(".jsonl")) else { continue };
+        let Some(file) = gemini::names(&chats, whole)
+            .into_iter()
+            .find(|n| plain(Path::new(n)).extension().is_some_and(|end| end == "jsonl"))
+        else {
+            continue;
+        };
         let mut lines = Lines::open(&chats.join(file), 1 << 20, gemini::SMALL);
         let folder = match lines.as_mut().map(Lines::next_line) {
             Ok(Ok(Some(Line::Text { bytes, .. }))) => {
@@ -654,6 +659,20 @@ mod tests {
         assert_eq!(warnings, ["1 a file is not valid JSON and was skipped"]);
         let (_, warnings) = read_files(&Qwen, &[(&session, b"{\"version\":9}")], &Ask::default());
         assert_eq!(warnings, ["1 a file has an unknown shape and was skipped"]);
+    }
+
+    /// The folder of the older files is known only from a session of the project.
+    #[test]
+    fn a_compressed_session_tells_the_folder_of_the_old_files() {
+        let log = format!("tmp/{}/logs.json", gemini::sha256("/work/shop"));
+        let logs = r#"[{"sessionId":"s9","messageId":0,"type":"user","message":"Pick a colour"}]"#;
+        let packed = zstd::encode_all(&*lines(&[ASKED]), 3).unwrap();
+        let session = format!("{FILE}.zst");
+        let files: [(&str, &[u8]); 2] = [(&session, &packed), (&log, logs.as_bytes())];
+        let (c, warnings) = read_files(&Qwen, &files, &Ask::default());
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(c.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["s1", "s9"]);
+        assert_eq!(c[1].folders, ["/work/shop"]);
     }
 
     #[test]

@@ -654,7 +654,8 @@ impl Configured {
         out
     }
 
-    /// `None` for something that is not a regular file, such as a pipe.
+    /// `None` for something that is not a regular file. A pipe with the name of a
+    /// transcript is reported, as one [beside a conversation](files_below) is.
     fn unit(&self, path: &Path, root: &Path, place: Place, ctx: &Ctx) -> Option<Unit> {
         let meta = match path.metadata() {
             Ok(meta) => meta,
@@ -667,6 +668,9 @@ impl Configured {
         // old one, and any program can set it. Nobody can set this one.
         let changed = meta.ctime().saturating_mul(1000);
         let unit = Unit { path: path.to_owned(), root: root.to_owned(), place, size: meta.len(), changed, pack: None };
+        if !meta.is_file() && !meta.is_dir() {
+            self.missed(path, root, place, "a file cannot be read: it is not a regular file", ctx);
+        }
         meta.is_file().then_some(unit)
     }
 
