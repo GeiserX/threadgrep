@@ -27,6 +27,7 @@
 
 use super::{Adapter, Ask, Place, Unit};
 use crate::context::{Ctx, Env};
+use crate::exclude::Spot;
 use crate::injected;
 use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
@@ -941,7 +942,7 @@ pub(super) fn load(source: &str, path: &Path, ctx: &Ctx) -> Option<String> {
 
 /// The same for a file that belongs to one conversation.
 pub(super) fn load_own(source: &str, path: &Path, ctx: &Ctx) -> Option<String> {
-    load(source, path, ctx).inspect(|text| ctx.hear(text))
+    load(source, path, ctx).inspect(|text| ctx.hear(text, Spot::Whole))
 }
 
 /// Path, size and time of the last change of a file, and what was made of it.

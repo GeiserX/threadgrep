@@ -17,6 +17,7 @@
 use super::{Adapter, Ask, Unit};
 use crate::context::{Ctx, Env};
 use crate::db;
+use crate::exclude::Spot;
 use crate::injected;
 use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
@@ -97,7 +98,7 @@ impl Adapter for Zed {
         let sidebar = sidebar(&unit.path, ctx);
         let mut all: Vec<Conversation> = Vec::new();
         let mut trouble = Trouble::default();
-        db::listen(ID, &unit.path, &OWNERS, ctx);
+        db::listen(ID, &unit.path, &OWNERS, ask.id.as_deref(), ctx);
         let result = db::read(&unit.path, ctx.deadline, |db| {
             all.clear();
             trouble = Trouble::default();
@@ -127,7 +128,7 @@ impl Adapter for Zed {
     }
 }
 
-const OWNERS: db::Owners = db::Owners { main: &[("threads", "id")], columns: &[], through: &[] };
+const OWNERS: db::Owners = db::Owners { main: &[("threads", "id")], columns: &[], messages: &[], through: &[] };
 
 /// The older chat of Zed, one file per conversation. It is another format.
 fn text_threads(folder: PathBuf) -> Option<(PathBuf, String)> {
@@ -279,7 +280,7 @@ fn rows(
                 continue;
             }
         };
-        ctx.hear_about(&c.id, &json);
+        ctx.hear_about(&c.id, &json, Spot::Whole);
         let Ok(thread) = serde_json::from_str::<Thread>(&json) else {
             ctx.lose(c.key());
             skip(c, sink);

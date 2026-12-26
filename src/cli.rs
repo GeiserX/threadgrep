@@ -365,6 +365,7 @@ fn context(settings: &Settings, env: &Env) -> Ctx {
     let mut ctx = Ctx::new(env.clone(), deadline);
     ctx.max_line = settings.limits.line_mb << 20;
     ctx.max_unpacked = settings.limits.unpacked_mb << 20;
+    ctx.threads = settings.search.workers();
     ctx
 }
 

@@ -5,9 +5,10 @@
 use super::{Adapter, Ask, Link, Unit};
 use crate::context::{Ctx, Env};
 use crate::db;
+use crate::json;
 use crate::model::{Conversation, Message, Role};
 use crate::time;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -93,26 +94,10 @@ impl Adapter for T3Code {
              from {NATIVE} n left join {THREADS} t on t.thread_id = n.thread_id where n.thread_id is not null"
             )
         };
-        let by_others = format!(
-            "select t.thread_id, json_extract(m.payload_json,'$.text') from {THREADS} t cross join {MESSAGES} m using(thread_id) \
-             where t.deleted_at is null and m.role = 'user' and json_valid(m.payload_json) and json_valid(t.payload_json) \
-               and not {SUBAGENT} and json_extract(m.payload_json,'$.createdBy') is not null \
-               and json_extract(m.payload_json,'$.createdBy') <> 'user'"
-        );
         let read = db::read(&unit.path, ctx.deadline, |db| {
             if !db::has_columns(db, &[(NATIVE, &["thread_id", "driver", "payload_json"])])? {
                 return Ok(vec![]);
             }
-            let mut not_typed: HashMap<String, HashSet<u64>> = HashMap::new();
-            let mut stmt = db.prepare(&by_others)?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                if let Ok(Some(text)) = row.get::<_, Option<String>>(1) {
-                    not_typed.entry(row.get(0)?).or_default().insert(super::mark(&text));
-                }
-            }
-            let not_typed: HashMap<String, Arc<HashSet<u64>>> =
-                not_typed.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
             let mut stmt = db.prepare(&query(&folder(db)?))?;
             let mut rows = stmt.query([])?;
             let mut out = Vec::new();
@@ -135,7 +120,7 @@ impl Adapter for T3Code {
                 if let (Some(source), Some(native)) = (source, native) {
                     out.push(Link {
                         inner: format!("{source}:{native}"),
-                        not_typed: not_typed.get(&thread).cloned().unwrap_or_default(),
+                        not_typed: Arc::default(),
                         outer: format!("{ID}:{thread}"),
                         title: row.get(3)?,
                         subagent: row.get::<_, Option<bool>>(4)?.unwrap_or_default(),
@@ -146,6 +131,27 @@ impl Adapter for T3Code {
                 }
             }
             Ok(out)
+        });
+        let read = read.and_then(|mut links| {
+            let threads: Vec<&str> = links
+                .iter()
+                .filter(|l| !l.subagent && !l.deleted)
+                .filter_map(|l| l.outer.split_once(':'))
+                .map(|(_, thread)| thread)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let written = messages(&unit.path, ctx, &threads, "and role = 'user'")?;
+            let by_others = |all: Vec<Option<Message>>| {
+                let marks = all.iter().flatten().filter(|m| m.hidden).map(|m| super::mark(&m.text));
+                Arc::new(marks.collect::<HashSet<u64>>())
+            };
+            let not_typed: HashMap<String, _> =
+                threads.iter().map(|t| format!("{ID}:{t}")).zip(written.into_iter().map(by_others)).collect();
+            for link in &mut links {
+                link.not_typed = not_typed.get(&link.outer).cloned().unwrap_or_default();
+            }
+            Ok(links)
         });
         read.unwrap_or_else(|why| {
             ctx.warn(
@@ -166,12 +172,24 @@ impl Adapter for T3Code {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         let mut all: Vec<Conversation> = Vec::new();
-        db::listen(ID, &unit.path, &OWNERS, ctx);
-        let result = db::read(&unit.path, ctx.deadline, |db| {
-            all.clear();
-            rows(db, ask, ctx, &unit.path, &mut |c| all.push(c))
+        db::listen(ID, &unit.path, &OWNERS, ask.id.as_deref(), ctx);
+        let result = threads(&unit.path, ask, ctx).and_then(|found| {
+            let Some(found) = found else { return Ok(false) };
+            let ids: Vec<&str> = found.iter().map(|c| c.id.as_str()).collect();
+            let texts = messages(&unit.path, ctx, &ids, "")?;
+            for (mut c, texts) in found.into_iter().zip(texts) {
+                c.gone |= texts.is_empty();
+                let damaged = texts.iter().filter(|m| m.is_none()).count() as u64;
+                if damaged > 0 {
+                    ctx.lose(c.key());
+                    ctx.note(ID, "messages are damaged or have no text and were skipped", Some(&unit.path), damaged);
+                }
+                c.messages = texts.into_iter().flatten().collect();
+                all.extend(Some(c).filter(|c| ask.every || !c.gone));
+            }
+            Ok(true)
         });
-        let mut titles = if ask.old_titles { old_titles(unit, ctx) } else { HashMap::new() };
+        let mut titles = if ask.old_titles { old_titles(unit, ask, ctx) } else { HashMap::new() };
         match result {
             Ok(true) => {}
             Ok(false) => {
@@ -199,25 +217,40 @@ impl Adapter for T3Code {
     }
 }
 
-const OWNERS: db::Owners = db::Owners { main: &[], columns: &["thread_id", "stream_id"], through: &[] };
+const OWNERS: db::Owners = db::Owners {
+    main: &[
+        (THREADS, "thread_id"),
+        ("projection_threads", "thread_id"),
+        ("projection_thread_pull_requests", "thread_id"),
+    ],
+    columns: &["thread_id", "stream_id"],
+    messages: &[(MESSAGES, "message_id")],
+    through: &[],
+};
 
 /// The titles that a thread had before are only in the log of events.
-fn old_titles(unit: &Unit, ctx: &Ctx) -> HashMap<String, Vec<String>> {
+fn old_titles(unit: &Unit, ask: &Ask, ctx: &Ctx) -> HashMap<String, Vec<String>> {
     let read = db::read(&unit.path, ctx.deadline, |db| {
         let mut out: HashMap<String, Vec<String>> = HashMap::new();
         for (table, thread) in [("orchestration_events", "stream_id"), ("orchestration_v2_events", "thread_id")] {
             if !db::has_columns(db, &[(table, &[thread, "payload_json"])])? {
                 continue;
             }
-            let query = format!(
-                "select distinct {thread}, case when json_valid(payload_json) then json_extract(payload_json,'$.title') end \
-                 from {table} where payload_json like '%\"title\"%'"
-            );
-            let mut stmt = db.prepare(&query)?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                if let (Ok(id), Ok(title)) = (row.get::<_, String>(0), lossy(row, 1)) {
-                    out.entry(id).or_default().push(title);
+            let about = match ask.id {
+                Some(_) => db::is_about(db, table, thread)?,
+                None => vec!["?1 is null".to_owned()],
+            };
+            for about in about {
+                let query = format!(
+                    "select distinct t.{thread}, case when json_valid(t.payload_json) then json_extract(t.payload_json,'$.title') end \
+                 from {table} t where {about} and t.payload_json like '%\"title\"%'"
+                );
+                let mut stmt = db.prepare(&query)?;
+                let mut rows = stmt.query([&ask.id])?;
+                while let Some(row) = rows.next()? {
+                    if let (Ok(id), Ok(title)) = (row.get::<_, String>(0), lossy(row, 1)) {
+                        out.entry(id).or_default().push(title);
+                    }
                 }
             }
         }
@@ -237,51 +270,34 @@ fn lossy(row: &rusqlite::Row, i: usize) -> rusqlite::Result<String> {
     }
 }
 
-fn rows(
-    db: &rusqlite::Connection,
-    ask: &Ask,
-    ctx: &Ctx,
-    path: &Path,
-    sink: &mut dyn FnMut(Conversation),
-) -> rusqlite::Result<bool> {
+/// The threads without their messages. `None` when the layout is not known.
+fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>>, String> {
     let wanted: [(&str, &[&str]); 2] = [
         (THREADS, &["thread_id", "project_id", "title", "archived_at", "deleted_at", "payload_json"]),
         (MESSAGES, &["thread_id", "message_id", "role", "created_at", "payload_json"]),
     ];
-    if !db::has_columns(db, &wanted)? {
-        return Ok(false);
-    }
-    let folder = folder(db)?;
-    let join = if ask.every { "left" } else { "cross" };
-    // Both joins read threads first. Without subagents most messages are
-    // then never touched, and they are most of the database.
-    let query = format!(
-        "select t.thread_id, t.title, t.archived_at is not null, {SUBAGENT}, \
-                {folder}, \
-                json_extract(t.payload_json,'$.lineage.parentThreadId'), \
-                json_extract(t.payload_json,'$.lineage.rootThreadId'), \
-                json_extract(t.payload_json,'$.forkedFrom.threadId'), \
-                json_extract(t.payload_json,'$.delegatedFrom.threadId'), \
-                t.deleted_at is not null or m.rowid is null, m.rowid is null, \
-                m.message_id, m.role, m.created_at, \
-                case when json_valid(m.payload_json) then coalesce(json_extract(m.payload_json,'$.createdBy'),'user') end, \
-                case when json_valid(m.payload_json) then json_extract(m.payload_json,'$.text') end \
-         from {THREADS} t {join} join {MESSAGES} m on m.thread_id = t.thread_id \
-         where (?3 or t.deleted_at is null) and json_valid(t.payload_json) \
-           and (?1 or not {SUBAGENT}) and (?2 is null or t.thread_id = ?2) \
-         order by t.rowid, m.created_at, m.rowid"
-    );
-    let mut stmt = db.prepare(&query)?;
-    let mut rows = stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id, ask.every])?;
-    let mut current: Option<Conversation> = None;
-    while let Some(row) = rows.next()? {
-        if ctx.expired() {
-            break;
+    db::read(path, ctx.deadline, |db| {
+        if !db::has_columns(db, &wanted)? {
+            return Ok(None);
         }
-        let id: String = row.get(0)?;
-        if current.as_ref().is_none_or(|c| c.id != id) {
-            current.take().into_iter().for_each(&mut *sink);
-            let mut c = Conversation::new(ID, id);
+        // `?2 is null or` would keep SQLite from using its index.
+        let own = if ask.id.is_some() { "t.thread_id = ?2" } else { "?2 is null" };
+        let query = format!(
+            "select t.thread_id, t.title, t.archived_at is not null, {SUBAGENT}, {}, \
+                    json_extract(t.payload_json,'$.lineage.parentThreadId'), \
+                    json_extract(t.payload_json,'$.lineage.rootThreadId'), \
+                    json_extract(t.payload_json,'$.forkedFrom.threadId'), \
+                    json_extract(t.payload_json,'$.delegatedFrom.threadId'), \
+                    t.deleted_at is not null \
+             from {THREADS} t where (?3 or t.deleted_at is null) and json_valid(t.payload_json) \
+               and (?1 or not {SUBAGENT}) and {own} order by t.rowid",
+            folder(db)?
+        );
+        let mut stmt = db.prepare(&query)?;
+        let mut rows = stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id, ask.every])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut c = Conversation::new(ID, row.get::<_, String>(0)?);
             c.title = row.get(1).unwrap_or_default();
             c.archived = row.get(2)?;
             c.subagent = row.get(3)?;
@@ -293,35 +309,69 @@ fn rows(
                 row.get::<_, Option<String>>(i).unwrap_or_default().iter().for_each(|other| c.relate(other));
             }
             c.gone = row.get(9)?;
-            current = Some(c);
+            out.push(c);
         }
-        if row.get(10)? {
-            continue;
+        let shown = if ask.every { "" } else { "deleted_at is null and" };
+        let query = format!(
+            "select t.thread_id from {THREADS} t where {shown} json_valid(t.payload_json) is not 1 and {}",
+            own.replace("?2", "?1")
+        );
+        let mut stmt = db.prepare(&query)?;
+        let mut rows = stmt.query([&ask.id])?;
+        while let Some(row) = rows.next()? {
+            ctx.lose(format!("{ID}:{}", row.get::<_, String>(0)?));
+            ctx.note(ID, "threads have damaged records and were skipped", Some(path), 1);
         }
-        let Some(c) = current.as_mut() else { continue };
-        // A value can have another type in a damaged row. That row is skipped.
-        let text = |i: usize| row.get::<_, String>(i);
-        let (Ok(key), Ok(role), Ok(by), Ok(text)) = (text(11), text(12), text(14), lossy(row, 15)) else {
-            ctx.lose(c.key());
-            ctx.note(ID, "messages are damaged or have no text and were skipped", Some(path), 1);
-            continue;
+        Ok(Some(out))
+    })
+}
+
+/// The messages of each of these threads, with `None` for a damaged one. When the
+/// time limit passes, the later threads have none.
+fn messages(path: &Path, ctx: &Ctx, threads: &[&str], only: &str) -> Result<Vec<Vec<Option<Message>>>, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Payload<'a> {
+        #[serde(borrow)]
+        created_by: json::Raw<'a>,
+        #[serde(borrow)]
+        text: json::Raw<'a>,
+    }
+    // A value can have another type in a damaged row.
+    let message = |row: &rusqlite::Row| {
+        let key = row.get::<_, String>(0).ok()?;
+        let role = row.get::<_, String>(1).ok()?;
+        let when = row.get::<_, String>(2).ok().and_then(|t| time::parse(&t));
+        let payload = String::from_utf8_lossy(row.get_ref(3).ok()?.as_bytes().ok()?);
+        let payload: Payload = serde_json::from_str(&payload).ok()?;
+        let text = json::string(payload.text)?;
+        let typed = match payload.created_by {
+            Some(by) => json::cow(Some(by))? == "user",
+            None => true,
         };
-        let when = row.get::<_, String>(13).ok().and_then(|t| time::parse(&t));
-        c.messages.push(match role.as_str() {
+        Some(match role.as_str() {
             "assistant" => Message::new(key, when, Role::Assistant, text),
-            "user" if by == "user" => Message::new(key, when, Role::User, text),
+            "user" if typed => Message::new(key, when, Role::User, text),
             // Another agent, a schedule or T3 Code itself wrote this turn.
             _ => Message::new(key, when, Role::System, text).hidden(),
-        });
-    }
-    current.into_iter().for_each(sink);
-    let shown = if ask.every { "" } else { "deleted_at is null and" };
-    let query = format!("select thread_id from {THREADS} where {shown} json_valid(payload_json) is not 1");
-    let mut stmt = db.prepare(&query)?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        ctx.lose(format!("{ID}:{}", row.get::<_, String>(0)?));
-        ctx.note(ID, "threads have damaged records and were skipped", Some(path), 1);
-    }
-    Ok(true)
+        })
+    };
+    let query = format!(
+        "select message_id, role, created_at, payload_json from {MESSAGES} where thread_id = ?1 {only} \
+         order by created_at, rowid"
+    );
+    db::read_each(path, ctx, &query, threads, |stmt, thread| {
+        let mut out = Vec::new();
+        let mut rows = stmt.query([thread])?;
+        while !ctx.expired() {
+            match rows.next() {
+                Ok(Some(row)) => out.push(message(row)),
+                Ok(None) => break,
+                // What was read until now still counts, and the answer says that it is incomplete.
+                Err(_) if ctx.expired() => break,
+                Err(why) => return Err(why),
+            }
+        }
+        Ok(out)
+    })
 }

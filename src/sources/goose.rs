@@ -40,7 +40,8 @@ const TABLES: [(&str, &[&str]); 2] = [
 /// Names that Goose gives a session before it knows a better one.
 const PLACEHOLDERS: [&str; 3] = ["CLI Session", "ACP Session", "New Chat"];
 
-const OWNERS: db::Owners = db::Owners { main: &[("sessions", "id")], columns: &["session_id"], through: &[] };
+const OWNERS: db::Owners =
+    db::Owners { main: &[("sessions", "id")], columns: &["session_id"], messages: &[("messages", "id")], through: &[] };
 
 /// An object split into its fields.
 type Fields<'a> = BTreeMap<String, &'a RawValue>;
@@ -161,7 +162,7 @@ struct Outcome {
 
 fn read_database(unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
     let mut all: Vec<Conversation> = Vec::new();
-    db::listen(ID, &unit.path, &OWNERS, ctx);
+    db::listen(ID, &unit.path, &OWNERS, ask.id.as_deref(), ctx);
     let result = db::read(&unit.path, ctx.deadline, |db| {
         all.clear();
         rows(db, ask, ctx, &mut |c| all.push(c))
@@ -661,10 +662,16 @@ mod tests {
             )
         };
         let hello = r#"[{"type":"text","text":"hello"}]"#;
-        let rows = [row("a", "Juniper Bay", hello), row("b", "", hello), row("c", "", "no json")].concat();
+        let rows = [
+            row("a", "\"Juniper Bay\"", hello),
+            row("b", "", hello),
+            row("c", "", "no json"),
+            row("d", "{\"x\":\"Juni", hello),
+        ]
+        .concat();
         database(dir.path(), &format!("{FIRST}{rows}"));
         let (heard, lost) = listen_to(&Goose, dir.path());
         assert_eq!(heard, ["a"]);
-        assert!(!lost.unit && lost.names.iter().eq(["goose:c"]), "{lost:?}");
+        assert!(!lost.unit && lost.names.iter().eq(["goose:c", "goose:d"]), "{lost:?}");
     }
 }

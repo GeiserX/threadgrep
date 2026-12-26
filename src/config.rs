@@ -75,6 +75,16 @@ pub struct Search {
     pub threads: usize,
 }
 
+impl Search {
+    pub fn workers(&self) -> usize {
+        match self.threads {
+            // Half of the processors, so that the computer stays usable.
+            0 => std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)).min(16),
+            n => n,
+        }
+    }
+}
+
 impl Default for Search {
     fn default() -> Self {
         Self {

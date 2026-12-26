@@ -1,6 +1,7 @@
 //! Opens somebody else's SQLite database without changing it.
 
 use crate::context::Ctx;
+use crate::exclude::Spot;
 use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::{Connection, OpenFlags};
 use std::io::Read;
@@ -71,6 +72,45 @@ pub fn read<T>(
         }
     }
     run(false)
+}
+
+/// Runs one query for each of `items` and gives the results in their order. The
+/// rows of a conversation lie all over a large database, and one connection waits
+/// for the disk at each of them. So several connections read at the same time.
+pub fn read_each<I: Sync, T: Send>(
+    path: &Path,
+    ctx: &Ctx,
+    query: &str,
+    items: &[I],
+    each: impl Fn(&mut rusqlite::Statement, &I) -> rusqlite::Result<T> + Sync,
+) -> Result<Vec<T>, String> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut own: Vec<usize> = Vec::new();
+        read(path, ctx.deadline, |db| {
+            let mut stmt = db.prepare(query)?;
+            let mut out = Vec::new();
+            // `read` can start again, and then it needs the same items.
+            while let Some(i) = own.get(out.len()).copied().or_else(|| {
+                own.push(next.fetch_add(1, Ordering::Relaxed));
+                own.last().copied()
+            }) && let Some(item) = items.get(i)
+            {
+                out.push((i, each(&mut stmt, item)?));
+            }
+            Ok(out)
+        })
+    };
+    let parts: Vec<_> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..ctx.threads.min(items.len())).map(|_| scope.spawn(work)).collect();
+        all.into_iter().map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
+    let mut out = Vec::with_capacity(items.len());
+    for part in parts {
+        out.extend(part?);
+    }
+    out.sort_unstable_by_key(|(i, _)| *i);
+    Ok(out.into_iter().map(|(_, found)| found).collect())
 }
 
 fn explain(e: rusqlite::Error) -> String {
@@ -212,52 +252,36 @@ pub struct Owners<'a> {
     pub main: &'a [(&'a str, &'a str)],
     /// Columns with the id of a conversation, in any table.
     pub columns: &'a [&'a str],
+    /// Tables with one row for each message or a part of one, and the column with
+    /// the key that the adapter gives to that message.
+    pub messages: &'a [(&'a str, &'a str)],
     /// A table, its column with the id of a message, and the table of messages.
     pub through: &'a [(&'a str, &'a str, &'a str)],
 }
 
-/// Lets the exclusion list hear every text that is stored about a conversation,
+/// Lets the exclusion list hear every text that is stored about one conversation,
 /// in any table and column. It does not depend on what an adapter knows. Without
-/// a list it does nothing.
-pub fn listen(source: &str, path: &Path, owners: &Owners, ctx: &Ctx) {
-    if !ctx.listens() {
-        return;
-    }
-    let result = read(path, ctx.deadline, |db| parts(db, owners)).and_then(|parts| {
-        let next = AtomicUsize::new(0);
-        // Each thread takes the next part, on a connection of its own.
-        let work = || {
-            let mut mine: Vec<&String> = Vec::new();
-            read(path, ctx.deadline, |db| {
-                // When a read is repeated, so are the parts that it had done.
-                mine.iter().try_for_each(|part| hear(db, part, ctx))?;
-                while let Some(part) = parts.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    mine.push(part);
-                    hear(db, part, ctx)?;
-                }
-                Ok(())
-            })
-        };
-        std::thread::scope(|scope| {
-            let others: Vec<_> = (1..ctx.threads.min(parts.len())).map(|_| scope.spawn(work)).collect();
-            let mut result = work();
-            for other in others {
-                result = result.and(other.join().unwrap_or_else(|_| Err("cannot be read".into())));
-            }
-            result
-        })
-    });
+/// a list, or without an id, it does nothing.
+pub fn listen(source: &str, path: &Path, owners: &Owners, id: Option<&str>, ctx: &Ctx) {
+    let Some(id) = id.filter(|_| ctx.listens()) else { return };
+    let result =
+        read(path, ctx.deadline, |db| rows_about(db, owners)?.iter().try_for_each(|q| hear(db, q, id, source, ctx)));
     if let Err(why) = result {
         ctx.warn(source, format!("the database {why}"), Some(path));
     }
 }
 
-/// Queries that together give every row with an owner once. The first column is
-/// the id of the conversation.
-fn parts(db: &Connection, owners: &Owners) -> rusqlite::Result<Vec<String>> {
-    /// Rows in one part of a large table.
-    const ROWS: i64 = 4096;
-    let name = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+/// How to read what one table has about a conversation.
+struct About {
+    query: String,
+    /// The column with the key of the message that a row is about.
+    message: Option<String>,
+    /// A row describes the conversation as a whole.
+    is_main: bool,
+}
+
+/// Queries that together give every row about the conversation `?1`.
+fn rows_about(db: &Connection, owners: &Owners) -> rusqlite::Result<Vec<About>> {
     let mut stmt = db.prepare("select name from sqlite_master where type = 'table' and name not like 'sqlite!_%' escape '!' and sql not like 'create virtual%'")?;
     let tables: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
     let mut out = Vec::new();
@@ -270,62 +294,101 @@ fn parts(db: &Connection, owners: &Owners) -> rusqlite::Result<Vec<String>> {
             }
         }
         let through = owners.through.iter().find(|(t, ..)| t == table);
-        let query = match (own, through) {
-            (Some(column), _) => format!("select t.{}, t.* from {} t", name(column), name(table)),
-            (None, Some((_, message, messages))) if tables.iter().any(|t| t == messages) => format!(
-                "select m.session_id, t.* from {} t join {} m on m.id = t.{}",
-                name(table),
+        let queries = match (own, through) {
+            (Some(column), _) => is_about(db, table, column)?
+                .iter()
+                .map(|condition| format!("select t.* from {} t where {condition}", name(table)))
+                .collect(),
+            (None, Some((_, message, messages))) if tables.iter().any(|t| t == messages) => vec![format!(
+                "select t.* from {} m cross join {} t on t.{} = m.id where m.session_id = ?1",
                 name(messages),
+                name(table),
                 name(message)
-            ),
+            )],
             _ => continue,
         };
-        // Some tables have no row numbers, or a column with that name.
-        let range = match has_columns(db, &[(table, &["_rowid_"])])? {
-            true => None,
-            false => db
-                .query_row(&format!("select min(_rowid_), max(_rowid_) from {}", name(table)), [], |r| {
-                    Ok(r.get::<_, i64>(0)?.checked_add(ROWS).zip(Some(r.get::<_, i64>(1)?)))
-                })
-                .ok()
-                .flatten(),
-        };
-        let Some((first, last)) = range.filter(|(first, last)| first <= last) else {
-            out.push(query);
-            continue;
-        };
-        // Row numbers can have large holes.
-        let step = ROWS.max(last.saturating_sub(first) / 512);
-        // The ends are open, for rows that a program adds meanwhile.
-        out.push(format!("{query} where t._rowid_ < {first}"));
-        let mut from = first;
-        while let Some(to) = from.checked_add(step).filter(|to| *to <= last) {
-            out.push(format!("{query} where t._rowid_ >= {from} and t._rowid_ < {to}"));
-            from = to;
-        }
-        out.push(format!("{query} where t._rowid_ >= {from}"));
+        let message = owners.messages.iter().find(|(t, _)| t == table).map(|(_, column)| (*column).to_owned());
+        out.extend(queries.into_iter().map(|query| About { query, message: message.clone(), is_main: main.is_some() }));
     }
     Ok(out)
 }
 
-fn hear(db: &Connection, query: &str, ctx: &Ctx) -> rusqlite::Result<()> {
+fn name(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Conditions that together give the rows of the conversation `?1` once. They use
+/// an index when there is one. SQLite does not use an index by its second column
+/// on its own, and the largest table can have only such an index.
+pub fn is_about(db: &Connection, table: &str, column: &str) -> rusqlite::Result<Vec<String>> {
+    let own = format!("t.{} = ?1", name(column));
+    let mut stmt = db.prepare(
+        "select group_concat(c.name, char(0)) from (select name from pragma_index_list(?1) where partial = 0) i, \
+         pragma_index_info(i.name) c where c.seqno < 2 group by i.name",
+    )?;
+    let indexes: Vec<String> =
+        stmt.query_map([table], |r| r.get::<_, Option<String>>(0))?.flatten().flatten().collect();
+    if indexes.iter().any(|i| i.split('\0').next() == Some(column)) {
+        return Ok(vec![own]);
+    }
+    let first = indexes.iter().find_map(|i| i.split_once('\0').filter(|(_, second)| *second == column));
+    let Some((first, _)) = first else { return Ok(vec![own]) };
+    let query = "select \"notnull\" = 0 from pragma_table_info(?1) where name = ?2";
+    let can_be_null: bool = db.query_row(query, [table, first], |r| r.get(0))?;
+    let (first, table) = (name(first), name(table));
+    let mut out = vec![
+        // The recursion jumps from one value of the first column to the next.
+        format!(
+            "t.{first} in (with recursive k(x) as (select min({first}) from {table} union all \
+             select (select min({first}) from {table} where {first} > k.x) from k where k.x is not null) \
+             select x from k where x is not null) and {own}"
+        ),
+    ];
+    if can_be_null {
+        // Joined with `or`, SQLite would read the whole table.
+        out.push(format!("t.{first} is null and {own}"));
+    }
+    Ok(out)
+}
+
+fn hear(db: &Connection, about: &About, id: &str, source: &str, ctx: &Ctx) -> rusqlite::Result<()> {
     use rusqlite::types::ValueRef;
-    let mut stmt = db.prepare(query)?;
-    let columns = stmt.column_count();
-    let mut rows = stmt.query([])?;
+    let mut stmt = db.prepare(&about.query)?;
+    let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
+    let key = about.message.as_ref().and_then(|m| columns.iter().position(|c| c == m));
+    let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
         if ctx.expired() {
             return Ok(());
         }
-        let ValueRef::Text(id) = row.get_ref(0)? else { continue };
-        let id = String::from_utf8_lossy(id);
-        for i in 1..columns {
-            if let ValueRef::Text(text) | ValueRef::Blob(text) = row.get_ref(i)?
-                && text != id.as_bytes()
-                && !text.contains(&0)
-            {
-                ctx.hear_about(&id, &String::from_utf8_lossy(text));
+        let key = match key.map(|i| row.get_ref(i)).transpose()? {
+            Some(ValueRef::Text(t)) => Some(String::from_utf8_lossy(t).into_owned()),
+            Some(ValueRef::Integer(i)) => Some(i.to_string()),
+            _ => None,
+        };
+        for (i, column) in columns.iter().enumerate() {
+            let (ValueRef::Text(text) | ValueRef::Blob(text)) = row.get_ref(i)? else { continue };
+            if text == id.as_bytes() {
+                continue;
             }
+            let (is_binary, text) = (text.contains(&0), String::from_utf8_lossy(text));
+            // Nobody knows what the missing part of a damaged record said.
+            if column.ends_with("_json") && !text.is_empty() && !crate::json::is_whole(&text) {
+                ctx.lose(format!("{source}:{id}"));
+            }
+            if is_binary {
+                continue;
+            }
+            let named;
+            let spot = match &key {
+                Some(key) => Spot::Message(key),
+                None if about.is_main => Spot::Whole,
+                None => {
+                    named = crate::json::message_id(&text);
+                    named.as_deref().map_or(Spot::Aside, Spot::Message)
+                }
+            };
+            ctx.hear_about(id, &text, spot);
         }
     }
     Ok(())
@@ -363,41 +426,37 @@ mod tests {
     }
 
     #[test]
-    fn the_parts_of_a_table_have_every_row_once() {
+    fn every_row_about_a_conversation_is_found_with_an_index() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "create table a(thread, x); create table b(thread text primary key, x) without rowid;
-             create table c(thread, _rowid_); create table d(thread, x); create table e(other); create table f(thread, x);",
+             create table c(kind text, thread text, x); create unique index c1 on c(kind, thread, x);
+             create table g(kind text not null, thread text not null, x); create index g1 on g(kind, thread);
+             create table d(thread, x); create index d1 on d(thread) where x > 5; create table e(other);
+             create table \"f \"\"\"(thread, x); create index f1 on \"f \"\"\"(thread, x);
+             create table part(id, message_id, x); create index p1 on part(message_id);
+             create table message(id primary key, session_id); create index m1 on message(session_id);
+             insert into a values('1', 1), ('2', 2); insert into b values('1', 3), ('2', 4); insert into d values('1', 6);
+             insert into c values('k', '1', 7), ('l', '1', 8), ('l', '2', 9), (null, '1', 10), ('', '1', 11);
+             insert into \"f \"\"\" values('1', 12); insert into message values('m', '1'), ('n', '2');
+             insert into g values('k', '1', 15), ('l', '1', 16), ('l', '2', 17);
+             insert into part values('p', 'm', 13), ('q', 'n', 14);",
         )
         .unwrap();
-        for i in [i64::MIN, -5, 0, 1, 4096, 4097, 4098, 9000, 1 << 40, i64::MAX] {
-            for query in [
-                "insert into a(rowid, thread) values(?1, ?1)",
-                "insert into b values(?1, 0)",
-                "insert into c values(?1, null)",
-            ] {
-                db.execute(query, [i]).unwrap();
-            }
+        let owners =
+            Owners { main: &[], columns: &["thread"], messages: &[], through: &[("part", "message_id", "message")] };
+        let mut got: Vec<i64> = Vec::new();
+        for about in rows_about(&db, &owners).unwrap() {
+            let mut stmt = db.prepare(&about.query).unwrap();
+            got.extend(stmt.query_map(["1"], |r| r.get::<_, i64>("x")).unwrap().map(Result::unwrap));
+            let plan = format!("explain query plan {}", about.query);
+            let mut stmt = db.prepare(&plan).unwrap();
+            let steps: Vec<String> = stmt.query_map(["1"], |r| r.get(3)).unwrap().map(Result::unwrap).collect();
+            let scans = steps.iter().any(|s| s.starts_with("SCAN t"));
+            assert_eq!(scans, about.query.contains("\"a\"") || about.query.contains("\"d\""), "{steps:?}");
         }
-        db.execute_batch(
-            "with recursive n(i) as (select 1 union all select i + 1 from n where i < 20000) insert into d select i, 0 from n",
-        )
-        .unwrap();
-        let owners = Owners { main: &[], columns: &["thread"], through: &[] };
-        let mut got: Vec<String> = Vec::new();
-        let parts = parts(&db, &owners).unwrap();
-        for query in &parts {
-            let table = query.split(" from ").nth(1).unwrap().split(' ').next().unwrap();
-            let mut stmt = db.prepare(query).unwrap();
-            let rows = stmt.query_map([], |r| Ok(format!("{table} {:?}", r.get_ref(0)?.as_i64().ok()))).unwrap();
-            got.extend(rows.map(Result::unwrap).map(|r| r.replace("None", "Some")));
-        }
-        let count = |table: &str| got.iter().filter(|r| r.starts_with(table)).count();
-        assert_eq!((count("\"a\""), count("\"b\""), count("\"c\""), count("\"d\"")), (10, 10, 10, 20000));
         got.sort();
-        got.dedup();
-        assert_eq!(got.iter().filter(|r| r.starts_with("\"d\"")).count(), 20000);
-        assert!((8..1100).contains(&parts.len()), "{}", parts.len());
+        assert_eq!(got, [1, 3, 6, 7, 8, 10, 11, 12, 13, 15, 16]);
     }
 
     #[test]

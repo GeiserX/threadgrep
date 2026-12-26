@@ -172,6 +172,7 @@ impl Adapter for Codex {
                 "realtime_item" => c.messages.extend(spoken(payload.get(), number, when)),
                 "event_msg" => {
                     if let Some(name) = json::string(p.thread_name) {
+                        ctx.title_at(number);
                         c.retitle(Some(name));
                     }
                     if let Some((role, text)) = event(&p) {

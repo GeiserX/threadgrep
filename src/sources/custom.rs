@@ -5,6 +5,7 @@ use super::{Adapter, Ask, Unit, records_of_many, stem};
 use crate::config::{Custom, Kind};
 use crate::context::{Ctx, Env};
 use crate::db;
+use crate::exclude::Spot;
 use crate::injected;
 use crate::json;
 use crate::model::{Conversation, Message, Role};
@@ -124,7 +125,7 @@ impl CustomSource {
         records_of_many(&self.id, unit, ctx, |number, line| {
             let v: Value = serde_json::from_str(line).ok()?;
             let id = text_at(&v, f.id.as_ref()).unwrap_or_else(|| own_name(unit));
-            ctx.hear_about(&id, line);
+            ctx.hear_about(&id, line, Spot::Line(number));
             for (path, wanted) in &self.config.only {
                 if !text_at(&v, Some(path)).is_some_and(|got| wanted.contains(&got)) {
                     return Some(());
@@ -132,6 +133,7 @@ impl CustomSource {
             }
             let c = all.get(id);
             if let Some(title) = text_at(&v, f.title.as_ref()) {
+                ctx.title_at(number);
                 c.retitle(Some(title));
             }
             if let Some(folder) = text_at(&v, f.folder.as_ref()) {
@@ -181,9 +183,12 @@ impl CustomSource {
                 nameless += 1;
                 return Ok(true);
             };
+            let key = string("key").unwrap_or_else(|| number.to_string());
+            let about = [column("title"), column("folder")];
             for i in (0..stmt.column_count()).filter(|_| ctx.listens()) {
                 if let ValueRef::Text(t) | ValueRef::Blob(t) = row.get_ref(i)? {
-                    ctx.hear_about(&id, &String::from_utf8_lossy(t));
+                    let spot = if about.contains(&Some(i)) { Spot::Whole } else { Spot::Message(&key) };
+                    ctx.hear_about(&id, &String::from_utf8_lossy(t), spot);
                 }
             }
             let (Some(role), Some(text)) = (string("role"), string("text")) else {
@@ -203,7 +208,7 @@ impl CustomSource {
                 Err(_) => crate::time::parse(&t),
             });
             if !text.trim().is_empty() {
-                c.messages.push(self.message(string("key").unwrap_or_else(|| number.to_string()), when, &role, text));
+                c.messages.push(self.message(key, when, &role, text));
             }
             Ok(!ctx.expired())
         });

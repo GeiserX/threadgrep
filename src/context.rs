@@ -1,6 +1,6 @@
 //! What a search run shares: where it may look, how long, and what went wrong.
 
-use crate::exclude::{Exclusions, Heard};
+use crate::exclude::{Exclusions, Heard, Spot};
 use crate::lines::Guard;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -141,7 +141,7 @@ pub struct Ctx {
     pub max_line: usize,
     /// A compressed file is read up to this size.
     pub max_unpacked: u64,
-    /// For an adapter that can divide its work.
+    /// How many connections may read one database at the same time.
     pub threads: usize,
     report: Arc<Report>,
     stopped: Arc<AtomicBool>,
@@ -238,34 +238,44 @@ impl Ctx {
 
     /// Takes a record as it was stored, before anything is left out of it. It
     /// counts for every conversation in the file.
-    pub fn hear(&self, record: &str) {
+    pub fn hear(&self, record: &str, spot: Spot) {
         if let Some(list) = &self.list {
-            list.listen(record, &mut self.notes().heard);
+            let mut notes = self.notes();
+            let heard = list.listen(record, spot, &notes.heard);
+            notes.heard.add(heard);
         }
     }
 
     /// The same for one conversation in a file that holds several.
-    pub fn hear_about(&self, id: &str, record: &str) {
+    pub fn hear_about(&self, id: &str, record: &str, spot: Spot) {
         let Some(list) = &self.list else { return };
-        // Threads listen at the same time, so this is not done under the lock.
-        let before = self.notes().heard_by_id.get(id).cloned().unwrap_or_default();
-        let mut heard = before.clone();
-        list.listen(record, &mut heard);
-        if heard != before {
-            self.notes().heard_by_id.entry(id.to_owned()).or_default().add(&heard);
+        let mut notes = self.notes();
+        let heard = match notes.heard_by_id.get(id) {
+            Some(known) => list.listen(record, spot, known),
+            None => list.listen(record, spot, &Heard::default()),
+        };
+        if !heard.is_empty() {
+            notes.heard_by_id.entry(id.to_owned()).or_default().add(heard);
+        }
+    }
+
+    /// The record on this line only gives a title, so it belongs to no message.
+    pub fn title_at(&self, line: u64) {
+        if self.list.is_some() {
+            self.notes().heard.title_at(line);
         }
     }
 
     pub fn heard(&self, id: &str) -> Heard {
         let notes = self.notes();
         let mut all = notes.heard.clone();
-        notes.heard_by_id.get(id).into_iter().for_each(|h| all.add(h));
+        notes.heard_by_id.get(id).into_iter().for_each(|h| all.add(h.clone()));
         all
     }
 
-    /// Every conversation that something was heard about, by its id.
-    pub fn heard_ids(&self) -> Vec<String> {
-        self.notes().heard_by_id.keys().cloned().collect()
+    /// Only what was heard about this conversation by its id.
+    pub fn heard_about(&self, id: &str) -> Heard {
+        self.notes().heard_by_id.get(id).cloned().unwrap_or_default()
     }
 
     pub fn follow(&self, from: PathBuf, to: PathBuf) {

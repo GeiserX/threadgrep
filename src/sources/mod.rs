@@ -3,6 +3,7 @@
 
 use crate::config::Settings;
 use crate::context::{Ctx, Env};
+use crate::exclude::Spot;
 use crate::glob;
 use crate::lines::{self, Line, Lines};
 use crate::model::Conversation;
@@ -518,7 +519,7 @@ pub fn stem(path: &Path) -> String {
 /// `None` for a line it cannot read. Such lines are counted and reported.
 pub fn records(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &str) -> Option<()>) {
     records_of_many(source, unit, ctx, |number, line| {
-        ctx.hear(line);
+        ctx.hear(line, Spot::Line(number));
         each(number, line)
     });
 }
@@ -612,13 +613,21 @@ pub mod testing {
         source.roots = vec![(root.to_owned(), Place::Default)];
         let (mut heard, mut lost) = (Vec::new(), Lost::default());
         for unit in source.units(&ctx, &mut HashSet::new()) {
-            let ctx = ctx.one();
             let mut ids = Vec::new();
-            let ask = Ask { hidden: true, subagents: true, old_titles: true, ..Ask::default() };
-            adapter.read(&unit, &ask, &ctx, &mut |c| ids.push((c.id, c.folders)));
-            heard.extend(ids.into_iter().filter(|(id, f)| list.hides(f, &ctx.heard(id))).map(|(id, _)| id));
-            lost.unit |= ctx.lost().unit;
-            lost.add(ctx.lost());
+            let mut read = |id: Option<String>, sink: &mut dyn FnMut(Conversation)| {
+                let ctx = ctx.one();
+                let ask = Ask { hidden: true, subagents: true, old_titles: true, id, ..Ask::default() };
+                adapter.read(&unit, &ask, &ctx, sink);
+                lost.unit |= ctx.lost().unit;
+                lost.add(ctx.lost());
+                ctx
+            };
+            read(None, &mut |c| ids.push((c.id, c.folders)));
+            for (id, folders) in ids {
+                if list.hides(&folders, &read(Some(id.clone()), &mut |_| ()).heard(&id)) {
+                    heard.push(id);
+                }
+            }
         }
         heard.sort();
         heard.dedup();
