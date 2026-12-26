@@ -236,7 +236,16 @@ fn a_host_cannot_choose_what_a_link_opens() {
     for good in ["t3-thread://v2/env-1/t1", "https://example.com/a", "HTTP://example.com"] {
         assert_eq!(link_of(good), good);
     }
-    for bad in ["javascript:alert(1)", " javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "no link"] {
+    for bad in [
+        "javascript:alert(1)",
+        " javascript:alert(1)",
+        "file:///etc/passwd",
+        "data:text/html,x",
+        "no link",
+        "t3-thread://v1/env-1/t1",
+        "t3-thread://v2/env-1/t1/x",
+        "t3-thread://v2/env-1/t1?run=x",
+    ] {
         assert!(link_of(bad).is_null(), "{bad}");
     }
 }

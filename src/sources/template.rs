@@ -70,6 +70,22 @@ fn variable(word: &str) -> Option<(&str, &str)> {
     ok.then_some((name, value))
 }
 
+/// Whether this template can give this link, with a value that stays inside its part
+/// of the address.
+pub fn fits(template: &str, link: &str) -> bool {
+    let mut form = String::from("^");
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once('{') {
+        let Some((_, after)) = after.split_once('}') else { return false };
+        form += &regex::escape(before);
+        form += "[A-Za-z0-9._~:@%-]*";
+        rest = after;
+    }
+    form += &regex::escape(rest);
+    form += "$";
+    regex::Regex::new(&form).is_ok_and(|form| form.is_match(link))
+}
+
 pub fn link(template: &str, vars: &Vars) -> Option<String> {
     fill(template, vars, |value| {
         let mut out = String::new();

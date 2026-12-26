@@ -231,22 +231,21 @@ fn exchange(mut command: Command, body: &[u8], deadline: Instant, max: usize) ->
     Ok(response)
 }
 
-/// Asks all hosts at once, at most `ssh.parallel` at a time. Keeps the order.
-/// Takes out a link that would open something else than a web page or a program
-/// for which this side has a link itself. Whoever controls the other computer
+/// Takes out a link that would open something else than a web page or a conversation in
+/// a program for which this side has a link itself. Whoever controls the other computer
 /// chooses the link, and a person clicks on it here.
 fn only_known_links(mut response: Response, settings: &Settings) -> Response {
-    let known = |link: &String| {
-        let scheme = |link: &str| link.split_once(':').map(|(scheme, _)| scheme.trim().to_ascii_lowercase());
-        let templates = settings.sources.values().map(|s| &s.link).chain(settings.custom.values().map(|c| &c.link));
-        let own: Vec<String> = templates.flatten().filter_map(|t| scheme(t)).collect();
-        let builtin = crate::sources::builtin();
-        scheme(link).is_some_and(|s| {
-            matches!(s.as_str(), "http" | "https")
-                || own.contains(&s)
-                || builtin.iter().filter_map(|a| scheme(a.link()?)).any(|b| b == s)
-        })
+    let own = settings.sources.values().map(|s| &s.link).chain(settings.custom.values().map(|c| &c.link));
+    let builtin = crate::sources::builtin();
+    let templates: Vec<&str> =
+        own.flatten().map(String::as_str).chain(builtin.iter().filter_map(|a| a.link())).collect();
+    let is_web = |link: &str| {
+        let scheme = link.split_once(':').map(|(scheme, _)| scheme.to_ascii_lowercase());
+        scheme.is_some_and(|s| s == "http" || s == "https")
     };
+    // A thread of T3 Code gives its link to the conversation that it drives, so the
+    // template can be the one of another tool.
+    let known = |link: &String| is_web(link) || templates.iter().any(|t| crate::sources::template::fits(t, link));
     let found = response.search.iter_mut().flat_map(|s| &mut s.conversations).map(|c| &mut c.link);
     for link in found.chain(response.show.iter_mut().map(|s| &mut s.link)) {
         *link = link.take().filter(known);
@@ -254,6 +253,7 @@ fn only_known_links(mut response: Response, settings: &Settings) -> Response {
     response
 }
 
+/// Asks all hosts at once, at most `ssh.parallel` at a time. Keeps the order.
 pub fn ask_all(settings: &Settings, env: &Env, hosts: &[&Host], request: &Request) -> Vec<Result<Response, Failure>> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::new());
