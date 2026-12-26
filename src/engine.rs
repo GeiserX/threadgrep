@@ -295,6 +295,13 @@ impl Engine<'_> {
                 }
             }
         }
+        for (i, s) in all.iter().enumerate().filter(|(_, s)| s.adapter.packs()) {
+            let (own, rest): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|(j, _)| *j == i);
+            let mut own = own.into_iter().map(|(_, u)| u).collect();
+            sources::take_older(s, &mut own, self.ctx);
+            jobs = rest;
+            jobs.extend(own.into_iter().map(|u| (i, u)));
+        }
         jobs.sort_by_key(|(_, u)| std::cmp::Reverse(u.size));
         jobs
     }
@@ -409,7 +416,7 @@ impl Engine<'_> {
                             break;
                         }
                         let adapter = &all[*source].adapter;
-                        adapter.read(unit, &ask, self.ctx, &mut |c| {
+                        sources::read(&**adapter, unit, &ask, self.ctx, &mut |c| {
                             filter.take(*source, unit, c, Left::All, &matcher, &mut part);
                         });
                     }
@@ -750,7 +757,7 @@ impl Engine<'_> {
             let ask = Ask { hidden, subagents: true, id: Some(id.to_owned()), ..Ask::default() };
             let jobs = self.jobs(all, &[source.to_owned()], Archived::Include, &request.archives);
             for job in jobs.iter().filter(|(i, u)| all[*i].adapter.may_hold(u, id)) {
-                all[job.0].adapter.read(&job.1, &ask, self.ctx, &mut |c| {
+                sources::read(&*all[job.0].adapter, &job.1, &ask, self.ctx, &mut |c| {
                     // Half a conversation does not name all of its folders.
                     if !restricted || !self.ctx.expired() {
                         take(c, job, Left::All);
@@ -843,13 +850,13 @@ impl Engine<'_> {
         jobs.retain(|(i, _)| all[*i].enabled);
         let counts: Vec<[AtomicUsize; 2]> = all.iter().map(|_| Default::default()).collect();
         let next = AtomicUsize::new(0);
-        let ask = Ask { subagents: true, ..Ask::default() };
+        let ask = Ask { subagents: true, whole: true, ..Ask::default() };
         let quiet = self.ctx.quiet(None);
         std::thread::scope(|scope| {
             for _ in 0..self.threads() {
                 scope.spawn(|| {
                     while let Some((i, unit)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        all[*i].adapter.read(unit, &ask, self.ctx, &mut |c| {
+                        sources::read(&*all[*i].adapter, unit, &ask, self.ctx, &mut |c| {
                             let messages = c.messages.iter().filter(|m| !m.hidden).count();
                             if messages > 0 {
                                 counts[*i][0].fetch_add(1, Ordering::Relaxed);
@@ -1389,7 +1396,8 @@ mod tests {
 
     #[test]
     fn a_file_is_skipped_only_when_its_messages_are_certainly_older() {
-        let unit = |changed| Unit { path: "/x".into(), root: "/".into(), place: Place::Default, size: 1, changed };
+        let unit =
+            |changed| Unit { path: "/x".into(), root: "/".into(), place: Place::Default, size: 1, changed, pack: None };
         let since = 100 * time::DAY_MS;
         for adapter in sources::builtin() {
             let own = matches!(adapter.id(), "claude" | "codex" | "pi");

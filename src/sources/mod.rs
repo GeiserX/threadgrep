@@ -7,7 +7,8 @@ use crate::exclude::Spot;
 use crate::glob;
 use crate::lines::{self, Line, Lines};
 use crate::model::Conversation;
-use std::collections::HashSet;
+use crate::pack::{self, Pack};
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -45,6 +46,8 @@ pub struct Ask {
     /// [`Conversation::gone`]: deleted ones, and ones without a message. A rule
     /// can hide them, and then it hides what belongs to them.
     pub every: bool,
+    /// Read a pack to its end, only to find damage.
+    pub whole: bool,
 }
 
 /// One file or database to read.
@@ -57,6 +60,22 @@ pub struct Unit {
     pub size: u64,
     /// When the system last saw the file change, in UTC milliseconds.
     pub changed: i64,
+    /// Set when it lies in a `.tar.gz`. `path` then goes on inside of it.
+    pub pack: Option<Packed>,
+}
+
+impl Unit {
+    /// The file on the disk.
+    pub fn file(&self) -> &Path {
+        self.pack.as_ref().map_or(&self.path, |p| &p.file)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Packed {
+    pub file: PathBuf,
+    /// Stands at the beginning of the transcript.
+    pub open: Option<Pack>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +144,12 @@ pub trait Adapter: Send + Sync {
     /// cannot be archived as plain files.
     fn archive_files(&self) -> Option<Vec<String>> {
         Some(["**/*.jsonl", "**/*.jsonl.zst", "**/*.jsonl.gz"].map(String::from).to_vec())
+    }
+
+    /// True when `read` needs nothing but the transcript, so that a `.tar.gz` of
+    /// it can be read as well.
+    fn packs(&self) -> bool {
+        false
     }
 
     /// True when this tool starts conversations of other tools. Only then is
@@ -237,6 +262,141 @@ pub fn reads_files(id: &str, settings: &Settings) -> bool {
     }
 }
 
+/// True when a source can be read from a `.tar.gz` of each conversation.
+pub fn reads_packs(id: &str) -> bool {
+    builtin().iter().any(|a| a.id() == id && a.packs())
+}
+
+const UNFINISHED: &str = "a packed conversation cannot be read to its end";
+const NO_TRANSCRIPT: &str = "a packed conversation holds no transcript with the name of the file";
+
+/// True for a pattern that names packs, such as `{name}.*.tar.gz`.
+pub fn is_pack(pattern: &str) -> bool {
+    pattern.ends_with(".tar.gz") || pattern.ends_with(".tgz")
+}
+
+/// The name of the transcript in a pack. It is the shortest text in the place of
+/// `{name}` with which the pattern matches.
+pub fn name_in_pack(pattern: &str, path: &str) -> Option<String> {
+    let (before, after) = pattern.split_once("{name}").filter(|_| is_pack(pattern))?;
+    let file = path.rfind('/').map_or(0, |at| at + 1);
+    let ends = |from: usize| path[from..].char_indices().map(move |(i, c)| from + i + c.len_utf8());
+    let starts = std::iter::once(file).chain(ends(file));
+    starts.into_iter().find_map(|from| {
+        glob::matches(before, &path[..from]).then_some(())?;
+        ends(from).find(|to| glob::matches(after, &path[*to..])).map(|to| path[from..to].to_owned())
+    })
+}
+
+/// Reads one unit. All reading goes through here, because an adapter does not
+/// know about packs.
+pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+    let Some(packed) = unit.pack.as_ref().filter(|p| p.open.is_none()) else {
+        return adapter.read(unit, ask, ctx, sink);
+    };
+    let (id, name) = (adapter.id(), stem(&unit.path));
+    let mut found: Vec<Conversation> = Vec::new();
+    let (mut seen, mut is_damaged) = (false, false);
+    let mut each = || -> std::io::Result<()> {
+        let pack = Pack::open(&packed.file, ctx.guard())?;
+        while let Some(entry) = pack.next()? {
+            let at = |open| Some(Packed { file: packed.file.clone(), open: Some(open) });
+            if entry.is_transcript(&name) {
+                if std::mem::replace(&mut seen, true) {
+                    return Err(std::io::Error::other("it holds the transcript twice"));
+                }
+                adapter.read(&Unit { pack: at(pack.clone()), ..unit.clone() }, ask, ctx, &mut |c| found.push(c));
+                if pack.has_failed() {
+                    // `records` has reported it.
+                    is_damaged = true;
+                    return Ok(());
+                }
+                if !ctx.listens() && !ask.whole {
+                    return Ok(());
+                }
+            } else if !ctx.listens() || entry.kind == pack::Kind::Folder {
+                continue;
+            } else if entry.kind == pack::Kind::Other {
+                ctx.warn(id, "a link in a packed conversation cannot be followed", Some(&packed.file));
+            } else if entry.name().starts_with("agent-") && entry.name().ends_with(".jsonl") {
+                // The transcript of a subagent has folders of its own.
+                let own = Unit { path: packed.file.join(&entry.path), pack: at(pack.clone()), ..unit.clone() };
+                let part = ctx.one();
+                let ask = Ask { id: None, ..ask.clone() };
+                adapter.read(&own, &ask, &part, &mut |c| {
+                    ctx.adopt(&c.id, &part);
+                    found.push(Conversation { gone: true, ..c });
+                });
+                ctx.adopt("", &part);
+            } else {
+                let (mut bytes, limit) = (Vec::new(), ctx.max_line as u64);
+                std::io::Read::read_to_end(&mut std::io::Read::take(pack.clone(), limit + 1), &mut bytes)?;
+                if bytes.len() as u64 > limit {
+                    ctx.warn(id, "a file is larger than limits.line_mb and was skipped", Some(&packed.file));
+                }
+                ctx.hear(&String::from_utf8_lossy(&bytes), Spot::Whole);
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = each() {
+        is_damaged = true;
+        let what = format!("{UNFINISHED}: {}", lines::why(&e));
+        ctx.warn(id, what, Some(&packed.file));
+    } else if !seen {
+        ctx.warn(id, NO_TRANSCRIPT, Some(&packed.file));
+    }
+    // Who checks what may be shown needs the names in it.
+    if !is_damaged || ask.every {
+        found.into_iter().for_each(sink);
+    }
+}
+
+/// Leaves one state of each packed conversation: the copy that the tool still
+/// has, or else the newest one. Returns the others with the place of the one that
+/// stays. Without a pack, nothing changes.
+pub fn take_older(s: &Configured, units: &mut Vec<Unit>, ctx: &Ctx) -> HashMap<PathBuf, Vec<Unit>> {
+    let mut states: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, unit) in units.iter().enumerate().filter(|(_, u)| u.pack.is_some()) {
+        states.entry(stem(&unit.path)).or_default().push(i);
+    }
+    if states.is_empty() {
+        return HashMap::new();
+    }
+    let mut live: HashMap<String, usize> = HashMap::new();
+    for (i, unit) in units.iter().enumerate().filter(|(_, u)| u.pack.is_none()) {
+        let name = stem(&unit.path);
+        if unit.place != Place::Archive {
+            live.insert(name, i);
+        } else if let Some(all) = states.get_mut(&name) {
+            all.push(i);
+        }
+    }
+    let mut stays: HashMap<usize, usize> = HashMap::new();
+    for (name, all) in states {
+        let best = live.get(&name).copied().or_else(|| {
+            // Most have one state, which is not opened for this.
+            let time = |i: &usize| if all.len() == 1 { None } else { s.time_of(&units[*i], ctx) };
+            all.iter().copied().max_by_key(|i| {
+                let unit = &units[*i];
+                (time(i), unit.pack.is_none(), unit.size, &unit.path)
+            })
+        });
+        let Some(best) = best else { continue };
+        stays.extend(all.into_iter().filter(|i| *i != best).map(|i| (i, best)));
+    }
+    let paths: Vec<PathBuf> = units.iter().map(|u| u.path.clone()).collect();
+    let mut out: HashMap<PathBuf, Vec<Unit>> = HashMap::new();
+    let all = std::mem::take(units);
+    for (i, unit) in all.into_iter().enumerate() {
+        match stays.get(&i) {
+            Some(best) => out.entry(paths[*best].clone()).or_default().push(unit),
+            None => units.push(unit),
+        }
+    }
+    out
+}
+
 /// An adapter with the user's settings for it.
 pub struct Configured {
     pub adapter: Box<dyn Adapter>,
@@ -347,21 +507,40 @@ impl Configured {
         // Not the time of modification: a copy or a restored file can have an
         // old one, and any program can set it. Nobody can set this one.
         let changed = meta.ctime().saturating_mul(1000);
-        let unit = Unit { path: path.to_owned(), root: root.to_owned(), place, size: meta.len(), changed };
+        let unit = Unit { path: path.to_owned(), root: root.to_owned(), place, size: meta.len(), changed, pack: None };
         meta.is_file().then_some(unit)
     }
 
     /// Reports a file that cannot be opened at all. Its name can still tell to
     /// which conversations it belongs.
     fn missed(&self, path: &Path, root: &Path, place: Place, what: &str, ctx: &Ctx) {
-        let unit = Unit { path: path.to_owned(), root: root.to_owned(), place, size: 0, changed: 0 };
-        match self.adapter.owners(&unit) {
+        let unit = Unit { path: path.to_owned(), root: root.to_owned(), place, size: 0, changed: 0, pack: None };
+        self.lost(&unit, path, what, ctx);
+    }
+
+    fn lost(&self, unit: &Unit, path: &Path, what: &str, ctx: &Ctx) {
+        match self.adapter.owners(unit) {
             Some(names) => {
                 names.into_iter().for_each(|name| ctx.lose(name));
                 ctx.note(self.adapter.id(), what, Some(path), 1);
             }
             None => ctx.warn(self.adapter.id(), what, Some(path)),
         }
+    }
+
+    /// When this state of a conversation was written. A pack that does not tell is
+    /// older than all others.
+    fn time_of(&self, unit: &Unit, ctx: &Ctx) -> Option<i64> {
+        let Some(packed) = &unit.pack else {
+            return unit.path.metadata().ok().map(|m| m.mtime());
+        };
+        let what = match Pack::time_of(&packed.file, &stem(&unit.path), ctx.guard()) {
+            Ok(Some(time)) => return Some(time),
+            Ok(None) => NO_TRANSCRIPT.to_owned(),
+            Err(e) => format!("{UNFINISHED}: {}", lines::why(&e)),
+        };
+        self.lost(unit, &packed.file, &what, ctx);
+        None
     }
 
     /// The files of all roots, each once, however many roots lead to it.
@@ -393,6 +572,15 @@ impl Configured {
         seen: &mut HashSet<PathBuf>,
         out: &mut Vec<Unit>,
     ) {
+        let can_pack = place == Place::Archive && self.adapter.packs();
+        let packs: Vec<&String> = files.iter().filter(|f| can_pack && is_pack(f)).collect();
+        let globs: Vec<String> =
+            files.iter().map(|f| if can_pack { f.replace("{name}", "*") } else { f.clone() }).collect();
+        // The name in a pack is where a record of it would lie.
+        let in_pack = |path: &Path, rel: &str| {
+            let name = packs.iter().find_map(|p| name_in_pack(p, rel))?;
+            Some(path.join(format!("{name}.jsonl")))
+        };
         let id = self.adapter.id();
         let top = match root.canonicalize() {
             Ok(top) => top,
@@ -436,8 +624,8 @@ impl Configured {
                 if self.exclude.iter().any(|p| glob::matches(p, &rel)) {
                     continue;
                 }
-                let is_file = files.iter().any(|p| glob::matches(p, &rel));
-                let may_contain = files.iter().any(|p| glob::may_contain(p, &rel));
+                let is_file = globs.iter().any(|p| glob::matches(p, &rel));
+                let may_contain = globs.iter().any(|p| glob::may_contain(p, &rel));
                 if !is_file && !may_contain {
                     continue;
                 }
@@ -461,7 +649,13 @@ impl Configured {
                     Ok(_) if !is_file => {}
                     Ok(_) => {
                         if seen.insert(path.clone()) {
-                            out.extend(self.unit(&path, root, place, ctx));
+                            let unit = self.unit(&path, root, place, ctx);
+                            out.extend(unit.map(|unit| match in_pack(&path, &rel) {
+                                Some(inner) => {
+                                    Unit { path: inner, pack: Some(Packed { file: path, open: None }), ..unit }
+                                }
+                                None => unit,
+                            }));
                         }
                     }
                     Err(e) => {
@@ -588,7 +782,12 @@ impl Beside {
 /// pass every line to `ctx.hear_about`, with the id of its conversation.
 pub fn records_of_many(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &str) -> Option<()>) {
     let path = Some(unit.path.as_path());
-    let mut lines = match Lines::open(&unit.path, ctx.max_line, ctx.guard()) {
+    let open = unit.pack.as_ref().and_then(|p| p.open.clone());
+    let opened = match open {
+        Some(pack) => Ok(Lines::new(Box::new(std::io::BufReader::with_capacity(1 << 18, pack)), ctx.max_line)),
+        None => Lines::open(&unit.path, ctx.max_line, ctx.guard()),
+    };
+    let mut lines = match opened {
         Ok(lines) => lines,
         Err(e) => {
             return ctx.warn(source, format!("a file cannot be read: {}", lines::why(&e)), path);
@@ -609,10 +808,17 @@ pub fn records_of_many(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMu
             }
             Err(e) => {
                 let why = lines::why(&e);
-                ctx.warn(source, format!("a file is cut off or damaged, read up to there: {why}"), path);
+                match &unit.pack {
+                    Some(packed) => ctx.warn(source, format!("{UNFINISHED}: {why}"), Some(&packed.file)),
+                    None => ctx.warn(source, format!("a file is cut off or damaged, read up to there: {why}"), path),
+                }
                 break;
             }
         }
+    }
+    if let Some(pack) = unit.pack.as_ref().and_then(|p| p.open.as_ref()).filter(|_| bad + half > 0) {
+        // Nobody is still writing it, so this is damage.
+        pack.fail();
     }
     ctx.warn_many(source, "lines are not valid records and were skipped", path, bad);
     ctx.warn_many(source, "lines are longer than limits.line_mb and were skipped", path, long);
@@ -640,7 +846,7 @@ pub mod testing {
 
     pub fn unit_at(path: &Path, root: &Path) -> Unit {
         let size = path.metadata().unwrap().len();
-        Unit { path: path.to_owned(), root: root.to_owned(), place: Place::Extra, size, changed: 0 }
+        Unit { path: path.to_owned(), root: root.to_owned(), place: Place::Extra, size, changed: 0, pack: None }
     }
 
     /// Reads one root with one adapter. The conversations are sorted by id.
@@ -874,6 +1080,21 @@ pub mod testing {
         assert_eq!(seen, 6, "the search finds the known ones");
     }
 
+    #[test]
+    fn the_name_in_a_pack_is_the_shortest_that_fits() {
+        for (pattern, path, want) in [
+            ("{name}.tar.gz", "s1.tar.gz", Some("s1")),
+            ("**/{name}.*.tar.gz", "a/b/s1.5.6.tar.gz", Some("s1")),
+            ("*/{name}.tgz", "é/é.tgz", Some("é")),
+            ("day-?-{name}.tar.gz", "day-1-s1.tar.gz", Some("s1")),
+            ("{name}.tar.gz", "a/s1.tar.gz", None),
+            ("{name}.tar.gz", ".tar.gz", None),
+            ("{name}.jsonl", "s1.jsonl", None),
+        ] {
+            assert_eq!(name_in_pack(pattern, path).as_deref(), want, "{pattern} {path}");
+        }
+    }
+
     /// docs/archives.md says for every tool whether an archive folder works.
     #[test]
     fn the_table_of_archives_is_true() {
@@ -886,6 +1107,7 @@ pub mod testing {
             assert_eq!(cells[2], if files.is_some() { "Yes" } else { "No" }, "{name}");
             let packed = files.is_some_and(|f| f.iter().any(|p| p.ends_with(".gz")));
             assert_eq!(cells[3] == "Yes", packed, "{name}");
+            assert_eq!(cells[4], if adapter.packs() { "Yes" } else { "No" }, "{name}");
         }
     }
 }

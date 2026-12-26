@@ -872,6 +872,23 @@ impl Loaded {
             } else if !crate::sources::reads_files(&a.source, s) {
                 bad(&format!("archives[{i}].source"), format!("\"{}\" keeps a database, not text files", a.source));
             }
+            for file in &a.files {
+                let place = file.rfind("{name}").filter(|at| file.find("{name}") == Some(*at));
+                let what = if !crate::sources::is_pack(file) {
+                    file.contains("{name}").then_some("{name} is only for a .tar.gz file")
+                } else if !crate::sources::reads_packs(&a.source) {
+                    Some("a .tar.gz of this source cannot be read")
+                } else if place.is_none_or(|at| file[at..].contains('/')) {
+                    Some(
+                        "write {name} once in the file name, where the name of the transcript is, as in \"{name}.*.tar.gz\"",
+                    )
+                } else {
+                    None
+                };
+                if let Some(what) = what {
+                    bad(&format!("archives[{i}].files"), format!("\"{file}\": {what}"));
+                }
+            }
             if let Some(host) = a.host.as_ref().filter(|h| !s.hosts.iter().any(|x| x.name == **h)) {
                 bad(&format!("archives[{i}].host"), format!("there is no host named \"{host}\" in [[hosts]]"));
             }

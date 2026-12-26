@@ -990,7 +990,8 @@ mod tests {
     use super::super::testing::*;
     use super::*;
 
-    const ALL: Ask = Ask { hidden: true, subagents: true, since: None, id: None, old_titles: false, every: false };
+    const ALL: Ask =
+        Ask { hidden: true, subagents: true, since: None, id: None, old_titles: false, every: false, whole: false };
 
     const SESSION_FILE: &str = r#"{"version":1,"updated_at":"2030-01-02T10:01:00.000Z","agent":"lead","sessionId":"1893578400000_abcde",
 "origin":{"source":"cli","mode":"user","sessionId":"1893578400000_abcde"},"messages":[
@@ -1258,8 +1259,14 @@ mod tests {
 
     #[test]
     fn only_the_file_with_the_id_is_opened() {
-        let unit =
-            |path: &str| Unit { path: path.into(), root: "/r".into(), place: Place::Default, size: 0, changed: 0 };
+        let unit = |path: &str| Unit {
+            path: path.into(),
+            root: "/r".into(),
+            place: Place::Default,
+            size: 0,
+            changed: 0,
+            pack: None,
+        };
         let session = unit("/r/sessions/s/s.messages.json");
         assert!(Cline.may_hold(&session, "s") && !Cline.may_hold(&session, "t") && !Cline.may_hold(&session, "ts"));
         let agent = unit("/r/sessions/s/agent_1.messages.json");

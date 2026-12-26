@@ -39,7 +39,7 @@ impl<R: Read> Read for Guarded<R> {
 }
 
 /// A decompressor with the limits of `guard`.
-pub fn unpacked(decoder: impl Read, guard: Guard) -> impl Read {
+pub fn unpacked<R: Read>(decoder: R, guard: Guard) -> impl Read + use<R> {
     Guarded { inner: decoder, left: Some(guard.max_unpacked), deadline: guard.deadline }
 }
 
@@ -65,7 +65,7 @@ impl Drop for Lines {
 }
 
 pub struct Lines {
-    reader: Box<dyn BufRead>,
+    reader: Box<dyn BufRead + Send>,
     buf: Vec<u8>,
     number: u64,
     max: usize,
@@ -86,7 +86,7 @@ pub enum Line<'a> {
 
 /// Opens a file, choosing the decompressor from its first bytes and not from
 /// its name, so that a renamed file still reads.
-pub fn open(path: &Path, guard: Guard) -> io::Result<Box<dyn BufRead>> {
+pub fn open(path: &Path, guard: Guard) -> io::Result<Box<dyn BufRead + Send>> {
     let mut file = File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
@@ -100,7 +100,7 @@ pub fn open(path: &Path, guard: Guard) -> io::Result<Box<dyn BufRead>> {
         }
     }
     let whole = io::Cursor::new(magic[..have].to_vec()).chain(file);
-    fn buffered(reader: impl Read + 'static) -> Box<dyn BufRead> {
+    fn buffered(reader: impl Read + Send + 'static) -> Box<dyn BufRead + Send> {
         Box::new(BufReader::with_capacity(1 << 18, reader))
     }
     Ok(match magic {
@@ -115,7 +115,7 @@ impl Lines {
         Ok(Self::new(open(path, guard)?, max))
     }
 
-    pub fn new(reader: Box<dyn BufRead>, max: usize) -> Self {
+    pub fn new(reader: Box<dyn BufRead + Send>, max: usize) -> Self {
         Self { reader, buf: SPARE.take(), number: 0, max }
     }
 
