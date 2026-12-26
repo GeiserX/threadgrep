@@ -90,7 +90,11 @@ fn every_host_that_was_not_searched_has_a_reason() {
         ("sleep 30", "no answer in 1 s"),
         ("while :; do printf '%01000d' 1 2>/dev/null || exit; done", "larger than 1 MB"),
     ] {
-        let (me, _desktop) = fleet("[limits]\nanswer_mb = 1\n[[hosts]]\nname = \"desktop\"\ntimeout_seconds = 1\n");
+        // Only the silent host has to reach its limit. A busy computer can need a
+        // second to start the others.
+        let limit = if body == "sleep 30" { 1 } else { 5 };
+        let (me, _desktop) =
+            fleet(&format!("[limits]\nanswer_mb = 1\n[[hosts]]\nname = \"desktop\"\ntimeout_seconds = {limit}\n"));
         ssh(&me, body);
         let start = std::time::Instant::now();
         let run = me.run(&["cart"]);
