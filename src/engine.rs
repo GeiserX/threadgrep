@@ -165,6 +165,7 @@ struct Head {
     subagent: bool,
     link: Option<String>,
     resume: Option<Resume>,
+    unpack: Option<String>,
     /// Every name of the conversation, its own first.
     keys: Vec<String>,
     mark: String,
@@ -311,7 +312,7 @@ impl Engine<'_> {
                 }
             }
         }
-        for (i, s) in all.iter().enumerate().filter(|(_, s)| s.adapter.packs()) {
+        for (i, s) in all.iter().enumerate() {
             let (own, rest): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|(j, _)| *j == i);
             let mut own = own.into_iter().map(|(_, u)| u).collect();
             older.extend(sources::take_older(s, &mut own, self.ctx).into_values().flatten().map(|u| (i, u)));
@@ -881,6 +882,7 @@ impl Engine<'_> {
             subagent: c.subagent,
             link: head.link,
             resume: head.resume,
+            unpack: head.unpack,
             earlier: from as u64,
             later: (c.messages.len() - to) as u64,
             messages: c.messages[from..to]
@@ -1234,6 +1236,7 @@ fn head(
     if let (Some(r), Some(name), Place::Extra) = (&mut resume, s.adapter.root_variable(), unit.place) {
         r.env.entry(name.to_owned()).or_insert_with(|| unit.root.display().to_string());
     }
+    let must_unpack = resume.is_some() && sources::is_compressed(&unit.path) && !s.adapter.opens_compressed(&unit.path);
     let mut keys = vec![c.key()];
     keys.extend(c.aliases.iter().cloned());
     keys.extend(link.map(|l| l.outer.clone()).filter(|o| !o.is_empty()));
@@ -1246,6 +1249,7 @@ fn head(
         archived: c.archived,
         subagent: c.subagent,
         link: s.link.as_ref().filter(|_| live).and_then(|t| sources::template::link(t, &vars)),
+        unpack: must_unpack.then(|| unit.path.display().to_string()),
         resume,
         keys,
         mark: String::new(),
@@ -1392,6 +1396,7 @@ fn score(
             score: scored.score,
             link: head.link,
             resume: head.resume,
+            unpack: head.unpack,
             more: (scored.hits.len() - hits.len()) as u64,
             hits,
         }
@@ -1480,7 +1485,9 @@ pub fn join(sorted: impl IntoIterator<Item = Found>) -> Vec<Found> {
                 }
             }
             keep.link = keep.link.take().or(late.link);
-            keep.resume = keep.resume.take().or(late.resume);
+            if keep.resume.is_none() {
+                (keep.resume, keep.unpack) = (late.resume, late.unpack);
+            }
             keep.folder = keep.folder.take().or(late.folder);
             for name in std::iter::once(late.reference).chain(late.also) {
                 own.entry(name.clone()).or_default().push(first);

@@ -198,6 +198,10 @@ impl Adapter for Qwen {
         out
     }
 
+    fn is_one_state(&self, unit: &Unit) -> bool {
+        stem(&unit.path) != gemini::LOGS
+    }
+
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
         if gemini::is_json(&unit.path) { gemini::may_hold(unit, id) } else { stem(&unit.path) == id }
     }

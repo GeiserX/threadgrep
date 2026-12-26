@@ -165,10 +165,12 @@ impl Adapter for Codex {
     }
 
     fn files(&self) -> Vec<String> {
-        ["sessions", "archived_sessions"]
-            .iter()
-            .flat_map(|d| [format!("{d}/**/rollout-*.jsonl"), format!("{d}/**/rollout-*.jsonl.zst")])
-            .collect()
+        ["sessions", "archived_sessions"].map(|d| format!("{d}/**/rollout-*.jsonl")).to_vec()
+    }
+
+    /// Codex compresses old files itself.
+    fn opens_compressed(&self, path: &Path) -> bool {
+        path.extension().is_some_and(|end| end == "zst")
     }
 
     fn packs(&self) -> bool {

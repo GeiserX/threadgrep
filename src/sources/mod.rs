@@ -144,6 +144,22 @@ pub trait Adapter: Send + Sync {
         Some(["**/*.jsonl", "**/*.jsonl.zst", "**/*.jsonl.gz"].map(String::from).to_vec())
     }
 
+    /// True when the tool's own files can also be read after somebody compressed them.
+    fn reads_compressed(&self) -> bool {
+        true
+    }
+
+    /// True when a compressed file beside the plain one is an older state of the one
+    /// conversation in it. A reader that looks after such copies itself says false.
+    fn is_one_state(&self, _unit: &Unit) -> bool {
+        true
+    }
+
+    /// True when the tool itself opens a file that is compressed like this.
+    fn opens_compressed(&self, _path: &Path) -> bool {
+        false
+    }
+
     /// True when `read` needs nothing but the transcript, so that a `.tar.gz` of
     /// it can be read as well.
     fn packs(&self) -> bool {
@@ -440,13 +456,38 @@ fn id_of(adapter: &dyn Adapter, unit: &Unit, ctx: &Ctx) -> Option<String> {
     })
 }
 
-/// Leaves one state of each packed conversation: the copy that the tool still
-/// has, or else the newest one. Returns the others with the place of the one that
-/// stays. Without a pack, nothing changes.
+/// Leaves one of the files that differ only in how they are compressed: the plain one,
+/// or else the newest. Returns the others with the place of the one that stays.
+fn take_compressed(s: &Configured, units: &mut Vec<Unit>) -> HashMap<PathBuf, Vec<Unit>> {
+    let mut out: HashMap<PathBuf, Vec<Unit>> = HashMap::new();
+    let mut same: HashMap<PathBuf, Vec<Unit>> = HashMap::new();
+    let is_one = |u: &Unit| u.pack.is_none() && s.adapter.is_one_state(u);
+    if !units.iter().any(|u| is_compressed(&u.path) && is_one(u)) {
+        return out;
+    }
+    let (alone, all): (Vec<Unit>, Vec<Unit>) = std::mem::take(units).into_iter().partition(|u| !is_one(u));
+    *units = alone;
+    all.into_iter().for_each(|u| same.entry(plain(&u.path)).or_default().push(u));
+    for mut states in same.into_values() {
+        let time = |u: &Unit| u.path.metadata().ok().map(|m| (m.mtime(), m.mtime_nsec()));
+        states.sort_by_cached_key(|u| (!is_compressed(&u.path), time(u), u.path.clone()));
+        let Some(best) = states.pop() else { continue };
+        if !states.is_empty() {
+            out.insert(best.path.clone(), states);
+        }
+        units.push(best);
+    }
+    out
+}
+
+/// Leaves one state of each conversation that has compressed or packed ones: the copy
+/// that the tool still has, or else the newest one. Returns the others with the place of
+/// the one that stays.
 pub fn take_older(s: &Configured, units: &mut Vec<Unit>, ctx: &Ctx) -> HashMap<PathBuf, Vec<Unit>> {
+    let mut out = take_compressed(s, units);
     let mut states: HashMap<String, Vec<usize>> = HashMap::new();
     if units.iter().all(|u| u.pack.is_none()) {
-        return HashMap::new();
+        return out;
     }
     // The name of a file can change, and two conversations can have one name. A state
     // that does not tell its id stays by itself.
@@ -477,11 +518,13 @@ pub fn take_older(s: &Configured, units: &mut Vec<Unit>, ctx: &Ctx) -> HashMap<P
         stays.extend(all.into_iter().filter(|i| *i != best).map(|i| (i, best)));
     }
     let paths: Vec<PathBuf> = units.iter().map(|u| u.path.clone()).collect();
-    let mut out: HashMap<PathBuf, Vec<Unit>> = HashMap::new();
     let all = std::mem::take(units);
     for (i, unit) in all.into_iter().enumerate() {
         match stays.get(&i) {
-            Some(best) => out.entry(paths[*best].clone()).or_default().push(unit),
+            Some(best) => {
+                let own = out.remove(&unit.path).unwrap_or_default();
+                out.entry(paths[*best].clone()).or_default().extend(own.into_iter().chain([unit]));
+            }
             None => units.push(unit),
         }
     }
@@ -499,6 +542,15 @@ pub struct Configured {
     pub resume: Option<String>,
 }
 
+/// The patterns of a tool, and the same files after somebody compressed them.
+fn with_compressed(adapter: &dyn Adapter) -> Vec<String> {
+    let is_text = |f: &String| adapter.reads_compressed() && (f.ends_with(".jsonl") || f.ends_with(".json"));
+    let files = adapter.files().into_iter();
+    files
+        .flat_map(|f| if is_text(&f) { ["", ".zst", ".gz"].map(|end| format!("{f}{end}")).into() } else { vec![f] })
+        .collect()
+}
+
 pub fn configured(settings: &Settings, env: &Env) -> Vec<Configured> {
     let mut out = Vec::new();
     for adapter in builtin() {
@@ -511,7 +563,7 @@ pub fn configured(settings: &Settings, env: &Env) -> Vec<Configured> {
         out.push(Configured {
             enabled: own.enabled,
             roots,
-            files: if own.files.is_empty() { adapter.files() } else { own.files },
+            files: if own.files.is_empty() { with_compressed(&*adapter) } else { own.files },
             exclude: own.exclude_files,
             link: own.link.or_else(|| adapter.link().map(str::to_owned)).filter(|t| !t.is_empty()),
             resume: own.resume.or_else(|| adapter.resume().map(str::to_owned)).filter(|t| !t.is_empty()),
@@ -748,7 +800,9 @@ impl Configured {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 let rel = if below.is_empty() { name.into_owned() } else { format!("{below}/{name}") };
-                if self.exclude.iter().any(|p| glob::matches(p, &rel)) {
+                let unpacked = plain(Path::new(&rel));
+                let names = [Some(rel.as_str()), unpacked.to_str()];
+                if self.exclude.iter().any(|p| names.iter().flatten().any(|name| glob::matches(p, name))) {
                     continue;
                 }
                 let is_file = globs.iter().any(|p| glob::matches(p, &rel));
@@ -858,6 +912,22 @@ pub fn names_in(source: &str, folder: &Path, ctx: &Ctx) -> Vec<String> {
             vec![]
         }
     }
+}
+
+/// The path without the ending of a compressed file.
+pub fn plain(path: &Path) -> PathBuf {
+    if is_compressed(path) { path.with_extension("") } else { path.to_owned() }
+}
+
+pub fn is_compressed(path: &Path) -> bool {
+    path.extension().is_some_and(|end| end == "zst" || end == "gz")
+}
+
+/// The file at this path, or else a compressed one beside it.
+pub fn existing(path: PathBuf) -> PathBuf {
+    let with =
+        |end: &str| path.with_file_name(format!("{}.{end}", path.file_name().unwrap_or_default().to_string_lossy()));
+    if path.is_file() { path } else { ["zst", "gz"].map(with).into_iter().find(|p| p.is_file()).unwrap_or(path) }
 }
 
 /// The file name without its folder and its known endings.

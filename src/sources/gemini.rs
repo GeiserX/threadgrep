@@ -28,7 +28,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -193,6 +193,10 @@ impl Adapter for Gemini {
         beside(unit, id, ctx)
     }
 
+    fn is_one_state(&self, unit: &Unit) -> bool {
+        stem(&unit.path) != LOGS
+    }
+
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
         may_hold(unit, id)
     }
@@ -226,7 +230,7 @@ fn has_session(folder: &Path, ctx: &Ctx) -> bool {
 /// messages and the saved states have no folder.
 pub(super) fn beside(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<PathBuf> {
     let name = stem(&unit.path);
-    if name == "logs" || name.starts_with("checkpoint") {
+    if name == LOGS || name.starts_with("checkpoint") {
         return vec![];
     }
     let mut out = vec![unit.path.with_file_name(&name), unit.path.with_file_name(file_part(id))];
@@ -239,7 +243,7 @@ pub(super) fn beside(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<PathBuf> {
 /// The name of a session file ends with the first eight characters of the id.
 pub(super) fn may_hold(unit: &Unit, id: &str) -> bool {
     let name = stem(&unit.path);
-    if unit.place == Place::Archive || name == "logs" {
+    if unit.place == Place::Archive || name == LOGS {
         return true;
     }
     if name.starts_with("checkpoint") {
@@ -260,7 +264,7 @@ fn short_ending(safe: &str) -> String {
 
 pub(super) fn read(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
     let name = stem(&unit.path);
-    if name == "logs" {
+    if name == LOGS {
         logs(family, unit, ctx, sink);
     } else if name.starts_with("checkpoint") {
         checkpoint(family, unit, ask, ctx, sink);
@@ -613,6 +617,17 @@ fn typed(text: &str) -> Option<String> {
     injected::typed(&text).map(|t| t.trim().to_owned())
 }
 
+/// The name of the list that `logs` reads.
+pub(super) const LOGS: &str = "logs";
+
+/// The sessions that the plain list has, for a compressed one beside it.
+fn in_plain_list(unit: &Unit, ctx: &Ctx) -> HashSet<String> {
+    let path = super::plain(&unit.path);
+    let bytes = if path == unit.path { None } else { read_capped(&path, ctx.max_line, ctx.guard()).ok().flatten() };
+    let list = bytes.and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok()).unwrap_or_default();
+    list.iter().filter_map(|entry| Some(entry.get("sessionId")?.as_str()?.to_owned())).collect()
+}
+
 /// The list of everything typed in a project. Old versions kept nothing else,
 /// and it outlives sessions that were deleted for their age.
 fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
@@ -647,10 +662,12 @@ fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversati
     let Some(project) = unit.path.parent() else { return };
     let files: Vec<String> = names_in(family.id, &project.join("chats"), ctx);
     let folder = folder(family, project, None, ctx);
+    let newer = in_plain_list(unit, ctx);
     for (id, messages) in sessions {
         let ending = format!("{}.json", short_ending(&file_part(&id)));
         let home = home_of(project);
-        let twice = files.iter().any(|f| f.starts_with("session-") && f.contains(&ending))
+        let twice = newer.contains(&id)
+            || files.iter().any(|f| f.starts_with("session-") && f.contains(&ending))
             || home.is_some_and(|h| (family.recorded)(h, folder.as_deref(), &id));
         if twice && ctx.may_skip_copies() {
             continue;

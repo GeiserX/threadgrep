@@ -49,6 +49,11 @@ impl Adapter for OpenCode {
         ["opencode*.db", "storage/session/*/*.json", "project/*/storage/session/info/*.json"].map(String::from).to_vec()
     }
 
+    /// A conversation is in many small files, and they are looked up by their names.
+    fn reads_compressed(&self) -> bool {
+        false
+    }
+
     fn archive_files(&self) -> Option<Vec<String>> {
         None
     }

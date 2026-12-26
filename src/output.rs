@@ -115,6 +115,13 @@ fn title(title: &str, link: Option<&str>, paint: &Paint) -> String {
     }
 }
 
+/// How to continue a conversation on `host`. A tool does not find a compressed file.
+fn continued(resume: &Resume, unpack: Option<&str>, on: &str) -> String {
+    let Some(file) = unpack else { return format!("continue{on}: {}", command(resume)) };
+    let tool = if file.ends_with(".gz") { "gzip -dk" } else { "zstd -d --long=27" };
+    format!("continue{on}, unpack it first: {tool} {} && {}", shell_quote(&clean_line(file)), command(resume))
+}
+
 /// The command as one line for a POSIX shell.
 pub fn command(resume: &Resume) -> String {
     let quote = |s: &str| shell_quote(&clean_line(s));
@@ -167,7 +174,7 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
         }
         if let Some(resume) = &found.resume {
             let on = if *remote { format!(" on {host}") } else { String::new() };
-            let _ = writeln!(out, "      {}", paint.dim(&format!("continue{on}: {}", command(resume))));
+            let _ = writeln!(out, "      {}", paint.dim(&continued(resume, found.unpack.as_deref(), &on)));
         }
         if let Some(h) = found.hits.first() {
             let on = if *remote { format!("--host {} ", shell_quote(host)) } else { String::new() };
@@ -257,7 +264,7 @@ pub fn shown(host: &str, remote: bool, s: &ShowAnswer, settings: &Settings) -> S
     let _ = writeln!(out, "{}", paint.dim(&format!("{}{folder}", clean_line(&s.reference))));
     if let Some(resume) = &s.resume {
         let on = if remote { format!(" on {host}") } else { String::new() };
-        let _ = writeln!(out, "{}", paint.dim(&format!("continue{on}: {}", command(resume))));
+        let _ = writeln!(out, "{}", paint.dim(&continued(resume, s.unpack.as_deref(), &on)));
     }
     if s.earlier > 0 {
         let _ = writeln!(out, "\n… {} earlier messages", s.earlier);

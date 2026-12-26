@@ -238,6 +238,7 @@ Tools and backups can leave more than one copy of a conversation. The rules read
 | Tool | The older copy, below the folder of the tool |
 | --- | --- |
 | Any tool with an [archive folder](archives.md) | A file there, or a packed file, beside the one that the tool still has |
+| Every tool that keeps `.jsonl` or `.json` files, except OpenCode | The same file with `.zst` or `.gz` at the end of its name, beside the plain one |
 | Codex | `archived_sessions/`, and a second file with the same id |
 | OpenCode | `storage/session/` beside `opencode.db`, and `project/*/storage/session/` beside both |
 | Goose | `sessions/*.jsonl` beside `sessions.db` |
@@ -245,7 +246,7 @@ Tools and backups can leave more than one copy of a conversation. The rules read
 | Cline | `tasks/<id>/` beside the session that continues the task |
 | Kimi CLI | `context_<number>.jsonl` beside `context.jsonl` |
 
-threadgrep does not know a copy in a folder that is not in its config.
+threadgrep does not know a copy in a folder that is not in its config. It does not read the older JSON files of OpenCode or the history of Aider when somebody compressed them in the folder of the tool. It also does not unpack a compressed file inside a `.tar.gz`.
 
 ### When something cannot be read
 

@@ -25,7 +25,7 @@
 //! `packages/types/src/history.ts`, `packages/types/src/message.ts`,
 //! `packages/vscode-shim/src/utils/paths.ts`.
 
-use super::{Adapter, Ask, Listing, Place, Unit};
+use super::{Adapter, Ask, Listing, Place, Unit, existing, plain};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -329,6 +329,11 @@ impl Adapter for Cline {
         Some("CLINE_DATA_DIR")
     }
 
+    /// Everything in the folder of a task counts, also a second copy of a file.
+    fn is_one_state(&self, _unit: &Unit) -> bool {
+        false
+    }
+
     /// The folder of the task or the session, and the one of the task that it continues.
     fn beside(&self, unit: &Unit, id: &str, ctx: &Ctx) -> Vec<PathBuf> {
         unit.path.parent().map(Path::to_owned).into_iter().chain(before(unit, id, ctx)).collect()
@@ -342,6 +347,10 @@ impl Adapter for Cline {
     }
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+        if session_stem(&unit.path).is_some() && existing(plain(&unit.path)) != unit.path {
+            ctx.leave_out("it is in the folder of a session, which is checked with its plain file");
+            return;
+        }
         let c = match session_stem(&unit.path) {
             Some(stem) => session(unit, stem, ask, ctx),
             None => task(unit, ask, ctx),
@@ -362,7 +371,8 @@ fn data_folder(env: &Env) -> PathBuf {
 }
 
 fn session_stem(path: &Path) -> Option<&str> {
-    path.file_name()?.to_str()?.strip_suffix(SESSION)
+    let name = path.file_name()?.to_str()?;
+    name.strip_suffix(".zst").or_else(|| name.strip_suffix(".gz")).unwrap_or(name).strip_suffix(SESSION)
 }
 
 fn folder_name(path: &Path) -> Option<&str> {
@@ -382,7 +392,7 @@ fn continued(unit: &Unit, id: &str, ctx: &Ctx) -> bool {
         let own = set(&ctx.env, "CLINE_SESSION_DATA_DIR");
         folders.push(own.unwrap_or_else(|| data_folder(&ctx.env).join("sessions")));
     }
-    folders.iter().any(|f| f.join(id).join(format!("{id}{SESSION}")).is_file())
+    folders.iter().any(|f| existing(f.join(id).join(format!("{id}{SESSION}"))).is_file())
 }
 
 /// The folder of the old task that a session continues.
@@ -398,8 +408,8 @@ fn task(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     let folder = unit.path.parent()?;
     let id = folder.file_name()?.to_str()?;
     // A task has several files. The first of them stands for all.
-    let first = [UI, OLD, API].into_iter().find(|n| folder.join(n).is_file())?;
-    if unit.path.file_name()?.to_str()? != first {
+    let first = [UI, OLD, API].into_iter().map(|n| existing(folder.join(n))).find(|p| p.is_file())?;
+    if unit.path.file_name() != first.file_name() {
         ctx.leave_out("it is in the folder of a task, which is checked with its first file");
         return None;
     }
@@ -419,7 +429,7 @@ fn task(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     c.messages = task_messages(folder, ask, ctx);
     c.titles.extend(about.title.clone());
     c.title = given(about.title, &c.messages);
-    if let Some(folder) = about.folder.or_else(|| first_folder(&folder.join(API), ctx)) {
+    if let Some(folder) = about.folder.or_else(|| first_folder(&existing(folder.join(API)), ctx)) {
         c.add_folder(&folder);
     }
     Some(c)
@@ -492,7 +502,7 @@ fn task_messages(folder: &Path, ask: &Ask, ctx: &Ctx) -> Vec<Message> {
     let mut talk = Talk { ask, messages: Vec::new() };
     let mut from = "";
     for name in [UI, OLD, API] {
-        let path = folder.join(name);
+        let path = existing(folder.join(name));
         if !path.is_file() {
             continue;
         }
@@ -507,7 +517,7 @@ fn task_messages(folder: &Path, ask: &Ask, ctx: &Ctx) -> Vec<Message> {
             break;
         }
     }
-    let api = folder.join(API);
+    let api = existing(folder.join(API));
     if ask.hidden && from != API && api.is_file() {
         // The first file leaves out most of what the tools returned.
         if let Some(text) = load_own(ID, &api, ctx)
@@ -559,7 +569,7 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
     let mut old_title = None;
     if let Some(task) = &task {
         let about = about(task, &c.id, ctx);
-        if let Some(folder) = about.folder.or_else(|| first_folder(&task.join(API), ctx)) {
+        if let Some(folder) = about.folder.or_else(|| first_folder(&existing(task.join(API)), ctx)) {
             c.add_folder(&folder);
         }
         c.titles.extend(about.title.clone());
