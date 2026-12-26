@@ -40,10 +40,13 @@ With [Homebrew](https://brew.sh), on macOS with Apple silicon, or on 64-bit Linu
 
 ```sh
 brew install GeiserX/threadgrep/threadgrep
+threadgrep sources
 threadgrep "cart empty after login" "session cookie expired"
 ```
 
-[Getting started](docs/getting-started.md) has the package for Arch Linux, the downloads and the build from source, and explains the first search. Results can show passwords and private data from your conversations, so look at them before you share them.
+Replace the phrases with words you remember. Copy the `read:` command under a result to see the messages around it. Check results for passwords and private data before you share them.
+
+[Getting started](docs/getting-started.md) covers Arch Linux, downloads, source builds and the first search. If you unpacked a release, open the [online guide](https://github.com/GeiserX/threadgrep/blob/main/docs/getting-started.md).
 
 ## Status
 

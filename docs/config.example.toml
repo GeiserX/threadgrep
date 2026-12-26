@@ -4,9 +4,9 @@
 # change. You need no config file to search one computer.
 #
 # A flag wins over an environment variable, which wins over this file, which
-# wins over the default. The variable for search.limit is
-# THREADGREP_SEARCH_LIMIT, and so on. The flag for any setting is
-# --set search.limit=20. Lists in a variable are separated by commas.
+# wins over the default. For search.limit, use THREADGREP_SEARCH_LIMIT or
+# --set search.limit=20. Separate list items in a variable with commas.
+# Use the file for sources, custom tools, archives and hosts.
 #
 #   threadgrep config check    find mistakes in this file
 #   threadgrep config show     print what applies and where it comes from
@@ -41,7 +41,8 @@
 # everything below it. A bare name matches a folder of that name on the way.
 #: folders = ["~/projects"]
 #: exclude_folders = ["scratch"]
-# Leave out single conversations, as source:id.
+# Leave out single conversations, as source:id. These search filters still
+# allow show. Use the serve rules below to limit access over ssh.
 #: exclude_conversations = ["claude:00000000-0000-4000-8000-000000000000"]
 # Stop searching this computer after this time. 0 means never.
 #: timeout_seconds = 0

@@ -8,6 +8,27 @@ When a command or the config is wrong, the exit code is 2, standard output is em
 
 Times are UTC in ISO 8601, for example `2030-01-02T10:00:00.000Z`. A value that is not known is `null`.
 
+## Read a search in a script
+
+Search returns JSON even with no hits (exit 1) or no computer searched (exit 3). A hit on one computer gives exit 0 even if another computer failed. Check `hosts` before you rely on the results. This Python example prints the first hit in each conversation. It also reports problems and withheld totals.
+
+```python
+import json
+import subprocess
+
+run = subprocess.run(["threadgrep", "--json", "cart empty"], stdout=subprocess.PIPE)
+if run.returncode not in (0, 1, 3):
+    raise SystemExit(run.returncode)
+result = json.loads(run.stdout)
+for host in result["hosts"]:
+    coverage = host.get("coverage", {})
+    if not host["ok"] or coverage["incomplete"] or coverage["warnings"] or coverage.get("totals_withheld"):
+        print(host)
+for chat in result["conversations"]:
+    print(chat["host"], chat["hits"][0]["ref"])
+raise SystemExit(run.returncode)
+```
+
 ## `threadgrep --json "wording"`
 
 ```json
@@ -74,6 +95,7 @@ Times are UTC in ISO 8601, for example `2030-01-02T10:00:00.000Z`. A value that 
 | `score` | Higher is better. Compare scores only within one search |
 | `link` | Opens the conversation in its tool |
 | `resume` | A command that continues the conversation. `argv` is a list of words, `folder` is where to run it, and `env`, when present, holds variables to set. Quote the words before you give them to a shell |
+| `mark` | A checksum of the first message and its time. It helps distinguish conversations with the same reference |
 | `also` | Other records of the same conversation |
 | `role` | `user`, `assistant`, `system` or `tool`. The last two appear only with `--include-hidden` |
 | `more` | Matching messages that are not in `hits`. The words of the title count for every message, so a message can match without holding every word |
@@ -85,9 +107,11 @@ Times are UTC in ISO 8601, for example `2030-01-02T10:00:00.000Z`. A value that 
 | `totals_withheld` | `true` when that computer does not tell how much it searched. All numbers are then 0, `sources` is empty, and there is no warning about damage in a single conversation. Otherwise the field is absent |
 | `warnings` | What could not be read there: `source`, `message`, `count` and, when it may be shown, one `example` path |
 
-Before you conclude that something was never discussed, check that every host has `ok: true` and `incomplete: false`, and read the warnings. A computer with `totals_withheld: true` has rules about what it shows, and does not say whether it left something out.
+For each successful host, check `coverage.incomplete` and `coverage.warnings`. With `coverage.totals_withheld: true`, the computer does not say what it left out. For a failed host, check `reason` and any `warnings` on the host itself.
 
 ## `threadgrep --json show REF`
+
+Check the exit code before parsing. If `show` fails, it writes the reason to standard error and leaves standard output empty. Exit 1 means it could not find the conversation or message.
 
 The object has `version`, `host`, `ref`, `source`, `title`, `folder`, `archived`, `subagent`, `link`, `resume` and `warnings` as above, and these fields:
 
@@ -139,7 +163,7 @@ A request with a field that the serving side does not know is refused. An old ve
 
 The answer has `version`, `tool` and one of these three:
 
-- `search`: an object with `conversations` and `searched`. They are the `conversations` and the `coverage` from above, without `host`. Each conversation also has `mark`, a checksum of its first message and the time of that message. The caller uses it to tell two conversations with the same `ref` apart.
+- `search`: an object with `conversations` and `searched`. They are the `conversations` and the `coverage` from above, without `host`.
 - `show`: the object from above, without `version` and `host`.
 - `error`: an object with `code`, `message` and, if there are any, `warnings`.
 

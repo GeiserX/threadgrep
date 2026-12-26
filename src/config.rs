@@ -698,7 +698,9 @@ pub fn merge(
         }
         let known = |name: &str| name == "THREADGREP_CONFIG" || singles.keys().any(|k| env_name(k) == name);
         if let Some(name) = env.vars.keys().find(|n| n.starts_with("THREADGREP_") && !known(n)) {
-            return Err(format!("{name}: there is no such setting. `threadgrep config show` lists them all"));
+            return Err(format!(
+                "{name}: unknown setting. Unset this variable or find the setting in `threadgrep config example`"
+            ));
         }
     }
     for (key, value, flag) in flags {
@@ -748,11 +750,12 @@ impl Loaded {
             });
         };
         let known = crate::sources::ids();
-        let suggest = |id: &str| {
-            let near = known.iter().filter(|k| crate::text::distance(id, k, 2).is_some()).collect::<Vec<_>>();
-            match near.first() {
-                Some(k) => format!("there is no source \"{id}\". Did you mean \"{k}\"?"),
-                None => format!("there is no source \"{id}\". Known: {}", known.join(", ")),
+        let all: Vec<_> = known.iter().copied().chain(s.custom.keys().map(String::as_str)).collect();
+        let suggest = |id: &str, choices: &[&str]| {
+            let near = choices.iter().filter_map(|k| crate::text::distance(id, k, 2).map(|d| (d, k)));
+            match near.min_by_key(|(d, _)| *d) {
+                Some((_, k)) => format!("there is no source \"{id}\". Did you mean \"{k}\"?"),
+                None => format!("there is no source \"{id}\". Known: {}", choices.join(", ")),
             }
         };
         let is_source = |id: &str| known.contains(&id) || s.custom.contains_key(id);
@@ -829,11 +832,11 @@ impl Loaded {
         }
         for (key, ids) in [("search.only_sources", &s.search.only_sources), ("serve.sources", &s.serve.sources)] {
             for id in ids.iter().filter(|id| !is_source(id)) {
-                bad(key, suggest(id));
+                bad(key, suggest(id, &all));
             }
         }
         for id in s.sources.keys().filter(|id| !known.contains(&id.as_str())) {
-            bad(&format!("sources.{id}"), suggest(id));
+            bad(&format!("sources.{id}"), suggest(id, &known));
         }
         for (id, c) in &s.custom {
             let key = format!("custom.{id}");
@@ -894,7 +897,7 @@ impl Loaded {
         }
         for (i, a) in s.archives.iter().enumerate() {
             if !is_source(&a.source) {
-                bad(&format!("archives[{i}].source"), suggest(&a.source));
+                bad(&format!("archives[{i}].source"), suggest(&a.source, &all));
             } else if !crate::sources::reads_files(&a.source, s) {
                 bad(&format!("archives[{i}].source"), format!("\"{}\" keeps a database, not text files", a.source));
             }
@@ -930,6 +933,8 @@ impl Loaded {
             let full = env.expand(path);
             if !full.is_absolute() {
                 out.push(format!("{key}: \"{path}\" is relative to the folder you start threadgrep in"));
+            } else if path.contains(['*', '?']) && (key.ends_with(".roots") || key == "archives.path") {
+                out.push(format!("{key}: run `threadgrep sources` to check the pattern \"{path}\""));
             } else if !full.exists() {
                 out.push(format!("{key}: \"{path}\" does not exist on this computer"));
             }
@@ -1081,9 +1086,33 @@ mod tests {
         let error = merged("", &[("THREADGREP_SEARCH_LIMIT", "many")], &[]).unwrap_err();
         assert!(error.contains("THREADGREP_SEARCH_LIMIT"), "{error}");
         let error = merged("", &[("THREADGREP_SERCH_LIMIT", "1")], &[]).unwrap_err();
-        assert!(error.contains("THREADGREP_SERCH_LIMIT"), "{error}");
+        assert!(error.contains("THREADGREP_SERCH_LIMIT") && error.contains("config example"), "{error}");
         let error = merged("", &[], &[parse_set("search.limt=1").unwrap()]).unwrap_err();
         assert!(error.contains("--set search.limt"), "{error}");
+    }
+
+    #[test]
+    fn a_source_typo_can_suggest_a_custom_tool() {
+        let file = r#"[custom.notes]
+kind = "jsonl"
+roots = ["~/.notes"]
+fields = { text = "text", role = "role" }"#;
+        let error = merged(file, &[], &[parse_set("search.only_sources=note").unwrap()]).unwrap_err();
+        assert!(error.contains("Did you mean \"notes\""), "{error}");
+        let error = merged(file, &[], &[parse_set("search.only_sources=unknown").unwrap()]).unwrap_err();
+        assert!(error.contains("notes"), "{error}");
+    }
+
+    #[test]
+    fn a_root_pattern_is_not_reported_as_a_missing_file() {
+        let home = tempfile::tempdir().unwrap();
+        let env = Env { home: home.path().to_owned(), ..Env::default() };
+        std::fs::create_dir_all(env.home.join("profiles/one/claude")).unwrap();
+        let file = r#"[sources.claude]
+roots = ["~/profiles/*/claude", "~/absent"]"#;
+        let notes = merged(file, &[], &[]).unwrap().doubts(&env);
+        assert!(notes.iter().any(|n| n.contains("absent") && n.contains("does not exist")));
+        assert!(!notes.iter().any(|n| n.contains("profiles") && n.contains("does not exist")), "{notes:?}");
     }
 
     #[test]

@@ -21,6 +21,8 @@ An `[[archives]]` section names a folder with old conversations that were moved 
 
 ## Packed conversations
 
+The 0.1.0 release skips packed files even when `config check` accepts this pattern. Use a [source build](getting-started.md#build) with packed archive support. Check for `{name}` in `threadgrep config example`.
+
 Name the files with `{name}` in the place of the name that the transcript has, without `.jsonl`:
 
 ```toml
@@ -30,7 +32,16 @@ source = "claude"
 files = ["**/{name}.*.tar.gz"]
 ```
 
-This finds `session-1.2030-01-02.tar.gz`, and reads `session-1.jsonl` in it. Such a file can be made with `tar czf session-1.2030-01-02.tar.gz session-1.jsonl session-1`. The search reads it only up to the transcript, so put that first. Nothing is written to the disk.
+This finds `session-1.2030-01-02.tar.gz` and reads `session-1.jsonl` inside it. Start in the folder that holds the transcript. Choose a new archive name to avoid overwriting a file. If there is a `session-1` folder beside it, add `session-1` after the transcript on the tar command line.
+
+```sh
+mkdir -p ~/archive/packed
+tar czf ~/archive/packed/session-1.2030-01-02.tar.gz session-1.jsonl
+threadgrep sources
+threadgrep --archived only "cart empty"
+```
+
+Put the transcript first. A search reads only up to that file and extracts nothing to disk. Use words from the transcript in your search.
 
 - One conversation can have several files, each with a later state of it. Only one state counts. If the tool still has the conversation, that copy counts. Otherwise the state whose transcript was changed last counts, and an unpacked copy in an archive folder is one of the states.
 - When a file is cut off or damaged, threadgrep reports it and leaves the conversation out. A search does not read what comes after the transcript, so it cannot see damage there. `threadgrep sources` reads each file to its end and compares the checksum.
