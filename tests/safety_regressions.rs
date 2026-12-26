@@ -202,6 +202,22 @@ fn world_readable_cache_is_ignored() {
     );
 }
 
+/// To open a pipe waits until somebody writes to it.
+#[test]
+fn a_pipe_in_the_place_of_the_cache_is_not_opened() {
+    let home = Home::new();
+    home.claude("ok", "/usr", &["a lantern"]);
+    std::fs::create_dir_all(home.path("cache")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(home.path("cache"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(home.path("cache/facts.json")).status().unwrap().success());
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+    let cache = format!("serve.cache={}", home.path("cache").display());
+    let args = ["--set", &cache, "--set", "serve.max_seconds=1", "--exclude-file", &list];
+    let (v, code) = home.serve(&args, &search_lantern());
+    assert_eq!((refs(&v), code), (vec!["claude:ok"], 0), "{v:#}");
+}
+
 /// A folder rule alone lets a conversation with a damaged line through, also in `show`.
 #[test]
 fn folder_only_mode_search_and_show_agree_on_damaged_line() {
@@ -627,4 +643,110 @@ fn aider_heading_only_file_does_not_panic_or_hide_other_sessions() {
     let (v, code) = home.serve(&["--exclude-file", &list], &search_lantern());
     assert_eq!(code, 0, "{v:#}");
     assert_eq!(refs(&v).len(), 1, "heading-only Aider file hid valid Aider conversation: {v:#}");
+}
+
+/// Finding 16 (High / Blocker): `squeeze::may_have` (`src/squeeze.rs:166-203, 259-279`)
+/// only tests all inert HTML entities and `%XX` escapes dropped together or all kept together,
+/// never a mix where `%20` decodes while `&amp;` is still literal. For `words = ["amp Bay"]` and
+/// `"a lantern &amp; %20Bay"`, the full check hides the conversation, so the quick one must not skip it.
+#[test]
+fn squeeze_may_have_inert_entity_plus_percent_mix_is_hidden() {
+    let home = Home::new();
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let open_str = open.canonicalize().unwrap().display().to_string();
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"amp Bay\"]\n").display().to_string();
+    home.claude("s1", &open_str, &["a lantern &amp; %20Bay"]);
+
+    let (v, code) = home.serve(&["--exclude-file", &list, "--set", "sources.t3code.enabled=false"], &search_lantern());
+    assert_eq!(code, 0, "{v:#}");
+    assert!(refs(&v).is_empty(), "squeeze::may_have leaked claude:s1 on `&amp; %20Bay`: {v:#}");
+}
+
+/// Finding 17 (High / Blocker):
+/// `db::listen_to_many` skips any row whose ID column is `ValueRef::Integer` instead of `ValueRef::Text`
+/// (`src/db.rs`), whereas `db::listen` matches
+/// `INTEGER`-stored IDs via SQLite's `= ?1` coercion.
+#[test]
+fn db_listen_to_many_integer_stored_id_is_checked() {
+    let home = Home::new();
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let open_str = open.canonicalize().unwrap().display().to_string();
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+
+    let db_path = home.path(".t3/userdata/statev2.sqlite");
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT);
+         CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, driver TEXT, payload_json TEXT);
+         CREATE TABLE extra_events (thread_id INTEGER, note TEXT);",
+    )
+    .unwrap();
+    db.execute("INSERT INTO projection_projects VALUES ('p1', ?1)", [&open_str]).unwrap();
+    db.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('012345', 'p1', 'Root', null, null, '{}')", [])
+        .unwrap();
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES ('m0', '012345', 'user', '2030-01-02T10:00:00Z', '{\"text\":\"a lantern root\"}')",
+        [],
+    )
+    .unwrap();
+    for i in 1..=34usize {
+        let tid = format!("sub-{i:02}");
+        let payload = json!({"lineage": {"parentThreadId": "012345", "relationshipToParent": "subagent"}}).to_string();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?1, 'p1', 'Sub', null, null, ?2)",
+            [&tid, &payload],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?1, ?2, 'user', '2030-01-02T10:01:00Z', '{\"text\":\"sub work\"}')",
+            [format!("ms-{i}"), tid],
+        )
+        .unwrap();
+    }
+    db.execute("INSERT INTO extra_events VALUES ('012345', 'Juniper Bay')", []).unwrap();
+    drop(db);
+
+    let (v, code) = home.serve(&["--exclude-file", &list], &search_lantern());
+    assert_eq!(code, 0, "{v:#}");
+    assert!(refs(&v).is_empty(), "db::listen_to_many leaked t3code:012345 with INTEGER-stored id: {v:#}");
+}
+
+/// Finding 18 (High / Blocker): 3-level correct encoding (`\u`/`\x` -> JSON `\u`/`\x`
+/// -> HTML/URL on a hex digit of level 2) produces `\\\u&#48;0750063reek`. `is_ambiguous`
+/// (`src/exclude.rs:345`) does not recognize unfinished `\u`/`\x` escapes after a doubled backslash,
+/// so `Step::Backslashes` runs first and eats the inner backslash before `&#48;` decodes.
+#[test]
+fn escaped_hex_digit_inside_doubled_backslash_unicode_escape_is_hidden() {
+    let home = Home::new();
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let open_str = open.canonicalize().unwrap().display().to_string();
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Cedar Creek\"]\n").display().to_string();
+    home.claude("s1", &open_str, &["a lantern", r"cedar \\\u&#48;0750063reek"]);
+
+    let (v, code) = home.serve(&["--exclude-file", &list, "--set", "sources.t3code.enabled=false"], &search_lantern());
+    assert_eq!(code, 0, "{v:#}");
+    assert!(refs(&v).is_empty(), "3-level escaped-digit \\\\\\u leaked claude:s1: {v:#}");
+}
+
+/// Finding 19 (High / Blocker): `is_unfinished` (`src/exclude.rs:302`) caps `&` at
+/// 32 characters, so an HTML numeric entity with >=33 leading zeros whose digit is escaped after
+/// a backslash (`\&#000...00012&#48;;2F`) is treated as unambiguous and leaks.
+#[test]
+fn leading_zero_html_entity_with_escaped_digit_after_backslash_is_hidden() {
+    let home = Home::new();
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let open_str = open.canonicalize().unwrap().display().to_string();
+    let list = home.write("list.toml", "[[terms]]\npatterns = ['cedar/creek']\n").display().to_string();
+    home.claude("s1", &open_str, &["a lantern", r"cedar\&#00000000000000000000000000000000012&#48;;2Fcreek"]);
+
+    let (v, code) = home.serve(&["--exclude-file", &list, "--set", "sources.t3code.enabled=false"], &search_lantern());
+    assert_eq!(code, 0, "{v:#}");
+    assert!(refs(&v).is_empty(), "33-leading-zero HTML entity after backslash leaked claude:s1: {v:#}");
 }

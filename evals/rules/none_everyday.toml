@@ -1,0 +1,174 @@
+# Everyday never-discussed questions (5 to 12 everyday words, no file names,
+# commands, ids, or rare invented jargon). They use natural everyday words —
+# some of which happen to appear in unrelated conversations or mega-threads —
+# so they test the false-hit tradeoff across builds.
+# 28 tune + 28 held-out = 56 queries.
+
+[[everyday_query]]
+split = "tune"
+text = "why did the company car insurance bill go up after moving offices"
+[[everyday_query]]
+split = "held-out"
+text = "choosing a quiet ceiling fan for the small attic bedroom"
+[[everyday_query]]
+split = "tune"
+text = "how to split restaurant dinner cost evenly among twelve colleagues"
+[[everyday_query]]
+split = "held-out"
+text = "best time of year to prune an old apple tree in the yard"
+[[everyday_query]]
+split = "tune"
+text = "printer paper keeps jamming on double sided office handouts"
+[[everyday_query]]
+split = "held-out"
+text = "setting up automatic monthly savings transfers between two bank accounts"
+[[everyday_query]]
+split = "tune"
+text = "what snacks travel well on an overnight train ride with friends"
+[[everyday_query]]
+split = "held-out"
+text = "why does the kitchen freezer build thick frost around the door seal"
+[[everyday_query]]
+split = "tune"
+text = "how long should fresh salmon bake in the oven at medium heat"
+[[everyday_query]]
+split = "held-out"
+text = "comparing annual bus passes against daily metro tickets for commuting"
+[[everyday_query]]
+split = "tune"
+text = "removing candle wax spilled across a woven wool living room carpet"
+[[everyday_query]]
+split = "held-out"
+text = "picking a durable rain jacket for walking the dog in autumn"
+[[everyday_query]]
+split = "tune"
+text = "why does my home router lose connection every evening around dinner"
+[[everyday_query]]
+split = "held-out"
+text = "how to pack fragile wine glasses safely when moving apartments"
+[[everyday_query]]
+split = "tune"
+text = "writing a short thank you note after a friendly job interview"
+[[everyday_query]]
+split = "held-out"
+text = "fixing a sliding closet door that keeps jumping off the bottom track"
+[[everyday_query]]
+split = "tune"
+text = "how often should you change the water filter in a coffee maker"
+[[everyday_query]]
+split = "held-out"
+text = "planning a quiet weekend cabin trip near the lake in October"
+[[everyday_query]]
+split = "tune"
+text = "why does the garage opener remote stop working in cold weather"
+[[everyday_query]]
+split = "held-out"
+text = "choosing bright warm light bulbs for reading over the kitchen island"
+[[everyday_query]]
+split = "tune"
+text = "how to keep homemade guacamole green in the fridge until evening"
+[[everyday_query]]
+split = "held-out"
+text = "stopping a bathroom toilet tank from running slowly after every flush"
+[[everyday_query]]
+split = "tune"
+text = "what documents are needed to register a used bicycle with the city"
+[[everyday_query]]
+split = "held-out"
+text = "sorting old paperback books before donating boxes to the local library"
+[[everyday_query]]
+split = "tune"
+text = "why did the mobile calendar alert ring an hour early after travel"
+[[everyday_query]]
+split = "held-out"
+text = "changing the default ringtone volume for morning alarms on a new phone"
+[[everyday_query]]
+split = "tune"
+text = "how to check if a rented studio heater uses too much electricity"
+[[everyday_query]]
+split = "held-out"
+text = "picking a simple backpack with a padded sleeve for a small laptop"
+[[everyday_query]]
+split = "tune"
+text = "why did the print preview drop the sidebar colour scale"
+[[everyday_query]]
+split = "held-out"
+text = "changing the order confirmation email sender name before winter"
+[[everyday_query]]
+split = "tune"
+text = "how to export the team holiday calendar into a wall chart"
+[[everyday_query]]
+split = "held-out"
+text = "why did the monthly sales chart miss weeks after price update"
+[[everyday_query]]
+split = "tune"
+text = "setting a lower file size limit on support chat uploads"
+[[everyday_query]]
+split = "held-out"
+text = "checking why the dark theme login button lost its border"
+[[everyday_query]]
+split = "tune"
+text = "how to pause weekly digest emails while away on holiday"
+[[everyday_query]]
+split = "held-out"
+text = "moving the archive folder to a faster backup disk Friday"
+[[everyday_query]]
+split = "tune"
+text = "why did the sourdough yeast jar stop bubbling in cool weather"
+[[everyday_query]]
+split = "held-out"
+text = "why did the phone app forget my saved search filter"
+[[everyday_query]]
+split = "tune"
+text = "how to tune a ukulele after putting on fresh nylon strings"
+[[everyday_query]]
+split = "held-out"
+text = "why did the digital kitchen scale drift by ten grams today"
+[[everyday_query]]
+split = "tune"
+text = "comparing two different shipping boxes for fragile pottery mugs"
+[[everyday_query]]
+split = "held-out"
+text = "fixing a broken zipper pull on a heavy winter wool coat"
+[[everyday_query]]
+split = "tune"
+text = "how to clean grease spots off a painted kitchen wall without peeling"
+[[everyday_query]]
+split = "held-out"
+text = "choosing a small folding table for eating breakfast on a narrow balcony"
+[[everyday_query]]
+split = "tune"
+text = "cómo quitar manchas de aceite viejo en una chaqueta de algodón"
+[[everyday_query]]
+split = "held-out"
+text = "qué documentos hacen falta para renovar el carnet de conducir este mes"
+[[everyday_query]]
+split = "tune"
+text = "por qué el horno tarda tanto en calentar cuando pongo la bandeja arriba"
+[[everyday_query]]
+split = "held-out"
+text = "elegir una silla plegable cómoda para leer en la terraza en verano"
+[[everyday_query]]
+split = "tune"
+text = "cómo organizar una mudanza pequeña entre dos pisos el mismo sábado"
+[[everyday_query]]
+split = "held-out"
+text = "truco para enfriar bebidas rápido sin hielo antes de una cena en casa"
+[[everyday_query]]
+split = "tune"
+text = "por qué el televisor pierde la señal cada vez que llueve fuerte"
+[[everyday_query]]
+split = "held-out"
+text = "cómo cambiar la pila del reloj de pulsera sin rayar la tapa"
+[[everyday_query]]
+split = "tune"
+text = "qué plantas trepadoras aguantan bien el viento fuerte en un cuarto piso"
+[[everyday_query]]
+split = "held-out"
+text = "cómo limpiar la pantalla del televisor sin dejar marcas ni arañazos"
+[[everyday_query]]
+split = "tune"
+text = "por qué se apaga solo el altavoz portátil después de diez minutos"
+[[everyday_query]]
+split = "held-out"
+text = "cuándo conviene cambiar las pastillas de freno del coche antes de viajar"

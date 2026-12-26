@@ -31,6 +31,9 @@ struct Cli {
     /// this file unless a flag gives them. Ends with 1 when a result is too low
     #[arg(long, value_name = "FILE")]
     check: Option<PathBuf>,
+    /// Compare the same visible matches with and without exclusion rules
+    #[arg(long, conflicts_with_all = ["check", "perf", "size"])]
+    rules: bool,
     /// Measure time and memory of the program instead
     #[arg(long, conflicts_with_all = ["check", "size", "split", "set"])]
     perf: bool,
@@ -51,7 +54,7 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> Result<bool, String> {
-    let suite = topics::load()?;
+    let suite = if cli.rules { topics::load_rules()? } else { topics::load()? };
     if cli.perf {
         let beside = || std::env::current_exe().map(|p| p.with_file_name("threadgrep")).unwrap_or_default();
         let costs = perf::run(&suite, &cli.binary.clone().unwrap_or_else(beside), cli.seed.unwrap_or(1))?;
@@ -67,6 +70,11 @@ fn run(cli: &Cli) -> Result<bool, String> {
     // Only the flags count. The user's own config must not change the numbers.
     let env = Env { home: home.path().to_owned(), ..Env::default() };
     let settings = config::merge(&env, config::default_path(&env), None, &flags, false)?.settings;
+    if cli.rules {
+        let rows = threadgrep_evals::rules::run(&suite, &settings, split, seed)?;
+        print!("{}", if cli.json { to_json(&rows)? } else { threadgrep_evals::rules::table(&rows) });
+        return Ok(true);
+    }
     let corpus = corpus::write(home.path(), &suite.topics, &suite.scenarios, size, seed)?;
     let outcome = measure::run(&suite, &corpus, &settings, split, seed)?;
     print!("{}", if cli.json { to_json(&outcome)? } else { outcome.table() });

@@ -56,7 +56,7 @@ pub struct Queries {
 pub const TOPIC_CLASSES: [&str; 7] = ["exact", "phrase", "vague", "typo", "order", "cross", "sibling"];
 pub const EXTRA_QUERY_CLASSES: [&str; 4] = ["reword", "bilingual", "rare", "split"];
 pub const SCENARIO_CLASSES: [&str; 6] = ["tool_text", "folder_name", "context", "near_dup", "long", "subagent"];
-pub const CLASSES: [&str; 17] = [
+pub const CLASSES: [&str; 18] = [
     "exact",
     "phrase",
     "vague",
@@ -73,6 +73,7 @@ pub const CLASSES: [&str; 17] = [
     "context",
     "near_dup",
     "long",
+    "long_work",
     "subagent",
 ];
 
@@ -173,6 +174,7 @@ pub struct Suite {
     pub scenarios: Vec<Scenario>,
     pub none: Vec<Unanswerable>,
     pub none_mixed: Vec<Unanswerable>,
+    pub none_everyday: Vec<Unanswerable>,
 }
 
 #[derive(Default, Deserialize)]
@@ -183,14 +185,30 @@ struct File {
     scenario: Vec<Scenario>,
     query: Vec<Unanswerable>,
     mixed_query: Vec<Unanswerable>,
+    everyday_query: Vec<Unanswerable>,
 }
 
 /// Reads all topic and scenario files, in the order of their names.
 pub fn load() -> Result<Suite, String> {
+    load_from(&["topics", "scenarios"])
+}
+
+/// The extra questions for paired searches do not enter the ordinary corpus.
+pub fn load_rules() -> Result<Suite, String> {
+    load_from(&["topics", "scenarios", "rules"])
+}
+
+fn load_from(dirs: &[&str]) -> Result<Suite, String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut suite =
-        Suite { topics: vec![], topic_queries: vec![], scenarios: vec![], none: vec![], none_mixed: vec![] };
-    for dir in ["topics", "scenarios"] {
+    let mut suite = Suite {
+        topics: vec![],
+        topic_queries: vec![],
+        scenarios: vec![],
+        none: vec![],
+        none_mixed: vec![],
+        none_everyday: vec![],
+    };
+    for dir in dirs {
         let folder = root.join(dir);
         if !folder.exists() {
             continue;
@@ -207,6 +225,7 @@ pub fn load() -> Result<Suite, String> {
             suite.scenarios.extend(file.scenario);
             suite.none.extend(file.query);
             suite.none_mixed.extend(file.mixed_query);
+            suite.none_everyday.extend(file.everyday_query);
         }
     }
     Ok(suite)

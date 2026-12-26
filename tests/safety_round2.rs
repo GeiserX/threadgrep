@@ -415,14 +415,18 @@ fn two_t3_databases_hide_when_either_db_breaks_a_rule() {
 
     // Damaged DB2 (corrupt bytes): guarded search & show MUST refuse!
     drop(db2);
+    let whole_db2 = std::fs::read(home.path("t3-b/userdata/statev2.sqlite")).unwrap();
     std::fs::write(home.path("t3-b/userdata/statev2.sqlite"), b"not a sqlite database").unwrap();
     let resp_dmg = serve::answer(&search_req(), &s, &opts, env.clone());
     let show_dmg = serve::answer(&show_req("t3code:ok"), &s, &opts, env.clone());
     assert!(resp_dmg.error.is_some(), "damaged DB2 must refuse guarded search, got: {resp_dmg:?}");
     assert!(show_dmg.error.is_some(), "damaged DB2 must refuse guarded show, got: {show_dmg:?}");
 
-    // Unreadable DB2 (chmod 0o000): guarded search & show MUST refuse!
+    // Unreadable DB2 (chmod 0o000): guarded search & show MUST refuse! It is whole again first.
     let db2_path = home.path("t3-b/userdata/statev2.sqlite");
+    std::fs::write(&db2_path, &whole_db2).unwrap();
+    let resp_whole = serve::answer(&search_req(), &s, &opts, env.clone());
+    assert!(resp_whole.error.is_none(), "the control: {resp_whole:?}");
     std::fs::set_permissions(&db2_path, std::fs::Permissions::from_mode(0o000)).unwrap();
     let resp_unr = serve::answer(&search_req(), &s, &opts, env.clone());
     let show_unr = serve::answer(&show_req("t3code:ok"), &s, &opts, env.clone());

@@ -2,3 +2,8 @@
 # your home folder out of the program. See scripts/rustc.sh.
 [build]
 rustc-wrapper = "scripts/rustc.sh"
+
+# Disable SQLite's global memstatus mutex so parallel readers of large SQLite
+# databases (t3code, opencode, goose, zed) do not serialize on sqlite3Malloc.
+[env]
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"

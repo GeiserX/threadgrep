@@ -188,3 +188,36 @@ fn a_flag_can_name_a_command_for_the_logins() {
     let list = home.write("[logins]", "claude:s2 me\n").display().to_string();
     assert_eq!(ask(&list)["search"]["conversations"][0]["ref"], "claude:s2", "a path stays a path");
 }
+
+/// The rules of a request are added to the rules of this side, which are read one time.
+#[test]
+fn a_request_with_rules_runs_the_login_command_once() {
+    let home = Home::new();
+    home.claude("s1", "/w/shop", &["a lantern"]);
+    home.claude("s2", "/w/shop", &["a lantern for Juniper Bay"]);
+    let program =
+        home.write("logins.sh", "#!/bin/sh\necho run >> \"$HOME/runs\"\necho claude:s1 me\necho claude:s2 me\n");
+    let login_of = format!("serve.login_of={}", json!(["/bin/sh", program.display().to_string()]));
+    let ask = |rules: &str| {
+        let search = json!({"queries": ["lantern"], "limit": 10});
+        let request = json!({"version": 1, "rules": rules, "search": search}).to_string();
+        let args = ["--allow-caller-rules", "--only-login", "me", "--set", &login_of];
+        let v = home.serve(&args, request.as_bytes()).0;
+        let runs = std::fs::read_to_string(home.path("runs")).unwrap_or_default().lines().count();
+        let _ = std::fs::remove_file(home.path("runs"));
+        (v, runs)
+    };
+    let (v, runs) = ask("[[terms]]\nwords = [\"Juniper Bay\"]\n");
+    let refs: Vec<_> = v["search"]["conversations"].as_array().unwrap().iter().map(|c| &c["ref"]).collect();
+    assert_eq!((refs, runs), (vec![&json!("claude:s1")], 1), "{v:#}");
+    // The caller learns nothing about a command that fails, not even in a later run.
+    home.write("logins.sh", "#!/bin/sh\necho run >> \"$HOME/runs\"\nexit 1\n");
+    let (v, _) = ask("[[terms]]\nwords = [\"Juniper Bay\"]\n");
+    assert_eq!(v["error"], json!({"code": "broken", "message": "a rule of the serving side is not valid"}));
+    home.write("logins.sh", "#!/bin/sh\n[ -e \"$HOME/ran\" ] && exit 1\n: > \"$HOME/ran\"\necho claude:s1 me\n");
+    let (v, _) = ask("[[terms]]\nwords = [\"Juniper Bay\"]\n");
+    assert!(!v.to_string().contains("logins.sh") && v["search"].is_object(), "{v:#}");
+    let (v, _) = ask("[[terms]]\nwords = [\"!\"]\n");
+    assert_eq!(v["error"]["code"], "bad_request", "{v:#}");
+    assert!(v["error"]["message"].as_str().unwrap().starts_with("rules: terms section 1"), "{v:#}");
+}

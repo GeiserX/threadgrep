@@ -133,10 +133,6 @@ impl Adapter for Pi {
         Some("PI_CODING_AGENT_DIR")
     }
 
-    fn state_id(&self, unit: &Unit) -> Option<String> {
-        id_in(&stem(&unit.path)).map(str::to_owned)
-    }
-
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
         id_in(&stem(&unit.path)).is_none_or(|own| own == id)
     }

@@ -130,3 +130,114 @@ fn a_word_in_another_message_counts_once_and_keeps_its_form_weight() {
     home.claude("b", "/w", &["plant tomato beds", "mulched", "done"]);
     first(&home, "plant tomato beds mulched", "b", "scoring.form_weight=1.0");
 }
+
+#[test]
+fn a_small_visible_store_keeps_the_weight_of_rare_words() {
+    let home = Home::new();
+    home.claude("a", "/w", &["lavender planter"]);
+    home.claude("b", "/w", &["garden"; 4]);
+    home.claude("c", "/w", &["tomato"; 4]);
+    let rules = home.write("rules.toml", "[[terms]]\nwords = ['quarry']\n");
+    let guarded = ["--exclude-file", rules.to_str().unwrap()];
+    let search = |args: &[&str], min: f64| {
+        let req = serde_json::json!({"version":1,"search":{
+            "queries":["lavender plamter garden tomato onion"], "scoring":{"min_share":min}
+        }});
+        let run = home.serve_raw(args, req.to_string().as_bytes());
+        assert_eq!(run.code, 0, "{run:?}");
+        run.out
+    };
+    let hits = |out: &str| serde_json::from_str::<serde_json::Value>(out).unwrap()["search"]["conversations"].clone();
+    let local = hits(&search(&[], 0.4));
+    assert_eq!(local[0]["ref"], "claude:a");
+    let before = search(&guarded, 0.4);
+    let loose = search(&guarded, 0.0);
+    assert_eq!(hits(&loose)[0]["ref"], "claude:a");
+    for i in 0..40 {
+        home.claude(&format!("hidden{i}"), "/w", &["lavender plamter garden tomato onion quarry"]);
+    }
+    for (cutoff, expected) in [(0.4, &before), (0.0, &loose)] {
+        assert_eq!(&search(&guarded, cutoff), expected);
+    }
+    assert_eq!(hits(&before), local);
+}
+
+#[test]
+fn a_rare_word_can_carry_a_short_guarded_query() {
+    let mut lost = Vec::new();
+    for size in [2, 5, 7] {
+        let home = Home::new();
+        home.claude("answer", "/w", &["lavender"]);
+        // The other two words recur, but never together in one message.
+        for i in 1..size {
+            let messages = ["garden", "tomato"].repeat(if size == 2 { 4 } else { 1 });
+            home.claude(&format!("other{i}"), "/w", &messages);
+        }
+        let rules = home.write("rules.toml", "[[terms]]\nwords = ['quarry']\n");
+        let args = ["--exclude-file", rules.to_str().unwrap()];
+        let search = |args: &[&str], cutoff: f64| {
+            let request = serde_json::json!({"version":1,"search":{
+                "queries":["lavender garden tomato"],"scoring":{"min_share":cutoff}
+            }});
+            let (answer, code) = home.serve(args, request.to_string().as_bytes());
+            assert_eq!(code, 0, "{answer}");
+            answer["search"]["conversations"].clone()
+        };
+        let local = search(&[], 0.4);
+        assert_eq!(local.as_array().unwrap().len(), 1);
+        assert_eq!(local[0]["ref"], "claude:answer");
+        let loose = search(&args, 0.0);
+        assert_eq!(loose.as_array().unwrap().len(), size);
+        assert_eq!(loose[0]["ref"], "claude:answer");
+        assert!(search(&args, 0.6).as_array().unwrap().is_empty());
+        let before = search(&args, 0.4);
+        for i in 0..10 {
+            home.claude(&format!("hidden{i}"), "/w", &["quarry lavender"; 4]);
+        }
+        assert_eq!(search(&args, 0.4), before);
+        if before != local {
+            lost.push(size);
+        }
+    }
+    assert!(lost.is_empty(), "different answers with {lost:?} visible conversations");
+}
+
+/// The second try starts when fewer than 30 conversations passed. Neither that nor the
+/// number of messages it counts may tell that something is hidden.
+#[test]
+fn hidden_conversations_do_not_decide_about_the_second_try() {
+    let query = "lavender garden tomato";
+    let rules = "[[terms]]\nwords = ['quarry']\n[[terms]]\nwords = ['pebble']\nhide = 'messages'\n";
+    let mut found = Vec::new();
+    for visible in [10, 28, 29, 30, 31, 60] {
+        let home = Home::new();
+        let rules = home.write("rules.toml", rules);
+        // Only the second try finds this one.
+        home.claude("answer", "/w", &["lavender"]);
+        for i in 1..visible {
+            home.claude(&format!("v{i:02}"), "/w", &["garden tomato"]);
+        }
+        let search = || {
+            let request = serde_json::json!({"version":1,"search":{
+                "queries":[query],"limit":10,"scoring":{"min_share":0.5}
+            }});
+            let run = home.serve_raw(&["--exclude-file", rules.to_str().unwrap()], request.to_string().as_bytes());
+            assert_eq!(run.code, 0, "{run:?}");
+            run.out
+        };
+        let before = search();
+        found.push(before.contains("claude:answer"));
+        // Some rank above everything visible, and some below. Only the full check finds
+        // the word, so all of them are candidates until then.
+        for i in 0..35 {
+            for (name, text) in [(format!("best{i}"), query), (format!("last{i}"), "garden")] {
+                home.claude(&name, "/w", &[text]);
+                home.write(&format!(".claude/projects/p/{name}/tool-results/a.txt"), "quarry");
+            }
+        }
+        assert_eq!(search(), before, "{visible} visible, whole conversations hidden");
+        home.claude("v01", "/w", &[&["garden tomato"][..], &["pebble garden"; 200]].concat());
+        assert_eq!(search(), before, "{visible} visible, messages hidden");
+    }
+    assert_eq!(found, [true, true, true, false, false, false], "where the second try ends");
+}
