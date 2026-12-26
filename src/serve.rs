@@ -7,6 +7,7 @@
 use crate::config::{Loaded, Settings};
 use crate::context::{Ctx, Env};
 use crate::engine::Engine;
+use crate::logins::COMMAND_TIME;
 use crate::policy::Policy;
 use crate::protocol::{Code, Request, Response, VERSION};
 use std::io::{Read, Write};
@@ -24,7 +25,7 @@ pub struct Options {
 pub fn run(loaded: Result<Loaded, String>, options: &Options, env: Env) -> u8 {
     let seconds = loaded.as_ref().map_or(0, |l| l.settings.serve.max_seconds);
     // The last resort, also when the caller does not read the answer.
-    let end = REQUEST_TIME + Duration::from_secs(seconds.saturating_add(5));
+    let end = REQUEST_TIME + COMMAND_TIME + Duration::from_secs(seconds.saturating_add(5));
     std::thread::spawn(move || {
         std::thread::sleep(end);
         std::process::exit(3);
@@ -101,6 +102,8 @@ pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) ->
         }
     };
     let deadline = |asked: Option<u64>| {
+        // How far a check gets in a short time would tell about what is hidden.
+        let asked = asked.filter(|_| !policy.is_guarded());
         let seconds = asked.unwrap_or(u64::MAX).clamp(1, settings.serve.max_seconds);
         Some(Instant::now() + Duration::from_secs(seconds))
     };

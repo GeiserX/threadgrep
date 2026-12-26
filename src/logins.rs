@@ -8,11 +8,12 @@ use crate::model::Conversation;
 use crate::policy::resolve;
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-const COMMAND_TIME: Duration = Duration::from_secs(10);
+pub const COMMAND_TIME: Duration = Duration::from_secs(10);
 const MAX_LIST: u64 = 64 << 20;
 
 #[derive(Debug, Default)]
@@ -33,7 +34,7 @@ impl Logins {
         }
         let text = match &serve.login_of {
             LoginOf::File(path) if path.is_empty() => String::new(),
-            LoginOf::File(path) => std::fs::read_to_string(env.expand(path)).map_err(|e| format!("{path}: {e}"))?,
+            LoginOf::File(path) => read_list(&env.expand(path)).map_err(|e| format!("{path}: {e}"))?,
             LoginOf::Command(words) => output(words, env)?,
         };
         let mut out = Self { allowed: serve.logins.iter().map(|l| l.to_lowercase()).collect(), ..Self::default() };
@@ -80,6 +81,16 @@ impl Logins {
     }
 }
 
+/// Reads a file that the owner wrote. A pipe or a device could keep `serve` waiting.
+pub fn read_list(path: &Path) -> std::io::Result<String> {
+    if !path.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)?.take(MAX_LIST + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_LIST { Err(std::io::Error::other("larger than 64 MB")) } else { Ok(text) }
+}
+
 /// What the command prints. It gets nothing from the environment of the caller.
 fn output(words: &[String], env: &Env) -> Result<String, String> {
     let name = words.first().map(String::as_str).unwrap_or_default();
@@ -93,27 +104,35 @@ fn output(words: &[String], env: &Env) -> Result<String, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        // Whatever it starts ends with it.
+        .process_group(0)
         .spawn()
         .map_err(|e| fail(&e.to_string()))?;
     let stdout = child.stdout.take().ok_or_else(|| fail("has no output"))?;
+    let group = nix::unistd::Pid::from_raw(child.id() as i32);
     let (tx, rx) = std::sync::mpsc::channel();
+    // Reading and waiting share one time limit: a command can close its output and
+    // go on.
     std::thread::spawn(move || {
         let mut text = String::new();
-        let read = stdout.take(MAX_LIST + 1).read_to_string(&mut text);
-        let _ = tx.send(read.map(|_| text));
+        let read = stdout.take(MAX_LIST + 1).read_to_string(&mut text).map(|_| text);
+        let is_large = read.as_ref().is_ok_and(|t| t.len() as u64 > MAX_LIST);
+        let ended = if is_large { Ok(false) } else { child.wait().map(|status| status.success()) };
+        let _ = tx.send((read, is_large, ended));
     });
-    let text = rx.recv_timeout(COMMAND_TIME);
-    // Harmless when it has ended. A command that closed its output and still runs
-    // did not finish its work.
-    if text.is_err() {
-        let _ = child.kill();
-    }
-    let text = text.map_err(|_| fail("took more than 10 seconds"))?.map_err(|e| fail(&e.to_string()))?;
-    if text.len() as u64 > MAX_LIST {
-        let _ = child.kill();
+    let stop = || {
+        let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+    };
+    let Ok((text, is_large, ended)) = rx.recv_timeout(COMMAND_TIME) else {
+        stop();
+        return Err(fail("took more than 10 seconds"));
+    };
+    if is_large {
+        stop();
         return Err(fail("printed too much"));
     }
-    if !child.wait().is_ok_and(|status| status.success()) {
+    let text = text.map_err(|e| fail(&e.to_string()))?;
+    if !ended.unwrap_or(false) {
         return Err(fail("failed"));
     }
     Ok(text)
@@ -160,6 +179,15 @@ mod tests {
         assert!(load(LoginOf::File("~/who".into())).is_err());
         assert!(load(run("echo a me; exit 1")).is_err());
         assert!(load(LoginOf::Command(vec!["/no/such/program".into()])).is_err());
+        let start = std::time::Instant::now();
+        assert!(load(run("echo claude:a me; exec >&-; sleep 30")).is_err(), "it closed its output and hangs");
+        assert!(start.elapsed() < COMMAND_TIME + Duration::from_secs(1), "{:?}", start.elapsed());
+        let pipe = dir.path().join("pipe");
+        assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        assert!(load(LoginOf::File(pipe.display().to_string())).is_err());
+        let large = std::fs::File::create(dir.path().join("large")).unwrap();
+        large.set_len(MAX_LIST + 1).unwrap();
+        assert!(load(LoginOf::File("~/large".into())).is_err());
         let l = load(run("echo claude:a me")).unwrap().unwrap();
         assert_eq!(l.allows(&Conversation::new("claude", "a"), &[], &[]), Some(true));
     }

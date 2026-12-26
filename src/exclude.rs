@@ -187,15 +187,20 @@ fn readings(text: &str) -> Vec<Cow<'_, str>> {
     out
 }
 
-/// An id or encoded data, in which a short word can appear by chance.
-fn is_code(text: &str) -> bool {
-    let text = match text.strip_prefix("data:").and_then(|t| t.split_once(',')) {
-        Some((_, data)) => data,
-        None => text,
-    };
-    let encoded = |b: u8| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b);
-    if text.len() >= 200 {
-        return text.bytes().all(encoded);
+/// A text without ids and encoded data, in which a short word can appear by
+/// chance. `None` when nothing is left.
+fn without_code(text: &str) -> Option<Cow<'_, str>> {
+    let data = text.strip_prefix("data:").and_then(|t| t.split_once(',')).map_or(text, |(_, data)| data);
+    let is_encoded = |b: u8| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b);
+    if data.len() >= 200 && data.bytes().all(is_encoded) {
+        if !is_random(data) {
+            return Some(Cow::Borrowed(data));
+        }
+        // A long path has only these characters too, and can hold a random name.
+        let has_word =
+            |part: &str| part.split(|c: char| !c.is_ascii_alphanumeric()).any(|run| run.len() >= 4 && !is_random(run));
+        let words: Vec<&str> = data.split('/').filter(|part| has_word(part)).collect();
+        return (!words.is_empty()).then(|| Cow::Owned(words.join("/")));
     }
     let uuid = text.len() == 36 && text.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
     let id = ["toolu_", "srvtoolu_", "msg_", "req_", "call_", "resp_", "rs_", "fc_"].iter().any(|p| {
@@ -203,7 +208,20 @@ fn is_code(text: &str) -> bool {
             t.len() >= 16 && t.bytes().all(|b| b.is_ascii_alphanumeric()) && t.bytes().any(|b| b.is_ascii_digit())
         })
     });
-    uuid || id
+    (!uuid && !id).then_some(Cow::Borrowed(text))
+}
+
+/// Capitals, small letters and digits take turns, unlike in words. In encoded
+/// data, about 62 of 100 neighbours are of different kinds.
+fn is_random(text: &str) -> bool {
+    let kind = |b: &u8| (b.is_ascii_uppercase(), b.is_ascii_lowercase(), b.is_ascii_digit());
+    let pairs = text.as_bytes().windows(2).filter(|w| w.iter().all(u8::is_ascii_alphanumeric));
+    let (mut all, mut turns) = (0usize, 0usize);
+    for pair in pairs {
+        all += 1;
+        turns += usize::from(kind(&pair[0]) != kind(&pair[1]));
+    }
+    turns * 5 >= all * 2 && all > 0
 }
 
 /// Every reading of a text, each with its squeezed form.
@@ -471,7 +489,7 @@ impl Exclusions {
         if !full.is_absolute() {
             return Err(format!("{path}: write the full path of the exclusion list"));
         }
-        let text = std::fs::read_to_string(&full).map_err(|e| format!("{path}: {e}"))?;
+        let text = crate::logins::read_list(&full).map_err(|e| format!("{path}: {e}"))?;
         Self::parse(&text, env).map_err(|e| format!("{path}: {}", e.trim_end()))
     }
 
@@ -598,10 +616,11 @@ impl Exclusions {
             Spot::Whole | Spot::Aside => Place::Whole,
         };
         let mut hear = |text: &str| {
-            if text.len() < 2 || open.is_empty() || is_code(text) {
+            if text.len() < 2 || open.is_empty() {
                 return;
             }
-            let readings = squeezed(text);
+            let Some(plain) = without_code(text) else { return };
+            let readings = squeezed(&plain);
             open.retain(|i| {
                 let found = self.rules[*i].is_in(&readings);
                 let whole = self.rules[*i].hide == Hide::Conversation;

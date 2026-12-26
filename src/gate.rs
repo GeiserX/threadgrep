@@ -25,8 +25,13 @@ struct Record {
     source: usize,
     job: usize,
     left: Left,
-    /// Outside the allowed folders, archived, or a subagent where none may pass.
     refused: bool,
+    /// It is refused only for being archived, or for being a subagent. That says
+    /// nothing against the same conversation in another tool.
+    is_mild: bool,
+    is_archived: bool,
+    /// The conversation that started this subagent.
+    parent: Option<String>,
     /// Those that started it or that it was copied from.
     origins: Vec<String>,
     /// Its other names. These are the same conversation.
@@ -101,14 +106,22 @@ pub fn missing(settings: &Settings, ctx: &Ctx) -> Vec<String> {
     for s in all.iter().filter(|s| s.enabled) {
         let id = s.adapter.id();
         out.extend(s.missing_roots(&quiet).into_iter().map(|r| format!("{id}: {} is not there", r.display())));
-        let is_needed = s.adapter.drives_others() || serve.sources.iter().any(|o| o == id);
-        if is_needed && s.units(&quiet, &mut HashSet::new()).is_empty() {
+        // Whether there are conversations is not for the caller to know. A database
+        // is there also without any.
+        let is_missing = if s.adapter.drives_others() {
+            s.units(&quiet, &mut HashSet::new()).is_empty()
+        } else {
+            serve.sources.iter().any(|o| o == id) && !s.has_store(&quiet)
+        };
+        if is_missing {
             let off = format!("If this computer has none, write `enabled = false` under [sources.{id}]");
-            out.push(format!("{id}: no conversations were found. {off}"));
+            out.push(format!("{id}: no store was found. {off}"));
         }
     }
     for a in settings.archives.iter().filter(|a| a.host.is_none() && serve.archive) {
-        if !ctx.env.expand(&a.path).exists() && !a.path.contains(['*', '?']) {
+        let root = ctx.env.expand(&a.path);
+        let source = all.iter().find(|s| s.enabled && s.adapter.id() == a.source);
+        if source.is_some_and(|s| s.lacks_archive(&root, &quiet)) {
             out.push(format!("archives: {} is not there", a.path));
         }
     }
@@ -285,10 +298,12 @@ impl<'a> Gate<'a> {
             let Some(family) = self.families.of(name) else { continue };
             let closed = self.families.closed.contains(&family);
             let refused = r.refused || barred.contains(name);
-            if !r.gone && (closed || refused || r.left != Left::All) {
+            // A source that the caller may not ask for is not its business.
+            let is_ours = self.policy.source(self.all[r.source].adapter.id());
+            if is_ours && !r.gone && (closed || refused || r.left != Left::All) {
                 out.insert(name);
             }
-            if !r.gone && !closed && !refused && r.messages > 0 {
+            if is_ours && !r.gone && !closed && !refused && r.messages > 0 {
                 let sum = self.counts.entry(r.source).or_default();
                 *sum = (sum.0 + 1, sum.1 + r.messages);
             }
@@ -309,20 +324,27 @@ impl<'a> Gate<'a> {
         Ok(())
     }
 
-    /// The conversations that strict mode or their login keeps from the caller.
-    /// What came out of a hidden one is hidden too, because it can hold the same
-    /// text. So are its copies. The one that it came from stays.
+    /// The conversations that a rule about folders or logins or strict mode keeps
+    /// from the caller. What came out of a hidden one is hidden too, because it can
+    /// hold the same text. So are its copies. The one that it came from stays,
+    /// unless `hide_parents` is set and this is a subagent.
     fn barred<'r>(&self, records: &'r [Record], pairs: &'r [[String; 2]]) -> HashSet<&'r str> {
         let mut out: HashSet<&str> = HashSet::new();
-        if !self.policy.strict && self.policy.logins.is_none() {
-            return out;
-        }
         let there: HashSet<&str> = records.iter().filter(|r| !r.gone).map(|r| r.names[0].as_str()).collect();
         let mut leads: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut todo = Vec::new();
+        let mut mild = Vec::new();
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+        let live: HashSet<&str> = records
+            .iter()
+            .filter(|r| !r.is_archived && !r.gone)
+            .flat_map(|r| r.copies.iter().chain([&r.names[0]]).map(String::as_str))
+            .collect();
         for r in records {
             let name = r.names[0].as_str();
-            r.origins.iter().for_each(|o| leads.entry(o).or_default().push(name));
+            r.origins.iter().for_each(|o| children.entry(o).or_default().push(name));
+            r.parent.iter().for_each(|p| parents.entry(name).or_default().push(p));
             for copy in &r.copies {
                 leads.entry(copy).or_default().push(name);
                 leads.entry(name).or_default().push(copy);
@@ -331,17 +353,23 @@ impl<'a> Gate<'a> {
             let is_orphan = r.is_started && !has_origin || r.origins.iter().any(|o| !there.contains(o.as_str()));
             // A subagent works on the login of the one that started it.
             let is_nobody = r.is_nobody && !(r.is_subagent && has_origin);
-            if r.is_barred || is_nobody || self.policy.strict && is_orphan {
+            if r.refused && !r.is_mild || r.is_barred || is_nobody || self.policy.strict && is_orphan {
                 todo.push(name);
+            } else if r.refused && !(r.is_archived && live.contains(name)) {
+                mild.push(name);
             }
         }
         for [inner, outer] in pairs {
             leads.entry(inner).or_default().push(outer);
             leads.entry(outer).or_default().push(inner);
         }
+        todo.extend(mild.iter().filter_map(|name| children.get(name)).flatten());
         while let Some(name) = todo.pop() {
             if out.insert(name) {
-                todo.extend(leads.get(name).into_iter().flatten());
+                todo.extend(leads.get(name).into_iter().chain(children.get(name)).flatten());
+                if self.policy.hide_parents {
+                    todo.extend(parents.get(name).into_iter().flatten());
+                }
             }
         }
         out
@@ -365,6 +393,8 @@ impl<'a> Gate<'a> {
         names.extend(c.aliases.iter().chain(&c.parent).chain(&c.family).cloned());
         let link = known.iter().rfind(|l| !l.deleted);
         let refused = self.policy.check(c).is_err() || !self.policy.admits(c, link);
+        let is_mild = self.policy.check_folders(c).is_ok();
+        let is_agent = c.subagent || link.is_some_and(|l| l.subagent);
         let mut origins: Vec<String> = c.parent.iter().chain(&c.family).cloned().collect();
         origins.extend(known.iter().map(|l| l.outer.clone()));
         let (is_barred, is_nobody) = self.is_barred(c, known, files);
@@ -382,6 +412,9 @@ impl<'a> Gate<'a> {
             job,
             left,
             refused,
+            is_mild,
+            is_archived: c.archived,
+            parent: c.parent.clone().filter(|_| is_agent),
             origins,
             copies: c.aliases.clone(),
             is_started: c.subagent || c.driven,
@@ -454,10 +487,14 @@ impl<'a> Gate<'a> {
                         let mut own = new();
                         let (family, (source, unit)) = (families[*at], &self.jobs[*job]);
                         let mut older = self.older[*source].get(&unit.path).into_iter().flatten();
-                        let is_clear = self.is_clear(family, *source, unit, id, &mut |c, left| {
-                            visit(&self.jobs[*job], c, left, &mut own)
-                        });
-                        if is_clear && older.all(|unit| self.is_clear(family, *source, unit, id, &mut |_, _| ())) {
+                        let is_clear = self.is_clear(
+                            family,
+                            *source,
+                            unit,
+                            id,
+                            Some(&mut |c, left| visit(&self.jobs[*job], c, left, &mut own)),
+                        );
+                        if is_clear && older.all(|unit| self.is_clear(family, *source, unit, id, None)) {
                             done[*at].lock().unwrap_or_else(|e| e.into_inner()).push(own);
                         } else {
                             closed[*at].store(true, Ordering::Relaxed);
@@ -475,13 +512,15 @@ impl<'a> Gate<'a> {
         self.quiet.was_stopped()
     }
 
+    /// Without `visit`, this is an older state. Its folders, its login and its origin
+    /// then count as well, because the survey has not seen them.
     fn is_clear(
         &self,
         family: usize,
         source: usize,
         unit: &Unit,
         id: &str,
-        visit: &mut dyn FnMut(Conversation, Left),
+        mut visit: Option<&mut dyn FnMut(Conversation, Left)>,
     ) -> bool {
         let adapter = &self.all[source].adapter;
         let ctx = self.quiet.one();
@@ -517,12 +556,23 @@ impl<'a> Gate<'a> {
             let known = self.links.get(&c.key()).map_or(&[][..], Vec::as_slice);
             c.archived |= unit.place == Place::Archive || known.iter().any(|l| l.archived && !l.deleted);
             let titles: Vec<&str> = known.iter().filter_map(|l| l.title.as_deref()).collect();
+            let (is_barred, is_nobody) = self.is_barred(&c, known, &files);
+            let is_agent = c.id != id;
+            let counts = if is_agent { self.policy.hide_parents } else { visit.is_none() };
+            if counts
+                && (is_barred
+                    || is_nobody && !is_agent
+                    || self.policy.check_folders(&c).is_err()
+                    || !c.parent.iter().chain(&c.family).all(is_ours))
+            {
+                return false;
+            }
             // Asked again, because it can have moved since the survey, and before a
             // rule takes the folder away.
             let is_open = self.is_open(&c.key())
                 && self.policy.check(&c).is_ok()
                 && self.policy.admits(&c, known.iter().rfind(|l| !l.deleted))
-                && !self.is_barred(&c, known, &files).0;
+                && !is_barred;
             let mut left = Left::All;
             if let Some(list) = &self.list {
                 if list.hides(&c.folders, &heard) || !list.mute(&mut c, &titles, &heard) {
@@ -533,7 +583,7 @@ impl<'a> Gate<'a> {
             if left == Left::Nothing {
                 return false;
             }
-            if !c.gone && is_open {
+            if let Some(visit) = visit.as_mut().filter(|_| !c.gone && is_open) {
                 visit(c, left);
             }
         }
@@ -637,6 +687,9 @@ mod tests {
             job: 0,
             left,
             refused: false,
+            is_mild: true,
+            is_archived: false,
+            parent: None,
             origins: vec![],
             copies: vec![],
             is_started: false,

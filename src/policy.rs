@@ -24,6 +24,10 @@ pub struct Policy {
     /// Hide each conversation about which something is not known.
     pub strict: bool,
     pub no_subagents: bool,
+    /// Hide a conversation for the folder, the origin or the login of a subagent.
+    pub hide_parents: bool,
+    /// Tell how much was searched and left out.
+    pub totals: bool,
     pub logins: Option<Logins>,
     is_restricted: bool,
 }
@@ -57,6 +61,8 @@ impl Policy {
             exclusions: list.map(|f| Exclusions::load(f, env).map(Arc::new)).transpose()?,
             strict: serve.strict,
             no_subagents: !serve.subagents,
+            hide_parents: serve.hide_parents,
+            totals: serve.totals,
             logins: Logins::load(serve, env)?,
             is_restricted: serve.is_restricted(),
         })
@@ -68,7 +74,7 @@ impl Policy {
 
     /// True when a conversation can be hidden for what another one says.
     pub fn is_guarded(&self) -> bool {
-        self.exclusions.is_some() || self.strict || self.logins.is_some()
+        self.exclusions.is_some() || self.strict || self.logins.is_some() || self.hide_parents
     }
 
     /// False for a subagent or a run without a person, when these are forbidden.
@@ -98,6 +104,10 @@ impl Policy {
         if self.no_archive && conversation.archived {
             return Err(Refusal::Archived);
         }
+        self.check_folders(conversation)
+    }
+
+    pub fn check_folders(&self, conversation: &Conversation) -> Result<(), Refusal> {
         if self.under.is_empty() {
             return Ok(());
         }

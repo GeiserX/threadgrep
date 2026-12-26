@@ -35,7 +35,7 @@ This finds `session-1.2030-01-02.tar.gz`, and reads `session-1.jsonl` in it. Suc
 - One conversation can have several files, each with a later state of it. Only one state counts. If the tool still has the conversation, that copy counts. Otherwise the state whose transcript was changed last counts, and an unpacked copy in an archive folder is one of the states.
 - When a file is cut off or damaged, threadgrep reports it and leaves the conversation out. A search does not read what comes after the transcript, so it cannot see damage there. `threadgrep sources` reads each file to its end and compares the checksum.
 - Subagents in the file are not searched.
-- The [exclusion list](security.md#exclusion-list) and [strict mode](security.md#strict-mode) read the whole file, subagents and older states included. If any of them is damaged or contains a hidden word, the conversation is hidden.
+- The [exclusion list](security.md#exclusion-list) and [strict mode](security.md#strict-mode) read the whole file and every older state, subagents included. If any of them is damaged or contains a hidden word, the conversation is hidden. An older state also hides it when its folder, its login or its origin breaks a rule. A subagent in the file does that only with `--hide-parents`.
 
 For a tool that keeps a database, name the folder of the old copy as a further root instead:
 

@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `serve --strict` hides every conversation whose folder, origin or records are not fully known, and refuses to answer when a store is missing.
 - `serve --only-login` allows some accounts only. `--login-of` names a file with the login of each conversation, and `serve.login_of` can also be a command.
+- `serve --hide-parents` also hides a conversation when one of its subagents is hidden for its folder, its origin or its login.
 - `serve --no-subagents` never answers about subagents and runs without a person.
 - `patterns` in the exclusion list: regular expressions beside words.
 - [Packed conversations](docs/archives.md#packed-conversations): an archive folder can hold a `.tar.gz` for each conversation of Claude Code, Codex and Pi, with the files beside its transcript.
@@ -21,8 +22,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `hide = "messages"` also counts a word in an attachment, a reminder, a linked pull request or a tool result that belongs to a message. Until now the message stayed visible.
 - A search in a large T3 Code database reads several threads at the same time. With 33 GB that are not in memory, it takes 4 seconds instead of 11.
 
+#### Leaks of `serve` in 0.1.0
+
+If you use `serve` with an exclusion list, please update. In 0.1.0, a caller could get or notice something that the list hides in these cases:
+
+- A conversation in an allowed folder was returned although it was a fork or a subagent of one that `--only-under` keeps from the caller. Now it is hidden with an exclusion list, `--strict`, `--only-login` or `--hide-parents`. With `--only-under` alone, each conversation still counts by itself.
+- A word in a path of 200 characters or more without a dot, or in a database text with a zero byte, was not seen.
+- A caller could tell a computer with only hidden conversations from an empty one, because only the empty one answered "no conversation store found". Now both give the same answer.
+- A caller could set a short time limit, and learn from the error how much hidden text there is. Now `serve` ignores that limit when it checks an exclusion list.
+- The number of excluded conversations included tools that the caller may not search, and `show` read those tools before it refused.
+- The totals could show over time that something hidden was added or changed. They are now withheld, see below.
+
+The time that an answer takes can still differ. [docs/security.md](docs/security.md#what-the-caller-learns) says when.
+
 ### Changed
 
+- With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, `serve` no longer tells how much it searched, how much it left out and whether something could not be read. Set `serve.totals = true` to tell it again. `--json` has `totals_withheld: true` for such a computer.
 - `excluded` counts what a title, a folder, a store or a visible message hides. Conversations that only their tool text hides are not mentioned.
 
 ## [0.1.0] - 2026-12-25

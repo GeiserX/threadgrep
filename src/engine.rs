@@ -31,6 +31,8 @@ const UNDATED: &str = "messages have no date, so the date filter left them out";
 pub const UNCHECKED: &str = "some data could not be read to check what may be shown, so every conversation that it can \
                          belong to was left out. `threadgrep sources` on that computer names it";
 
+const NOT_FOR_YOU: &str = "no such conversation here, or it may not be shown, or the time was too short";
+
 /// One bit per distinct term of all wordings.
 type Mask = [u64; 4];
 const MAX_TERMS: usize = 256;
@@ -360,6 +362,10 @@ impl Engine<'_> {
                 return Err(Failure::new(Code::Refused, format!("source \"{id}\" {why}")));
             }
         }
+        // Before anything depends on what is there.
+        if self.policy.is_guarded() {
+            return self.search_checked(request, &matcher);
+        }
         let archived = request.archived;
         let mut jobs = self.jobs(&all, &request.sources, archived, &request.archives);
         let absent: Vec<Warning> = request
@@ -377,9 +383,6 @@ impl Engine<'_> {
             let mut warnings = self.warnings();
             warnings.extend(absent);
             return Err(Failure { warnings, ..Failure::new(Code::NothingToSearch, "no conversation store found") });
-        }
-        if self.policy.is_guarded() {
-            return self.search_checked(request, &matcher, absent);
         }
         let read: BTreeMap<usize, (u64, u64)> = jobs.iter().map(|(i, _)| (*i, (0, 0))).collect();
         // The number of refused conversations must not follow the date, because it
@@ -452,6 +455,7 @@ impl Engine<'_> {
         Ok(SearchAnswer {
             conversations: found,
             searched: Coverage {
+                totals_withheld: false,
                 conversations: whole.counts.values().map(|c| c.0).sum(),
                 messages,
                 sources: whole
@@ -499,12 +503,7 @@ impl Engine<'_> {
     /// text alone, and then checked from the best one down, until enough of them
     /// passed. The final order and the scores come from those that passed. So the
     /// answer is the same as if the hidden ones did not exist.
-    fn search_checked(
-        &self,
-        request: &SearchRequest,
-        matcher: &Matcher,
-        absent: Vec<Warning>,
-    ) -> Result<SearchAnswer, Failure> {
+    fn search_checked(&self, request: &SearchRequest, matcher: &Matcher) -> Result<SearchAnswer, Failure> {
         let mut gate = Gate::new(self, None)?;
         let links = self.allowed(gate.live_links());
         let all = gate.all.clone();
@@ -515,7 +514,7 @@ impl Engine<'_> {
             || Part::new(matcher, kept()),
             |(source, unit), c, left, part| first.take(*source, unit, c, left, matcher, part),
         )?;
-        if gate.has_holes {
+        if gate.has_holes && self.policy.totals {
             self.ctx.note("search", UNCHECKED, None, 1);
         }
         let second = self.filter(request, &links, &all, false);
@@ -593,6 +592,7 @@ impl Engine<'_> {
                 || Part::new(matcher, kept()),
                 |(source, unit), c, left, part| second.take(*source, unit, c, left, matcher, part),
             );
+            // An answer in part would depend on how many hidden ones were in the way.
             if gate.was_stopped() {
                 break;
             }
@@ -600,6 +600,10 @@ impl Engine<'_> {
             for talk in checked.into_iter().flatten().flatten().flat_map(|part| part.talks) {
                 heap.extend(Next::new(talk, None, matcher, scoring));
             }
+        }
+        if gate.was_stopped() || self.ctx.expired() {
+            let why = "the time limit passed before it was checked what may be shown, so nothing is returned";
+            return Err(Failure::new(Code::Broken, why));
         }
         // The other records of these conversations add a link or a command.
         passed.extend(heap.into_iter().filter_map(|next| match next.what {
@@ -620,8 +624,12 @@ impl Engine<'_> {
         self.ctx.note("search", UNDATED, None, undated);
         let mut found = score(passed, matcher, request, USUAL_SIZE, &exact, &near);
         name_apart(&mut found, &marks);
-        let mut warnings = self.warnings();
-        warnings.extend(absent);
+        let warnings = self.warnings();
+        if !self.policy.totals {
+            // These would tell that something hidden is there, or when it changes.
+            let searched = Coverage { totals_withheld: true, warnings, ..Coverage::default() };
+            return Ok(SearchAnswer { conversations: found, searched });
+        }
         let searched = gate.jobs.iter().map(|(i, _)| *i).collect::<std::collections::BTreeSet<_>>();
         let searched = searched.into_iter().filter(|i| second.wants(*i));
         let sources: Vec<SourceCount> = searched
@@ -636,7 +644,6 @@ impl Engine<'_> {
                 conversations: sources.iter().map(|s| s.conversations).sum(),
                 messages: sources.iter().map(|s| s.messages).sum(),
                 sources,
-                incomplete: gate.was_stopped(),
                 excluded: gate.excluded,
                 warnings,
                 ..Coverage::default()
@@ -664,14 +671,18 @@ impl Engine<'_> {
         let whole = request.reference.as_str();
         let split = whole.rsplit_once('@').map(|(name, message)| (name, Some(message)));
         let source = whole.split_once(':').filter(|(s, i)| !s.is_empty() && !i.is_empty()).map(|(s, _)| s);
+        // Nothing is looked for in a source that is not allowed.
+        if source.is_some_and(|s| !self.policy.source(s)) {
+            return Err(Failure::new(Code::NotFound, NOT_FOR_YOU));
+        }
         // Decided before the conversation is looked for. A hidden one then costs
-        // the same time as one that does not exist.
+        // about the same time as one that does not exist.
         let gate = source
             .filter(|_| self.policy.is_restricted())
             .map(|s| {
                 let mut gate = Gate::new(self, Some(s))?;
                 gate.survey(self.policy.hidden(request.hidden), || (), |_, _, _, _| ())?;
-                if gate.has_holes {
+                if gate.has_holes && self.policy.totals {
                     self.ctx.note("search", UNCHECKED, None, 1);
                 }
                 Ok(gate)
@@ -701,11 +712,7 @@ impl Engine<'_> {
         let restricted = self.policy.is_restricted();
         // The same words for "does not exist", "not for you" and "no time left".
         let missing = || {
-            let why = if restricted {
-                "no such conversation here, or it may not be shown, or the time was too short"
-            } else {
-                "no such conversation here"
-            };
+            let why = if restricted { NOT_FOR_YOU } else { "no such conversation here" };
             Failure::new(Code::NotFound, why)
         };
         let (source, id) = name.split_once(':').filter(|(s, i)| !s.is_empty() && !i.is_empty()).ok_or_else(|| {

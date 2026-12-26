@@ -37,7 +37,7 @@ A normal ssh key gives its owner a shell. If you want a key that can search and 
    ssh = "desktop-search"
    ```
 
-5. Check that the rule works. Search for a word that occurs only outside the allowed folder. The result must not contain it, and the `LEFT OUT` line must count the conversation.
+5. Check that the rule works. Search for a word that occurs only outside the allowed folder. The result must not contain it. With a folder rule alone, the `LEFT OUT` line counts the conversation. With the [other rules](#what-the-caller-learns), no number is shown.
 
 ## Restrictions
 
@@ -52,9 +52,11 @@ The serving side sets these, with flags or in the `[serve]` section of its own c
 | `--exclude-file FILE` | `exclude_file` | Leave out what an [exclusion list](#exclusion-list) names |
 | `--strict` | `strict = true` | Hide every conversation about which something is [not known](#strict-mode) |
 | `--no-subagents` | `subagents = false` | Nothing about subagents and runs without a person, whatever the caller asks |
+| `--hide-parents` | `hide_parents = true` | Also hide a conversation when [one of its subagents](#what-belongs-together) is hidden for its folder, origin or login |
 | `--only-login LOGIN` | `logins` | Only conversations of this [login](#logins). Can be repeated |
 | `--login-of FILE` | `login_of` | Says which login a conversation belongs to |
 | `--max-seconds N` | `max_seconds` | End every request after this time. The default is 50 |
+| | `totals = true` | Tell the caller [how much was searched and left out](#what-the-caller-learns). Off by default |
 | | `max_results` | Most conversations in one answer. The default is 100 |
 | | `request_kb` | Largest request. The default is 64 KB |
 | `--home FOLDER` | | Read this home folder. The default is the one of the account |
@@ -68,13 +70,43 @@ The caller controls the bytes on standard input. threadgrep treats them as data:
 - `serve` ignores environment variables, because an ssh server can be set to accept variables from the caller. That includes `HOME`, `XDG_CONFIG_HOME`, `THREADGREP_*` and the variables of the tools, such as `CLAUDE_CONFIG_DIR`. The home folder comes from the account database of the system.
 - The config is `.config/threadgrep/config.toml` in that home folder, unless the forced command has `--config FILE`. If you keep it elsewhere with `XDG_CONFIG_HOME`, you need that flag.
 - If a tool keeps its data in another folder, write the folder in the config of this computer, under `roots`. You can also let one variable count with `--variable`. Then make sure that your ssh server does not accept that variable from callers.
-- A request for a source that is not allowed is refused. A filter for a folder that is not allowed finds nothing.
-- `show` gives the same answer for a conversation that does not exist and for one that the caller may not see. With a restriction, it reads the whole source first in both cases, so the time is about the same. A conversation that only its tool text or its attachments hide takes slightly longer, because these are read last.
-- Conversations that a rule leaves out are dropped before anything is counted, so scores do not depend on them. Two numbers are reported: how many conversations are in other folders, and how many have no known folder.
-- When a restriction is set, warnings do not contain paths. The caller can see how many conversations and messages it may search in each tool that it asks for.
+- A search in a source that is not allowed is refused, and `show` answers at once that there is nothing. A filter for a folder that is not allowed finds nothing.
+- `show` gives the same answer for a conversation that does not exist and for one that the caller may not see. With a restriction, it reads the whole source first in both cases. The time can still differ, see [below](#what-the-caller-learns).
+- Conversations that a rule leaves out are dropped before anything is counted, so scores do not depend on them.
+- When a restriction is set, warnings do not contain paths.
 - The config of the serving side can name archive folders. A caller can name some only when `serve` runs with `--allow-caller-roots`, and that flag cannot be combined with a restriction.
 - A request must arrive within 10 seconds.
 - If the config is not valid, or if a folder in a rule does not exist, `serve` refuses every request. The answer does not say why, because the reason can quote the config. Run `threadgrep config check` on that computer to see it.
+
+## What the caller learns
+
+A rule about folders or sources alone looks at each conversation by itself. The answer then says how many conversations and messages were searched in each tool, how many conversations are in other folders, and how many have no known folder.
+
+`--exclude-file`, `--strict`, `--only-login` and `--hide-parents` also check [what belongs together](#what-belongs-together). With any of them:
+
+- The answer has no totals, no number of excluded conversations and no warning that something could not be read or checked. It says only that these are withheld. A number that changes from one day to the next can show that something is hidden. `threadgrep sources` on the serving computer shows its owner what could not be read.
+- With `totals = true` in `[serve]`, the caller gets these numbers and warnings again.
+- A store that holds only hidden conversations gives the same answer as an empty one.
+- `serve` ignores the time limit in a request, and uses its own. If the time passes before everything is checked, it answers with an error and returns nothing. That error can come from hidden conversations that take long to read. If you see it, raise `max_seconds`.
+
+**The time of an answer can still show something.** A conversation can be hidden only by its tool text, its attachments or an older state. It is a candidate until these are read. A search for words in its visible messages, or `show` with its id, then takes longer than it would without the conversation. With many megabytes beside a transcript, that can be a large part of a second or more. Rules about folders, titles and visible messages decide earlier, and their difference is much smaller. The total time also grows with everything that is stored, hidden or not. threadgrep does not hide these differences.
+
+## What belongs together
+
+The subagents, forks and copies of a conversation can hold its text. With one of the four rules above, they are hidden when the conversation is hidden, for whatever reason, also when they ran in an allowed folder themselves.
+
+The other direction depends on the reason:
+
+| Why a subagent or a fork is hidden | The conversation that it came from |
+| --- | --- |
+| The exclusion list | Hidden |
+| Something of it is damaged or cannot be read | Hidden |
+| Its folder, its origin or its login | Stays visible. With `--hide-parents`, a subagent hides it |
+| `--no-archive` or `--no-subagents` | Stays visible |
+
+So without `--hide-parents`, a subagent in a forbidden folder or on a forbidden login leaves traces. The visible conversation that started it holds its task and its answer. A fork never hides its origin for its folder, origin or login, because nothing of the fork is in the origin.
+
+With a rule about folders or sources alone, each conversation counts by itself. A fork in an allowed folder is then visible, with the text that it copied, although its origin is in another folder. Add `--strict` if that is not what you want.
 
 ## Strict mode
 
@@ -87,17 +119,17 @@ A conversation is hidden in these cases:
 - Its thread in T3 Code was deleted or has no message left.
 - A record of it is damaged or cannot be read. This includes tool calls.
 
-What came out of a hidden conversation is hidden too: its subagents, forks and copies. A conversation stays visible when only a subagent of it is hidden for its folder or its origin. An unreadable record hides all that belongs together.
+What came out of a hidden conversation is hidden too, see [what belongs together](#what-belongs-together).
 
 `serve` refuses every request when something that it needs is missing:
 
 - The T3 Code database. It says which conversations of other tools belong together. If the computer has none, write `enabled = false` under `[sources.t3code]`.
-- The data of a source in `serve.sources`.
-- A root or an archive folder that the config names.
+- The folder where a source in `serve.sources` keeps its data. That it holds no conversation is no reason to refuse.
+- A root or an archive folder that the config names. If the name has `*` or `?`, at least one folder must match.
 
 `threadgrep config check` names what is missing.
 
-Strict mode hides much. Tools delete old sessions and work in folders that are removed later. The number in `LEFT OUT` shows how many conversations that affects.
+Strict mode hides much. Tools delete old sessions and work in folders that are removed later. To see how many conversations that affects, set `totals = true` for a while.
 
 ## Logins
 
@@ -111,12 +143,12 @@ claude:5f0c2f8e-0000-4000-8000-000000000001  me@example.com
 ~/.claude-work  work@example.com
 ```
 
-Name the file with `--login-of` or with `login_of`. In the config it can also be a command that prints such lines, as in `login_of = ["/usr/local/bin/logins", "--all"]`. The command runs for each request, without a shell and without the environment of the caller, and has 10 seconds. If the file or the command fails, every request is refused.
+Name the file with `--login-of` or with `login_of`. In the config it can also be a command that prints such lines, as in `login_of = ["/usr/local/bin/logins", "--all"]`. The command runs for each request, without a shell and without the environment of the caller, and has 10 seconds to print them and to end. The list must be a normal file, or the output of the command, of at most 64 MB. If the file or the command fails, every request is refused.
 
 - A line about a conversation counts more than a line about a folder.
 - When several logins are known for a conversation, all of them must be allowed.
 - A subagent without a login of its own has that of the conversation that started it.
-- The subagents, forks and copies of a conversation that is not allowed are hidden too. A conversation that started a subagent on another login stays visible, with the answer of that subagent in it.
+- The subagents, forks and copies of a conversation that is not allowed are hidden too. A conversation that started a subagent on another login stays visible, with the answer of that subagent in it, unless you add [`--hide-parents`](#what-belongs-together).
 
 ## Exclusion list
 
@@ -176,8 +208,8 @@ Name the file with `--exclude-file` in the forced command, or with `exclude_file
 - The title of a project in T3 Code counts as a title. Text files in the folder beside a transcript that has its name count as tool text. Claude Code keeps long tool results there.
 - In a [packed conversation](archives.md#packed-conversations), every file counts, and so does every older state of it. A word that is in another file than the transcript hides the whole conversation, also with `hide = "messages"`.
 - With a folder rule, a conversation without a known folder is hidden. A git worktree counts as part of its repository, as long as it still exists.
-- The answer holds one number: how many conversations were left out, wholly or in part. It counts what a title, a folder, a store or a visible message hides. It is the same for every request, so a caller cannot use it to test for a word. Subagents and copies are counted separately.
-- When only tool text, an attachment or another text that is never shown hides a conversation, the answer does not mention it at all. The number of conversations that were searched still includes it.
+- With [`totals = true`](#what-the-caller-learns), the answer holds the number of conversations that were left out, wholly or in part. It counts what a title, a folder, a store or a visible message hides. It is the same for every request, so a caller cannot use it to test for a word. Subagents and copies are counted separately. A source that the caller may not ask for does not count.
+- That number does not include a conversation that is hidden only by a text that is never shown, such as tool text or an attachment. The number of conversations that were searched does include it.
 - The order of the answer and its scores are the same as if the hidden conversations did not exist.
 
 ### When something cannot be read
@@ -189,15 +221,13 @@ What cannot be read cannot be checked. With an exclusion list, `serve` then hide
 - When the name does not tell them, or when a folder or a link cannot be read, all conversations of that tool are hidden.
 - A damaged record in a database hides the conversation that it belongs to. That includes a record of a tool call that is not complete JSON.
 
-Unless the damage is in a text that is never shown, the answer then has the warning that something could not be checked. Run `threadgrep sources` on the serving computer to see which file it is. Repair the file, or skip it with `exclude_files`.
+The caller is not told. With `totals = true`, the answer warns that something could not be checked, unless the damage is in a text that is never shown. Run `threadgrep sources` on the serving computer to see which file it is. Repair the file, or skip it with `exclude_files`.
 
 `serve` refuses every request, without a search, in these cases:
 
 - The list is missing, cannot be read, has a mistake or has no rule.
-- The time limit passes before all messages are read.
+- The time limit passes before everything is checked.
 - The database of T3 Code cannot be read. It says which conversations of other tools belong together, so nobody can know what to hide. A database that is not there at all stops the search only in [strict mode](#strict-mode).
-
-If the time limit passes later, the answer holds the conversations that were checked until then, and `incomplete` is `true`.
 
 ### Forks
 
@@ -220,22 +250,22 @@ Where the answer is no, a fork is judged by its own text, title and folder. The 
 
 - It does not follow `include` in the configuration of a repository. A folder that was deleted has no remotes any more. Strict mode hides its conversations.
 - It compares letters. A nickname, a translation, a misspelling, or a letter from another alphabet that looks the same is not found. Neither is a word inside an image.
-- It does not look at field names of only letters, digits and `_`, at ids, or at encoded data of 200 characters or more, such as a picture.
+- It does not look at field names of only letters, digits and `_`, at ids, or at encoded data of 200 characters or more, such as a picture. A long path is not encoded data. In a database, it does not look into a binary value that is not text.
 - It does not check sources that are switched off, or files that `exclude_files` skips. The caller gets nothing from them either, but a title or a word that is only there hides no copy elsewhere.
 - It cannot know that a damaged line said which other conversation started this one. That other conversation stays visible.
 - A conversation that a hidden one only mentions stays visible. So does text that somebody copied from a hidden conversation, unless it contains one of the words.
 - What belongs together is decided at the start of a request, and the text is read once more just before it is returned. A new subagent or fork that arrives in between, usually within seconds, can be missed for one answer.
-- Someone with two copies of an answer, from before and after a change, can see that something changed. The size of an answer and the time that it takes can also show this.
+- Someone with two copies of an answer, from before and after a change, can see that something changed. The size of an answer and [the time that it takes](#what-the-caller-learns) can also show this.
 
 ## How the folder rule decides
 
 A conversation records the folders that it ran in. threadgrep follows symlinks and `..` in each of them, and then compares. The conversation is allowed only when all its folders are inside an allowed folder.
 
-- A conversation without a recorded folder, or with a relative one, is left out and counted.
+- A conversation without a recorded folder, or with a relative one, is left out.
 - A folder that no longer exists is compared as it is written. threadgrep cannot know whether it was a symlink.
 - A damaged line cannot be read, so a folder that only this line names is not checked. With an exclusion list or in strict mode, the whole conversation is hidden instead.
 - A git worktree outside the allowed folder is outside, even when its repository is inside.
-- A subagent is judged by its own folders.
+- A subagent is judged by its own folders, and with some rules also by [the conversation that started it](#what-belongs-together).
 - With `--no-subagents`, a session that another program started counts as a run without a person, unless a thread of T3 Code names it. threadgrep recognizes such runs of Claude Code, Codex and T3 Code. For other tools, it knows only the subagents that they record.
 
 ## What this does not protect

@@ -180,7 +180,11 @@ fn coverage(hosts: &[HostReport], paint: &Paint) -> String {
         .iter()
         .filter_map(|h| {
             let c = h.coverage.as_ref()?;
-            Some(format!("{} ({} conversations, {} messages)", h.host, c.conversations, c.messages))
+            Some(if c.totals_withheld {
+                format!("{} (it does not tell how much)", h.host)
+            } else {
+                format!("{} ({} conversations, {} messages)", h.host, c.conversations, c.messages)
+            })
         })
         .collect();
     let list = if searched.is_empty() { "nothing".into() } else { searched.join(", ") };

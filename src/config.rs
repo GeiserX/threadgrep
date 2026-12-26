@@ -250,6 +250,12 @@ pub struct Serve {
     pub strict: bool,
     /// Subagents and runs without a person.
     pub subagents: bool,
+    /// Also hide a conversation when one of its subagents is hidden for its
+    /// folder, its origin or its login.
+    pub hide_parents: bool,
+    /// With `exclude_file`, `strict`, `logins` or `hide_parents`: tell the caller how much was
+    /// searched and left out, although this can show that something is hidden.
+    pub totals: bool,
     /// Patterns for the logins that a caller may see. Empty means all.
     pub logins: Vec<String>,
     /// Says which login a conversation belongs to.
@@ -299,6 +305,8 @@ impl Default for Serve {
             exclude_file: String::new(),
             strict: false,
             subagents: true,
+            hide_parents: false,
+            totals: false,
             logins: vec![],
             login_of: LoginOf::default(),
             variables: vec![],

@@ -454,6 +454,22 @@ impl Configured {
         own.filter(|root| !self.expanded(root, ctx).iter().any(|r| r.exists())).cloned().collect()
     }
 
+    /// True when the tool has a place for conversations here, also an empty one.
+    pub fn has_store(&self, ctx: &Ctx) -> bool {
+        let fixed = |file: &String| {
+            let parts = file.split('/').take_while(|part| !part.contains(['*', '?']));
+            parts.collect::<PathBuf>()
+        };
+        self.roots(ctx)
+            .iter()
+            .any(|(root, _)| root.is_file() || self.files.iter().any(|f| root.join(fixed(f)).exists()))
+    }
+
+    /// True when nothing on this computer matches the folder of an archive.
+    pub fn lacks_archive(&self, root: &Path, ctx: &Ctx) -> bool {
+        !self.expanded(root, ctx).iter().any(|r| r.exists())
+    }
+
     /// The folders that a root with `*` or `?` stands for. Each of them stays
     /// inside one folder name.
     fn expanded(&self, root: &Path, ctx: &Ctx) -> Vec<PathBuf> {

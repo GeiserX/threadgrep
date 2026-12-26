@@ -392,11 +392,14 @@ fn hear(db: &Connection, about: &About, id: &str, source: &str, ctx: &Ctx) -> ru
             _ => None,
         };
         for (i, column) in columns.iter().enumerate() {
-            let (ValueRef::Text(text) | ValueRef::Blob(text)) = row.get_ref(i)? else { continue };
+            let value = row.get_ref(i)?;
+            let (ValueRef::Text(text) | ValueRef::Blob(text)) = value else { continue };
             if text == id.as_bytes() {
                 continue;
             }
-            let (is_binary, text) = (text.contains(&0), String::from_utf8_lossy(text));
+            // A text can hold a NUL. Only a blob can be a picture or compressed.
+            let is_text = matches!(value, ValueRef::Text(_)) || std::str::from_utf8(text).is_ok();
+            let (is_binary, text) = (!is_text && text.contains(&0), String::from_utf8_lossy(text));
             // Nobody knows what the missing part of a damaged record said.
             if column.ends_with("_json") && !text.is_empty() && !crate::json::is_whole(&text) {
                 ctx.lose(format!("{source}:{id}"));

@@ -79,12 +79,13 @@ Times are UTC in ISO 8601, for example `2030-01-02T10:00:00.000Z`. A value that 
 | `more` | Matching messages that are not in `hits`. The words of the title count for every message, so a message can match without holding every word |
 | `hosts` | Every computer that was asked |
 | `ok` | `false` when that computer was not searched. `reason` and `code` say why, and `warnings` may say more |
-| `incomplete` | `true` when a time limit ended the search early |
+| `incomplete` | `true` when a time limit ended the search early. A computer that withholds its totals answers with an error instead |
 | `outside_folder`, `unknown_folder` | Conversations that a folder rule of that computer left out |
 | `excluded` | Conversations that an exclusion list of that computer hides, wholly or in part, for something that a search could show. The two numbers above are then 0 |
+| `totals_withheld` | `true` when that computer does not tell how much it searched. All numbers are then 0, `sources` is empty, and there is no warning when something could not be read or checked. Otherwise the field is absent |
 | `warnings` | What could not be read there: `source`, `message`, `count` and, when it may be shown, one `example` path |
 
-Before you conclude that something was never discussed, check that every host has `ok: true` and `incomplete: false`, and read the warnings.
+Before you conclude that something was never discussed, check that every host has `ok: true` and `incomplete: false`, and read the warnings. A computer with `totals_withheld: true` has rules about what it shows, and does not say whether it left something out.
 
 ## `threadgrep --json show REF`
 
@@ -124,7 +125,7 @@ The caller sends one line and gets one line back. The smallest request is:
 | `subagents`, `hidden` | True or false | `false` |
 | `limit`, `hits` | Conversations, and hits for each | 10, 3 |
 | `snippet_chars`, `title_chars` | Lengths | 260, 100 |
-| `seconds` | Time limit. The serving side can set a lower one | `null` |
+| `seconds` | Time limit. The serving side can set a lower one. It ignores this field when it [checks what belongs together](security.md#what-the-caller-learns) | `null` |
 | `scoring`, `language` | The sections of the config with the same names | The defaults |
 | `archives` | Archive folders on the serving side. Usually refused, see [security](security.md) | `[]` |
 

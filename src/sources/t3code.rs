@@ -316,6 +316,9 @@ fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>
             for i in 6..9 {
                 row.get::<_, Option<String>>(i).unwrap_or_default().iter().for_each(|other| c.relate(other));
             }
+            // A delegated thread can name the one that started it only there.
+            let delegated = row.get::<_, Option<String>>(8).unwrap_or_default();
+            c.parent = c.parent.or(delegated.filter(|_| c.subagent).map(|p| format!("{ID}:{p}")));
             c.gone = row.get(9)?;
             c.logins.extend(row.get::<_, Option<String>>(10).unwrap_or_default());
             c.titles.extend(row.get::<_, Option<String>>(11).unwrap_or_default());

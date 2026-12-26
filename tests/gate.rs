@@ -3,7 +3,7 @@
 //! invented.
 
 mod common;
-use common::{Home, claude, whole_t3};
+use common::{Home, TOTALS, claude, whole_t3};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -79,10 +79,13 @@ fn a_file_that_cannot_be_read_hides_all_that_it_can_belong_to() {
         lock(&home, ".claude/projects/p/s1.jsonl", 0);
         assert_eq!(found(&home, TERM), rest, "the file");
         let list = home.path("exclude.toml").display().to_string();
-        let (v, _) = home.serve(&["--exclude-file", &list], &search(&["lantern"]));
+        let (v, _) = home.serve(&[&TOTALS[..], &["--exclude-file", &list]].concat(), &search(&["lantern"]));
         let warnings = v["search"]["searched"]["warnings"].to_string();
         assert!(warnings.contains("could not be read to check what may be shown"), "{warnings}");
         assert!(!warnings.contains("s1"), "a restricted caller learns no name: {warnings}");
+        // That something is there at all is only told when the owner wants it.
+        let (v, _) = home.serve(&["--exclude-file", &list], &search(&["lantern"]));
+        assert_eq!(v["search"]["searched"]["warnings"], json!([]));
         // Here, the owner sees which file it is.
         assert!(home.run(&["sources"]).out.contains("s1.jsonl"));
         lock(&home, ".claude/projects/p/s1.jsonl", 0o644);
@@ -536,7 +539,7 @@ fn a_deleted_thread_is_not_counted() {
     let home = site();
     threads(&home, "update orchestration_v2_projection_threads set deleted_at = '2030-01-03'");
     let list = home.write("exclude.toml", TERM).display().to_string();
-    let v = home.serve(&["--exclude-file", &list], &search(&["lantern"])).0;
+    let v = home.serve(&[&TOTALS[..], &["--exclude-file", &list]].concat(), &search(&["lantern"])).0;
     assert_eq!(v["search"]["searched"]["excluded"], 1, "only the session itself: {v:#}");
 }
 
@@ -810,12 +813,7 @@ fn the_answer_is_the_same_as_if_the_hidden_ones_did_not_exist() {
         json!({"since": 4_000_000_000_000_i64}),
         json!({"role": "assistant"}),
     ] {
-        let (mut a, mut b) = (answer(&with, RULES, more.clone()), answer(&without, RULES, more.clone()));
-        for v in [&mut a, &mut b] {
-            for key in ["excluded", "conversations", "messages", "sources"] {
-                v["search"]["searched"][key].take();
-            }
-        }
+        let (a, b) = (answer(&with, RULES, more.clone()), answer(&without, RULES, more.clone()));
         assert_eq!(a, b, "{more}");
     }
     let numbers = |v: &mut Value| v["search"]["searched"].take();

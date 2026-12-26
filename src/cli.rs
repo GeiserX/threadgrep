@@ -181,6 +181,10 @@ struct ServeArgs {
     /// Never answer about subagents and runs without a person
     #[arg(long)]
     no_subagents: bool,
+    /// Also leave out a conversation when one of its subagents is left out for its
+    /// folder, its origin or its login
+    #[arg(long)]
+    hide_parents: bool,
     /// Answer only about conversations of this login. * stands for any text. Can
     /// be repeated
     #[arg(long, value_name = "LOGIN")]
@@ -342,6 +346,7 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             flags.word(a.exclude_file.as_ref(), "serve.exclude_file", "--exclude-file");
             flags.on(a.strict, "serve.strict", true, "--strict");
             flags.on(a.no_subagents, "serve.subagents", false, "--no-subagents");
+            flags.on(a.hide_parents, "serve.hide_parents", true, "--hide-parents");
             flags.list(&a.only_login, "serve.logins", "--only-login");
             flags.word(a.login_of.as_ref(), "serve.login_of", "--login-of");
             flags.word(a.max_seconds.map(|n| n as i64), "serve.max_seconds", "--max-seconds");
