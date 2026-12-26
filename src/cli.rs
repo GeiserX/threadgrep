@@ -198,6 +198,9 @@ struct ServeArgs {
     /// Accept archive folders that the caller names. Only without restrictions
     #[arg(long)]
     allow_caller_roots: bool,
+    /// Let a request bring rules of its own, which hide more in its answer
+    #[arg(long)]
+    allow_caller_rules: bool,
 }
 
 fn date(text: &str) -> Result<i64, String> {
@@ -322,6 +325,9 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
                 if !loaded.settings.serve.exclude_file.is_empty() {
                     Exclusions::load(Some(&loaded.settings.serve.exclude_file), None, &env)?;
                 }
+                for path in loaded.settings.hosts.iter().filter_map(|h| h.rules.as_ref()) {
+                    Exclusions::load(Some(path), None, &env)?;
+                }
                 Logins::load(&loaded.settings.serve, &env)?;
                 let missing = gate::missing(&loaded.settings, &context(&loaded.settings, &env));
                 if !missing.is_empty() {
@@ -365,7 +371,8 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             {
                 return Err("--allow-caller-roots cannot be used together with a restriction".into());
             }
-            let options = serve::Options { allow_caller_roots: a.allow_caller_roots };
+            let options =
+                serve::Options { allow_caller_roots: a.allow_caller_roots, allow_caller_rules: a.allow_caller_rules };
             Ok((serve::run(loaded, &options, own), String::new()))
         }
     }
@@ -454,9 +461,9 @@ fn search(a: &SearchArgs, settings: &Settings, env: &Env) -> Result<(u8, String)
         archives: vec![],
     };
     let (here, hosts) = places(settings, &a.host, s.local)?;
-    let wire = Request { version: VERSION, search: Some(request.clone()), show: None };
+    let wire = Request { version: VERSION, rules: None, search: Some(request.clone()), show: None };
     let (own, others) = std::thread::scope(|scope| {
-        let others = scope.spawn(|| remote::ask_all(settings, &hosts, &wire));
+        let others = scope.spawn(|| remote::ask_all(settings, env, &hosts, &wire));
         let own = here.then(|| {
             let ctx = context(settings, env);
             Engine { settings, policy: &Policy::default(), ctx: &ctx }.search(&request)
@@ -525,8 +532,8 @@ fn show(a: &ShowArgs, settings: &Settings, env: &Env) -> Result<(u8, String), St
     let (_, hosts) = places(settings, a.host.as_slice(), true)?;
     let (name, answer) = match hosts.first() {
         Some(host) => {
-            let wire = Request { version: VERSION, search: None, show: Some(request) };
-            let answer = remote::ask(settings, host, &wire).and_then(|r| r.show.ok_or_else(empty));
+            let wire = Request { version: VERSION, rules: None, search: None, show: Some(request) };
+            let answer = remote::ask(settings, env, host, &wire).and_then(|r| r.show.ok_or_else(empty));
             (host.name.as_str(), answer)
         }
         None => {

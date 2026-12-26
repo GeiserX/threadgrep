@@ -240,3 +240,24 @@ fn a_host_cannot_choose_what_a_link_opens() {
         assert!(link_of(bad).is_null(), "{bad}");
     }
 }
+
+#[test]
+fn rules_for_a_host_are_sent_on_stdin_or_it_is_not_asked() {
+    let (me, desktop) = fleet("[[hosts]]\nname = \"desktop\"\nrules = \"~/private.toml\"\n");
+    desktop.claude("d2", "/work/shop", &["cart of Juniper Bay"]);
+    let serve = format!("'{}' serve --home '{}'", env!("CARGO_BIN_EXE_threadgrep"), desktop.dir.path().display());
+    ssh(&me, &format!("case \"$*\" in *--allow-caller-rules*) exec {serve} --allow-caller-rules;; esac; exec {serve}"));
+    let run = me.run(&["cart"]);
+    assert!(run.out.contains("NOT SEARCHED: desktop: rules of this host"), "{run:?}");
+    assert!(!me.path("log").exists(), "nothing was sent");
+    me.write("private.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n");
+    let run = me.run(&["cart"]);
+    assert!(run.out.contains("claude:d1") && !run.out.contains("claude:d2"), "{run:?}");
+    assert_eq!(me.run(&["show", "--host", "desktop", "claude:d2"]).code, 1);
+    let log = std::fs::read_to_string(me.path("log")).unwrap();
+    assert!(log.contains("serve --allow-caller-rules\n") && !log.contains("uniper"), "{log}");
+    me.write("private.toml", "[[terms]]\npatterns = [\"(Juniper\"]\n");
+    let run = me.run(&["cart"]);
+    assert!(run.out.contains("NOT SEARCHED: desktop: rules: terms section 1, patterns, number 1"), "{run:?}");
+    assert!(!run.out.contains("uniper"), "{run:?}");
+}

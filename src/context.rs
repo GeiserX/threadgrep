@@ -152,6 +152,8 @@ pub struct Ctx {
     list: Option<Arc<Exclusions>>,
     /// All that is stored must be readable, also without a list.
     pub strict: bool,
+    /// The database was already heard, all at once.
+    pub is_told: bool,
     notes: Mutex<Notes>,
 }
 
@@ -167,6 +169,7 @@ impl Ctx {
             stopped: Arc::default(),
             list: None,
             strict: false,
+            is_told: false,
             notes: Mutex::default(),
         }
     }
@@ -183,6 +186,7 @@ impl Ctx {
             stopped: self.stopped.clone(),
             list: self.list.clone(),
             strict: self.strict,
+            is_told: false,
             notes: Mutex::default(),
         }
     }
@@ -283,6 +287,20 @@ impl Ctx {
         }
     }
 
+    /// Takes over what several conversations of a database told, or one of them.
+    pub fn absorb(&self, part: &Ctx, id: Option<&str>) {
+        let (lost, heard) = {
+            let part = part.notes();
+            let one = |id: &str| part.heard_by_id.get(id).map(|h| (id.to_owned(), h.clone()));
+            let all = || part.heard_by_id.iter().map(|(id, h)| (id.clone(), h.clone())).collect();
+            (part.lost.clone(), id.map_or_else(all, |id| one(id).into_iter().collect::<Vec<_>>()))
+        };
+        let mut notes = self.notes();
+        notes.lost.unit |= lost.unit;
+        notes.lost.add(lost);
+        heard.into_iter().for_each(|(id, h)| notes.heard_by_id.entry(id).or_default().add(h));
+    }
+
     /// The record on this line only gives a title, so it belongs to no message.
     pub fn title_at(&self, line: u64) {
         if self.list.is_some() {
@@ -300,6 +318,13 @@ impl Ctx {
     /// Only what was heard about this conversation by its id.
     pub fn heard_about(&self, id: &str) -> Heard {
         self.notes().heard_by_id.get(id).cloned().unwrap_or_default()
+    }
+
+    /// The conversations that these rules hide whatever their folders are.
+    pub fn surely_hidden(&self) -> Vec<String> {
+        let Some(list) = &self.list else { return vec![] };
+        let notes = self.notes();
+        notes.heard_by_id.iter().filter(|(_, h)| list.hides_anywhere(h)).map(|(id, _)| id.clone()).collect()
     }
 
     pub fn follow(&self, from: PathBuf, to: PathBuf) {

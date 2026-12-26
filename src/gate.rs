@@ -9,12 +9,13 @@ use crate::config::Settings;
 use crate::context::{Ctx, Lost};
 use crate::engine::{Engine, Job};
 use crate::exclude::{Exclusions, Left};
+use crate::facts::{Before, Facts};
 use crate::model::Conversation;
 use crate::policy::Policy;
 use crate::protocol::{Code, Failure};
 use crate::sources::{self, Adapter, Ask, Configured, Link, Place, Unit};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -68,12 +69,16 @@ pub struct Gate<'a> {
     pub links: HashMap<String, Vec<Link>>,
     /// For each source, where links lead to, with the places of these links.
     aliases: Vec<HashMap<PathBuf, Vec<PathBuf>>>,
+    /// Deleted worktrees that a tool made, with the folder of their project.
+    worktrees: BTreeMap<PathBuf, String>,
     lost: Lost,
     /// Something could not be read, so more is hidden than the list names.
     pub has_holes: bool,
     /// A folder or a file cannot be read, and nobody knows whose it is. That says
     /// nothing about a single conversation, so the caller may know it.
     pub has_unknown: bool,
+    /// Not with totals: these count the messages.
+    facts: Option<Facts>,
     families: Families,
     /// For each family, its records as a job and an id.
     members: HashMap<usize, Vec<(usize, String)>>,
@@ -137,6 +142,24 @@ fn is_known(folder: &str) -> bool {
     path.is_absolute() && path.is_dir()
 }
 
+/// The worktrees that are gone and whose project is still there and beyond doubt:
+/// every record of the path names the same one, and no project was in it.
+fn deleted_worktrees(adapter: &dyn Adapter, units: &[Unit], ctx: &Ctx) -> BTreeMap<PathBuf, String> {
+    let mut all: BTreeMap<PathBuf, HashSet<Option<String>>> = BTreeMap::new();
+    for (path, root) in units.iter().flat_map(|u| adapter.worktrees(u, ctx)) {
+        all.entry(path.into()).or_default().insert(root);
+    }
+    let projects: Vec<PathBuf> = units.iter().flat_map(|u| adapter.projects(u, ctx)).map(PathBuf::from).collect();
+    let is_gone = |path: &Path| path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let is_plain = |path: &Path| path.is_absolute() && !path.components().any(|c| c == Component::ParentDir);
+    all.retain(|path, _| is_plain(path) && is_gone(path) && !projects.iter().any(|p| p.starts_with(path)));
+    let only = |roots: HashSet<Option<String>>| {
+        let mut roots = roots.into_iter();
+        roots.next().flatten().filter(|root| roots.next().is_none() && is_known(root))
+    };
+    all.into_iter().filter_map(|(path, roots)| Some((path, only(roots)?))).collect()
+}
+
 impl<'a> Gate<'a> {
     /// Finds everything there is to read. With `only`, nothing but that source.
     pub fn new(engine: &Engine<'a>, only: Option<&str>) -> Result<Self, Failure> {
@@ -163,9 +186,13 @@ impl<'a> Gate<'a> {
             older: vec![],
             links: HashMap::new(),
             aliases: vec![],
+            worktrees: BTreeMap::new(),
             lost: Lost::default(),
             has_holes: false,
             has_unknown: false,
+            facts: Some(engine.settings.serve.cache.as_str())
+                .filter(|folder| is_guarded && !policy.totals && !folder.is_empty())
+                .and_then(|folder| Facts::open(folder, ctx)),
             families: Families::default(),
             members: HashMap::new(),
             absent: HashMap::new(),
@@ -186,6 +213,7 @@ impl<'a> Gate<'a> {
                 for link in units.iter().flat_map(|u| s.adapter.links(u, &ctx)) {
                     gate.links.entry(link.inner.clone()).or_default().push(link);
                 }
+                gate.worktrees.append(&mut deleted_worktrees(&*s.adapter, &units, &ctx));
             }
             gate.older.push(sources::take_older(s, &mut units, &ctx));
             let missed = ctx.lost();
@@ -211,10 +239,12 @@ impl<'a> Gate<'a> {
 
     /// Reads every conversation once, without tool text. What this learns, and
     /// the time it takes, say nothing about the request. `visit` gets each one
-    /// that the policy allows and the list does not hide, with its source and file.
+    /// that the policy allows and the list does not hide, with its source and file,
+    /// except those that are not `wanted`, when they are in `facts`.
     pub fn survey<T: Send>(
         &mut self,
         hidden: bool,
+        wanted: impl Fn(&Conversation) -> bool + Sync,
         new: impl Fn() -> T + Sync,
         visit: impl Fn(&Job, Conversation, Left, &mut T) + Sync,
     ) -> Result<Vec<T>, Failure> {
@@ -239,7 +269,20 @@ impl<'a> Gate<'a> {
                         let adapter = &self.all[*source].adapter;
                         let files = ways_to(unit.file(), &self.aliases[*source]);
                         let first = records.len();
+                        let facts = self.facts.as_ref().filter(|_| adapter.is_one_file() && unit.pack.is_none());
+                        let known = facts.and_then(|f| f.get(adapter.id(), unit));
+                        if let Some(known) = known.filter(|all| !all.iter().any(&wanted)) {
+                            records.extend(known.into_iter().map(|mut c| self.record(number, &mut c, &files)));
+                            continue;
+                        }
+                        let before = facts.and_then(|_| Before::new(&unit.path));
+                        let mut learned = Vec::new();
                         sources::read(&**adapter, unit, &ask, &ctx, &mut |mut c| {
+                            if facts.is_some() {
+                                let messages = std::mem::take(&mut c.messages);
+                                learned.push(c.clone());
+                                c.messages = messages;
+                            }
                             let record = self.record(number, &mut c, &files);
                             let shown = record.left != Left::Nothing && !record.gone && !record.refused;
                             let left = record.left;
@@ -248,6 +291,9 @@ impl<'a> Gate<'a> {
                                 visit(job, c, left, &mut own);
                             }
                         });
+                        if let Some(facts) = facts {
+                            facts.put(adapter.id(), unit, before, learned, &ctx);
+                        }
                         // Only now everything in the file is known.
                         let missed = self.missed(&**adapter, unit, &ctx);
                         if missed.unit {
@@ -277,6 +323,9 @@ impl<'a> Gate<'a> {
                 Code::Broken,
                 "the time limit passed before it was checked what may be shown, so nothing was searched",
             ));
+        }
+        if let Some(facts) = self.facts.take() {
+            facts.save();
         }
         let (parts, lost, holes, has_unknown) = results.into_inner().unwrap_or_else(|e| e.into_inner());
         let (records, own): (Vec<Vec<Record>>, Vec<T>) = parts.into_iter().unzip();
@@ -382,12 +431,34 @@ impl<'a> Gate<'a> {
         out
     }
 
+    /// The folder of the project, for a folder in a deleted worktree.
+    fn project(&self, folder: &str) -> Option<&String> {
+        let folder = Path::new(folder);
+        let is_plain = !folder.components().any(|c| c == Component::ParentDir);
+        folder.ancestors().filter(|_| is_plain).find_map(|a| self.worktrees.get(a))
+    }
+
+    /// A deleted worktree is a part of its project, so the list judges both folders.
+    fn add_projects(&self, c: &mut Conversation) {
+        let projects: Vec<&String> = c.folders.iter().filter_map(|f| self.project(f)).collect();
+        projects.into_iter().for_each(|p| c.add_folder(p));
+    }
+
+    /// What a rule about folders judges: a project in the place of its worktree.
+    fn in_projects(&self, c: &Conversation) -> Conversation {
+        let mut out = Conversation::new(&*c.source, &*c.id);
+        out.archived = c.archived;
+        c.folders.iter().for_each(|f| out.add_folder(self.project(f).unwrap_or(f)));
+        out
+    }
+
     /// Whether it breaks a rule about folders or logins by itself, and whether
     /// its login is not known.
     fn is_barred(&self, c: &Conversation, links: &[Link], files: &[PathBuf]) -> (bool, bool) {
         let told: Vec<&str> = links.iter().map(|l| l.login.as_str()).collect();
         let allowed = self.policy.logins.as_ref().map(|l| l.allows(c, files, &told));
-        let is_lost = self.policy.strict && (c.folders.is_empty() || !c.folders.iter().all(|f| is_known(f)));
+        let is_lost = self.policy.strict
+            && (c.folders.is_empty() || !c.folders.iter().all(|f| is_known(f) || self.project(f).is_some()));
         (is_lost || allowed == Some(Some(false)), allowed == Some(None))
     }
 
@@ -399,8 +470,10 @@ impl<'a> Gate<'a> {
         let mut names = vec![c.key()];
         names.extend(c.aliases.iter().chain(&c.parent).chain(&c.family).cloned());
         let link = known.iter().rfind(|l| !l.deleted);
-        let refused = self.policy.check(c).is_err() || !self.policy.admits(c, link);
-        let is_mild = self.policy.check_folders(c).is_ok();
+        self.add_projects(c);
+        let judged = self.in_projects(c);
+        let refused = self.policy.check(&judged).is_err() || !self.policy.admits(c, link);
+        let is_mild = self.policy.check_folders(&judged).is_ok();
         let is_agent = c.subagent || link.is_some_and(|l| l.subagent);
         let mut origins: Vec<String> = c.parent.iter().chain(&c.family).cloned().collect();
         origins.extend(known.iter().map(|l| l.outer.clone()));
@@ -443,7 +516,11 @@ impl<'a> Gate<'a> {
 
     /// The conversations of other tools that a thread drives which still exists.
     pub fn live_links(&self) -> HashMap<String, Link> {
-        let live = |links: &Vec<Link>| links.iter().rfind(|l| !l.deleted).map(|l| (l.inner.clone(), l.clone()));
+        let live = |links: &Vec<Link>| {
+            let mut link = links.iter().rfind(|l| !l.deleted)?.clone();
+            link.folder = link.folder.map(|f| self.project(&f).cloned().unwrap_or(f));
+            Some((link.inner.clone(), link))
+        };
         self.links.values().filter_map(live).collect()
     }
 
@@ -483,6 +560,7 @@ impl<'a> Gate<'a> {
         work.sort_by_key(|(_, job, _)| std::cmp::Reverse(self.jobs[*job].1.size));
         let closed: Vec<AtomicBool> = families.iter().map(|_| AtomicBool::new(false)).collect();
         let done: Vec<Mutex<Vec<T>>> = families.iter().map(|_| Mutex::default()).collect();
+        let told = self.told(&work, &closed);
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..self.threads.min(work.len()).max(1) {
@@ -498,10 +576,10 @@ impl<'a> Gate<'a> {
                             family,
                             *source,
                             unit,
-                            id,
+                            (id, told.get(job)),
                             Some(&mut |c, left| visit(&self.jobs[*job], c, left, &mut own)),
                         );
-                        if is_clear && older.all(|unit| self.is_clear(family, *source, unit, id, None)) {
+                        if is_clear && older.all(|unit| self.is_clear(family, *source, unit, (id, None), None)) {
                             done[*at].lock().unwrap_or_else(|e| e.into_inner()).push(own);
                         } else {
                             closed[*at].store(true, Ordering::Relaxed);
@@ -512,6 +590,33 @@ impl<'a> Gate<'a> {
         });
         let done = done.into_iter().map(|d| d.into_inner().unwrap_or_else(|e| e.into_inner()));
         done.zip(closed).map(|(d, closed)| (!closed.into_inner()).then_some(d)).collect()
+    }
+
+    /// What the databases say about all the conversations in `work`, by job, where
+    /// reading it at once is faster. It closes the families that it hides, and it
+    /// stops when hardly any is left.
+    fn told(&self, work: &[(usize, usize, &str)], closed: &[AtomicBool]) -> HashMap<usize, Ctx> {
+        let mut jobs: HashMap<usize, HashMap<&str, Vec<usize>>> = HashMap::new();
+        for (at, job, id) in work {
+            jobs.entry(*job).or_default().entry(id).or_default().push(*at);
+        }
+        let mut told = HashMap::new();
+        for (job, owners) in jobs {
+            let ((source, unit), ctx) = (&self.jobs[job], self.quiet.one());
+            let is_closed = |at: &usize| closed[*at].load(Ordering::Relaxed);
+            let left = |part: &Ctx| {
+                let hidden = part.surely_hidden();
+                for at in hidden.iter().filter_map(|id| owners.get(id.as_str())).flatten() {
+                    closed[*at].store(true, Ordering::Relaxed);
+                }
+                owners.values().filter(|families| !families.iter().all(is_closed)).count()
+            };
+            let ids = owners.keys().map(|id| (*id).to_owned()).collect();
+            if self.all[*source].adapter.hear_all(unit, &ids, &ctx, &left) {
+                told.insert(job, ctx);
+            }
+        }
+        told
     }
 
     /// True when the time limit ended a check.
@@ -526,11 +631,13 @@ impl<'a> Gate<'a> {
         family: usize,
         source: usize,
         unit: &Unit,
-        id: &str,
+        (id, told): (&str, Option<&Ctx>),
         mut visit: Option<&mut dyn FnMut(Conversation, Left)>,
     ) -> bool {
         let adapter = &self.all[source].adapter;
-        let ctx = self.quiet.one();
+        let mut ctx = self.quiet.one();
+        ctx.is_told = told.is_some();
+        told.into_iter().for_each(|told| ctx.absorb(told, Some(id)));
         let ask = Ask {
             hidden: true,
             subagents: true,
@@ -563,13 +670,15 @@ impl<'a> Gate<'a> {
             let known = self.links.get(&c.key()).map_or(&[][..], Vec::as_slice);
             c.archived |= unit.place == Place::Archive || known.iter().any(|l| l.archived && !l.deleted);
             let titles: Vec<&str> = known.iter().filter_map(|l| l.title.as_deref()).collect();
+            self.add_projects(&mut c);
+            let judged = self.in_projects(&c);
             let (is_barred, is_nobody) = self.is_barred(&c, known, &files);
             let is_agent = c.id != id;
             let counts = if is_agent { self.policy.hide_parents } else { visit.is_none() };
             if counts
                 && (is_barred
                     || is_nobody && !is_agent
-                    || self.policy.check_folders(&c).is_err()
+                    || self.policy.check_folders(&judged).is_err()
                     || !c.parent.iter().chain(&c.family).all(is_ours))
             {
                 return false;
@@ -577,7 +686,7 @@ impl<'a> Gate<'a> {
             // Asked again, because it can have moved since the survey, and before a
             // rule takes the folder away.
             let is_open = self.is_open(&c.key())
-                && self.policy.check(&c).is_ok()
+                && self.policy.check(&judged).is_ok()
                 && self.policy.admits(&c, known.iter().rfind(|l| !l.deleted))
                 && !is_barred;
             let mut left = Left::All;

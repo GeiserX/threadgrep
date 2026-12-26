@@ -6,9 +6,11 @@
 
 use crate::context::Env;
 use crate::model::{Conversation, Message, Role};
+use crate::needles::needles;
 use crate::policy::resolve;
 use crate::squeeze::{entity_end, is_accent, may_have, squeeze};
 use crate::{glob, json, text};
+use memchr::memmem::Finder;
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -16,7 +18,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use unicode_normalization::UnicodeNormalization;
 
 const MAX_GIT_CONFIG: u64 = 1 << 20;
 /// How often a text can be escaped. A link that went through several tools has a few
@@ -242,18 +243,44 @@ fn without_code(text: &str) -> Option<Cow<'_, str>> {
 /// Capitals, small letters and digits take turns, unlike in words. In encoded
 /// data, about 62 of 100 neighbours are of different kinds.
 fn is_random(text: &str) -> bool {
-    let kind = |b: &u8| (b.is_ascii_uppercase(), b.is_ascii_lowercase(), b.is_ascii_digit());
-    let pairs = text.as_bytes().windows(2).filter(|w| w.iter().all(u8::is_ascii_alphanumeric));
-    let (mut all, mut turns) = (0usize, 0usize);
-    for pair in pairs {
-        all += 1;
-        turns += usize::from(kind(&pair[0]) != kind(&pair[1]));
+    /// The kind of each byte, and 0 for anything else. Long data makes this worth it.
+    const KIND: [u8; 256] = {
+        let mut kinds = [0; 256];
+        let mut b = 0;
+        while b < 256 {
+            let c = b as u8;
+            kinds[b] =
+                c.is_ascii_uppercase() as u8 | (c.is_ascii_lowercase() as u8) << 1 | (c.is_ascii_digit() as u8) << 2;
+            b += 1;
+        }
+        kinds
+    };
+    let (mut all, mut turns, mut last) = (0usize, 0usize, 0);
+    for b in text.bytes() {
+        let kind = KIND[usize::from(b)];
+        let is_pair = (last != 0) & (kind != 0);
+        all += usize::from(is_pair);
+        turns += usize::from(is_pair & (kind != last));
+        last = kind;
     }
     turns * 5 >= all * 2 && all > 0
 }
 
+/// Letters without which no word and no pattern of some rules is in a text.
+struct Signs<'a> {
+    all: Vec<&'a Finder<'static>>,
+    /// One of the patterns has none.
+    is_blind: bool,
+}
+
+impl Signs<'_> {
+    fn may_be_in(&self, text: &str, is_json: bool) -> bool {
+        self.is_blind || !self.all.is_empty() && may_have(text, is_json, &self.all)
+    }
+}
+
 struct Term {
-    find: memchr::memmem::Finder<'static>,
+    find: Finder<'static>,
     whole: bool,
 }
 
@@ -267,33 +294,34 @@ impl Term {
                 if whole { "" } else { ", or 2 with whole_words = true" }
             ));
         }
-        Ok(Self { find: memchr::memmem::Finder::new(low.as_bytes()).into_owned(), whole })
+        Ok(Self { find: Finder::new(low.as_bytes()).into_owned(), whole })
     }
 
     /// `low` is the squeezed text.
     fn is_in(&self, text: &str, low: &str) -> bool {
-        self.find.find(low.as_bytes()).is_some() && (!self.whole || self.stands_alone(text))
+        self.find.find(low.as_bytes()).is_some() && (!self.whole || self.stands_alone(text, low))
     }
 
     /// The match starts and ends where a word of the original text does.
-    fn stands_alone(&self, text: &str) -> bool {
-        let mut low = String::with_capacity(text.len());
+    fn stands_alone(&self, text: &str, low: &str) -> bool {
         // Places in `low` where the original has something between the letters.
         let mut gaps = vec![0];
+        let mut len = 0;
         for c in text.chars() {
-            let before = low.len();
-            low.push_str(&squeeze(c.encode_utf8(&mut [0; 4])));
-            let joins = low.len() > before || is_accent(c);
-            if !joins && gaps.last() != Some(&before) {
+            let before = len;
+            len += match c.is_ascii() {
+                true => usize::from(c.is_ascii_alphanumeric()),
+                false => squeeze(c.encode_utf8(&mut [0; 4])).len(),
+            };
+            if len == before && !is_accent(c) && gaps.last() != Some(&before) {
                 gaps.push(before);
             }
         }
         gaps.push(low.len());
-        let gap = |at: usize| gaps.binary_search(&at).is_ok();
-        let len = self.find.needle().len();
-        (0..low.len())
-            .filter(|&at| gap(at))
-            .any(|at| low.as_bytes()[at..].starts_with(self.find.needle()) && gap(at + len))
+        let size = self.find.needle().len();
+        // Words can overlap, so each place is looked at by itself.
+        let starts = gaps.iter().filter(|at| low.as_bytes()[**at..].starts_with(self.find.needle()));
+        starts.into_iter().any(|at| gaps.binary_search(&(at + size)).is_ok())
     }
 }
 
@@ -501,6 +529,11 @@ pub struct Exclusions {
     rules: Vec<TermRule>,
     /// The patterns of all rules, so that a text is read once for all of them.
     patterns: RegexSet,
+    /// Without any of these, no pattern can match. `None` when one of the patterns
+    /// has none, so that all are always asked.
+    needles: Option<Vec<Finder<'static>>>,
+    /// All the words and all the needles, to find out in one go that there is none.
+    any: Regex,
     hidden_text: bool,
     /// Folders are looked up on disk, and many conversations share one.
     known: Mutex<HashMap<String, Option<Forms>>>,
@@ -596,7 +629,17 @@ impl Exclusions {
         }
         let size = PATTERN_SIZE.saturating_mul(patterns.len().max(1));
         let set = RegexSetBuilder::new(&patterns).case_insensitive(true).size_limit(size).build();
+        let needles = patterns.iter().map(|p| needles(p)).collect::<Option<Vec<_>>>();
+        let needles: Option<Vec<Finder>> =
+            needles.map(|all| all.concat().iter().map(|n| Finder::new(n).into_owned()).collect());
+        let words = rules.iter().flat_map(|r| &r.terms).map(|t| &t.find);
+        let all = words.chain(needles.iter().flatten()).map(|f| String::from_utf8_lossy(f.needle()));
+        // They have only letters and digits. Without any, this finds nothing at all.
+        let all = std::iter::once(r"[^\s\S]".into()).chain(all).collect::<Vec<_>>().join("|");
+        let any = RegexBuilder::new(&all).size_limit(PATTERN_SIZE.max(all.len() * 64)).build();
         Ok(Self {
+            any: any.map_err(|_| "the list is too large")?,
+            needles,
             patterns: set.map_err(|_| "the patterns are too large together")?,
             folders: folders("folders", &file.folders)?,
             titles,
@@ -654,20 +697,30 @@ impl Exclusions {
         Some(out)
     }
 
+    /// What to look for first, for these rules.
+    fn signs(&self, rules: &[usize]) -> Signs<'_> {
+        let mut all: Vec<_> = rules.iter().flat_map(|i| &self.rules[*i].terms).map(|t| &t.find).collect();
+        let has_patterns = rules.iter().any(|i| !self.rules[*i].patterns.is_empty());
+        if has_patterns {
+            all.extend(self.needles.iter().flatten());
+        }
+        Signs { all, is_blind: has_patterns && self.needles.is_none() }
+    }
+
     /// Which of these rules find something in a text, whatever escapes it has.
-    /// `None` when it has too many levels of them. Without `words`, the caller knows
-    /// that there is no word in it, and only the patterns are asked.
-    fn find(&self, text: &str, rules: &[usize], words: bool) -> Option<BTreeSet<usize>> {
+    /// `None` when it has too many levels of them.
+    fn find(&self, text: &str, rules: &[usize]) -> Option<BTreeSet<usize>> {
         let mut found = BTreeSet::new();
         let has_patterns = rules.iter().any(|i| !self.rules[*i].patterns.is_empty());
         let is_clear = readings(text, &mut |text| {
-            if words {
-                let low = squeeze(text);
+            let low = squeeze(text);
+            let is_near = self.any.is_match(&low);
+            if is_near {
                 found.extend(rules.iter().filter(|i| self.rules[**i].terms.iter().any(|t| t.is_in(text, &low))));
             }
-            if has_patterns {
+            if has_patterns && (is_near || self.needles.is_none()) {
                 // In the text as it is, and with plain letters.
-                let plain = (!text.is_ascii()).then(|| text::normalize(&text.nfkc().collect::<String>(), true));
+                let plain = (!text.is_ascii()).then(|| text::normalize(&text::plain_letters(text), true));
                 for text in std::iter::once(text).chain(plain.as_deref()) {
                     if self.patterns.is_match(text) {
                         let hits = self.patterns.matches(text);
@@ -705,11 +758,8 @@ impl Exclusions {
         if !self.hidden_text || open.is_empty() || known.is_unclear {
             return heard;
         }
-        let words: Vec<_> = open.iter().flat_map(|i| &self.rules[*i].terms).map(|t| &t.find).collect();
-        let has_patterns = open.iter().any(|i| !self.rules[*i].patterns.is_empty());
         // Most records end here. Everything after this is exact and slow.
-        let has_words = !words.is_empty() && may_have(record, json::is_json(record), &words);
-        if !has_words && !has_patterns {
+        if !self.signs(&open).may_be_in(record, json::is_json(record)) {
             return heard;
         }
         let place = match spot {
@@ -722,7 +772,7 @@ impl Exclusions {
                 return;
             }
             let Some(plain) = without_code(text) else { return };
-            let Some(found) = self.find(&plain, &open, has_words) else {
+            let Some(found) = self.find(&plain, &open) else {
                 heard.is_unclear = true;
                 return;
             };
@@ -753,6 +803,12 @@ impl Exclusions {
                 let places = self.places(folders);
                 heard.whole.iter().any(|i| self.rules[*i].applies(&places))
             }
+    }
+
+    /// The same, when the folders are not known yet.
+    pub fn hides_anywhere(&self, heard: &Heard) -> bool {
+        let anywhere = |rule: &TermRule| rule.only.is_none() && rule.except.0.is_empty();
+        heard.is_unclear || heard.whole.iter().any(|i| anywhere(&self.rules[*i]))
     }
 
     /// Removes the messages whose records have a word that is not in their text,
@@ -843,15 +899,13 @@ impl Exclusions {
         if rules.is_empty() {
             return Left::All;
         }
-        let words: Vec<_> = rules.iter().flat_map(|i| &self.rules[*i].terms).map(|t| &t.find).collect();
-        let has_patterns = rules.iter().any(|i| !self.rules[*i].patterns.is_empty());
+        let signs = self.signs(&rules);
         // Whether a rule hides the conversation, and whether one hides this text.
         let look = |text: &str| {
-            let has_words = !words.is_empty() && may_have(text, false, &words);
-            if !has_words && !has_patterns {
+            if !signs.may_be_in(text, false) {
                 return (false, false);
             }
-            let Some(found) = self.find(text, &rules, has_words) else { return (true, true) };
+            let Some(found) = self.find(text, &rules) else { return (true, true) };
             (found.iter().any(|i| self.rules[*i].hide == Hide::Conversation), !found.is_empty())
         };
         let hit = |hide: Hide, text: &str| {
@@ -999,13 +1053,13 @@ mod tests {
                 record = serde_json::json!({"a": ["x", record], "b": 1}).to_string();
             }
             let mut exact = false;
-            let mut hear = |text: &str| exact |= list.find(text, &[0], true).is_none_or(|f| !f.is_empty());
+            let mut hear = |text: &str| exact |= list.find(text, &[0]).is_none_or(|f| !f.is_empty());
             if !json::texts(&record, &mut hear) {
                 hear(&record);
             }
             proptest::prop_assert!(!exact || may_have(&record, json::is_json(&record), &words), "{record}");
             let mut plain = false;
-            plain |= list.find(&record, &[0], true).is_none_or(|f| !f.is_empty());
+            plain |= list.find(&record, &[0]).is_none_or(|f| !f.is_empty());
             proptest::prop_assert!(!plain || may_have(&record, false, &words), "{record}");
         }
     }

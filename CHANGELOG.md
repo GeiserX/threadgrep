@@ -12,11 +12,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `serve --no-subagents` never answers about subagents and runs without a person.
 - `patterns` in the exclusion list: regular expressions beside words.
 - [Packed conversations](docs/archives.md#packed-conversations): an archive folder can hold a `.tar.gz` for each conversation of Claude Code, Codex and Pi, with the files beside its transcript.
+- A caller can send an exclusion list with one request, when `serve` runs with `--allow-caller-rules`. `rules` under `[[hosts]]` names the file. The list only hides more, and the serving side does not store it. See [the security page](docs/security.md#rules-that-come-with-a-request).
+- `serve.cache` names a folder where `serve` remembers which transcripts belong together, so that it reads only new and changed ones. It is off by default.
+- A deleted worktree of T3 Code counts as part of its project, when the records of T3 Code prove which project it was.
 
 ### Fixed
 
 - The exclusion list also looks at git remotes, at the title of a project in T3 Code and at long tool results that Claude Code keeps beside a transcript.
 - A subagent of Claude Code or Qwen Code that names no session belongs to the session whose folder it is in.
+- A broken link below the folder of a tool hides only the conversation that it belongs to. Until now it hid every conversation of that tool. A project folder of Claude Code that cannot be read no longer hides the sessions in other folders, and the answer says that something could not be read.
+- A search no longer reads Codex runs without a person to their end, only to leave them out. A request to `serve` with rules is faster too, and more so with `serve.cache`.
 - An exclusion list no longer reads the tool text of every conversation before each answer. `serve` ranks first and then checks only the conversations that it is about to return, with everything that belongs to them. On a made-up store of 37 GB, a request with a word rule went from 97 to 9 seconds.
 - A damaged record of a tool call in T3 Code hides its conversation from a caller of `serve` with a word rule. Until now it was skipped without a word.
 - `hide = "messages"` also counts a word in an attachment, a reminder, a linked pull request or a tool result that belongs to a message. Until now the message stayed visible.
@@ -27,6 +32,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 If you use `serve` with an exclusion list, please update. In 0.1.0, a caller could get or notice something that the list hides in these cases:
 
 - A conversation in an allowed folder was returned although it was a fork or a subagent of one that `--only-under` keeps from the caller. Now it is hidden with an exclusion list, `--strict`, `--only-login` or `--hide-parents`. With `--only-under` alone, each conversation still counts by itself.
+- A name that was escaped four times or more, such as a URL inside a URL inside a URL, was not seen.
 - A word in a path of 200 characters or more without a dot, or in a database text with a zero byte, was not seen.
 - A caller could tell a computer with only hidden conversations from an empty one, because only the empty one answered "no conversation store found". Now both give the same answer.
 - A caller could set a short time limit, and learn from the error how much hidden text there is. Now `serve` ignores that limit when it checks an exclusion list.

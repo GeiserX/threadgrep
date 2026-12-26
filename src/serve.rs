@@ -9,7 +9,7 @@ use crate::context::{Ctx, Env};
 use crate::engine::Engine;
 use crate::logins::COMMAND_TIME;
 use crate::policy::Policy;
-use crate::protocol::{Code, Request, Response, VERSION};
+use crate::protocol::{ArchiveRoot, Code, Request, Response, VERSION};
 use std::io::{Read, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -19,6 +19,9 @@ const REQUEST_TIME: Duration = Duration::from_secs(10);
 
 pub struct Options {
     pub allow_caller_roots: bool,
+    /// These hide more. Yet a caller learns from what disappears that a word is in
+    /// a text that is not shown, so the owner has to agree.
+    pub allow_caller_rules: bool,
 }
 
 /// Always writes an answer. The exit code is 0 when the request was handled.
@@ -83,24 +86,50 @@ pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) ->
     struct Version {
         version: u32,
     }
+    // The reason can quote the request, and its rules are private.
+    let has_rules = memchr::memmem::find(bytes, b"rules").is_some();
+    let unread = |e: serde_json::Error| {
+        let why =
+            if has_rules { "the reason is not given, because it can quote the rules".into() } else { e.to_string() };
+        Response::failure(Code::BadRequest, format!("not a request: {why}"))
+    };
     match serde_json::from_slice::<Version>(bytes) {
         Ok(v) if v.version != VERSION => {
             let why = format!("this side speaks version {VERSION} of the request, not {}", v.version);
             return Response::failure(Code::BadRequest, why);
         }
         Ok(_) => {}
-        Err(e) => return Response::failure(Code::BadRequest, format!("not a request: {e}")),
+        Err(e) => return unread(e),
     }
     let request: Request = match serde_json::from_slice(bytes) {
         Ok(r) => r,
-        Err(e) => return Response::failure(Code::BadRequest, format!("not a request: {e}")),
+        Err(e) => return unread(e),
     };
+    if request.rules.is_some() && !options.allow_caller_rules {
+        return Response::failure(Code::Refused, "this side does not accept rules from the caller");
+    }
     let policy = match Policy::new(&settings.serve, &env) {
         Ok(policy) => policy,
         Err(_) => {
             return Response::failure(Code::Broken, "a rule of the serving side is not valid");
         }
     };
+    let policy = match &request.rules {
+        None => policy,
+        // These errors name the place in the list and quote nothing.
+        Some(rules) => match Policy::with(&settings.serve, Some(rules), &env) {
+            Ok(policy) => policy,
+            Err(why) => return Response::failure(Code::BadRequest, format!("rules: {why}")),
+        },
+    };
+    let has_roots = |archives: &[ArchiveRoot]| !archives.is_empty();
+    // The check of an exclusion list knows only the archives in the config.
+    if request.rules.is_some()
+        && (request.search.as_ref().is_some_and(|r| has_roots(&r.archives))
+            || request.show.as_ref().is_some_and(|r| has_roots(&r.archives)))
+    {
+        return Response::failure(Code::Refused, "rules and archive folders cannot come in one request");
+    }
     let deadline = |asked: Option<u64>| {
         // How far a check gets in a short time would tell about what is hidden.
         let asked = asked.filter(|_| !policy.is_guarded());

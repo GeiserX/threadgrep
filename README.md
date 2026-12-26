@@ -31,7 +31,7 @@ NOT SEARCHED: workshop: ssh: connect to host workshop port 22: Operation timed o
 - Copes with accents, one misspelled letter and common words in six languages.
 - Shows a conversation once when two tools recorded it, and prints the command that continues it where the tool has one.
 - Names every computer that could not be searched, with the reason, and counts the files that could not be read.
-- Only reads. It has no index, no background process and no telemetry. Its only network traffic is `ssh` to the hosts in your config.
+- Only reads. It has no index, no background process and no telemetry. `serve` can keep [a small cache](docs/security.md#a-faster-answer), which is off by default. Its only network traffic is `ssh` to the hosts in your config.
 - Can limit an ssh key to searching, with [folder rules and an exclusion list](docs/security.md).
 
 ## Quick start

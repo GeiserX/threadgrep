@@ -256,6 +256,8 @@ pub struct Serve {
     /// With `exclude_file`, `strict`, `logins` or `hide_parents`: tell the caller how much was
     /// searched and left out, although this can show that something is hidden.
     pub totals: bool,
+    /// A folder where facts about unchanged transcripts are kept. Empty means none.
+    pub cache: String,
     /// Patterns for the logins that a caller may see. Empty means all.
     pub logins: Vec<String>,
     /// Says which login a conversation belongs to.
@@ -307,6 +309,7 @@ impl Default for Serve {
             subagents: true,
             hide_parents: false,
             totals: false,
+            cache: String::new(),
             logins: vec![],
             login_of: LoginOf::default(),
             variables: vec![],
@@ -457,6 +460,9 @@ pub struct Host {
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// A file with an exclusion list to send with each request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -746,6 +752,9 @@ impl Loaded {
         if s.serve.exclude_file.is_empty() && matches!(self.origins.get("serve.exclude_file"), Some(Origin::Flag(_))) {
             bad("serve.exclude_file", "names no file".into());
         }
+        if !(s.serve.cache.is_empty() || s.serve.cache.starts_with(['/', '~'])) {
+            bad("serve.cache", "must start with / or ~".into());
+        }
         if s.serve.logins.iter().any(|l| l.trim().is_empty()) {
             bad("serve.logins", "has an empty name".into());
         }
@@ -924,6 +933,9 @@ impl Loaded {
         }
         for a in s.archives.iter().filter(|a| a.host.is_none()) {
             folder("archives.path".into(), &a.path);
+        }
+        for h in &s.hosts {
+            h.rules.iter().for_each(|r| folder(format!("hosts.{}.rules", h.name), r));
         }
         if !s.serve.exclude_file.is_empty() {
             folder("serve.exclude_file".into(), &s.serve.exclude_file);
@@ -1120,6 +1132,7 @@ mod tests {
             ssh: OneOrMany::One("x".into()),
             command: "x".into(),
             via: some(),
+            rules: some(),
             enabled: true,
             options: vec!["x".into()],
             connect_seconds: Some(1),

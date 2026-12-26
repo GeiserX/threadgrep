@@ -1,7 +1,7 @@
 //! Asks other computers over ssh.
 
 use crate::config::{Host, Settings};
-use crate::context::Warning;
+use crate::context::{Env, Warning};
 use crate::model::Resume;
 use crate::protocol::{ArchiveRoot, Code, Failure, Request, Response, VERSION};
 use crate::text;
@@ -21,12 +21,14 @@ fn command(settings: &Settings, host: &Host, jump: Option<&str>, alias: &str, ow
         c.args(["-J", jump]);
     }
     c.arg("--").arg(alias);
-    c.arg(format!("{} serve{}", host.command, if own_archives { " --allow-caller-roots" } else { "" }));
+    let roots = if own_archives { " --allow-caller-roots" } else { "" };
+    let rules = if host.rules.is_some() { " --allow-caller-rules" } else { "" };
+    c.arg(format!("{} serve{roots}{rules}", host.command));
     c
 }
 
 /// Sends one request to a host and returns its answer, or why there is none.
-pub fn ask(settings: &Settings, host: &Host, request: &Request) -> Result<Response, Failure> {
+pub fn ask(settings: &Settings, env: &Env, host: &Host, request: &Request) -> Result<Response, Failure> {
     let seconds = host.timeout_seconds.unwrap_or(settings.ssh.timeout_seconds);
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let max = settings.limits.answer_mb << 20;
@@ -44,6 +46,12 @@ pub fn ask(settings: &Settings, host: &Host, request: &Request) -> Result<Respon
         (s.archives, s.seconds) = (archives, far);
     } else if let Some(s) = &mut request.show {
         (s.archives, s.seconds) = (archives, far);
+    }
+    // Without the rules that it needs, this host is not asked at all.
+    if let Some(path) = &host.rules {
+        let rules = crate::logins::read_list(&env.expand(path));
+        request.rules =
+            Some(rules.map_err(|e| Failure::new(Code::Broken, format!("rules of this host: {path}: {e}")))?);
     }
     let body = serde_json::to_vec(&request).map_err(|e| Failure::new(Code::Broken, e.to_string()))?;
     let mut why = String::from("no ssh name to try");
@@ -237,7 +245,7 @@ fn only_known_links(mut response: Response, settings: &Settings) -> Response {
     response
 }
 
-pub fn ask_all(settings: &Settings, hosts: &[&Host], request: &Request) -> Vec<Result<Response, Failure>> {
+pub fn ask_all(settings: &Settings, env: &Env, hosts: &[&Host], request: &Request) -> Vec<Result<Response, Failure>> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -247,8 +255,9 @@ pub fn ask_all(settings: &Settings, hosts: &[&Host], request: &Request) -> Vec<R
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     hosts.get(i).map(|h| (i, h))
                 } {
-                    let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(settings, host, request)))
-                        .unwrap_or_else(|_| Err(Failure::new(Code::Broken, "threadgrep failed while asking it")));
+                    let got =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(settings, env, host, request)))
+                            .unwrap_or_else(|_| Err(Failure::new(Code::Broken, "threadgrep failed while asking it")));
                     done.lock().unwrap_or_else(|e| e.into_inner()).push((i, got));
                 }
             });

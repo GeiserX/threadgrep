@@ -34,13 +34,14 @@ fn ours(driver: &str) -> Option<&'static str> {
 /// Where a thread runs: its worktree or the folder of its project. Without the
 /// table of projects the folder stays unknown.
 fn folder(db: &rusqlite::Connection) -> rusqlite::Result<String> {
-    let projects = db::has_columns(db, &[("projection_projects", &["project_id", "workspace_root"])])?;
-    let root = if projects {
-        "(select p.workspace_root from projection_projects p where p.project_id = t.project_id)"
-    } else {
-        "null"
-    };
+    let root = if has_projects(db)? { ROOT } else { "null" };
     Ok(format!("coalesce(json_extract(t.payload_json,'$.worktreePath'), {root})"))
+}
+
+const ROOT: &str = "(select p.workspace_root from projection_projects p where p.project_id = t.project_id)";
+
+fn has_projects(db: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    db::has_columns(db, &[("projection_projects", &["project_id", "workspace_root"])])
 }
 
 impl Adapter for T3Code {
@@ -163,6 +164,37 @@ impl Adapter for T3Code {
             );
             vec![]
         })
+    }
+
+    fn worktrees(&self, unit: &Unit, ctx: &Ctx) -> Vec<(String, Option<String>)> {
+        // A project id with two folders proves nothing.
+        let root = "case when (select count(distinct p.workspace_root) from projection_projects p \
+             where p.project_id = t.project_id) = 1 then";
+        // Also those of deleted threads: a path can have served two projects.
+        let query = format!(
+            "select distinct json_extract(t.payload_json,'$.worktreePath') w, {root} {ROOT} end \
+             from {THREADS} t where json_valid(t.payload_json) and typeof(w) = 'text'"
+        );
+        // Without an answer, a folder that is gone stays unknown.
+        let read = db::read(&unit.path, ctx.deadline, |db| {
+            if !has_projects(db)? {
+                return Ok(vec![]);
+            }
+            db.prepare(&query)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+        });
+        read.unwrap_or_default()
+    }
+
+    fn projects(&self, unit: &Unit, ctx: &Ctx) -> Vec<String> {
+        let query = "select workspace_root from projection_projects where workspace_root is not null";
+        let read = db::read(&unit.path, ctx.deadline, |db| {
+            db.prepare(query)?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()
+        });
+        read.unwrap_or_default()
+    }
+
+    fn hear_all(&self, unit: &Unit, ids: &HashSet<String>, ctx: &Ctx, left: &(dyn Fn(&Ctx) -> usize + Sync)) -> bool {
+        db::listen_to_many(ID, &unit.path, &OWNERS, ids, ctx, left)
     }
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {

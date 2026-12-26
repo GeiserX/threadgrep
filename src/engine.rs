@@ -511,6 +511,13 @@ impl Engine<'_> {
         let first = self.filter(request, &links, &all, true);
         let parts = gate.survey(
             first.hidden,
+            // The filter leaves the others out, whatever is in them.
+            |c| {
+                let is_agent = c.subagent || links.get(&c.key()).is_some_and(|l| l.subagent);
+                // Something else that is found can have the same id, and then needs its mark.
+                let is_apart = is_unique(&c.key()) || c.id.starts_with("agent-");
+                !is_agent || request.subagents || !is_apart
+            },
             || Part::new(matcher, kept()),
             |(source, unit), c, left, part| first.take(*source, unit, c, left, matcher, part),
         )?;
@@ -681,7 +688,7 @@ impl Engine<'_> {
             .filter(|_| self.policy.is_restricted())
             .map(|s| {
                 let mut gate = Gate::new(self, Some(s))?;
-                gate.survey(self.policy.hidden(request.hidden), || (), |_, _, _, _| ())?;
+                gate.survey(self.policy.hidden(request.hidden), |_| false, || (), |_, _, _, _| ())?;
                 if gate.has_unknown || gate.has_holes && self.policy.totals {
                     self.ctx.note("search", UNCHECKED, None, 1);
                 }

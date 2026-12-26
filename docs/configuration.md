@@ -39,6 +39,8 @@ via = "desktop"                      # reached through the desktop
 
 threadgrep runs `ssh <host> <command> serve`, sends the wordings and the filters, and gets the hits back. It asks up to 8 hosts at the same time (`ssh.parallel`). It uses your ssh config and keys, and it never asks for a password.
 
+With `rules`, a host gets [an exclusion list with each request](security.md#rules-that-come-with-a-request) and does not store it.
+
 ## A tool that keeps its data in another folder
 
 Some tools can keep their data elsewhere, for example T3 Code with the variable `T3CODE_HOME`. A search over ssh does not see the variables of your shell, and `threadgrep serve` ignores them on purpose. Write the folder in the config of the computer that has it:

@@ -135,6 +135,10 @@ impl Adapter for Claude {
         Some("CLAUDE_CONFIG_DIR")
     }
 
+    fn is_one_file(&self) -> bool {
+        true
+    }
+
     fn id_in_name(&self, unit: &Unit) -> Option<String> {
         Some(stem(&unit.path))
     }

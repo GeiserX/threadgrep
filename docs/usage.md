@@ -78,7 +78,7 @@ You can add a tool that is not in the table [with a few lines of config](custom-
 ## Limits
 
 - The search compares words. It does not understand meaning: a description in other words, or in another language than the conversation, almost always finds nothing. [The measured numbers](evals.md) show how often. Give several wordings.
-- There is no index. Every search reads the stores again, except subagents and files that are older than `--days` or `--since`. [The measurements](evals.md) have the times for different sizes.
+- There is no index. Every search reads the stores again, except subagents and files that are older than `--days` or `--since`. For `serve` with rules, [a small cache](security.md#a-faster-answer) can be switched on. [The measurements](evals.md) have the times for different sizes.
 - A conversation that T3 Code started in another tool is read in both places. T3 Code keeps only what was said, and the other tool can hold messages that T3 Code does not have.
 - A misspelled word is recognized only when it has five letters or more, one of them is wrong, and nobody wrote it that way anywhere.
 - Text in Chinese, Japanese and other scripts without spaces is found as an exact run of characters. A term of fewer than four characters there must stand alone.

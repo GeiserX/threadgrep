@@ -134,6 +134,9 @@
 # was searched and left out. true: tell it, although a number that changes can show
 # that something is hidden.
 #: totals = false
+# A folder where `serve` remembers which transcripts are subagents, and where they
+# belong, so that it does not read them again while they do not change. Empty: none.
+#: cache = ""
 # Only conversations of these logins. * stands for any text. An unknown login is
 # not allowed. `login_of` is a file with lines such as "claude:<id> me@example.com"
 # or "~/.claude-work work". It can also be a command that prints such lines, as in
@@ -222,6 +225,9 @@
 # Use this when the ssh session does not find the program.
 #: command = "~/.cargo/bin/threadgrep"
 #: enabled = true
+# A file with an exclusion list, to send with each request. That computer uses it for
+# the request alone and does not store it. See docs/security.md.
+#: rules = "~/.config/threadgrep/exclude.toml"
 #: options = ["-p", "2222"]
 #: connect_seconds = 5
 #: timeout_seconds = 30

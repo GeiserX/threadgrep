@@ -16,10 +16,19 @@ pub const MAX_QUERY_CHARS: usize = 1000;
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub version: u32,
+    /// An exclusion list for this request alone, in the format of `docs/security.md`.
+    /// It is added to the rules of the serving side. `null` is an error: the caller
+    /// wanted rules and has none.
+    #[serde(default, deserialize_with = "text", skip_serializing_if = "Option::is_none")]
+    pub rules: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<SearchRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show: Option<ShowRequest>,
+}
+
+fn text<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(from).map(Some)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

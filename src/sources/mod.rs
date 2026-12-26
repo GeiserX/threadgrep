@@ -179,6 +179,36 @@ pub trait Adapter: Send + Sync {
         None
     }
 
+    /// Every folder that the tool made for a thread, with the folder of the project of
+    /// that thread, if the tool knows it.
+    fn worktrees(&self, _unit: &Unit, _ctx: &Ctx) -> Vec<(String, Option<String>)> {
+        vec![]
+    }
+
+    /// The folders of all projects.
+    fn projects(&self, _unit: &Unit, _ctx: &Ctx) -> Vec<String> {
+        vec![]
+    }
+
+    /// Lets the exclusion list hear everything that a database holds about these
+    /// conversations, faster than one by one. False when it did not, or not to the
+    /// end. `left` gets each part and says how many conversations still matter.
+    fn hear_all(
+        &self,
+        _unit: &Unit,
+        _ids: &HashSet<String>,
+        _ctx: &Ctx,
+        _left: &(dyn Fn(&Ctx) -> usize + Sync),
+    ) -> bool {
+        false
+    }
+
+    /// True when a unit is one file, and what it says about a conversation, beside its
+    /// titles, is in that file alone. `serve` can then remember it.
+    fn is_one_file(&self) -> bool {
+        false
+    }
+
     /// The id of the only conversation in a unit, when the file name tells it.
     /// A file that a filter would drop is then never opened.
     fn id_in_name(&self, _unit: &Unit) -> Option<String> {
@@ -771,8 +801,14 @@ pub fn stem(path: &Path) -> String {
 /// Calls `each` with every line of a text file and its number. `each` returns
 /// `None` for a line it cannot read. Such lines are counted and reported.
 pub fn records(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &str) -> Option<()>) {
+    records_while(source, unit, ctx, |number, line| each(number, line).map(|()| true));
+}
+
+/// The same, until `each` returns `Some(false)`. A file can have gigabytes after the
+/// record that says that nobody asked for it.
+pub fn records_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &str) -> Option<bool>) {
     let mut beside = Beside::new(source, unit, ctx);
-    records_of_many(source, unit, ctx, |number, line| {
+    lines_while(source, unit, ctx, |number, line| {
         ctx.hear(line, Spot::Line(number));
         beside.look(number, line);
         each(number, line)
@@ -832,6 +868,10 @@ impl Beside {
 /// The same for a file that holds several conversations. Here, `each` has to
 /// pass every line to `ctx.hear_about`, with the id of its conversation.
 pub fn records_of_many(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &str) -> Option<()>) {
+    lines_while(source, unit, ctx, |number, line| each(number, line).map(|()| true));
+}
+
+fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &str) -> Option<bool>) {
     let path = Some(unit.path.as_path());
     let open = unit.pack.as_ref().and_then(|p| p.open.clone());
     let opened = match open {
@@ -853,8 +893,11 @@ pub fn records_of_many(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMu
             Ok(None) => break,
             Ok(Some(Line::TooLong { .. })) => long += 1,
             Ok(Some(Line::Text { number, bytes, ended })) => {
-                if crate::json::with_record(bytes, |text| each(number, text)).is_none() {
-                    if ended { bad += 1 } else { half += 1 }
+                match crate::json::with_record(bytes, |text| each(number, text)) {
+                    Some(true) => {}
+                    Some(false) => break,
+                    None if ended => bad += 1,
+                    None => half += 1,
                 }
             }
             Err(e) => {
