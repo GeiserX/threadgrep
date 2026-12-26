@@ -1808,8 +1808,10 @@ mod tests {
         assert!(ex.listen(r"cedar\%7&#56;2Fcreel", Spot::Whole, &Heard::default()).is_empty());
     }
 
+    type Form = (char, fn(char) -> String);
+
     /// The ways to write one character, and the sign that each has to escape itself.
-    const FORMS: [(char, fn(char) -> String); 11] = [
+    const FORMS: [Form; 11] = [
         ('%', |c| format!("%{:02X}", u32::from(c))),
         ('%', |c| format!("%u{:04x}", u32::from(c))),
         ('&', |c| format!("&#{};", u32::from(c))),
