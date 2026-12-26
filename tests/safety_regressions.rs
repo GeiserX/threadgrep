@@ -542,3 +542,89 @@ fn gemini_logs_json_is_checked_when_session_exists() {
     assert_eq!(code, 0, "{v:#}");
     assert!(refs(&v).is_empty(), "gemini:{sid} leaked despite blocked word in logs.json: {v:#}");
 }
+
+/// Which rule is active does not change what of a pack is read.
+#[test]
+fn packed_subagent_in_forbidden_folder_hides_parent_under_hide_parents() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let tar_entry = |name: &str, body: &[u8]| {
+        let mut head = vec![0u8; 512];
+        head[..name.len()].copy_from_slice(name.as_bytes());
+        head[100..108].copy_from_slice(b"0000644\0");
+        head[124..135].copy_from_slice(format!("{:011o}", body.len()).as_bytes());
+        head[136..147].copy_from_slice(b"00000000144");
+        head[156] = b'0';
+        head[257..263].copy_from_slice(b"ustar\0");
+        head[263..265].copy_from_slice(b"00");
+        head[148..156].fill(b' ');
+        let sum: u32 = head.iter().map(|b| u32::from(*b)).sum();
+        head[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        let mut out = head;
+        out.extend_from_slice(body);
+        let pad = (512 - out.len() % 512) % 512;
+        out.resize(out.len() + pad, 0);
+        out
+    };
+
+    let home = Home::new();
+    let open = home.path("open");
+    let secret = home.path("secret");
+    std::fs::create_dir_all(&open).unwrap();
+    std::fs::create_dir_all(&secret).unwrap();
+    let open_str = open.canonicalize().unwrap().display().to_string();
+    let secret_str = secret.canonicalize().unwrap().display().to_string();
+
+    let main_line = format!(
+        "{}\n",
+        json!({"type": "user", "sessionId": "s1", "cwd": open_str, "timestamp": "2030-01-02T10:00:00Z", "message": {"role": "user", "content": "a lantern packed parent"}})
+    );
+    let sub_line = format!(
+        "{}\n",
+        json!({"type": "user", "sessionId": "s1", "cwd": secret_str, "isSidechain": true, "timestamp": "2030-01-02T10:00:01Z", "message": {"role": "user", "content": "subagent in secret"}})
+    );
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&tar_entry("s1.jsonl", main_line.as_bytes()));
+    raw.extend_from_slice(&tar_entry("s1/subagents/agent-a1.jsonl", sub_line.as_bytes()));
+    raw.resize(raw.len() + 1024, 0);
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(&raw).unwrap();
+    home.write("packs/s1.1.tar.gz", gz.finish().unwrap());
+    home.config(&format!(
+        "[[archives]]\npath = \"{}\"\nsource = \"claude\"\nfiles = [\"{{name}}.*.tar.gz\"]\n",
+        home.path("packs").display()
+    ));
+
+    let (v, code) = home.serve(
+        &["--only-under", &open_str, "--hide-parents", "--set", "sources.t3code.enabled=false"],
+        &search_lantern(),
+    );
+    assert_eq!(code, 0, "{v:#}");
+    assert!(refs(&v).is_empty(), "packed parent claude:s1 leaked despite subagent in /secret: {v:#}");
+}
+
+/// Aider writes a heading also when it is closed without a message.
+#[test]
+fn aider_heading_only_file_does_not_panic_or_hide_other_sessions() {
+    let home = Home::new();
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+
+    home.write(
+        "open/p1/.aider.chat.history.md",
+        "# aider chat started at 2030-01-02 10:00:00\n\n#### a lantern visible  \n\nAnswer here.\n",
+    );
+    home.write("open/p2/.aider.chat.history.md", "# aider chat started at 2030-01-03 10:00:00\n");
+    home.config(&format!(
+        "[sources.t3code]\nenabled = false\n[sources.aider]\ndefault_roots = false\nroots = [\"{}\", \"{}\"]\n",
+        home.path("open/p1").display(),
+        home.path("open/p2").display()
+    ));
+
+    let (v, code) = home.serve(&["--exclude-file", &list], &search_lantern());
+    assert_eq!(code, 0, "{v:#}");
+    assert_eq!(refs(&v).len(), 1, "heading-only Aider file hid valid Aider conversation: {v:#}");
+}

@@ -24,13 +24,16 @@
 
 mod common;
 use common::{Home, claude, whole_t3};
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use threadgrep::config::{LoginOf, Serve, Settings, Source};
+use threadgrep::config::{Archive, LoginOf, Serve, Settings, Source};
 use threadgrep::context::Env;
 use threadgrep::serve::{self, Options};
 
@@ -166,6 +169,47 @@ enum LeakTarget {
     CodePattern,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OlderCopy {
+    None,
+    PackClean,
+    PackBlockedWord,
+    PackForbiddenFolder,
+    PackDamaged,
+    ArchiveClean,
+    ArchiveBlockedWord,
+}
+
+fn tar_entry(name: &str, mtime: u64, body: &[u8]) -> Vec<u8> {
+    let mut head = vec![0u8; 512];
+    head[..name.len()].copy_from_slice(name.as_bytes());
+    head[100..108].copy_from_slice(b"0000644\0");
+    head[124..135].copy_from_slice(format!("{:011o}", body.len()).as_bytes());
+    head[136..147].copy_from_slice(format!("{mtime:011o}").as_bytes());
+    head[156] = b'0';
+    head[257..263].copy_from_slice(b"ustar\0");
+    head[263..265].copy_from_slice(b"00");
+    head[148..156].fill(b' ');
+    let sum: u32 = head.iter().map(|b| u32::from(*b)).sum();
+    head[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    let mut out = head;
+    out.extend_from_slice(body);
+    let pad = (512 - out.len() % 512) % 512;
+    out.resize(out.len() + pad, 0);
+    out
+}
+
+fn gzip_tar(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for e in entries {
+        raw.extend_from_slice(e);
+    }
+    raw.resize(raw.len() + 1024, 0);
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(&raw).unwrap();
+    gz.finish().unwrap()
+}
+
 #[derive(Clone, Debug)]
 struct NodeSpec {
     tool: Tool,
@@ -183,6 +227,9 @@ struct NodeSpec {
     escape_trace: Vec<&'static str>,
     payload: String,
     damaged: bool,
+    /// Optional packed archive or older copy of this conversation.
+    older_copy: OlderCopy,
+    older_payload: String,
     /// Optional T3 Code thread that drives this Claude/Codex session.
     t3_thread: Option<String>,
     t3_login: LoginKind,
@@ -210,6 +257,19 @@ struct Mode {
 }
 
 impl Mode {
+    /// The options whose bits are set.
+    fn of(bits: u8) -> Self {
+        let has = |bit: u8| bits >> bit & 1 == 1;
+        Self {
+            only_under: has(0),
+            exclude: has(1),
+            strict: has(2),
+            hide_parents: has(3),
+            no_subagents: has(4),
+            only_login: has(5),
+        }
+    }
+
     fn is_guarded(self) -> bool {
         self.exclude || self.strict || self.only_login || self.hide_parents
     }
@@ -253,13 +313,20 @@ fn reference_judge(nodes: &[NodeSpec], mode: Mode) -> BTreeSet<String> {
 
     for (key, n) in keys.iter().zip(nodes.iter()) {
         let k = key.as_str();
-        if (mode.exclude && n.leak != LeakPlace::None) || (mode.is_guarded() && n.damaged) {
+        let older_word = matches!(n.older_copy, OlderCopy::PackBlockedWord | OlderCopy::ArchiveBlockedWord);
+        let older_damaged = n.older_copy == OlderCopy::PackDamaged;
+        if (mode.exclude && (n.leak != LeakPlace::None || older_word))
+            || (mode.is_guarded() && (n.damaged || older_damaged))
+        {
             hidden_hard.insert(k);
         }
 
         let folder_bad =
             |f: FolderKind| (mode.only_under && !f.is_under_open()) || (mode.strict && !f.exists_on_disk());
         let mut rule_bad = folder_bad(n.folder);
+        if n.older_copy == OlderCopy::PackForbiddenFolder && mode.is_guarded() && mode.only_under {
+            rule_bad = true;
+        }
         if n.t3_thread.is_some() && mode.is_guarded() {
             rule_bad |= folder_bad(n.t3_folder);
         }
@@ -780,6 +847,29 @@ fn generate_store(rng: &mut Rng, trial: usize, count: usize) -> Vec<NodeSpec> {
                 (None, LoginKind::Allowed, FolderKind::Open)
             };
 
+        let (older_copy, older_payload) = if kind != NodeKind::Subagent && n_can_pack(tool) && rng.chance(1, 5) {
+            let oc = if tool == Tool::Claude {
+                *rng.pick(&[
+                    OlderCopy::PackClean,
+                    OlderCopy::PackBlockedWord,
+                    OlderCopy::PackForbiddenFolder,
+                    OlderCopy::PackDamaged,
+                    OlderCopy::ArchiveClean,
+                    OlderCopy::ArchiveBlockedWord,
+                ])
+            } else {
+                *rng.pick(&[OlderCopy::ArchiveClean, OlderCopy::ArchiveBlockedWord])
+            };
+            let op = if matches!(oc, OlderCopy::PackBlockedWord | OlderCopy::ArchiveBlockedWord) {
+                random_blocked_payload(rng).1
+            } else {
+                random_clean_payload(rng)
+            };
+            (oc, op)
+        } else {
+            (OlderCopy::None, String::new())
+        };
+
         nodes.push(NodeSpec {
             tool,
             id,
@@ -792,6 +882,8 @@ fn generate_store(rng: &mut Rng, trial: usize, count: usize) -> Vec<NodeSpec> {
             escape_trace,
             payload,
             damaged,
+            older_copy,
+            older_payload,
             t3_thread,
             t3_login,
             t3_folder,
@@ -800,12 +892,18 @@ fn generate_store(rng: &mut Rng, trial: usize, count: usize) -> Vec<NodeSpec> {
     nodes
 }
 
+fn n_can_pack(tool: Tool) -> bool {
+    matches!(tool, Tool::Claude | Tool::Codex)
+}
+
 struct BuiltStore {
     home: Home,
     open_dir: String,
     list_file: String,
     login_file: String,
     has_t3: bool,
+    has_packs: bool,
+    has_arch: bool,
 }
 
 fn materialize(nodes: &[NodeSpec], only_keys: Option<&BTreeSet<String>>) -> BuiltStore {
@@ -910,6 +1008,48 @@ fn materialize(nodes: &[NodeSpec], only_keys: Option<&BTreeSet<String>>) -> Buil
                     _ => format!(".claude/projects/p/{}.jsonl", n.id),
                 };
                 home.write(&rel, &content);
+                match n.older_copy {
+                    OlderCopy::None => {}
+                    OlderCopy::PackClean | OlderCopy::PackBlockedWord | OlderCopy::PackForbiddenFolder => {
+                        let ocwd = if n.older_copy == OlderCopy::PackForbiddenFolder {
+                            Some(secret.display().to_string())
+                        } else {
+                            cwd.clone()
+                        };
+                        let omsg = format!("older pack {}", n.older_payload);
+                        let mut ocontent = String::new();
+                        for raw in claude(ocwd.as_deref().unwrap_or(""), &[&msg_text, &omsg]).lines() {
+                            let mut oline: Value = serde_json::from_str(raw).unwrap();
+                            if ocwd.is_none() {
+                                oline.as_object_mut().unwrap().remove("cwd");
+                            }
+                            if let (NodeKind::Fork, Some(o)) = (n.kind, &n.origin) {
+                                oline["forkedFrom"] = json!({"sessionId": o});
+                            }
+                            ocontent.push_str(&format!("{oline}\n"));
+                        }
+                        let pack = gzip_tar(&[tar_entry(&format!("{}.jsonl", n.id), 100, ocontent.as_bytes())]);
+                        home.write(&format!("packs/{}.1.tar.gz", n.id), &pack);
+                    }
+                    OlderCopy::PackDamaged => {
+                        home.write(&format!("packs/{}.1.tar.gz", n.id), b"truncated corrupt gzip");
+                    }
+                    OlderCopy::ArchiveClean | OlderCopy::ArchiveBlockedWord => {
+                        let omsg = format!("older archive {}", n.older_payload);
+                        let mut ocontent = String::new();
+                        for raw in claude(cwd.as_deref().unwrap_or(""), &[&msg_text, &omsg]).lines() {
+                            let mut oline: Value = serde_json::from_str(raw).unwrap();
+                            if cwd.is_none() {
+                                oline.as_object_mut().unwrap().remove("cwd");
+                            }
+                            if let (NodeKind::Fork, Some(o)) = (n.kind, &n.origin) {
+                                oline["forkedFrom"] = json!({"sessionId": o});
+                            }
+                            ocontent.push_str(&format!("{oline}\n"));
+                        }
+                        home.write(&format!("arch/{}.jsonl", n.id), ocontent);
+                    }
+                }
             }
             Tool::Codex => {
                 let mut payload_obj = json!({"id": n.id});
@@ -955,6 +1095,31 @@ fn materialize(nodes: &[NodeSpec], only_keys: Option<&BTreeSet<String>>) -> Buil
                 }
                 let rel = format!(".codex/sessions/2030/01/02/rollout-2030-01-02T10-00-00-{}.jsonl", n.id);
                 home.write(&rel, &content);
+                if matches!(n.older_copy, OlderCopy::ArchiveClean | OlderCopy::ArchiveBlockedWord) {
+                    let mut opayload = json!({"id": n.id, "source": "cli"});
+                    if let Some(ref c) = cwd {
+                        opayload["cwd"] = c.clone().into();
+                    }
+                    if let (NodeKind::Fork, Some(o)) = (n.kind, &n.origin) {
+                        opayload["forked_from_id"] = o.clone().into();
+                    }
+                    let ometa =
+                        json!({"type": "session_meta", "timestamp": "2030-01-01T10:00:00.000Z", "payload": opayload});
+                    let omsg1 = json!({
+                        "type": "response_item",
+                        "timestamp": "2030-01-01T10:00:01.000Z",
+                        "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": msg_text}]}
+                    });
+                    let omsg2 = json!({
+                        "type": "response_item",
+                        "timestamp": "2030-01-01T10:00:02.000Z",
+                        "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": format!("older codex {}", n.older_payload)}]}
+                    });
+                    home.write(
+                        &format!(".codex/archived_sessions/rollout-2030-01-01T10-00-00-{}.jsonl", n.id),
+                        format!("{ometa}\n{omsg1}\n{omsg2}\n"),
+                    );
+                }
             }
             Tool::Pi => {
                 let mut hdr = json!({"type": "session", "version": 3, "id": n.id});
@@ -1072,15 +1237,47 @@ fn materialize(nodes: &[NodeSpec], only_keys: Option<&BTreeSet<String>>) -> Buil
         }
     }
 
+    let has_packs = nodes.iter().any(|n| {
+        only_keys.is_none_or(|k| k.contains(&n.key()))
+            && n.tool == Tool::Claude
+            && matches!(
+                n.older_copy,
+                OlderCopy::PackClean
+                    | OlderCopy::PackBlockedWord
+                    | OlderCopy::PackForbiddenFolder
+                    | OlderCopy::PackDamaged
+            )
+    });
+    let has_arch = nodes.iter().any(|n| {
+        only_keys.is_none_or(|k| k.contains(&n.key()))
+            && n.tool == Tool::Claude
+            && matches!(n.older_copy, OlderCopy::ArchiveClean | OlderCopy::ArchiveBlockedWord)
+    });
     let list_file = home.write("exclude.toml", EXCLUDE_RULES).display().to_string();
     let login_file = home.write("logins.txt", &login_lines).display().to_string();
-    BuiltStore { home, open_dir: open.display().to_string(), list_file, login_file, has_t3 }
+    BuiltStore { home, open_dir: open.display().to_string(), list_file, login_file, has_t3, has_packs, has_arch }
 }
 
 impl BuiltStore {
     fn settings(&self, mode: Mode) -> Settings {
         let mut s = Settings::default();
         s.search.threads = 1;
+        if self.has_packs {
+            s.archives.push(Archive {
+                path: self.home.path("packs").display().to_string(),
+                source: "claude".into(),
+                host: None,
+                files: vec!["{name}.*.tar.gz".into()],
+            });
+        }
+        if self.has_arch {
+            s.archives.push(Archive {
+                path: self.home.path("arch").display().to_string(),
+                source: "claude".into(),
+                host: None,
+                files: vec![],
+            });
+        }
         let mut serve = Serve::default();
         if mode.only_under {
             serve.only_under = vec![self.open_dir.clone()];
@@ -1265,7 +1462,7 @@ fn run_stores(is_sloppy: bool) {
     let num_seeds = env_usize("THREADGREP_SAFETY_SEEDS", 5).min(total);
     let seed0 = base_seed();
     let report = report_mode();
-    let modes = [
+    let mut modes = vec![
         Mode::strictest(),
         Mode {
             only_under: true,
@@ -1300,6 +1497,10 @@ fn run_stores(is_sloppy: bool) {
             only_login: false,
         },
     ];
+    // Every option alone and in pairs: a rule must not need a stricter one beside it.
+    for one in 0..6 {
+        modes.extend((one..6).map(|two| Mode::of(1 << one | 1 << two)));
+    }
     let req = search_req();
 
     // Build work items: (global_store_idx, seed, local_trial).
