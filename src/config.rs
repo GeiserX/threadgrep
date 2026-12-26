@@ -111,6 +111,7 @@ impl Default for Search {
 #[serde(deny_unknown_fields, default)]
 pub struct Scoring {
     pub min_share: f64,
+    pub context_weight: f64,
     pub phrase_boost: f64,
     pub user_boost: f64,
     pub length_penalty: f64,
@@ -128,6 +129,7 @@ impl Default for Scoring {
     fn default() -> Self {
         Self {
             min_share: 0.4,
+            context_weight: 0.75,
             phrase_boost: 1.5,
             user_boost: 1.3,
             length_penalty: 0.08,
@@ -150,6 +152,7 @@ impl Scoring {
         (0.0..=1.0).contains(&self.min_share)
             && (0.0..=1.0).contains(&self.typo_weight)
             && (0.0..=1.0).contains(&self.form_weight)
+            && (0.0..=1.0).contains(&self.context_weight)
             && boost.contains(&self.phrase_boost)
             && boost.contains(&self.user_boost)
             && boost.contains(&self.length_penalty)
@@ -780,6 +783,7 @@ impl Loaded {
             ("search.days", s.search.days as f64, 0.0, 100_000.0),
             ("search.timeout_seconds", s.search.timeout_seconds as f64, 0.0, 86_400.0),
             ("scoring.min_share", s.scoring.min_share, 0.0, 1.0),
+            ("scoring.context_weight", s.scoring.context_weight, 0.0, 1.0),
             ("scoring.phrase_boost", s.scoring.phrase_boost, 0.0, 100.0),
             ("scoring.user_boost", s.scoring.user_boost, 0.0, 100.0),
             ("scoring.length_penalty", s.scoring.length_penalty, 0.0, 100.0),
@@ -1058,6 +1062,7 @@ mod tests {
             ("[search\n", vec!["line 1"]),
             ("\n[sources.claud]\n", vec!["line 2", "Did you mean \"claude\""]),
             ("[scoring]\nmin_share = 3\n", vec!["line 2", "0 to 1"]),
+            ("[scoring]\ncontext_weight = -1\n", vec!["line 2", "0 to 1"]),
             ("[[hosts]]\nname = \"a\"\n[[hosts]]\nname = \"a\"\n", vec!["line 4", "twice"]),
             ("[[hosts]]\nname = \"a\"\nssh = \"-oProxyCommand=x\"\n", vec!["line 3", "not an ssh host name"]),
             ("[[archives]]\npath = \"/x\"\nsource = \"claude\"\nhost = \"b\"\n", vec!["line 4", "no host named"]),

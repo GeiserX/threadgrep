@@ -261,3 +261,19 @@ fn rules_for_a_host_are_sent_on_stdin_or_it_is_not_asked() {
     assert!(run.out.contains("NOT SEARCHED: desktop: rules: terms section 1, patterns, number 1"), "{run:?}");
     assert!(!run.out.contains("uniper"), "{run:?}");
 }
+
+#[test]
+fn a_search_sends_the_new_weight_only_when_overridden() {
+    let (home, _desktop) = fleet(DESKTOP);
+    let request = home.path("request");
+    ssh(&home, &format!("cat > '{}'", request.display()));
+    let sent = |args: &[&str]| {
+        std::fs::remove_file(&request).ok();
+        home.run(args);
+        let v: Value = serde_json::from_slice(&std::fs::read(&request).unwrap()).unwrap();
+        assert!(v["search"]["scoring"]["min_share"].is_number());
+        v["search"]["scoring"].get("context_weight").cloned()
+    };
+    assert_eq!(sent(&["tomato"]), None);
+    assert_eq!(sent(&["--set", "scoring.context_weight=0", "tomato"]), Some(Value::from(0.0)));
+}

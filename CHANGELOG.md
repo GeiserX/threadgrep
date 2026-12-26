@@ -44,6 +44,7 @@ The time that an answer takes can still differ. [docs/security.md](docs/security
 
 ### Changed
 
+- When three search terms match together, words in other messages of the same conversation also count. Set `scoring.context_weight = 0` to score each message on its own.
 - With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, `serve` no longer tells how much it searched, how much it left out and whether something could not be read. Set `serve.totals = true` to tell it again. `--json` has `totals_withheld: true` for such a computer.
 - `excluded` counts what a title, a folder, a store or a visible message hides. Conversations that only their tool text hides are not mentioned.
 

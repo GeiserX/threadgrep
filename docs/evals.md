@@ -20,7 +20,7 @@ cargo build --release && cargo run --release -p threadgrep-evals -- --perf
 
 - **64 topics**, written by hand: web, databases, mobile, CI, servers, data, games, hardware, planning, office work and everyday subjects. 50 are in English, 10 in Spanish, 2 in French, 1 in German and 1 in Portuguese.
 - **A sibling for each topic**: a second conversation on the same subject with another outcome. A search that returns the sibling and not the topic is a miss.
-- **308 structural scenarios** (154 `tune`, 154 `held-out`) in `evals/scenarios/`: conversations with tool calls (`tool_text`), custom project folder names (`folder_name`), rough-date/project filters with same-context decoys (`context`), near-duplicate forks and copies (`near_dup`), 40–60 message multi-task sessions with one buried exchange (`long`), and parent/subagent pairs (`subagent`).
+- **308 structural scenarios** (154 `tune`, 154 `held-out`) in `evals/scenarios/`: conversations with tool calls (`tool_text`), custom project folder names (`folder_name`), rough-date/project filters with same-context decoys (`context`), near-duplicate forks and copies (`near_dup`), 40 to 60 message multi-task sessions with one buried exchange (`long`), and parent/subagent pairs (`subagent`).
 - **Distractors** up to the wanted size. They are built from sentence templates, share common words with the topics, and share the named project pool with `context` scenarios so filters alone cannot identify the answer. Tests check that no distractor answers a query.
 - **Noise**, as in real files: tool output, thinking, injected instructions and subagent files.
 
@@ -47,9 +47,9 @@ Each of the 64 topics has one query of each core class and each of the four extr
 | split | 32 | words spread across 2 or 3 different messages, none in the title |
 | tool_text | 30 | a file name, command or flag that appears only in tool calls, never in prose |
 | folder_name | 30 | a project or repo name that appears only in the workspace folder path, never in prose |
-| context | 24 | a short, broad query plus a rough date window (20–30 days) and/or a project folder |
+| context | 24 | a short, broad query plus a rough date window (20 to 30 days) and/or a project folder |
 | near_dup | 20 | the detail that separates a branch or continuation from near-duplicate forks or copies |
-| long | 20 | one relevant exchange buried in a 40–60 message session whose title is about an unrelated task |
+| long | 20 | one relevant exchange buried in a 40 to 60 message session whose title is about an unrelated task |
 | subagent | 30 | a parent conversation with a spawned subagent (15 with the detail in the parent, 15 only in the subagent) |
 
 There are also two separate unanswerable sets:
@@ -71,29 +71,29 @@ Topics, scenarios and unanswerable queries belong to `tune` and `held-out` in ba
 | --- | --: | --: | --: | --: | --: | --: | --- |
 | exact | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
 | phrase | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
-| sibling | 32 | 0.88 | 1.00 | 1.00 | 0.94 | 0.00 | yes |
+| sibling | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
 | typo | 32 | 0.78 | 0.84 | 0.84 | 0.81 | 0.12 | yes |
-| order | 32 | 0.84 | 0.88 | 0.88 | 0.86 | 0.12 | yes |
-| reword | 32 | 0.81 | 0.81 | 0.81 | 0.81 | 0.19 | yes |
-| bilingual | 32 | 0.75 | 0.75 | 0.75 | 0.75 | 0.25 | yes |
-| rare | 32 | 0.50 | 0.62 | 0.62 | 0.56 | 0.31 | yes |
-| split | 32 | 0.75 | 0.78 | 0.78 | 0.77 | 0.22 | yes |
+| order | 32 | 0.91 | 0.91 | 0.91 | 0.91 | 0.09 | yes |
+| reword | 32 | 0.94 | 0.94 | 0.94 | 0.94 | 0.06 | yes |
+| bilingual | 32 | 0.81 | 0.81 | 0.81 | 0.81 | 0.19 | yes |
+| rare | 32 | 0.66 | 0.69 | 0.69 | 0.67 | 0.28 | yes |
+| split | 32 | 0.88 | 0.88 | 0.88 | 0.88 | 0.12 | yes |
 | context | 24 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
 | near_dup | 20 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
 | long | 20 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
 | subagent | 30 | 0.50 | 0.50 | 0.50 | 0.50 | 0.50 | yes |
-| cross | 32 | 0.03 | 0.03 | 0.03 | 0.03 | 0.84 | no (floor 0.00) |
-| vague | 32 | 0.00 | 0.00 | 0.00 | 0.00 | 0.88 | no (floor 0.00) |
+| cross | 32 | 0.03 | 0.03 | 0.03 | 0.03 | 0.81 | no (floor 0.00) |
+| vague | 32 | 0.00 | 0.00 | 0.00 | 0.00 | 0.81 | no (floor 0.00) |
 | tool_text | 30 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | no (floor 0.00) |
 | folder_name | 30 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | no (floor 0.00) |
-| all | 506 | 0.62 | 0.64 | 0.64 | 0.63 | 0.33 | — |
+| all | 506 | 0.66 | 0.67 | 0.67 | 0.67 | 0.31 | |
 
 Top 1, 3 and 10 are the shares of queries whose conversation is among the first 1, 3 or 10 results. MRR is the mean of 1 / rank. Empty is the share of queries that returned nothing at all.
 
 Unanswerable queries (held-out, size 1000, seed 1):
 
 - **`none`**: 21 queries, **0.05** false hits (limit `0.05`), 0.00 above median. Lowering `scoring.min_share` to `0.30` raises `none` false hits to **0.57** and fails `--check`.
-- **`none_mixed`**: 30 near-miss queries, **0.57** false hits (limit `0.62`), 0.00 above median.
+- **`none_mixed`**: 30 near-miss queries, **0.60** false hits (limit `0.62`), 0.00 above median.
 
 Time and memory of the program for one search with three wordings, median of three runs, on an Apple silicon Mac that was busy with other work:
 
@@ -107,15 +107,28 @@ Real stores hold much more tool output for each conversation, so compare the siz
 
 ## Where it is weak
 
-**Four classes are near zero and are NOT passing checks:** `vague` (0.00), `cross` (0.03), `tool_text` (0.00) and `folder_name` (0.00). Their floors in `evals/floor.toml` are `0.00`, so `--check` cannot fail on them. They stay in the table as diagnostic benchmarks so future changes can be measured against them.
+**Four classes are near zero, and `--check` does not guard them:** `vague` (0.00), `cross` (0.03), `tool_text` (0.00) and `folder_name` (0.00). Their floors in `evals/floor.toml` are `0.00`, so `--check` cannot fail on them. They stay in the table as diagnostic benchmarks so future changes can be measured against them.
 
 - **`tool_text` (0.00):** threadgrep skips tool calls (`tool_use`/`function_call`) unless `search.hidden=true` is set. Enabling `--set search.hidden=true` raises `tool_text` from 0.00 to **1.00** on the tune split.
 - **`folder_name` (0.00):** workspace folder paths are used only for `--folder` filtering, never matched as query text. Even with `search.hidden=true`, `folder_name` only reaches 0.33 (the Codex sessions whose hidden `AGENTS.md` header happens to include the path).
 - **`subagent` (0.50):** With default `search.subagents=false`, details that were only discussed inside a spawned subagent thread are invisible, so half of the `subagent` scenarios return nothing.
-- **`rare` (0.50 top 1, 0.62 top 3) and `none_mixed` (0.57 false hits):** When a query mixes 4–5 common words with 1 rare word, a third of queries fall below `scoring.min_share` (0.4); meanwhile, queries combining terms from two unrelated topics cross `min_share` on one topic more than half the time.
-- **`bilingual` (0.75 held-out, 0.56 tune), `split` (0.75 / 0.69) and `reword` (0.81 / 0.75):** Mixed English/Spanish queries lose weight on the untranslated half, details spread across messages do not add up because a conversation scores only by its best single message, and partial-overlap paraphrases often fall below `min_share`.
+- **`rare` (0.66 top 1, 0.69 top 3) and `none_mixed` (0.60 false hits):** When a query mixes four or five common words with one rare word, more than a quarter of the queries fall below `scoring.min_share` (0.4). Queries that combine words from two unrelated topics still pass `min_share` on one topic more than half the time.
+- **`bilingual` (0.81), `split` (0.88) and `reword` (0.94):** Queries in English and Spanish lose weight on the half that is in the other language. Details in several messages [count together](configuration.md#clues-in-different-messages) only when one message matches three terms. A paraphrase with few of the same words often falls below `min_share`.
 - **`vague` (0.00) and `cross` (0.03):** Lexical matching does not bridge synonyms ("bills" vs "invoices") or full translations ("factura" vs "invoice").
-- **Only common word endings match:** `scoring.word_forms` strips `-s`, `-es`, `-ed`, `-ing` and `-ies`. "failing" finds "fails", but "decision" does not find "decide".
+
+**Only the common endings of a word match.** "failing" finds "fails", because `scoring.word_forms` compares words without -s, -es, -ed, -ing and -ies. "decision" does not find "decide". With `scoring.context_weight=0` on the tune split, this setting raised the order class from 0.31 to 0.81 in the top 3, without more false hits.
+
+A message with only another form of a word counts it at `scoring.form_weight`, which is 0.9. With `scoring.context_weight=0` on the tune split, every value from 0.5 to 1.0 gave the same results with three seeds, so the corpus does not decide this value. At 0, the order class fell from 0.81 to 0.72 in the first place. The setting is there so that a message with the word itself comes first when two are otherwise equal.
+
+**Most misses are empty answers, not wrong ones.** A message must hold 40% of a wording (`scoring.min_share`), and rare words count more. A lower limit finds more and also returns more for queries without an answer. The tune split gave these results with `scoring.context_weight=0`.
+
+| `scoring.min_share` | order, top 3 | typo, top 3 | vague, top 3 | False hits |
+| --: | --: | --: | --: | --: |
+| 0.4 (default) | 0.81 | 0.94 | 0.00 | 0.05 |
+| 0.3 | 0.94 | 0.97 | 0.09 | 0.43 |
+| 0.2 | 1.00 | 1.00 | 0.09 | 0.95 |
+
+**Scattered clues can still miss.** Three terms must match in one message, including its title, before [other messages count](configuration.md#clues-in-different-messages). On the held-out split, this raised the share of queries with the right conversation in the first place from 0.62 to 0.66. The false hits of `none_mixed` went from 0.57 to 0.60.
 
 What this means for a search: give several wordings, use the words that were probably written, and add one in the other language if you work in two. If you remember only a file name or command from a tool call, try `--set search.hidden=true`. If you know the project folder, pass `--folder`. If nothing fits, try `--set scoring.min_share=0.25`.
 

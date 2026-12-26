@@ -1159,23 +1159,47 @@ struct Scored {
 /// contains, with rare terms counting more, then adjusted for an exact phrase,
 /// for the speaker and for the length.
 fn score_talk(talk: &Talk, matcher: &Matcher, weights: &[(f64, f64)], s: &Scoring) -> Option<Scored> {
+    // Count each term once across the messages that passed the filters.
+    // A typo alone cannot supply a detail from another message.
+    let mut covered = Mask::default();
+    let mut written = Mask::default();
+    if s.context_weight > 0.0 && talk.matches.len() > 1 {
+        for m in &talk.matches {
+            for i in 0..covered.len() {
+                covered[i] |= m.terms.exact[i];
+                written[i] |= m.terms.exact[i] & !m.terms.forms[i];
+            }
+        }
+    }
     let mut hits = Vec::new();
     for (at, m) in talk.matches.iter().enumerate() {
         let mut best: Option<(f64, u8)> = None;
         for (i, w) in matcher.wordings.iter().enumerate() {
             // Another form of a word lowers the score, not the share.
             let (mut sum, mut total, mut lower) = (0.0, 0.0, 0.0);
+            let (mut here, mut elsewhere, mut other_forms) = (0, 0.0, 0.0);
             for t in &w.terms {
                 let (full, slip) = weights[*t];
                 total += full;
                 if has(&m.terms.exact, *t) {
+                    here += 1;
                     sum += full;
                     if has(&m.terms.forms, *t) {
                         lower += full * (1.0 - s.form_weight);
                     }
+                } else if has(&covered, *t) {
+                    elsewhere += full;
+                    if !has(&written, *t) {
+                        other_forms += full;
+                    }
                 } else if has(&m.terms.near, *t) {
                     sum += slip;
                 }
+            }
+            // Require three distinct terms together before borrowing any others.
+            if here >= 3 {
+                sum += s.context_weight * elsewhere;
+                lower += s.context_weight * other_forms * (1.0 - s.form_weight);
             }
             let share = if total > 0.0 { sum / total } else { 0.0 };
             if share <= 0.0 || share < s.min_share {

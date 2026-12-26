@@ -1,6 +1,6 @@
 //! Asks other computers over ssh.
 
-use crate::config::{Host, Settings};
+use crate::config::{Host, Scoring, Settings};
 use crate::context::{Env, Warning};
 use crate::model::Resume;
 use crate::protocol::{ArchiveRoot, Code, Failure, Request, Response, VERSION};
@@ -53,7 +53,16 @@ pub fn ask(settings: &Settings, env: &Env, host: &Host, request: &Request) -> Re
         request.rules =
             Some(rules.map_err(|e| Failure::new(Code::Broken, format!("rules of this host: {path}: {e}")))?);
     }
-    let body = serde_json::to_vec(&request).map_err(|e| Failure::new(Code::Broken, e.to_string()))?;
+    // Older hosts reject unknown fields. Let each host use its default
+    // unless the caller asked for a different weight.
+    let mut body = serde_json::to_value(&request).map_err(|e| Failure::new(Code::Broken, e.to_string()))?;
+    if let Some(search) = &request.search
+        && search.scoring.context_weight == Scoring::default().context_weight
+        && let Some(scoring) = body["search"]["scoring"].as_object_mut()
+    {
+        scoring.remove("context_weight");
+    }
+    let body = serde_json::to_vec(&body).map_err(|e| Failure::new(Code::Broken, e.to_string()))?;
     let mut why = String::from("no ssh name to try");
     // The name of another entry stands for the ssh names of that entry.
     let jumps: Vec<Option<&str>> = match host.via.as_deref() {

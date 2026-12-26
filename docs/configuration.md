@@ -20,6 +20,15 @@ languages = ["en", "es"]
 
 An `[[archives]]` section adds old conversations that were moved away from their tool. [Archive folders](archives.md) lists what each tool allows.
 
+## Clues in different messages
+
+For a search like `plant tomato beds compost`, one message might say "plant tomato beds" and a reply might suggest compost.
+When three different terms match in one message, including its title, other messages can supply the remaining terms.
+Only messages that pass your filters count. A misspelling in another message adds nothing.
+
+`scoring.context_weight` sets how much each extra term counts toward the score and `scoring.min_share`.
+The default is 0.75. Set it to 1 for full weight or 0 to score each message on its own.
+
 ## Several computers
 
 Install threadgrep on each computer. Then list the others in the config of the one that you search from:
