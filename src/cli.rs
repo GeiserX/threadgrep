@@ -1,0 +1,575 @@
+//! The command line.
+
+use crate::config::{self, Archived, Color, Format, Host, Loaded, Override, RoleFilter, Settings};
+use crate::context::{Ctx, Env};
+use crate::engine::{Engine, join_hosts};
+use crate::exclude::Exclusions;
+use crate::output::{self, HostReport, JSON_VERSION, Placed, Results, Survey};
+use crate::policy::Policy;
+use crate::protocol::{Code, Failure, Request, SearchRequest, ShowRequest, VERSION};
+use crate::{remote, serve, sources, time};
+use clap::{Args, Parser, Subcommand};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+use toml::Value;
+
+const HITS: u8 = 0;
+const NO_HITS: u8 = 1;
+const USAGE: u8 = 2;
+const NOTHING: u8 = 3;
+
+const AFTER_HELP: &str = "\
+`threadgrep \"some words\"` is short for `threadgrep search \"some words\"`. \
+A wording that is a command name needs the long form: `threadgrep search config`.
+
+Exit codes: 0 something was found, 1 nothing was found, 2 the command or the config is wrong, \
+3 nothing could be searched.";
+
+#[derive(Parser)]
+#[command(name = "threadgrep", version, about = "Find old AI coding-agent conversations by what was said in them", after_help = AFTER_HELP)]
+struct Cli {
+    #[command(flatten)]
+    global: Global,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct Global {
+    /// Read this config file instead of ~/.config/threadgrep/config.toml
+    #[arg(long, global = true, value_name = "FILE")]
+    config: Option<String>,
+    /// Change any setting for this run, for example --set scoring.typos=false
+    #[arg(long = "set", global = true, value_name = "KEY=VALUE")]
+    set: Vec<String>,
+    /// Print JSON
+    #[arg(long, global = true)]
+    json: bool,
+    /// Colour the text
+    #[arg(long, global = true, value_name = "WHEN")]
+    color: Option<Color>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Find conversations. Give several wordings of one topic for better results
+    Search(SearchArgs),
+    /// Print the messages around a hit
+    Show(ShowArgs),
+    /// Say what can be searched on this computer and what cannot be read
+    #[command(alias = "doctor")]
+    Sources,
+    /// Check, print or explain the settings
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Answer one JSON request on stdin. For ssh; see docs/security.md
+    Serve(ServeArgs),
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Check the config file, the environment and the flags
+    Check,
+    /// Print every setting with its value and where it comes from
+    Show,
+    /// Print a commented example config
+    Example,
+}
+
+#[derive(Args)]
+struct SearchArgs {
+    /// Wordings of the topic, each in quotes
+    #[arg(required = true, value_name = "WORDING")]
+    queries: Vec<String>,
+    /// Search this computer only
+    #[arg(long, conflicts_with = "host")]
+    local: bool,
+    /// Search all computers from the config, although it has `local = true`
+    #[arg(long, conflicts_with_all = ["host", "local"])]
+    all_hosts: bool,
+    /// Search only this computer from the config. Can be repeated
+    #[arg(long, value_name = "NAME")]
+    host: Vec<String>,
+    /// Only messages of the last N days
+    #[arg(long, value_name = "N", conflicts_with = "since")]
+    days: Option<u32>,
+    /// Only messages from this UTC date or time on, for example 2030-01-31
+    #[arg(long, value_name = "DATE", value_parser = date)]
+    since: Option<i64>,
+    /// Only messages up to this UTC date, that day included
+    #[arg(long, value_name = "DATE", value_parser = last_day)]
+    until: Option<i64>,
+    /// Only this source, for example claude. Can be repeated
+    #[arg(long, value_name = "SOURCE")]
+    source: Vec<String>,
+    /// Only conversations in this folder: a path, or a folder name on the way
+    #[arg(long, value_name = "FOLDER")]
+    folder: Vec<String>,
+    /// Leave out conversations in this folder
+    #[arg(long, value_name = "FOLDER")]
+    exclude_folder: Vec<String>,
+    /// Only what this side said
+    #[arg(long)]
+    role: Option<RoleFilter>,
+    /// Archived conversations
+    #[arg(long, value_name = "WHAT")]
+    archived: Option<Archived>,
+    /// Also search subagents and headless runs, such as `codex exec`
+    #[arg(long, alias = "agents")]
+    subagents: bool,
+    /// Also search injected instructions, thinking and tool text
+    #[arg(long)]
+    include_hidden: bool,
+    /// Also search the conversation that this command runs in
+    #[arg(long)]
+    include_current: bool,
+    /// Number of conversations to print
+    #[arg(long, value_name = "N")]
+    limit: Option<usize>,
+}
+
+#[derive(Args)]
+struct ShowArgs {
+    /// source:id or source:id@message, as printed by a search
+    #[arg(value_name = "REF")]
+    reference: String,
+    /// The computer that has it
+    #[arg(long, value_name = "NAME")]
+    host: Option<String>,
+    /// Number of messages to print before and after the hit
+    #[arg(long, short = 'C', value_name = "N")]
+    context: Option<usize>,
+    /// Also print injected instructions, thinking and tool text
+    #[arg(long)]
+    include_hidden: bool,
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    /// The home folder to read. The default is that of the account, whatever
+    /// the variable HOME says
+    #[arg(long, value_name = "FOLDER")]
+    home: Option<PathBuf>,
+    /// Let this variable of a tool count, such as CODEX_HOME. Can be repeated.
+    /// Without it, `serve` ignores all variables
+    #[arg(long, value_name = "NAME")]
+    variable: Vec<String>,
+    /// Answer only about conversations in this folder. Can be repeated
+    #[arg(long, value_name = "FOLDER")]
+    only_under: Vec<String>,
+    /// Answer only from this source. Can be repeated
+    #[arg(long, value_name = "SOURCE")]
+    only_source: Vec<String>,
+    /// Leave out archived conversations and archive folders
+    #[arg(long)]
+    no_archive: bool,
+    /// Never return injected instructions, thinking or tool text
+    #[arg(long)]
+    no_hidden: bool,
+    /// Leave out what this exclusion list names. See docs/security.md
+    #[arg(long, value_name = "FILE")]
+    exclude_file: Option<String>,
+    /// End every request after this time
+    #[arg(long, value_name = "N")]
+    max_seconds: Option<u64>,
+    /// Accept archive folders that the caller names. Only without restrictions
+    #[arg(long)]
+    allow_caller_roots: bool,
+}
+
+fn date(text: &str) -> Result<i64, String> {
+    time::parse(text).ok_or_else(|| "write it as 2030-01-31 or 2030-01-31T15:00".into())
+}
+
+fn last_day(text: &str) -> Result<i64, String> {
+    Ok(date(text)? + if text.trim().len() == 10 { time::DAY_MS } else { 0 })
+}
+
+/// Puts `search` in front of a command line that starts with a wording.
+fn with_default_command(args: Vec<String>) -> Vec<String> {
+    let commands = ["search", "show", "sources", "doctor", "config", "serve", "help"];
+    let mut i = 1;
+    while let Some(arg) = args.get(i) {
+        match arg.as_str() {
+            "--config" | "--set" | "--color" => i += 2,
+            "--json" => i += 1,
+            "-h" | "--help" | "-V" | "--version" => return args,
+            a if a.starts_with("--config=") || a.starts_with("--set=") || a.starts_with("--color=") => i += 1,
+            a if commands.contains(&a) => return args,
+            _ => break,
+        }
+    }
+    let mut args = args;
+    if args.len() > 1 {
+        args.insert(i.min(args.len()), "search".into());
+    }
+    args
+}
+
+pub fn main() -> ExitCode {
+    let args = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    let cli = match Cli::try_parse_from(with_default_command(args)) {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return ExitCode::from(if e.use_stderr() { USAGE } else { 0 });
+        }
+    };
+    let (code, text) = run(cli, Env::real()).unwrap_or_else(|why| {
+        eprintln!("threadgrep: {why}");
+        (USAGE, String::new())
+    });
+    // A closed pipe, as with `| head`, is not a failure.
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(text.as_bytes()).and_then(|()| stdout.flush());
+    ExitCode::from(code)
+}
+
+struct Flags(Vec<Override>);
+
+impl Flags {
+    fn put(&mut self, key: &str, value: impl Into<Value>, flag: &str) {
+        self.0.push((key.into(), value.into(), flag.into()));
+    }
+
+    fn on(&mut self, given: bool, key: &str, value: bool, flag: &str) {
+        if given {
+            self.put(key, value, flag);
+        }
+    }
+
+    fn list(&mut self, given: &[String], key: &str, flag: &str) {
+        if !given.is_empty() {
+            self.put(key, given.to_vec(), flag);
+        }
+    }
+
+    fn word<T: serde::Serialize>(&mut self, given: Option<T>, key: &str, flag: &str) {
+        if let Some(value) = given.and_then(|v| Value::try_from(v).ok()) {
+            self.put(key, value, flag);
+        }
+    }
+}
+
+fn flags(global: &Global) -> Result<Flags, String> {
+    let mut flags = Flags(global.set.iter().map(|s| config::parse_set(s)).collect::<Result<_, _>>()?);
+    flags.word(global.json.then_some(Format::Json), "output.format", "--json");
+    flags.word(global.color, "output.color", "--color");
+    Ok(flags)
+}
+
+fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
+    let mut flags = flags(&cli.global)?;
+    let path = cli.global.config.as_deref();
+    let load = |flags: Flags| {
+        let mut loaded = config::load(&env, path, &flags.0, true)?;
+        if loaded.settings.name.is_empty() {
+            loaded.settings.name = "this computer".into();
+        }
+        Ok::<Loaded, String>(loaded)
+    };
+    match cli.command {
+        Command::Search(a) => {
+            flags.on(a.local, "search.local", true, "--local");
+            flags.on(a.all_hosts, "search.local", false, "--all-hosts");
+            flags.word(a.days.map(i64::from), "search.days", "--days");
+            flags.list(&a.source, "search.only_sources", "--source");
+            flags.list(&whole_paths(&a.folder)?, "search.folders", "--folder");
+            flags.list(&whole_paths(&a.exclude_folder)?, "search.exclude_folders", "--exclude-folder");
+            flags.word(a.role, "search.role", "--role");
+            flags.word(a.archived, "search.archived", "--archived");
+            flags.on(a.subagents, "search.subagents", true, "--subagents");
+            flags.on(a.include_hidden, "search.hidden", true, "--include-hidden");
+            flags.on(a.include_current, "search.current", true, "--include-current");
+            flags.word(a.limit.map(|n| n as i64), "search.limit", "--limit");
+            search(&a, &load(flags)?.settings, &env)
+        }
+        Command::Show(a) => {
+            flags.word(a.context.map(|n| n as i64), "output.context", "--context");
+            flags.on(a.include_hidden, "search.hidden", true, "--include-hidden");
+            show(&a, &load(flags)?.settings, &env)
+        }
+        Command::Sources => Ok(survey(&load(flags)?.settings, &env)),
+        Command::Config { action } => match action {
+            ConfigAction::Example => Ok((0, config::EXAMPLE.to_owned())),
+            ConfigAction::Show => Ok((0, config::load(&env, path, &flags.0, true)?.show())),
+            ConfigAction::Check => {
+                let loaded = config::load(&env, path, &flags.0, true)?;
+                let mut out = String::new();
+                if !loaded.settings.serve.exclude_file.is_empty() {
+                    Exclusions::load(&loaded.settings.serve.exclude_file, &env)?;
+                }
+                for doubt in loaded.doubts(&env) {
+                    out.push_str(&format!("NOTE: {doubt}\n"));
+                }
+                if loaded.exists {
+                    out.push_str(&format!("{} is valid.\n", loaded.path.display()));
+                } else {
+                    out.push_str(&format!("{} does not exist. The defaults apply.\n", loaded.path.display()));
+                }
+                Ok((0, out))
+            }
+        },
+        Command::Serve(a) => {
+            flags.list(&a.only_under, "serve.only_under", "--only-under");
+            flags.list(&a.only_source, "serve.sources", "--only-source");
+            flags.on(a.no_archive, "serve.archive", false, "--no-archive");
+            flags.on(a.no_hidden, "serve.hidden", false, "--no-hidden");
+            flags.word(a.exclude_file.as_ref(), "serve.exclude_file", "--exclude-file");
+            flags.word(a.max_seconds.map(|n| n as i64), "serve.max_seconds", "--max-seconds");
+            flags.list(&a.variable, "serve.variables", "--variable");
+            // From here on, nothing that the caller can set decides where to look.
+            let account = Env::of_account(a.home);
+            let loaded = account.clone().ok_or_else(|| "the home folder of this account is not known".to_owned());
+            let loaded = loaded.and_then(|own| config::load(&own, path, &flags.0, false));
+            let mut own = account.unwrap_or_default();
+            if let Ok(l) = &loaded {
+                own.keep(&l.settings.serve.variables, &env);
+            }
+            if let Ok(l) = &loaded
+                && a.allow_caller_roots
+                && !(l.settings.serve.only_under.is_empty()
+                    && l.settings.serve.sources.is_empty()
+                    && l.settings.serve.archive
+                    && l.settings.serve.hidden
+                    && l.settings.serve.exclude_file.is_empty())
+            {
+                return Err("--allow-caller-roots cannot be used together with a restriction".into());
+            }
+            let options = serve::Options { allow_caller_roots: a.allow_caller_roots };
+            Ok((serve::run(loaded, &options, own), String::new()))
+        }
+    }
+}
+
+/// Makes `.` and paths such as `../shop` absolute. `shop` stays a bare name.
+fn whole_paths(folders: &[String]) -> Result<Vec<String>, String> {
+    let whole = |f: &String| {
+        if !matches!(f.split('/').next(), Some("." | "..")) {
+            return Ok(f.clone());
+        }
+        let here = std::env::current_dir().map_err(|e| format!("{f}: {e}"))?;
+        let full = crate::policy::resolve(&here.join(f)).ok_or_else(|| format!("{f}: there is no such folder"))?;
+        Ok(full.to_string_lossy().into_owned())
+    };
+    folders.iter().map(whole).collect()
+}
+
+fn context(settings: &Settings, env: &Env) -> Ctx {
+    let limit = settings.search.timeout_seconds;
+    let deadline = (limit > 0).then(|| Instant::now() + Duration::from_secs(limit));
+    let mut ctx = Ctx::new(env.clone(), deadline);
+    ctx.max_line = settings.limits.line_mb << 20;
+    ctx.max_unpacked = settings.limits.unpacked_mb << 20;
+    ctx
+}
+
+/// The conversation that this command runs in, as each tool names it.
+fn current(env: &Env) -> Vec<String> {
+    [("T3CODE_THREAD_ID", "t3code"), ("CLAUDE_CODE_SESSION_ID", "claude"), ("CODEX_THREAD_ID", "codex")]
+        .iter()
+        .filter_map(|(var, source)| Some(format!("{source}:{}", env.var(var)?)))
+        .collect()
+}
+
+/// The computers to ask: whether this one is among them, and the others.
+fn places<'a>(settings: &'a Settings, asked: &[String], local: bool) -> Result<(bool, Vec<&'a Host>), String> {
+    if !asked.is_empty() {
+        let mut hosts = Vec::new();
+        let mut here = false;
+        for name in asked {
+            if *name == settings.name {
+                here = true;
+            } else {
+                let host = settings.hosts.iter().find(|h| h.name == *name);
+                hosts.push(host.ok_or_else(|| {
+                    let known: Vec<_> = settings.hosts.iter().map(|h| h.name.as_str()).collect();
+                    format!("--host {name}: not in the config. Known: {}", known.join(", "))
+                })?);
+            }
+        }
+        return Ok((here, hosts));
+    }
+    // One config file can serve all computers: each skips its own entry.
+    let others = settings.hosts.iter().filter(|h| h.enabled && h.name != settings.name);
+    Ok((true, if local { vec![] } else { others.collect() }))
+}
+
+fn search(a: &SearchArgs, settings: &Settings, env: &Env) -> Result<(u8, String), String> {
+    let s = &settings.search;
+    let mut skip = s.exclude_conversations.clone();
+    if !s.current {
+        skip.extend(current(env));
+    }
+    let days = (s.days > 0).then(|| time::now() - i64::from(s.days) * time::DAY_MS);
+    let request = SearchRequest {
+        queries: a.queries.clone(),
+        since: a.since.or(days),
+        until: a.until,
+        sources: s.only_sources.clone(),
+        folders: s.folders.clone(),
+        exclude_folders: s.exclude_folders.clone(),
+        exclude_conversations: skip,
+        role: s.role,
+        archived: s.archived,
+        subagents: s.subagents,
+        hidden: s.hidden,
+        limit: s.limit,
+        hits: s.hits,
+        snippet_chars: settings.output.snippet_chars,
+        title_chars: settings.output.title_chars,
+        seconds: None,
+        scoring: settings.scoring.clone(),
+        language: settings.language.clone(),
+        archives: vec![],
+    };
+    let (here, hosts) = places(settings, &a.host, s.local)?;
+    let wire = Request { version: VERSION, search: Some(request.clone()), show: None };
+    let (own, others) = std::thread::scope(|scope| {
+        let others = scope.spawn(|| remote::ask_all(settings, &hosts, &wire));
+        let own = here.then(|| {
+            let ctx = context(settings, env);
+            Engine { settings, policy: &Policy::default(), ctx: &ctx }.search(&request)
+        });
+        let failed =
+            |_| hosts.iter().map(|_| Err(Failure::new(Code::Broken, "threadgrep failed while asking it"))).collect();
+        (own, others.join().unwrap_or_else(failed))
+    });
+    let mut reports = Vec::new();
+    let mut all: Vec<Placed> = Vec::new();
+    let answers = own.into_iter().map(|r| (settings.name.as_str(), false, r)).chain(
+        hosts.iter().zip(others).map(|(h, r)| (h.name.as_str(), true, r.and_then(|r| r.search.ok_or_else(empty)))),
+    );
+    for (host, remote, answer) in answers {
+        match answer {
+            Ok(answer) => {
+                all.extend(answer.conversations.into_iter().map(|found| Placed { host: host.into(), remote, found }));
+                reports.push(HostReport {
+                    host: host.into(),
+                    ok: true,
+                    reason: None,
+                    code: None,
+                    warnings: vec![],
+                    coverage: Some(answer.searched),
+                });
+            }
+            // A bad wording is wrong everywhere. Say so once, as a usage error.
+            Err(e) if e.code == Code::BadRequest && !remote => return Err(e.message),
+            Err(e) => reports.push(HostReport {
+                host: host.into(),
+                ok: false,
+                reason: Some(e.message),
+                code: Some(e.code),
+                warnings: e.warnings,
+                coverage: None,
+            }),
+        }
+    }
+    let mut found = join_hosts(all, |p: &Placed| (&p.found, p.remote));
+    found.truncate(s.limit);
+    let code = if !reports.iter().any(|r| r.ok) {
+        NOTHING
+    } else if found.is_empty() {
+        NO_HITS
+    } else {
+        HITS
+    };
+    let results = Results { version: JSON_VERSION, queries: a.queries.clone(), conversations: found, hosts: reports };
+    Ok((code, output::results(&results, settings)))
+}
+
+fn empty() -> Failure {
+    Failure::new(Code::Broken, "the answer has no result in it")
+}
+
+fn show(a: &ShowArgs, settings: &Settings, env: &Env) -> Result<(u8, String), String> {
+    let around = settings.output.context;
+    let request = ShowRequest {
+        reference: a.reference.clone(),
+        before: around,
+        after: around,
+        hidden: settings.search.hidden,
+        seconds: None,
+        archives: vec![],
+    };
+    let (_, hosts) = places(settings, a.host.as_slice(), true)?;
+    let (name, answer) = match hosts.first() {
+        Some(host) => {
+            let wire = Request { version: VERSION, search: None, show: Some(request) };
+            let answer = remote::ask(settings, host, &wire).and_then(|r| r.show.ok_or_else(empty));
+            (host.name.as_str(), answer)
+        }
+        None => {
+            let ctx = context(settings, env);
+            let engine = Engine { settings, policy: &Policy::default(), ctx: &ctx };
+            (settings.name.as_str(), engine.show(&request))
+        }
+    };
+    match answer {
+        Ok(shown) => Ok((HITS, output::shown(name, !hosts.is_empty(), &shown, settings))),
+        Err(e) => {
+            eprintln!("threadgrep: {name}: {}", crate::text::clean_line(&e.message));
+            let code = match e.code {
+                Code::NotFound => NO_HITS,
+                Code::BadRequest => USAGE,
+                _ => NOTHING,
+            };
+            Ok((code, String::new()))
+        }
+    }
+}
+
+fn survey(settings: &Settings, env: &Env) -> (u8, String) {
+    let ctx = context(settings, env);
+    let found = Engine { settings, policy: &Policy::default(), ctx: &ctx }.inventory();
+    let mut unreadable: Vec<(String, String, String)> = Vec::new();
+    for adapter in sources::builtin() {
+        for (path, why) in adapter.unreadable(env) {
+            unreadable.push((adapter.label().to_owned(), path.display().to_string(), why));
+        }
+    }
+    for (name, path) in sources::without_adapter(env) {
+        unreadable.push((
+            name.into(),
+            path.display().to_string(),
+            "has no published format, so there is no adapter".into(),
+        ));
+    }
+    let code = if found.iter().any(|i| i.files > 0) { HITS } else { NOTHING };
+    let survey = Survey {
+        version: JSON_VERSION,
+        sources: found,
+        unreadable,
+        warnings: ctx.warnings(),
+        hosts: settings.hosts.iter().filter(|h| h.name != settings.name).map(|h| h.name.clone()).collect(),
+    };
+    (code, output::survey(&survey, settings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_wording_alone_means_search() {
+        let run = |args: &[&str]| {
+            with_default_command(std::iter::once("t").chain(args.iter().copied()).map(String::from).collect()).join(" ")
+        };
+        assert_eq!(run(&["two words"]), "t search two words");
+        assert_eq!(run(&["--json", "--set", "a=b", "x"]), "t --json --set a=b search x");
+        assert_eq!(run(&["--days", "3", "x"]), "t search --days 3 x");
+        assert_eq!(run(&["show", "x"]), "t show x");
+        assert_eq!(run(&["--help"]), "t --help");
+        assert_eq!(run(&[]), "t");
+    }
+}
