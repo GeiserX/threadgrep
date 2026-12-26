@@ -366,6 +366,9 @@ impl Engine<'_> {
             if !all.iter().any(|s| s.adapter.id() == id) {
                 let why = if !self.policy.source(id) {
                     "is not allowed here"
+                } else if self.policy.is_restricted() {
+                    // The caller must not learn which names the config has.
+                    "is not available here"
                 } else if sources::ids().contains(&id.as_str()) || self.settings.custom.contains_key(id) {
                     "is switched off in the config here"
                 } else {
