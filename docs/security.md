@@ -206,7 +206,7 @@ whole_words = true
 patterns = ['\bJB-\d{4}\b']
 ```
 
-Name the file with `--exclude-file` in the forced command, or with `exclude_file` in the `[serve]` section. Then run `threadgrep config check --set serve.exclude_file='"~/.config/threadgrep/exclude.toml"'` to see whether it is valid.
+Name the file with `--exclude-file` in the forced command, or with `exclude_file` in the `[serve]` section. Then run `threadgrep config check --set 'serve.exclude_file=~/.config/threadgrep/exclude.toml'` to see whether it is valid.
 
 - Matching ignores case, accents, spacing and punctuation. `Juniper Bay` also finds `juniper-bay`, `JUNIPERBAY` and `juniper_bay_api`. The same goes for titles and folder names.
 - Wide letters, ligatures and letters in circles count as the plain letters. Escapes such as `&#74;`, `%4A` and `\u004a` are resolved first, also when they are inside each other. So are all names that HTML has for characters, such as `&percnt;`, and a backslash before a sign, as in `\/`. This is repeated until nothing changes, and each step is checked. Where an escape can be read in two ways, both are checked: `\n` can be a new line or a part of `C:\new`. If a text can be read in more than 64 ways, its conversation is hidden.

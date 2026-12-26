@@ -38,6 +38,8 @@ The workflow stops before it publishes anything in these cases:
 
 A tag with a suffix, such as `v0.2.0-rc.1`, becomes a prerelease.
 
+If the workflow fails after the tag, re-run that run. It finishes the draft. A run that you start by hand never publishes, also not on a tag.
+
 ## What it publishes
 
 | File | For |
