@@ -320,7 +320,7 @@ A computer that keeps old conversations for others may not be the right place fo
 The list has the format of the [exclusion list](#exclusion-list). It goes over standard input, inside the request.
 
 - It is added to the rules of the serving side. A conversation is hidden when either of them hides it. Nothing in it can loosen a rule there.
-- threadgrep does not write it to a file, an argument, a variable or a log. An error names the place of a mistake, such as `rules: terms section 1`, and never quotes the list. This also holds for the [cache](#a-faster-answer).
+- threadgrep does not write it to a file, an argument, a variable or a log. An error names the place of a mistake, such as `rules: terms section 1`, and never quotes the list. This also holds for the [cache](#a-faster-answer). The caller shows an error as the other computer sends it, so send the list only to a computer that you trust.
 - If the list is empty or has a mistake, the answer is an error without results. If the caller cannot read its own file, it does not ask that host and says so.
 - `~` in the list is the home folder on the serving side.
 - Such a request cannot also name archive folders.
