@@ -595,7 +595,8 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     let (messages, parts, data, first) = folders(path, &id)?;
     // The newest copy counts. An older one does not know that the session was
     // archived or went on since.
-    if first && data.join("storage/message").join(&id).is_dir() || !ctx.listens() && in_database(data, &id, ctx) {
+    let is_older = first && data.join("storage/message").join(&id).is_dir() || in_database(data, &id, ctx);
+    if is_older && ctx.may_skip_copies() {
         return None;
     }
     let text = file(path, ctx)?;
@@ -606,6 +607,7 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     let archived = inner(s.time, "/archived").is_some_and(|t| !t.is_null());
     let folder = json::string(s.directory).unwrap_or_default();
     let mut c = session(id, json::string(s.parent), &folder, json::string(s.title), archived);
+    c.gone = is_older;
     if c.subagent && !ask.subagents && ask.id.is_none() {
         return None;
     }

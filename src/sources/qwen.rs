@@ -211,6 +211,7 @@ impl Adapter for Qwen {
         // Other files beside a session have a further ending, and a workflow
         // keeps a journal.
         if name == "journal" || name.contains('.') {
+            ctx.leave_out(super::BESIDE);
             return;
         }
         let subagent = name.starts_with("agent-");

@@ -204,6 +204,8 @@ impl Adapter for Pi {
         // Other programs may keep JSONL files in a folder that the user named.
         if header || !c.messages.is_empty() {
             sink(c);
+        } else {
+            ctx.leave_out("it has no session and no message, so it is from another program");
         }
     }
 }

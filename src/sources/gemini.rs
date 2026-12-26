@@ -641,6 +641,9 @@ fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversati
         // They do not say to which session they belong.
         ctx.lose_source(family.id);
     }
+    if sessions.is_empty() {
+        ctx.leave_out("it has no message of a person, and what it says about a session is checked with it");
+    }
     let Some(project) = unit.path.parent() else { return };
     let files: Vec<String> = names_in(family.id, &project.join("chats"), ctx);
     let folder = folder(family, project, None, ctx);
@@ -649,11 +652,11 @@ fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversati
         let home = home_of(project);
         let twice = files.iter().any(|f| f.starts_with("session-") && f.contains(&ending))
             || home.is_some_and(|h| (family.recorded)(h, folder.as_deref(), &id));
-        // What only this list has still counts for the exclusion list.
-        if twice && !ctx.listens() {
+        if twice && ctx.may_skip_copies() {
             continue;
         }
         let mut c = Conversation::new(family.id, id);
+        c.gone = twice;
         folder.iter().for_each(|f| c.add_folder(f));
         c.messages = messages;
         c.no_resume = true;

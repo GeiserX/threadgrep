@@ -278,7 +278,11 @@ impl Adapter for Kimi {
         let file = stem(&unit.path);
         let folder = unit.path.parent().unwrap_or(Path::new(""));
         // Both files are one conversation. It is read once, with the context.
-        if (place.parent.is_some() && !ask.subagents) || (file == "wire" && beside(folder, "context").is_some()) {
+        if file == "wire" && beside(folder, "context").is_some() {
+            ctx.leave_out("it is checked with the context file beside it");
+            return;
+        }
+        if place.parent.is_some() && !ask.subagents {
             return;
         }
         let mut c = Conversation::new(ID, place.id);

@@ -161,6 +161,7 @@ impl Adapter for Continue {
         // Continue goes by the name of the file as well, not by the id in it.
         let id = stem(&unit.path);
         if id == "sessions" {
+            ctx.leave_out("it is the list of the sessions, and each session is checked with it");
             return;
         }
         let Some(text) = load_own(ID, &unit.path, ctx) else { return };

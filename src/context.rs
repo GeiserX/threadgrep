@@ -131,6 +131,10 @@ struct Notes {
     followed: Vec<(PathBuf, PathBuf)>,
     /// Every file that was read to its end for a conversation.
     files: Vec<PathBuf>,
+    /// The ids of all conversations that a file with several of them names.
+    named: HashSet<String>,
+    /// Why nothing came out of a file, although nothing is wrong with it.
+    left_out: Option<&'static str>,
 }
 
 /// Passed to every adapter call.
@@ -154,6 +158,8 @@ pub struct Ctx {
     list: Option<Arc<Exclusions>>,
     /// All that is stored must be readable, also without a list.
     pub strict: bool,
+    /// Rules are active, so every file must be accounted for.
+    pub keeps_account: bool,
     /// The database was already heard, all at once.
     pub is_told: bool,
     /// Files that are checked with other conversations of the same family. The rest
@@ -174,6 +180,7 @@ impl Ctx {
             stopped: Arc::default(),
             list: None,
             strict: false,
+            keeps_account: false,
             is_told: false,
             checked: Arc::default(),
             notes: Mutex::default(),
@@ -192,6 +199,7 @@ impl Ctx {
             stopped: self.stopped.clone(),
             list: self.list.clone(),
             strict: self.strict,
+            keeps_account: self.keeps_account,
             is_told: false,
             checked: self.checked.clone(),
             notes: Mutex::default(),
@@ -260,6 +268,28 @@ impl Ctx {
         self.list.is_some() || self.strict
     }
 
+    /// True when nothing can depend on an older copy of a conversation, so that its
+    /// reader may skip it. Otherwise it passes the copy on as [`Conversation::gone`].
+    ///
+    /// [`Conversation::gone`]: crate::model::Conversation::gone
+    pub fn may_skip_copies(&self) -> bool {
+        !self.keeps_account && !self.listens()
+    }
+
+    /// Nothing comes out of this file, and `why` says who checks it instead or why
+    /// nobody has to. Without a reason, the rules treat it as a file that cannot be read.
+    pub fn leave_out(&self, why: &'static str) {
+        self.notes().left_out = Some(why);
+    }
+
+    pub fn is_left_out(&self) -> bool {
+        self.notes().left_out.is_some()
+    }
+
+    pub fn named(&self) -> HashSet<String> {
+        std::mem::take(&mut self.notes().named)
+    }
+
     /// Takes a record as it was stored, before anything is left out of it. It
     /// counts for every conversation in the file.
     pub fn hear(&self, record: &str, spot: Spot) {
@@ -286,6 +316,12 @@ impl Ctx {
 
     /// The same for one conversation in a file that holds several.
     pub fn hear_about(&self, id: &str, record: &str, spot: Spot) {
+        if self.keeps_account {
+            let mut notes = self.notes();
+            if !notes.named.contains(id) {
+                notes.named.insert(id.to_owned());
+            }
+        }
         let Some(list) = &self.list else { return };
         let mut notes = self.notes();
         let heard = match notes.heard_by_id.get(id) {

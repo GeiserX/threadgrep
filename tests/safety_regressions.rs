@@ -412,3 +412,133 @@ fn qwen_subagent_with_dot_in_stem_is_checked() {
     assert_eq!(code, 0, "{v:#}");
     assert!(refs(&v).is_empty(), "Qwen subagent with dot in stem leaked parent qwen:q1: {v:#}");
 }
+
+/// The database took this session over, and its old file still says something.
+#[test]
+fn goose_imported_jsonl_is_checked_when_in_db() {
+    let home = Home::new();
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let open_str = open.canonicalize().unwrap().display().to_string();
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+
+    let db_path = home.path(".local/share/goose/sessions/sessions.db");
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', working_dir TEXT NOT NULL);
+         CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL);",
+    )
+    .unwrap();
+    db.execute("INSERT INTO sessions VALUES ('s1', 'Work', ?1)", [&open_str]).unwrap();
+    db.execute(
+        "INSERT INTO messages (session_id, role, content_json, created_timestamp) VALUES ('s1', 'user', '[{\"type\":\"text\",\"text\":\"a lantern in db\"}]', 1893456000)",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    let jsonl = format!(
+        "{{\"description\":\"Work\",\"working_dir\":\"{open_str}\"}}\n{{\"role\":\"user\",\"created\":1893456000,\"content\":[{{\"type\":\"text\",\"text\":\"secret Juniper Bay only in jsonl\"}}]}}\n"
+    );
+    home.write(".local/share/goose/sessions/s1.jsonl", jsonl);
+
+    let (v, code) =
+        home.serve(&["--exclude-file", &list, "--strict", "--set", "sources.t3code.enabled=false"], &search_lantern());
+    assert_eq!(code, 0, "{v:#}");
+    assert!(refs(&v).is_empty(), "goose:s1 leaked despite blocked word in imported s1.jsonl: {v:#}");
+}
+
+/// The same for the JSON files from before the database.
+#[test]
+fn opencode_migrated_json_is_checked_when_in_db() {
+    let home = Home::new();
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let open_str = open.canonicalize().unwrap().display().to_string();
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+
+    let db_path = home.path(".local/share/opencode/opencode.db");
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE project (id text PRIMARY KEY, worktree text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, sandboxes text NOT NULL);
+         CREATE TABLE session (id text PRIMARY KEY, project_id text NOT NULL, parent_id text, slug text NOT NULL, directory text NOT NULL, title text NOT NULL, version text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, time_archived integer);
+         CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
+         CREATE TABLE part (id text PRIMARY KEY, message_id text NOT NULL, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
+         INSERT INTO project VALUES ('p1', '/', 1, 1, '[]');",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session VALUES ('ses_1', 'p1', null, 's', ?1, 'Work', '1.2', 1893456000000, 1893456000000, null)",
+        [&open_str],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO message VALUES ('m1', 'ses_1', 1893456000000, 1893456000000, '{\"role\":\"user\",\"time\":{\"created\":1893456000000}}')",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO part VALUES ('pt1', 'm1', 'ses_1', 1893456000000, 1893456000000, '{\"type\":\"text\",\"text\":\"a lantern in opencode db\"}')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    home.write(
+        ".local/share/opencode/storage/session/p1/ses_1.json",
+        json!({"id": "ses_1", "directory": open_str, "title": "Juniper Bay legacy", "time": {"created": 1893456000000i64}}).to_string(),
+    );
+    home.write(
+        ".local/share/opencode/storage/message/ses_1/m1.json",
+        json!({"role": "user", "time": {"created": 1893456000000i64}}).to_string(),
+    );
+    home.write(
+        ".local/share/opencode/storage/part/m1/pt1.json",
+        json!({"type": "text", "text": "secret Juniper Bay only in json"}).to_string(),
+    );
+
+    let (v, code) =
+        home.serve(&["--exclude-file", &list, "--strict", "--set", "sources.t3code.enabled=false"], &search_lantern());
+    assert_eq!(code, 0, "{v:#}");
+    assert!(refs(&v).is_empty(), "opencode:ses_1 leaked despite blocked word in migrated JSON: {v:#}");
+}
+
+/// The same for the list of typed messages beside a session file.
+#[test]
+fn gemini_logs_json_is_checked_when_session_exists() {
+    let home = Home::new();
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let open_str = open.canonicalize().unwrap().display().to_string();
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+
+    let sid = "abcd1234-0000-4000-8000-000000000001";
+    home.write(".gemini/tmp/proj1/.project_root", &open_str);
+    home.write(
+        ".gemini/tmp/proj1/chats/session-2030-01-02T10-00-abcd1234.json",
+        json!({
+            "sessionId": sid,
+            "projectHash": "proj1",
+            "messages": [{"id": "m1", "type": "user", "timestamp": "2030-01-02T10:00:00Z", "content": "a lantern in gemini session"}]
+        })
+        .to_string(),
+    );
+    home.write(
+        ".gemini/tmp/proj1/logs.json",
+        json!([{
+            "sessionId": sid,
+            "messageId": 1,
+            "type": "user",
+            "message": "secret Juniper Bay only in logs.json",
+            "timestamp": "2030-01-02T10:00:00Z"
+        }])
+        .to_string(),
+    );
+
+    let (v, code) =
+        home.serve(&["--exclude-file", &list, "--strict", "--set", "sources.t3code.enabled=false"], &search_lantern());
+    assert_eq!(code, 0, "{v:#}");
+    assert!(refs(&v).is_empty(), "gemini:{sid} leaked despite blocked word in logs.json: {v:#}");
+}

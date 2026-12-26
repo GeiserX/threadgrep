@@ -40,6 +40,7 @@ If you use `serve` with an exclusion list, please update. In 0.1.0, a caller cou
 - A conversation in an allowed folder was returned although it was a fork or a subagent of one that `--only-under` keeps from the caller. Now it is hidden with an exclusion list, `--strict`, `--only-login` or `--hide-parents`. With `--only-under` alone, each conversation still counts by itself.
 - A name that was escaped four times or more, or with several kinds of escapes inside each other, was not seen. The same goes for a name with an HTML entity such as `&percnt;`, or with one that has no `;`.
 - A word in a path of 200 characters or more without a dot, or in a database text with a zero byte, was not seen.
+- A word that is only in an older copy of a conversation was not seen, when the tool keeps that copy beside a newer one. This was so for Goose, OpenCode, Gemini CLI and Qwen Code.
 - A caller could tell a computer with only hidden conversations from an empty one, because only the empty one answered "no conversation store found". Now both give the same answer.
 - A caller could set a short time limit, and learn from the error how much hidden text there is. Now `serve` ignores that limit when it checks an exclusion list.
 - The number of excluded conversations included tools that the caller may not search, and `show` read those tools before it refused.

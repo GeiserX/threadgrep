@@ -118,11 +118,12 @@ fn imported(unit: &Unit, id: &str, ctx: &Ctx) -> bool {
 
 fn read_file(unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
     let id = stem(&unit.path);
-    // What only the file has still counts for the exclusion list.
-    if !ctx.listens() && imported(unit, &id, ctx) {
+    let is_older = imported(unit, &id, ctx);
+    if is_older && ctx.may_skip_copies() {
         return;
     }
     let mut c = Conversation::new(ID, id);
+    c.gone = is_older;
     records(ID, unit, ctx, |number, line| {
         let r: Fields = serde_json::from_str(line).ok()?;
         let get = |name: &str| r.get(name).copied();

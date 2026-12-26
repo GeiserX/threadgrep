@@ -317,6 +317,9 @@ pub fn reads_packs(id: &str) -> bool {
     builtin().iter().any(|a| a.id() == id && a.packs())
 }
 
+/// For [`Ctx::leave_out`].
+const BESIDE: &str = "it is in the folder of a session, which is checked with that session";
+
 const UNFINISHED: &str = "a packed conversation cannot be read to its end";
 const NO_TRANSCRIPT: &str = "a packed conversation holds no transcript with the name of the file";
 

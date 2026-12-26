@@ -399,10 +399,16 @@ fn task(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     let id = folder.file_name()?.to_str()?;
     // A task has several files. The first of them stands for all.
     let first = [UI, OLD, API].into_iter().find(|n| folder.join(n).is_file())?;
-    if unit.path.file_name()?.to_str()? != first || continued(unit, id, ctx) {
+    if unit.path.file_name()?.to_str()? != first {
+        ctx.leave_out("it is in the folder of a task, which is checked with its first file");
+        return None;
+    }
+    let is_older = continued(unit, id, ctx);
+    if is_older && ctx.may_skip_copies() {
         return None;
     }
     let mut c = Conversation::new(ID, id);
+    c.gone = is_older;
     let about = about(folder, id, ctx);
     c.subagent = about.parent.is_some();
     c.parent = about.parent.map(|p| format!("{ID}:{p}"));

@@ -1,7 +1,7 @@
 //! Claude Code: one JSONL file per session, and one per subagent below it.
 //! There is no published format. This follows the files that versions 2.x write.
 
-use super::{Adapter, Ask, Unit, is_member, records, stem};
+use super::{Adapter, Ask, BESIDE, Unit, is_member, records, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -172,6 +172,7 @@ impl Adapter for Claude {
         let name = stem(&unit.path);
         // A workflow keeps its bookkeeping beside the agents' files.
         if name == "journal" {
+            ctx.leave_out(BESIDE);
             return;
         }
         let subagent = name.starts_with("agent-");

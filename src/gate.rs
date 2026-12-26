@@ -92,6 +92,10 @@ pub struct Gate<'a> {
     more: HashMap<usize, Vec<PathBuf>>,
     /// For each family, the names of its conversations, also of those without a record.
     names: HashMap<usize, Vec<String>>,
+    /// Whether a file without an account ends the program, as in every test.
+    is_loud: bool,
+    /// The jobs that name a conversation without giving it.
+    mentioned: HashMap<String, Vec<usize>>,
     /// Conversations that the survey left out, wholly or in part.
     pub excluded: u64,
     /// Conversations and messages that it did not leave out, for each source.
@@ -208,10 +212,13 @@ impl<'a> Gate<'a> {
             members: HashMap::new(),
             more: HashMap::new(),
             names: HashMap::new(),
+            mentioned: HashMap::new(),
+            is_loud: cfg!(debug_assertions),
             excluded: 0,
             counts: BTreeMap::new(),
         };
         gate.quiet.strict = policy.strict;
+        gate.quiet.keeps_account = is_guarded;
         for (i, s) in gate.all.iter().enumerate() {
             let ctx = gate.quiet.one();
             let mut seen = HashSet::new();
@@ -265,6 +272,7 @@ impl<'a> Gate<'a> {
         let next = AtomicUsize::new(0);
         let results = Mutex::new((Vec::new(), std::mem::take(&mut self.lost), false, false));
         let more = Mutex::new(HashMap::new());
+        let mentioned = Mutex::new(HashMap::<String, Vec<usize>>::new());
         // Nothing listens here: that is the work of `check`.
         let quiet = self.quiet.quiet(None);
         std::thread::scope(|scope| {
@@ -293,10 +301,11 @@ impl<'a> Gate<'a> {
                         }
                         let facts = self.facts.as_ref().filter(|_| adapter.is_one_file() && unit.pack.is_none());
                         let known = facts.and_then(|f| f.get(adapter.id(), unit));
-                        if let Some(known) = known.filter(|all| !all.iter().any(&wanted)) {
+                        if let Some(known) = known.filter(|all| !all.is_empty() && !all.iter().any(&wanted)) {
                             records.extend(known.into_iter().map(|mut c| self.record(number, None, &mut c, &files)));
                             continue;
                         }
+                        let own_first = records.len();
                         let before = facts.and_then(|_| Before::new(&unit.path));
                         let mut learned = Vec::new();
                         sources::read(&**adapter, unit, &ask, &ctx, &mut |mut c| {
@@ -322,7 +331,26 @@ impl<'a> Gate<'a> {
                             more.lock().unwrap_or_else(|e| e.into_inner()).insert(number, read);
                         }
                         // Only now everything in the file is known.
-                        let missed = self.missed(&**adapter, unit, &ctx);
+                        let mut missed = self.missed(&**adapter, unit, &ctx);
+                        let named = ctx.named();
+                        let is_silent = records.len() == own_first && named.is_empty() && !ctx.is_left_out();
+                        if is_silent && missed == Lost::default() && !quiet.expired() && self.needs_account(job) {
+                            // No reader may skip a file without a word, so a test ends here.
+                            let what =
+                                format!("{}: nothing says why {} was left out", adapter.id(), unit.path.display());
+                            if self.is_loud {
+                                panic!("{what}");
+                            }
+                            missed.unit = true;
+                            missed.names.extend(adapter.owners(unit).into_iter().flatten());
+                        }
+                        let given: HashSet<&str> = records[own_first..].iter().map(|r| r.names[0].as_str()).collect();
+                        let named = named.into_iter().map(|id| format!("{}:{id}", adapter.id()));
+                        let named: Vec<_> = named.filter(|name| !given.contains(name.as_str())).collect();
+                        if !named.is_empty() && !self.is_shared(job) {
+                            let mut mentioned = mentioned.lock().unwrap_or_else(|e| e.into_inner());
+                            named.into_iter().for_each(|name| mentioned.entry(name).or_default().push(number));
+                        }
                         if missed.unit && self.is_guarded {
                             records[first..].iter_mut().for_each(|r| r.left = Left::Nothing);
                         }
@@ -352,6 +380,7 @@ impl<'a> Gate<'a> {
             ));
         }
         self.more = more.into_inner().unwrap_or_else(|e| e.into_inner());
+        self.mentioned = mentioned.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(facts) = self.facts.take() {
             facts.save();
         }
@@ -577,22 +606,17 @@ impl<'a> Gate<'a> {
         new: impl Fn() -> T + Sync,
         visit: impl Fn(&Job, Conversation, Left, &mut T) + Sync,
     ) -> Vec<Option<Vec<T>>> {
-        // A database can have something about a conversation whose record is in another
-        // one or nowhere. A file of one conversation speaks for itself alone.
         let mut shared: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (job, (source, unit)) in self.jobs.iter().enumerate() {
-            let adapter = &self.all[*source].adapter;
-            if adapter.archive_files().is_none() && adapter.id_in_name(unit).is_none() && adapter.owners(unit).is_none()
-            {
-                shared.entry(adapter.id()).or_default().push(job);
-            }
+        for (number, job) in self.jobs.iter().enumerate().filter(|(_, job)| self.is_shared(job)) {
+            shared.entry(self.all[job.0].adapter.id()).or_default().push(number);
         }
         let mut work: Vec<(usize, usize, &str)> = Vec::new();
         for (at, family) in families.iter().enumerate() {
             let own = self.members.get(family).into_iter().flatten();
             work.extend(own.map(|(job, id)| (at, *job, id.as_str())));
-            for (source, id) in self.names.get(family).into_iter().flatten().filter_map(|n| n.split_once(':')) {
-                let jobs = shared.get(source).into_iter().flatten();
+            for name in self.names.get(family).into_iter().flatten() {
+                let Some((source, id)) = name.split_once(':') else { continue };
+                let jobs = shared.get(source).into_iter().chain(self.mentioned.get(name)).flatten();
                 work.extend(jobs.filter(|job| !self.is_member(*family, **job, id)).map(|job| (at, *job, id)));
             }
         }
@@ -662,6 +686,21 @@ impl<'a> Gate<'a> {
             }
         }
         told
+    }
+
+    /// A database can have something about a conversation whose record is in another
+    /// one or nowhere, so it is read for each family of its source. A file of one
+    /// conversation speaks for itself alone.
+    fn is_shared(&self, (source, unit): &Job) -> bool {
+        let adapter = &self.all[*source].adapter;
+        adapter.archive_files().is_none() && adapter.id_in_name(unit).is_none() && adapter.owners(unit).is_none()
+    }
+
+    /// Whether the survey must have learned something from this file: a conversation,
+    /// the name of one, a problem or a reason why nothing comes out of it. All of
+    /// these lead to a check. A file that gives none of them could hide a word.
+    fn needs_account(&self, job: &Job) -> bool {
+        self.is_guarded && !self.is_shared(job)
     }
 
     /// Every file that is read when this family is checked.
@@ -875,6 +914,71 @@ mod tests {
     use super::*;
     use crate::config::{LoginOf, Serve};
     use crate::context::Env;
+
+    /// A reader that skips one of its files and says nothing.
+    struct Silent;
+
+    impl Adapter for Silent {
+        fn id(&self) -> &str {
+            "claude"
+        }
+        fn label(&self) -> &str {
+            "Silent"
+        }
+        fn default_roots(&self, _: &Env) -> Vec<PathBuf> {
+            vec![]
+        }
+        fn files(&self) -> Vec<String> {
+            vec![]
+        }
+        fn owners(&self, unit: &Unit) -> Option<Vec<String>> {
+            let name = sources::stem(&unit.path);
+            (!name.starts_with("lost")).then(|| vec![format!("claude:{}", name.trim_start_matches("old-"))])
+        }
+        fn read(&self, unit: &Unit, _: &Ask, _: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+            let name = sources::stem(&unit.path);
+            if name.starts_with('s') {
+                let mut c = Conversation::new("claude", name);
+                c.add_folder("/usr");
+                sink(c);
+            }
+        }
+    }
+
+    /// The file counts like one that cannot be read, without any help from the reader.
+    #[test]
+    fn a_file_that_a_reader_skips_without_a_word_hides_what_it_can_be_about() {
+        let open = |file: Option<&str>, strict: bool, is_loud: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            let folder = home.join(".claude/projects/p");
+            std::fs::create_dir_all(&folder).unwrap();
+            for name in ["s1", "s2"].into_iter().chain(file) {
+                std::fs::write(folder.join(format!("{name}.jsonl")), "{}\n").unwrap();
+            }
+            let serve = Serve { strict, hide_parents: true, ..Serve::default() };
+            let mut settings = Settings { serve, ..Settings::default() };
+            settings.sources.insert("t3code".into(), crate::config::Source { enabled: false, ..Default::default() });
+            let env = Env { home, ..Env::default() };
+            let policy = Policy::new(&settings.serve, &env).unwrap();
+            let ctx = Ctx::new(env, None);
+            let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+            let mut gate = Gate::new(&engine, None).unwrap();
+            let all = Arc::get_mut(&mut gate.all).unwrap();
+            all.iter_mut().find(|s| s.adapter.id() == "claude").unwrap().adapter = Box::new(Silent);
+            gate.is_loud = is_loud;
+            gate.survey(false, |_| false, || (), |_, _, _, _| ()).map_err(|e| e.message)?;
+            Ok::<_, String>(["claude:s1", "claude:s2"].map(|key| gate.is_open(key)))
+        };
+        for strict in [false, true] {
+            assert_eq!(open(None, strict, true), Ok([true, true]));
+            assert_eq!(open(Some("old-s1"), strict, false), Ok([false, true]), "it can be about one");
+            let lost = open(Some("lost"), strict, false);
+            assert!(lost.as_ref().map_or(strict, |open| *open == [false, false]), "it can be about any: {lost:?}");
+        }
+        let loud = std::panic::catch_unwind(|| open(Some("old-s1"), false, true));
+        assert!(loud.is_err(), "a test names the file");
+    }
 
     /// Something can change between the survey and the check. A conversation that was
     /// judged by its folder or its login then hides what came out of it.
