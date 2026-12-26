@@ -50,7 +50,7 @@ Replace the phrases with words you remember. Copy the `read:` command under a re
 
 ## Status
 
-- Version 0.1.0 is the first release. Windows is not supported.
+- threadgrep is new, and options can still change between versions. Windows is not supported.
 - The adapters for T3 Code, Claude Code and Codex were compared with real histories. The others were written from the published source code of each tool and [tested only on synthetic files](docs/usage.md#supported-tools).
 - The search compares words and does not understand meaning. A description in other words, or in another language, almost always finds nothing. [The measured numbers](docs/evals.md) show how often.
 - There is no index, so a search reads the stores again each time. A date filter can skip older files. [Limits](docs/usage.md#limits) has the details and the other limits.

@@ -21,7 +21,7 @@ An `[[archives]]` section names a folder with old conversations that were moved 
 
 ## Packed conversations
 
-The 0.1.0 release skips packed files even when `config check` accepts this pattern. Use a [source build](getting-started.md#build) with packed archive support. Check for `{name}` in `threadgrep config example`.
+This needs version 0.2.0 or newer. `threadgrep --version` shows yours. Version 0.1.0 accepts the pattern and skips the files.
 
 Name the files with `{name}` in the place of the name that the transcript has, without `.jsonl`:
 

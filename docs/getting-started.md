@@ -25,10 +25,10 @@ makepkg -si
 
 [The latest release](https://github.com/GeiserX/threadgrep/releases/latest) has an archive for macOS on Apple silicon, and for 64-bit Linux (x86_64 and aarch64). Linux needs glibc 2.39 or newer.
 
-Download the archive and `checksums.txt` from the same release into an empty folder. Open a terminal there. Set `archive` to your file name. This example uses the first release for Apple silicon.
+Download the archive and `checksums.txt` from the same release into an empty folder. Open a terminal there. Set `archive` to your file name. This example is for Apple silicon.
 
 ```sh
-archive=threadgrep-v0.1.0-aarch64-apple-darwin.tar.gz
+archive=threadgrep-v0.2.0-aarch64-apple-darwin.tar.gz
 awk -v file="$archive" '$2 == file' checksums.txt | shasum -a 256 -c -
 ```
 

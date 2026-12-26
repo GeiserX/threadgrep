@@ -1,6 +1,6 @@
 [package]
 name = "threadgrep"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Find old AI coding-agent conversations by what was said in them, on this computer and over ssh"

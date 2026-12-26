@@ -4,21 +4,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
 ### Added
 
+- `--source` can name a source that only another computer has. Each computer checks the name itself.
 - `serve --strict` hides every conversation whose folder, origin or records are not fully known, and refuses to answer when a store is missing.
 - `serve --only-login` allows some accounts only. `--login-of` names a file with the login of each conversation, and `serve.login_of` can also be a command.
 - `serve --hide-parents` also hides a conversation when one of its subagents is hidden for its folder, its origin or its login.
 - `serve --no-subagents` never answers about subagents and runs without a person.
 - `patterns` in the exclusion list: regular expressions beside words.
-- [Packed conversations](docs/archives.md#packed-conversations): an archive folder can hold a `.tar.gz` for each conversation of Claude Code, Codex and Pi, with the files beside its transcript.
-- A caller can send an exclusion list with one request, when `serve` runs with `--allow-caller-rules`. `rules` under `[[hosts]]` names the file. The list only hides more, and the serving side does not store it. See [the security page](docs/security.md#rules-that-come-with-a-request).
+- [Packed conversations](https://github.com/GeiserX/threadgrep/blob/v0.2.0/docs/archives.md#packed-conversations): an archive folder can hold a `.tar.gz` for each conversation of Claude Code, Codex and Pi, with the files beside its transcript.
+- A caller can send an exclusion list with one request, when `serve` runs with `--allow-caller-rules`. `rules` under `[[hosts]]` names the file. The list only hides more, and the serving side does not store it. See [the security page](https://github.com/GeiserX/threadgrep/blob/v0.2.0/docs/security.md#rules-that-come-with-a-request).
 - `serve.cache` names a folder where `serve` remembers which transcripts belong together, so that it reads only new and changed ones. It is off by default.
 - A deleted worktree of T3 Code counts as part of its project, when the records of T3 Code prove which project it was.
 
 ### Fixed
 
-- The exclusion list also looks at git remotes, at the title of a project in T3 Code and at every file in the folders of a conversation, such as the long tool results of Claude Code. The name of a file never decides that it goes unchecked.
+- The exclusion list also looks at git remotes and at the title of a project in T3 Code. It checks every file in the folders of a conversation, such as the long tool results of Claude Code. The name of a file never decides that it goes unchecked.
+- The `read:` line in the results keeps `--config` and `--include-hidden`, so that the command finds the same message.
+- `config check` no longer says that a folder pattern such as `~/profiles/*/claude` does not exist.
 - A subagent of Claude Code or Qwen Code that names no session belongs to the session whose folder it is in.
 - A broken link below the folder of a tool hides only the conversation that it belongs to. Until now it hid every conversation of that tool. A project folder of Claude Code that cannot be read no longer hides the sessions in other folders, and the answer says that something could not be read.
 - A search no longer reads Codex runs without a person to their end, only to leave them out. A request to `serve` with rules is faster too, and more so with `serve.cache`.
@@ -40,12 +45,13 @@ If you use `serve` with an exclusion list, please update. In 0.1.0, a caller cou
 - The number of excluded conversations included tools that the caller may not search, and `show` read those tools before it refused.
 - The totals could show over time that something hidden was added or changed. They are now withheld, see below.
 
-The time that an answer takes can still differ. [docs/security.md](docs/security.md#what-the-caller-learns) says when.
+The time that an answer takes can still differ. [docs/security.md](https://github.com/GeiserX/threadgrep/blob/v0.2.0/docs/security.md#what-the-caller-learns) says when.
 
 ### Changed
 
 - When three search terms match together, words in other messages of the same conversation also count. Set `scoring.context_weight = 0` to score each message on its own.
 - With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, `serve` no longer tells how much it searched, how much it left out and whether something could not be read. Set `serve.totals = true` to tell it again. `--json` has `totals_withheld: true` for such a computer.
+- An empty search, an unknown computer and an unknown `THREADGREP_` variable now say what to do next. A mistyped source name also suggests your custom sources.
 - `excluded` counts what a title, a folder, a store or a visible message hides. Conversations that only their tool text hides are not mentioned.
 
 ## [0.1.0] - 2026-12-25
