@@ -324,3 +324,29 @@ fn unrelated_damaged_pi_file_does_not_hide_visible_pi_fork() {
     assert_eq!(code, 0, "{v:#}");
     assert_eq!(refs(&v), ["pi:vis"], "unrelated damaged Pi file wrongly hid visible Pi fork: {v:#}");
 }
+
+/// Finding 8 (High):
+/// When `--hide-parents` is the ONLY rule set, `Serve::is_restricted()` in `src/config.rs`
+/// returned false, so `Engine::show` skipped `Gate` and leaked a parent conversation whose
+/// subagent was damaged even though `search` hid it.
+#[test]
+#[ignore = "Finding 8 (High): --hide-parents alone skipped Gate in show"]
+fn hide_parents_alone_hides_in_show() {
+    let home = Home::new();
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let open_str = open.canonicalize().unwrap().display().to_string();
+
+    home.claude("parent", &open_str, &["a lantern"]);
+    home.write(".claude/projects/p/parent/subagents/agent-dmg.jsonl", "{\"type\n");
+
+    let args = ["--hide-parents", "--set", "sources.t3code.enabled=false"];
+    let (sv, sc) = home.serve(&args, &search_lantern());
+    assert_eq!(sc, 0, "{sv:#}");
+    assert!(refs(&sv).is_empty(), "control: search hides parent with damaged subagent under --hide-parents");
+
+    let show_req =
+        json!({"version": 1, "show": {"ref": "claude:parent", "before": 10, "after": 10}}).to_string().into_bytes();
+    let (show_v, show_c) = home.serve(&args, &show_req);
+    assert_eq!(show_c, 2, "show leaked parent when --hide-parents was the only rule: {show_v:#}");
+}
