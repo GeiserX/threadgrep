@@ -13,7 +13,7 @@
 //! `notifications/llm.py`, `subagents/git_context.py`, `utils/export.py` and
 //! `web/runner/process.py` (what is put into a user's message).
 
-use super::{Adapter, Ask, Unit, names_in, records, side_file, stem};
+use super::{Adapter, Ask, Unit, is_member, names_in, records, side_file, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -175,6 +175,7 @@ fn older(path: &Path, ctx: &Ctx) -> Vec<PathBuf> {
 /// A small JSON file of one session. That it does not exist is normal.
 fn own_file(path: &Path, ctx: &Ctx) -> Option<Value> {
     ctx.hear(&crate::json::text_of(side_file(ID, path, ctx)?), Spot::Whole);
+    ctx.done(path);
     object(path, ctx)
 }
 
@@ -240,6 +241,21 @@ impl Adapter for Kimi {
     fn owners(&self, unit: &Unit) -> Option<Vec<String>> {
         let place = place(&unit.path)?;
         Some([Some(place.id), place.parent].into_iter().flatten().map(|id| format!("{ID}:{id}")).collect())
+    }
+
+    /// The folder of the session or the subagent.
+    fn beside(&self, unit: &Unit, _id: &str, ctx: &Ctx) -> Vec<PathBuf> {
+        let is_whole = matches!(stem(&unit.path).as_str(), "context" | "wire");
+        let own = unit.path.parent().filter(|_| is_whole).map(Path::to_owned);
+        let mut out: Vec<_> = own.into_iter().chain([unit.path.with_file_name(stem(&unit.path))]).collect();
+        // Without its session, nobody else checks what lies beside a subagent.
+        let is_old = stem(&unit.path).starts_with("context_sub_");
+        let session = unit.path.ancestors().find(|a| a.ends_with("subagents")).and_then(Path::parent);
+        let session = session.or_else(|| unit.path.parent().filter(|_| is_old));
+        out.extend(
+            session.filter(|s| !["context", "wire"].iter().any(|n| is_member(&s.join(n), ctx))).map(Path::to_owned),
+        );
+        out
     }
 
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {

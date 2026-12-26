@@ -84,6 +84,8 @@ pub struct Gate<'a> {
     barred: HashSet<String>,
     /// For each family, its records as a job and an id.
     members: HashMap<usize, Vec<(usize, String)>>,
+    /// The files that a job read beside its own one.
+    more: HashMap<usize, Vec<PathBuf>>,
     /// For each family, the names of its conversations, also of those without a record.
     names: HashMap<usize, Vec<String>>,
     /// Conversations that the survey left out, wholly or in part.
@@ -198,6 +200,7 @@ impl<'a> Gate<'a> {
             families: Families::default(),
             barred: HashSet::new(),
             members: HashMap::new(),
+            more: HashMap::new(),
             names: HashMap::new(),
             excluded: 0,
             counts: BTreeMap::new(),
@@ -254,6 +257,7 @@ impl<'a> Gate<'a> {
         let ask = Ask { hidden, subagents: true, every: self.is_guarded, ..Ask::default() };
         let next = AtomicUsize::new(0);
         let results = Mutex::new((Vec::new(), std::mem::take(&mut self.lost), false, false));
+        let more = Mutex::new(HashMap::new());
         // Nothing listens here: that is the work of `check`.
         let quiet = self.quiet.quiet(None);
         std::thread::scope(|scope| {
@@ -297,6 +301,11 @@ impl<'a> Gate<'a> {
                         if let Some(facts) = facts {
                             facts.put(adapter.id(), unit, before, learned, &ctx);
                         }
+                        let mut read = ctx.files();
+                        read.retain(|path| *path != unit.path);
+                        if !read.is_empty() {
+                            more.lock().unwrap_or_else(|e| e.into_inner()).insert(number, read);
+                        }
                         // Only now everything in the file is known.
                         let missed = self.missed(&**adapter, unit, &ctx);
                         if missed.unit && self.is_guarded {
@@ -327,6 +336,7 @@ impl<'a> Gate<'a> {
                 "the time limit passed before it was checked what may be shown, so nothing was searched",
             ));
         }
+        self.more = more.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(facts) = self.facts.take() {
             facts.save();
         }
@@ -569,6 +579,7 @@ impl<'a> Gate<'a> {
         let closed: Vec<AtomicBool> = families.iter().map(|_| AtomicBool::new(false)).collect();
         let done: Vec<Mutex<Vec<T>>> = families.iter().map(|_| Mutex::default()).collect();
         let told = self.told(&work, &closed);
+        let files: Vec<_> = families.iter().map(|family| self.files(*family)).collect();
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..self.threads.min(work.len()).max(1) {
@@ -582,14 +593,16 @@ impl<'a> Gate<'a> {
                         let is_member = self.is_member(family, *job, id);
                         let mut older = self.older[*source].get(&unit.path).into_iter().flatten();
                         let is_clear = self.is_clear(
-                            family,
+                            (family, &files[*at]),
                             *source,
                             unit,
                             (id, is_member, told.get(job)),
                             Some(&mut |c, left| visit(&self.jobs[*job], c, left, &mut own)),
                         );
                         if is_clear
-                            && older.all(|unit| self.is_clear(family, *source, unit, (id, is_member, None), None))
+                            && older.all(|unit| {
+                                self.is_clear((family, &files[*at]), *source, unit, (id, is_member, None), None)
+                            })
                         {
                             done[*at].lock().unwrap_or_else(|e| e.into_inner()).push(own);
                         } else {
@@ -630,6 +643,13 @@ impl<'a> Gate<'a> {
         told
     }
 
+    /// Every file that is read when this family is checked.
+    fn files(&self, family: usize) -> Arc<HashSet<PathBuf>> {
+        let jobs = self.members.get(&family).into_iter().flatten().map(|(job, _)| *job);
+        let read = |job: usize| self.more.get(&job).into_iter().flatten().chain([&self.jobs[job].1.path]);
+        Arc::new(jobs.flat_map(read).cloned().collect())
+    }
+
     /// Whether the survey saw a record of this conversation in this file.
     fn is_member(&self, family: usize, job: usize, id: &str) -> bool {
         self.members.get(&family).is_some_and(|own| own.iter().any(|(j, i)| *j == job && i == id))
@@ -644,7 +664,7 @@ impl<'a> Gate<'a> {
     /// then count as well, because the survey has not seen them.
     fn is_clear(
         &self,
-        family: usize,
+        (family, files): (usize, &Arc<HashSet<PathBuf>>),
         source: usize,
         unit: &Unit,
         (id, is_member, told): (&str, bool, Option<&Ctx>),
@@ -653,6 +673,7 @@ impl<'a> Gate<'a> {
         let adapter = &self.all[source].adapter;
         let mut ctx = self.quiet.one();
         ctx.is_told = told.is_some();
+        ctx.checked = files.clone();
         told.into_iter().for_each(|told| ctx.absorb(told, Some(id)));
         let ask = Ask {
             hidden: true,

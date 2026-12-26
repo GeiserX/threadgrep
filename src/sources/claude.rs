@@ -1,7 +1,7 @@
 //! Claude Code: one JSONL file per session, and one per subagent below it.
 //! There is no published format. This follows the files that versions 2.x write.
 
-use super::{Adapter, Ask, Unit, records, stem};
+use super::{Adapter, Ask, Unit, is_member, records, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -152,6 +152,14 @@ impl Adapter for Claude {
         // `<session>/subagents/agent-1.jsonl`
         let folder = unit.path.ancestors().find(|a| a.ends_with("subagents"))?.parent()?;
         Some(vec![own, format!("{ID}:{}", folder.file_name()?.to_string_lossy())])
+    }
+
+    fn beside(&self, unit: &Unit, _id: &str, ctx: &Ctx) -> Vec<PathBuf> {
+        let mut out = vec![unit.path.with_file_name(stem(&unit.path))];
+        // Without its session, nobody else checks what lies beside a subagent.
+        let sessions = unit.path.ancestors().filter(|a| a.ends_with("subagents")).filter_map(Path::parent);
+        out.extend(sessions.filter(|s| !is_member(s, ctx)).map(Path::to_owned));
+        out
     }
 
     /// `projects/<project>/<session>/...`

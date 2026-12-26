@@ -172,6 +172,14 @@ pub trait Adapter: Send + Sync {
         None
     }
 
+    /// The folders and files that belong to this conversation of a unit. All that is
+    /// in them counts for the rules, whatever its name is, unless it is read as a
+    /// conversation of the same family. By default, tools keep it in a folder that
+    /// has the name of the transcript.
+    fn beside(&self, unit: &Unit, _id: &str, _ctx: &Ctx) -> Vec<PathBuf> {
+        vec![unit.path.with_file_name(stem(&unit.path))]
+    }
+
     /// The conversations that something in this folder below a root belongs to. An
     /// empty list means that it can hold the transcripts of any. `None` when the path
     /// tells nothing. If it cannot be read, the exclusion list hides the whole source.
@@ -329,7 +337,23 @@ pub fn name_in_pack(pattern: &str, path: &str) -> Option<String> {
 /// know about packs.
 pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
     let Some(packed) = unit.pack.as_ref().filter(|p| p.open.is_none()) else {
-        return adapter.read(unit, ask, ctx, sink);
+        let mut ids: Vec<String> = Vec::new();
+        adapter.read(unit, ask, ctx, &mut |c| {
+            ids.extend(Some(&c.id).filter(|id| ctx.listens() && !ids.contains(id)).cloned());
+            sink(c);
+        });
+        // One file or folder can hold several conversations, and then it counts for all.
+        let top = ids.first().and_then(|_| unit.root.canonicalize().ok());
+        let mut places: Vec<PathBuf> = ids.iter().flat_map(|id| adapter.beside(unit, id, ctx)).collect();
+        places.sort();
+        places.dedup();
+        let is_own = |p: &&PathBuf| **p == unit.path || top.as_ref().is_some_and(|top| top.starts_with(p));
+        for place in places.iter().filter(|p| !is_own(p)) {
+            for (path, _) in files_below(adapter.id(), place, ctx) {
+                hear_file(adapter.id(), &path, Spot::Whole, ctx);
+            }
+        }
+        return;
     };
     let (id, name) = (adapter.id(), stem(&unit.path));
     let mut found: Vec<Conversation> = Vec::new();
@@ -355,15 +379,24 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
                 continue;
             } else if entry.kind == pack::Kind::Other {
                 ctx.warn(id, "a link in a packed conversation cannot be followed", Some(&packed.file));
-            } else if entry.name().starts_with("agent-") && entry.name().ends_with(".jsonl") {
+            } else if is_subagent(Path::new(&entry.path)) {
                 // The transcript of a subagent has folders of its own.
                 let own = Unit { path: packed.file.join(&entry.path), pack: at(pack.clone()), ..unit.clone() };
                 let part = ctx.one();
                 let ask = Ask { id: None, ..ask.clone() };
+                let before = found.len();
                 adapter.read(&own, &ask, &part, &mut |c| {
                     ctx.adopt(&c.id, &part);
                     found.push(Conversation { gone: true, ..c });
                 });
+                let own = &found[before..];
+                if own.is_empty() || own.iter().any(|c| c.parent.is_none() && c.family.is_empty()) {
+                    // Nothing says that it is a subagent, so it is a file like the others.
+                    if ctx.listens() && part.files().is_empty() {
+                        ctx.warn(id, "a file in a packed conversation cannot be read", Some(&packed.file));
+                    }
+                    ctx.adopt_all(&part);
+                }
                 ctx.adopt("", &part);
             } else {
                 let (mut bytes, limit) = (Vec::new(), ctx.max_line as u64);
@@ -816,8 +849,72 @@ pub fn records_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(
     beside.hear(source, ctx);
 }
 
+/// Whether a file in a pack can be the transcript of a subagent. Tools put them in a
+/// folder of their own, and old versions beside the session. What `read` makes of it
+/// decides.
+fn is_subagent(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut above = path.ancestors().skip(1).filter(|a| a.file_name().is_some_and(|n| n != "."));
+    name.starts_with("agent-")
+        && name.ends_with(".jsonl")
+        && (above.clone().next().is_none() || above.any(|a| a.ends_with("subagents")))
+}
+
+/// Whether the transcript with this path, but without its ending, is checked with
+/// other conversations of the family. What lies beside it is checked there too.
+fn is_member(transcript: &Path, ctx: &Ctx) -> bool {
+    ["jsonl", "jsonl.zst", "jsonl.gz"].iter().any(|end| {
+        let mut path = transcript.as_os_str().to_owned();
+        path.push(".");
+        path.push(end);
+        ctx.is_checked(Path::new(&path))
+    })
+}
+
+/// Every file in a folder that nobody checks otherwise, with its name. The place can
+/// be a file too. That it does not exist is normal.
+fn files_below(source: &str, place: &Path, ctx: &Ctx) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    let mut add = |path: PathBuf| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        // A transcript can also be reached by a link.
+        let real = if path.is_symlink() { path.canonicalize().unwrap_or(path) } else { path };
+        if !ctx.is_checked(&real) {
+            out.push((real, name));
+        }
+    };
+    if place.is_file() {
+        add(place.to_owned());
+        return out;
+    }
+    let mut todo = vec![place.to_owned()];
+    while let Some(folder) = todo.pop() {
+        for name in names_in(source, &folder, ctx) {
+            if ctx.expired() {
+                return vec![];
+            }
+            let path = folder.join(&name);
+            match path.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => todo.push(path),
+                Ok(meta) if meta.is_file() || meta.is_symlink() && path.is_file() => add(path),
+                _ => ctx.warn(source, "a file beside a conversation cannot be read", Some(&path)),
+            }
+        }
+    }
+    out
+}
+
+fn hear_file(source: &str, path: &Path, spot: Spot, ctx: &Ctx) {
+    if !ctx.expired()
+        && let Some(bytes) = side_file(source, path, ctx)
+    {
+        ctx.hear(&String::from_utf8_lossy(&bytes), spot);
+        ctx.done(path);
+    }
+}
+
 /// The files in the folder beside a transcript that has its name. Tools put long
-/// results there. Only the exclusion list looks at them.
+/// results there. Only the rules look at them.
 struct Beside {
     /// The name of the folder, as a record would write it.
     folder: String,
@@ -827,24 +924,10 @@ struct Beside {
 
 impl Beside {
     fn new(source: &str, unit: &Unit, ctx: &Ctx) -> Self {
-        let mut files = Vec::new();
-        let mut todo = vec![unit.path.with_file_name(stem(&unit.path))];
-        if !ctx.listens() || todo[0] == unit.path {
-            todo.clear();
-        }
-        while let Some(folder) = todo.pop() {
-            for name in names_in(source, &folder, ctx) {
-                let path = folder.join(&name);
-                match path.symlink_metadata() {
-                    Ok(meta) if meta.is_dir() => todo.push(path),
-                    // The transcript of a subagent is a conversation of its own.
-                    Ok(meta) if meta.is_file() && name.starts_with("agent-") && name.contains(".jsonl") => {}
-                    Ok(meta) if meta.is_file() => files.push((path, name, None)),
-                    Ok(meta) if meta.is_symlink() && path.is_file() => files.push((path, name, None)),
-                    _ => ctx.warn(source, "a file beside a conversation cannot be read", Some(&path)),
-                }
-            }
-        }
+        let folder = unit.path.with_file_name(stem(&unit.path));
+        let is_there = ctx.listens() && unit.pack.is_none() && folder != unit.path;
+        let files = if is_there { files_below(source, &folder, ctx) } else { vec![] };
+        let files = files.into_iter().map(|(path, name)| (path, name, None)).collect();
         Self { folder: format!("{}/", stem(&unit.path)), files }
     }
 
@@ -858,9 +941,7 @@ impl Beside {
 
     fn hear(self, source: &str, ctx: &Ctx) {
         for (path, _, at) in self.files {
-            if let Some(bytes) = side_file(source, &path, ctx) {
-                ctx.hear(&String::from_utf8_lossy(&bytes), at.map_or(Spot::Whole, Spot::Line));
-            }
+            hear_file(source, &path, at.map_or(Spot::Whole, Spot::Line), ctx);
         }
     }
 }
@@ -914,6 +995,7 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
         // Nobody is still writing it, so this is damage.
         pack.fail();
     }
+    ctx.done(&unit.path);
     ctx.warn_many(source, "lines are not valid records and were skipped", path, bad);
     ctx.warn_many(source, "lines are longer than limits.line_mb and were skipped", path, long);
     ctx.warn_many(source, "last lines are unfinished, probably still being written", path, half);

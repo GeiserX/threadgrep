@@ -329,6 +329,11 @@ impl Adapter for Cline {
         Some("CLINE_DATA_DIR")
     }
 
+    /// The folder of the task or the session, and the one of the task that it continues.
+    fn beside(&self, unit: &Unit, id: &str, ctx: &Ctx) -> Vec<PathBuf> {
+        unit.path.parent().map(Path::to_owned).into_iter().chain(before(unit, id, ctx)).collect()
+    }
+
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
         match session_stem(&unit.path) {
             Some(stem) => id.strip_suffix(stem).is_some_and(|rest| rest.is_empty() || rest.ends_with("__")),
@@ -942,7 +947,10 @@ pub(super) fn load(source: &str, path: &Path, ctx: &Ctx) -> Option<String> {
 
 /// The same for a file that belongs to one conversation.
 pub(super) fn load_own(source: &str, path: &Path, ctx: &Ctx) -> Option<String> {
-    load(source, path, ctx).inspect(|text| ctx.hear(text, Spot::Whole))
+    load(source, path, ctx).inspect(|text| {
+        ctx.hear(text, Spot::Whole);
+        ctx.done(path);
+    })
 }
 
 /// Path, size and time of the last change of a file, and what was made of it.

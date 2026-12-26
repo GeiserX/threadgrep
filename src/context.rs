@@ -3,7 +3,7 @@
 use crate::exclude::{Exclusions, Heard, Spot};
 use crate::lines::Guard;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -129,6 +129,8 @@ struct Notes {
     heard_by_id: HashMap<String, Heard>,
     /// Links that were followed: where each stood and where it led.
     followed: Vec<(PathBuf, PathBuf)>,
+    /// Every file that was read to its end for a conversation.
+    files: Vec<PathBuf>,
 }
 
 /// Passed to every adapter call.
@@ -154,6 +156,9 @@ pub struct Ctx {
     pub strict: bool,
     /// The database was already heard, all at once.
     pub is_told: bool,
+    /// Files that are checked with other conversations of the same family. The rest
+    /// of what lies in the folders of a conversation is checked with it.
+    pub checked: Arc<HashSet<PathBuf>>,
     notes: Mutex<Notes>,
 }
 
@@ -170,6 +175,7 @@ impl Ctx {
             list: None,
             strict: false,
             is_told: false,
+            checked: Arc::default(),
             notes: Mutex::default(),
         }
     }
@@ -187,6 +193,7 @@ impl Ctx {
             list: self.list.clone(),
             strict: self.strict,
             is_told: false,
+            checked: self.checked.clone(),
             notes: Mutex::default(),
         }
     }
@@ -263,6 +270,20 @@ impl Ctx {
         }
     }
 
+    /// This file was read to its end, and all of it was passed on.
+    pub fn done(&self, path: &Path) {
+        self.notes().files.push(path.to_owned());
+    }
+
+    pub fn files(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.notes().files)
+    }
+
+    /// True for a file that is checked somewhere else, or was already.
+    pub fn is_checked(&self, path: &Path) -> bool {
+        self.checked.contains(path) || self.notes().files.iter().any(|f| f == path)
+    }
+
     /// The same for one conversation in a file that holds several.
     pub fn hear_about(&self, id: &str, record: &str, spot: Spot) {
         let Some(list) = &self.list else { return };
@@ -285,6 +306,13 @@ impl Ctx {
         if !id.is_empty() {
             notes.heard_by_id.entry(id.to_owned()).or_default().add(heard);
         }
+    }
+
+    /// Takes over all that a file told which belongs to every conversation here.
+    pub fn adopt_all(&self, part: &Ctx) {
+        let mut all = part.notes().heard.clone();
+        part.notes().heard_by_id.values().for_each(|h| all.add(h.clone()));
+        self.notes().heard.add(all.as_whole());
     }
 
     /// Takes over what several conversations of a database told, or one of them.

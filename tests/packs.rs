@@ -223,6 +223,23 @@ fn a_rule_for_messages_works_in_a_pack() {
     assert_eq!(served(&home, &["--exclude-file", &list]), ["claude:ok", "claude:s1"]);
     home.write("packs/s1.1.tar.gz", pack(&[("s1.jsonl", &said, 9), ("s1/a.txt", "a call with Juniper Bay", 9)]));
     assert_eq!(served(&home, &["--exclude-file", &list]), ["claude:ok"]);
+    // The same for names like that of a subagent, wherever they are.
+    let other = claude("/w", &["a letter to Juniper Bay"]);
+    for (name, text) in [
+        ("s1/tool-results/agent-output.jsonl", other.as_str()),
+        ("s1/tool-results/agent-output.jsonl", "{\"for\":\"all at Juniper Bay\"}\n"),
+        ("s1/agent-report.jsonl.txt", "all at Juniper Bay"),
+        ("agent-output.jsonl", other.as_str()),
+        // Where a link leads to is not in the pack.
+        ("s1/subagents/agent-output.jsonl.link", "../../else"),
+        ("s1/subagents/agent-1.jsonl.gz", "all at Juniper Bay"),
+        ("s1/subagents/journal.jsonl", "{\"for\":\"all at Juniper Bay\"}\n"),
+    ] {
+        home.write("packs/s1.1.tar.gz", pack(&[("s1.jsonl", &said, 9), (name, text, 9)]));
+        assert_eq!(served(&home, &["--exclude-file", &list]), ["claude:ok"], "{name}");
+    }
+    home.write("packs/s1.1.tar.gz", pack(&[("s1.jsonl", &said, 9), ("s1/subagents/agent-1.jsonl", &other, 9)]));
+    assert_eq!(served(&home, &["--exclude-file", &list]), ["claude:ok", "claude:s1"], "a real subagent");
 }
 
 #[test]

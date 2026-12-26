@@ -274,6 +274,16 @@ impl Adapter for CustomSource {
         (self.config.kind == Kind::Jsonl).then(|| self.files())
     }
 
+    /// The files can have any ending. A database has no folder of its own.
+    fn beside(&self, unit: &Unit, _id: &str, _ctx: &Ctx) -> Vec<PathBuf> {
+        if self.config.kind == Kind::Sqlite {
+            return vec![];
+        }
+        let mut out = vec![unit.path.with_file_name(stem(&unit.path)), unit.path.with_extension("")];
+        out.dedup();
+        out
+    }
+
     fn read(&self, unit: &Unit, _ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         match self.config.kind {
             Kind::Jsonl => self.read_jsonl(unit, ctx, sink),

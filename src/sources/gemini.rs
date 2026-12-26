@@ -189,6 +189,10 @@ impl Adapter for Gemini {
         Some("gemini --resume {id}")
     }
 
+    fn beside(&self, unit: &Unit, id: &str, ctx: &Ctx) -> Vec<PathBuf> {
+        beside(unit, id, ctx)
+    }
+
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
         may_hold(unit, id)
     }
@@ -207,6 +211,28 @@ pub(super) fn archive_patterns() -> Vec<String> {
             ["**/*.jsonl", "**/session-*.json", "**/logs.json", "**/checkpoint*.json"].map(|p| format!("{p}{end}")),
         );
     }
+    out
+}
+
+/// Whether the session that this folder belongs to is checked with the same family.
+/// Its file has the first part of the id in its name.
+fn has_session(folder: &Path, ctx: &Ctx) -> bool {
+    let id = folder.file_name().unwrap_or_default().to_string_lossy();
+    let start: String = id.chars().take(8).collect();
+    ctx.checked.iter().any(|p| p.parent() == folder.parent() && stem(p).ends_with(&format!("-{start}")))
+}
+
+/// The subagents of a session are in a folder with its whole id. The lists of typed
+/// messages and the saved states have no folder.
+pub(super) fn beside(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<PathBuf> {
+    let name = stem(&unit.path);
+    if name == "logs" || name.starts_with("checkpoint") {
+        return vec![];
+    }
+    let mut out = vec![unit.path.with_file_name(&name), unit.path.with_file_name(file_part(id))];
+    // Without its session, nobody else checks what lies beside a subagent.
+    let session = unit.path.parent().filter(|f| f.parent().is_some_and(|p| p.ends_with("chats")));
+    out.extend(session.filter(|s| !has_session(s, ctx)).map(Path::to_owned));
     out
 }
 
@@ -274,6 +300,7 @@ fn session(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn Fn
     if is_json(&unit.path) {
         let Some(text) = whole(family.id, unit, ctx) else { return };
         ctx.hear(&text, Spot::Whole);
+        ctx.done(&unit.path);
         let Ok(r) = serde_json::from_str::<Record>(&text) else {
             return ctx.warn(family.id, "a file is not valid JSON and was skipped", Some(&unit.path));
         };
@@ -638,6 +665,7 @@ fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversati
 fn checkpoint(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
     let Some(text) = whole(family.id, unit, ctx) else { return };
     ctx.hear(&text, Spot::Whole);
+    ctx.done(&unit.path);
     let turns = match serde_json::from_str::<&RawValue>(&text) {
         // At first the file was only the list.
         Ok(raw) if raw.get().starts_with('[') => json::list(Some(raw)),

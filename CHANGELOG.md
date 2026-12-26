@@ -18,7 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
-- The exclusion list also looks at git remotes, at the title of a project in T3 Code and at long tool results that Claude Code keeps beside a transcript.
+- The exclusion list also looks at git remotes, at the title of a project in T3 Code and at every file in the folders of a conversation, such as the long tool results of Claude Code. The name of a file never decides that it goes unchecked.
 - A subagent of Claude Code or Qwen Code that names no session belongs to the session whose folder it is in.
 - A broken link below the folder of a tool hides only the conversation that it belongs to. Until now it hid every conversation of that tool. A project folder of Claude Code that cannot be read no longer hides the sessions in other folders, and the answer says that something could not be read.
 - A search no longer reads Codex runs without a person to their end, only to leave them out. A request to `serve` with rules is faster too, and more so with `serve.cache`.

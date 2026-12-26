@@ -124,6 +124,12 @@ impl Heard {
         self.titles.insert(line);
     }
 
+    /// The same for a file whose messages are not those of the conversation.
+    pub fn as_whole(self) -> Self {
+        let parts = self.parts.into_iter().map(|(rule, _, text)| (rule, Place::Whole, text)).collect();
+        Self { parts, titles: BTreeSet::new(), ..self }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.whole.is_empty() && self.parts.is_empty() && !self.is_unclear
     }

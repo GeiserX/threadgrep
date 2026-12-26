@@ -15,7 +15,7 @@
 //! Until December 2025 it wrote the files of Gemini CLI, below `tmp/`.
 
 use super::gemini::{self, Family, Said};
-use super::{Adapter, Ask, Unit, records, stem};
+use super::{Adapter, Ask, Unit, is_member, names_in, records, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::json::{self, Raw};
@@ -170,6 +170,32 @@ impl Adapter for Qwen {
 
     fn root_variable(&self) -> Option<&str> {
         Some("QWEN_RUNTIME_DIR")
+    }
+
+    /// Beside `chats/<id>.jsonl`, other files have a further ending. The subagents and the
+    /// messages that are kept outside of it have folders of their own.
+    fn beside(&self, unit: &Unit, id: &str, ctx: &Ctx) -> Vec<PathBuf> {
+        if gemini::is_json(&unit.path) {
+            return gemini::beside(unit, id, ctx);
+        }
+        let mut out = vec![unit.path.with_file_name(stem(&unit.path))];
+        let Some(folder) = unit.path.parent() else { return out };
+        if id.starts_with("agent-") {
+            // Without its session, nobody else checks what lies beside a subagent.
+            let session = folder.file_name().unwrap_or_default();
+            let chats = folder.ancestors().nth(2).map(|p| p.join("chats")).unwrap_or_default();
+            let is_there = [chats.join(session), chats.join("archive").join(session)].iter().any(|s| is_member(s, ctx));
+            if !is_there {
+                out.push(folder.to_owned());
+            }
+            return out;
+        }
+        let start = format!("{id}.");
+        out.extend(names_in(ID, folder, ctx).iter().filter(|n| n.starts_with(&start)).map(|n| folder.join(n)));
+        let project = folder.ancestors().find(|f| f.ends_with("chats")).and_then(Path::parent);
+        out.extend(project.into_iter().flat_map(|p| [p.join("subagents").join(id), p.join("resources").join(id)]));
+        out.extend(resources(unit, id));
+        out
     }
 
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
@@ -341,6 +367,12 @@ struct Store {
     missing: u64,
 }
 
+/// The folder with the messages of a session that are kept outside of its file.
+fn resources(unit: &Unit, id: &str) -> Option<PathBuf> {
+    let mut above = unit.path.ancestors().skip(1).take(6);
+    above.find_map(|a| Some(a.join("resources").join(id)).filter(|f| f.is_dir()))
+}
+
 fn event(r: &Record, number: u64, unit: &Unit, ask: &Ask, ctx: &Ctx, store: &mut Store, c: &mut Conversation) {
     if let Some(cwd) = json::cow(r.cwd) {
         c.add_folder(&cwd);
@@ -356,8 +388,7 @@ fn event(r: &Record, number: u64, unit: &Unit, ask: &Ask, ctx: &Ctx, store: &mut
         _ => return,
     };
     if !std::mem::replace(&mut store.tried, true) {
-        let mut above = unit.path.ancestors().skip(1).take(6);
-        store.folder = above.find_map(|a| Some(a.join("resources").join(&c.id)).filter(|f| f.is_dir()));
+        store.folder = resources(unit, &c.id);
     }
     let reference = reference.and_then(|r| serde_json::from_str::<Reference>(r.get()).ok());
     let body = store.folder.as_deref().zip(reference).and_then(|(f, r)| body(f, &r, ctx));
@@ -384,7 +415,8 @@ fn body(folder: &Path, reference: &Reference, ctx: &Ctx) -> Option<String> {
         if !plain(&r.kind) || !plain(&r.resource_id) {
             return None;
         }
-        gemini::read_capped(&folder.join(&r.kind).join(&r.resource_id), max, ctx.guard()).ok()?
+        let path = folder.join(&r.kind).join(&r.resource_id);
+        gemini::read_capped(&path, max, ctx.guard()).ok()?.inspect(|_| ctx.done(&path))
     };
     let mut bytes = read(reference)?;
     if reference.kind == "managed-message-chunks" {
