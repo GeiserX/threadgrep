@@ -274,6 +274,18 @@ impl Engine<'_> {
 
     /// Everything there is to read, the largest first.
     fn jobs(&self, all: &[Configured], only: &[String], archived: Archived, extra: &[ArchiveRoot]) -> Vec<Job> {
+        self.states(all, only, archived, extra).0
+    }
+
+    /// Also returns the older states of packed conversations.
+    fn states(
+        &self,
+        all: &[Configured],
+        only: &[String],
+        archived: Archived,
+        extra: &[ArchiveRoot],
+    ) -> (Vec<Job>, Vec<Job>) {
+        let mut older = Vec::new();
         // One set for each source: two of them can read the same file.
         let mut seen: Vec<HashSet<_>> = vec![HashSet::new(); all.len()];
         let mut jobs: Vec<Job> = Vec::new();
@@ -300,12 +312,12 @@ impl Engine<'_> {
         for (i, s) in all.iter().enumerate().filter(|(_, s)| s.adapter.packs()) {
             let (own, rest): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|(j, _)| *j == i);
             let mut own = own.into_iter().map(|(_, u)| u).collect();
-            sources::take_older(s, &mut own, self.ctx);
+            older.extend(sources::take_older(s, &mut own, self.ctx).into_values().flatten().map(|u| (i, u)));
             jobs = rest;
             jobs.extend(own.into_iter().map(|u| (i, u)));
         }
         jobs.sort_by_key(|(_, u)| std::cmp::Reverse(u.size));
-        jobs
+        (jobs, older)
     }
 
     /// Links are read even when the search or the policy leaves their source
@@ -860,8 +872,9 @@ impl Engine<'_> {
     /// Reads everything once and counts it.
     pub fn inventory(&self) -> Vec<Inventory> {
         let all = sources::configured(self.settings, &self.ctx.env);
-        let mut jobs = self.jobs(&all, &[], Archived::Include, &[]);
+        let (mut jobs, mut older) = self.states(&all, &[], Archived::Include, &[]);
         jobs.retain(|(i, _)| all[*i].enabled);
+        older.retain(|(i, _)| all[*i].enabled);
         let counts: Vec<[AtomicUsize; 2]> = all.iter().map(|_| Default::default()).collect();
         let next = AtomicUsize::new(0);
         let ask = Ask { subagents: true, whole: true, ..Ask::default() };
@@ -869,8 +882,14 @@ impl Engine<'_> {
         std::thread::scope(|scope| {
             for _ in 0..self.threads() {
                 scope.spawn(|| {
-                    while let Some((i, unit)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    loop {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        // Older states do not count, but damage in them hides the conversation.
+                        let Some((i, unit)) = jobs.get(at).or_else(|| older.get(at - jobs.len())) else { break };
                         sources::read(&*all[*i].adapter, unit, &ask, self.ctx, &mut |c| {
+                            if at >= jobs.len() {
+                                return;
+                            }
                             let messages = c.messages.iter().filter(|m| !m.hidden).count();
                             if messages > 0 {
                                 counts[*i][0].fetch_add(1, Ordering::Relaxed);

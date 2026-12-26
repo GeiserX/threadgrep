@@ -48,6 +48,31 @@ struct Inner {
     left: u64,
     filling: u64,
     failed: bool,
+    /// What a `g` header says about every entry after it.
+    global: Attributes,
+}
+
+/// What a header says about an entry in the place of its own fields.
+#[derive(Clone, Default)]
+struct Attributes {
+    path: Option<String>,
+    size: Option<u64>,
+    modified: Option<i64>,
+}
+
+impl Attributes {
+    fn add(&mut self, bytes: &[u8]) -> io::Result<()> {
+        for (key, value) in attributes(bytes)? {
+            match &*key {
+                "path" => self.path = Some(value),
+                "size" => self.size = Some(value.parse().map_err(|_| damaged("not a number"))?),
+                "mtime" => self.modified = value.split('.').next().and_then(|t| t.parse().ok()),
+                _ if key.starts_with("GNU.sparse") => return Err(damaged("a file is stored with holes")),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 /// An open pack. As a reader, it gives the file that [`Pack::next`] stopped at.
@@ -107,7 +132,7 @@ impl Inner {
     fn next(&mut self) -> io::Result<Option<Entry>> {
         self.skip(self.left + self.filling)?;
         (self.left, self.filling) = (0, 0);
-        let (mut path, mut size, mut modified) = (None, None, None);
+        let mut own = Attributes::default();
         loop {
             let head = self.block()?;
             if head.iter().all(|b| *b == 0) {
@@ -120,28 +145,24 @@ impl Inner {
             if number(&head[148..156])? != sum {
                 return Err(damaged("an entry has a wrong checksum"));
             }
-            let own = number(&head[124..136])?;
+            let bytes = number(&head[124..136])?;
             match head[156] {
-                b'L' => path = Some(text(&self.attributes(own)?)),
-                b'x' => {
-                    for (key, value) in attributes(&self.attributes(own)?)? {
-                        match &*key {
-                            "path" => path = Some(value),
-                            "size" => size = Some(value.parse().map_err(|_| damaged("not a number"))?),
-                            "mtime" => modified = value.split('.').next().and_then(|t| t.parse().ok()),
-                            _ if key.starts_with("GNU.sparse") => return Err(damaged("a file is stored with holes")),
-                            _ => {}
-                        }
-                    }
+                b'L' => own.path = Some(text(&self.attributes(bytes)?)),
+                b'x' => own.add(&self.attributes(bytes)?)?,
+                b'g' => {
+                    let more = self.attributes(bytes)?;
+                    self.global.add(&more)?;
                 }
-                // About a long target of a link, and about all entries.
-                b'K' | b'g' => drop(self.attributes(own)?),
+                // About a long target of a link.
+                b'K' => drop(self.attributes(bytes)?),
                 b'S' => return Err(damaged("a file is stored with holes")),
                 kind => {
                     let (name, folder) = (text(&head[..100]), text(&head[345..500]));
                     // GNU tar uses the field of the folder for other things.
                     let is_split = &head[257..263] == b"ustar\0" && !folder.is_empty();
-                    let path = path.unwrap_or(if is_split { format!("{folder}/{name}") } else { name });
+                    let all = self.global.clone();
+                    let path =
+                        own.path.or(all.path).unwrap_or(if is_split { format!("{folder}/{name}") } else { name });
                     let kind = match kind {
                         // Old programs mark a folder only with a slash.
                         b'0' | 0 if path.ends_with('/') => Kind::Folder,
@@ -149,10 +170,10 @@ impl Inner {
                         b'5' => Kind::Folder,
                         _ => Kind::Other,
                     };
-                    self.left = if kind == Kind::File { size.unwrap_or(own) } else { 0 };
+                    self.left = if kind == Kind::File { own.size.or(all.size).unwrap_or(bytes) } else { 0 };
                     self.filling = (BLOCK as u64 - self.left % BLOCK as u64) % BLOCK as u64;
                     self.left.checked_add(self.filling).ok_or_else(|| damaged("a number is too large"))?;
-                    let modified = modified.unwrap_or(number(&head[136..148])? as i64);
+                    let modified = own.modified.or(all.modified).unwrap_or(number(&head[136..148])? as i64);
                     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
                     return Ok(Some(Entry { path: parts.join("/"), kind, modified }));
                 }
@@ -181,7 +202,13 @@ fn attributes(mut bytes: &[u8]) -> io::Result<Vec<(String, String)>> {
 impl Pack {
     pub fn open(path: &Path, guard: Guard) -> io::Result<Self> {
         let from = lines::open(path, guard)?;
-        Ok(Self(Arc::new(Mutex::new(Inner { from, left: 0, filling: 0, failed: false }))))
+        Ok(Self(Arc::new(Mutex::new(Inner {
+            from,
+            left: 0,
+            filling: 0,
+            failed: false,
+            global: Attributes::default(),
+        }))))
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
@@ -271,6 +298,24 @@ mod tests {
             out.push((entry, String::from_utf8_lossy(&bytes).into_owned()));
         }
         Ok(out)
+    }
+
+    #[test]
+    fn attributes_for_all_entries_count_until_an_entry_has_its_own() {
+        let tar = [
+            entry(b'0', "a", b""),
+            entry(b'g', "all", b"13 mtime=7.5\n"),
+            entry(b'0', "b", b""),
+            entry(b'x', "one", b"11 mtime=9\n"),
+            entry(b'0', "c", b""),
+            entry(b'0', "d", b""),
+            vec![0; 2 * BLOCK],
+        ]
+        .concat();
+        let times: Vec<_> = read(&tar).unwrap().iter().map(|(e, _)| e.modified).collect();
+        assert_eq!(times, [100, 7, 9, 7]);
+        let sparse = [entry(b'g', "all", b"22 GNU.sparse.major=1\n"), entry(b'0', "a", b"")].concat();
+        assert!(read(&sparse).unwrap_err().to_string().contains("holes"));
     }
 
     #[test]

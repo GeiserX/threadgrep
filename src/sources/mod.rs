@@ -223,6 +223,11 @@ pub trait Adapter: Send + Sync {
         None
     }
 
+    /// The id in the name of a transcript, or `None` when only its content tells it.
+    fn state_id(&self, unit: &Unit) -> Option<String> {
+        self.id_in_name(unit)
+    }
+
     /// False when a message can be newer than the last change of its file,
     /// because it is in another file. A date filter then always reads it.
     fn dated_by_file(&self) -> bool {
@@ -350,7 +355,7 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
         let is_own = |p: &&PathBuf| **p == unit.path || top.as_ref().is_some_and(|top| top.starts_with(p));
         for place in places.iter().filter(|p| !is_own(p)) {
             for (path, _) in files_below(adapter.id(), place, ctx) {
-                hear_file(adapter.id(), &path, Spot::Whole, ctx);
+                hear_file(adapter.id(), &path, Spot::About, ctx);
             }
         }
         return;
@@ -404,7 +409,7 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
                 if bytes.len() as u64 > limit {
                     ctx.warn(id, "a file is larger than limits.line_mb and was skipped", Some(&packed.file));
                 }
-                ctx.hear(&String::from_utf8_lossy(&bytes), Spot::Whole);
+                ctx.hear(&String::from_utf8_lossy(&bytes), Spot::About);
             }
         }
         Ok(())
@@ -422,20 +427,33 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
     }
 }
 
+/// The id of the conversation in a transcript, from its name or else from the file.
+fn id_of(adapter: &dyn Adapter, unit: &Unit, ctx: &Ctx) -> Option<String> {
+    adapter.state_id(unit).or_else(|| {
+        // Whoever reads it later reports what is wrong with it.
+        let (ctx, mut id) = (ctx.quiet(None), None);
+        read(adapter, unit, &Ask { subagents: true, every: true, ..Ask::default() }, &ctx, &mut |c| id = Some(c.id));
+        id
+    })
+}
+
 /// Leaves one state of each packed conversation: the copy that the tool still
 /// has, or else the newest one. Returns the others with the place of the one that
 /// stays. Without a pack, nothing changes.
 pub fn take_older(s: &Configured, units: &mut Vec<Unit>, ctx: &Ctx) -> HashMap<PathBuf, Vec<Unit>> {
     let mut states: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, unit) in units.iter().enumerate().filter(|(_, u)| u.pack.is_some()) {
-        states.entry(stem(&unit.path)).or_default().push(i);
-    }
-    if states.is_empty() {
+    if units.iter().all(|u| u.pack.is_none()) {
         return HashMap::new();
     }
+    // The name of a file can change, and two conversations can have one name. A state
+    // that does not tell its id stays by itself.
+    let ids: Vec<Option<String>> = units.iter().map(|u| id_of(&*s.adapter, u, ctx)).collect();
+    let named = || units.iter().zip(&ids).enumerate().filter_map(|(i, (u, id))| Some((i, u, id.clone()?)));
+    for (i, _, id) in named().filter(|(_, u, _)| u.pack.is_some()) {
+        states.entry(id).or_default().push(i);
+    }
     let mut live: HashMap<String, usize> = HashMap::new();
-    for (i, unit) in units.iter().enumerate().filter(|(_, u)| u.pack.is_none()) {
-        let name = stem(&unit.path);
+    for (i, unit, name) in named().filter(|(_, u, _)| u.pack.is_none()) {
         if unit.place != Place::Archive {
             live.insert(name, i);
         } else if let Some(all) = states.get_mut(&name) {
@@ -941,7 +959,7 @@ impl Beside {
 
     fn hear(self, source: &str, ctx: &Ctx) {
         for (path, _, at) in self.files {
-            hear_file(source, &path, at.map_or(Spot::Whole, Spot::Line), ctx);
+            hear_file(source, &path, at.map_or(Spot::About, Spot::Line), ctx);
         }
     }
 }

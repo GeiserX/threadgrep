@@ -161,7 +161,7 @@ impl Heard {
 
     /// The same for a file whose messages are not those of the conversation.
     pub fn as_whole(self) -> Self {
-        let parts = self.parts.into_iter().map(|(rule, _, text, _)| (rule, Place::Whole, text, false)).collect();
+        let parts = self.parts.into_iter().map(|(rule, _, text, _)| (rule, Place::About, text, false)).collect();
         Self { parts, titles: BTreeSet::new(), ..self }
     }
 

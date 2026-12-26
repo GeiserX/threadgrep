@@ -283,10 +283,18 @@ impl<'a> Gate<'a> {
                         let adapter = &self.all[*source].adapter;
                         let files = ways_to(unit.file(), &self.aliases[*source]);
                         let first = records.len();
+                        // An older state can tell another origin, folder or title.
+                        let older = self.older[*source].get(&unit.path).into_iter().flatten();
+                        for older in older.filter(|_| self.is_guarded) {
+                            let files = ways_to(older.file(), &self.aliases[*source]);
+                            sources::read(&**adapter, older, &ask, &quiet.one(), &mut |mut c| {
+                                records.push(self.record(number, Some(older), &mut c, &files));
+                            });
+                        }
                         let facts = self.facts.as_ref().filter(|_| adapter.is_one_file() && unit.pack.is_none());
                         let known = facts.and_then(|f| f.get(adapter.id(), unit));
                         if let Some(known) = known.filter(|all| !all.iter().any(&wanted)) {
-                            records.extend(known.into_iter().map(|mut c| self.record(number, &mut c, &files)));
+                            records.extend(known.into_iter().map(|mut c| self.record(number, None, &mut c, &files)));
                             continue;
                         }
                         let before = facts.and_then(|_| Before::new(&unit.path));
@@ -297,7 +305,7 @@ impl<'a> Gate<'a> {
                                 learned.push(c.clone());
                                 c.messages = messages;
                             }
-                            let record = self.record(number, &mut c, &files);
+                            let record = self.record(number, None, &mut c, &files);
                             let shown = record.left != Left::Nothing && !record.gone && !record.refused;
                             let left = record.left;
                             records.push(record);
@@ -395,7 +403,7 @@ impl<'a> Gate<'a> {
         }
         self.excluded = out.len() as u64;
         self.barred = barred.into_iter().map(str::to_owned).collect();
-        self.nameless = records.iter().filter(|r| r.is_nobody).map(|r| r.names[0].clone()).collect();
+        self.nameless = records.iter().filter(|r| r.is_nobody && !r.gone).map(|r| r.names[0].clone()).collect();
         Ok(())
     }
 
@@ -484,8 +492,9 @@ impl<'a> Gate<'a> {
     }
 
     /// What the rules say about a conversation as far as the survey reads it.
-    fn record(&self, job: usize, c: &mut Conversation, files: &[PathBuf]) -> Record {
+    fn record(&self, job: usize, older: Option<&Unit>, c: &mut Conversation, files: &[PathBuf]) -> Record {
         let (source, unit) = &self.jobs[job];
+        let unit = older.unwrap_or(unit);
         let known = self.links.get(&c.key()).map_or(&[][..], Vec::as_slice);
         c.archived |= unit.place == Place::Archive || known.iter().any(|l| l.archived && !l.deleted);
         let mut names = vec![c.key()];
@@ -504,7 +513,11 @@ impl<'a> Gate<'a> {
         // counts are the same for every request.
         let (hidden, seen) = std::mem::take(&mut c.messages).into_iter().partition(|m| m.hidden);
         c.messages = seen;
-        let left = self.list.as_ref().map_or(Left::All, |l| l.apply(c, &titles, files));
+        let mut left = self.list.as_ref().map_or(Left::All, |l| l.apply(c, &titles, files));
+        // Nobody sees which message it is, so it counts for the whole conversation.
+        if left != Left::All && (older.is_some() || unit.pack.is_some() && c.gone) {
+            left = Left::Nothing;
+        }
         let messages = c.messages.iter().filter(|m| !m.text.trim().is_empty()).count() as u64;
         c.messages.extend::<Vec<_>>(hidden);
         Record {
@@ -522,7 +535,7 @@ impl<'a> Gate<'a> {
             is_subagent: c.subagent,
             is_barred,
             is_nobody,
-            gone: c.gone,
+            gone: c.gone || older.is_some(),
             messages,
         }
     }
@@ -746,10 +759,19 @@ impl<'a> Gate<'a> {
                 && !is_barred;
             let mut left = Left::All;
             if let Some(list) = &self.list {
-                if list.hides(&c.folders, &heard) || !list.mute(&mut c, &titles, &heard) {
+                // A word in an older state or in a subagent that only the pack has
+                // counts for the whole conversation, whatever the rule hides.
+                let (is_aside, before) = (visit.is_none() || is_agent, c.messages.len());
+                if list.hides(&c.folders, &heard)
+                    || !list.mute(&mut c, &titles, &heard)
+                    || is_aside && c.messages.len() != before
+                {
                     return false;
                 }
                 left = list.apply(&mut c, &titles, &files);
+                if is_aside && left != Left::All {
+                    return false;
+                }
             }
             if left == Left::Nothing {
                 return false;

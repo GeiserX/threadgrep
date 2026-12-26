@@ -174,7 +174,7 @@ fn older(path: &Path, ctx: &Ctx) -> Vec<PathBuf> {
 
 /// A small JSON file of one session. That it does not exist is normal.
 fn own_file(path: &Path, ctx: &Ctx) -> Option<Value> {
-    ctx.hear(&crate::json::text_of(side_file(ID, path, ctx)?), Spot::Whole);
+    ctx.hear(&crate::json::text_of(side_file(ID, path, ctx)?), Spot::About);
     ctx.done(path);
     object(path, ctx)
 }
