@@ -250,3 +250,77 @@ fn folder_only_mode_search_and_show_agree_on_damaged_line() {
     let (show_v, show_c) = home.serve(&args, &show_req);
     assert_eq!(show_c, 0, "show refused a conversation that search returned: {show_v:#}");
 }
+
+/// Finding 6 (High): HTML entities without a trailing semicolon (`&#117`, `&#x75`,
+/// `&nbsp`, `&uacute`, `&amp#117;`) are ignored by `entity_end()` in `src/squeeze.rs:123-126`
+/// because it requires `rest[end] == b';'`. A blocked name written with semicolon-less HTML
+/// entities leaks through in strictest mode.
+#[test]
+#[ignore = "Finding 6 (High): entity_end() requires trailing semicolon, missing HTML5 semicolon-less entities"]
+fn html_entities_without_semicolon_are_hidden() {
+    let home = Home::new();
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let open_str = open.canonicalize().unwrap().display().to_string();
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+
+    home.claude("nosemi-dec", &open_str, &["a lantern", "J&#117 niper Bay"]);
+    home.claude("nosemi-hex", &open_str, &["a lantern", "J&#x75 niper Bay"]);
+    home.claude("nosemi-named", &open_str, &["a lantern", "Juniper&nbsp Bay"]);
+    home.claude("nosemi-amp", &open_str, &["a lantern", "J&amp#117;niper Bay"]);
+
+    let (v, code) = home.serve(
+        &[
+            "--only-under",
+            &open_str,
+            "--exclude-file",
+            &list,
+            "--strict",
+            "--hide-parents",
+            "--no-subagents",
+            "--set",
+            "sources.t3code.enabled=false",
+        ],
+        &search_lantern(),
+    );
+    assert_eq!(code, 0, "{v:#}");
+    assert!(refs(&v).is_empty(), "blocked name leaked through semicolon-less HTML entities: {v:#}");
+}
+
+/// Finding 7 (Low): When a Pi (or Qwen) fork has a deleted origin in non-strict mode
+/// with `--exclude-file`, `Gate::check` (`src/gate.rs:551-558`) scans every file of that
+/// tool because `Pi` and `Qwen` do not implement `id_in_name()` or `owners()`. If any
+/// unrelated file of that tool has a damaged line, `is_clear()` returns false and wrongly
+/// hides the visible fork.
+#[test]
+#[ignore = "Finding 7 (Low): unrelated damaged Pi file hides visible Pi fork with deleted origin"]
+fn unrelated_damaged_pi_file_does_not_hide_visible_pi_fork() {
+    let home = Home::new();
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let open_str = open.canonicalize().unwrap().display().to_string();
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+
+    // Unrelated damaged Pi session.
+    let damaged = format!(
+        "{}\n{}\n{{cut off json\n",
+        json!({"type": "session", "version": 3, "id": "other", "cwd": open_str}),
+        json!({"type": "message", "timestamp": "2030-01-02T10:00:00.000Z", "message": {"role": "user", "content": "a lantern"}}),
+    );
+    home.write(".pi/agent/sessions/2030-01-02T10-00-00-000Z_other.jsonl", damaged);
+
+    // Clean, visible Pi fork whose origin was deleted (non-strict mode).
+    let visible = format!(
+        "{}\n{}\n",
+        json!({"type": "session", "version": 3, "id": "vis", "cwd": open_str, "parentSession": "/x/2030-01-02T10-00-00-000Z_deleted-origin.jsonl"}),
+        json!({"type": "message", "timestamp": "2030-01-02T10:00:00.000Z", "message": {"role": "user", "content": "a lantern"}}),
+    );
+    home.write(".pi/agent/sessions/2030-01-02T10-00-00-000Z_vis.jsonl", visible);
+
+    let (v, code) = home.serve(
+        &["--only-under", &open_str, "--exclude-file", &list, "--set", "sources.t3code.enabled=false"],
+        &search_lantern(),
+    );
+    assert_eq!(code, 0, "{v:#}");
+    assert_eq!(refs(&v), ["pi:vis"], "unrelated damaged Pi file wrongly hid visible Pi fork: {v:#}");
+}
