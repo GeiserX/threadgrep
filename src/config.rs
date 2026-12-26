@@ -292,6 +292,7 @@ impl Serve {
             || !self.hidden
             || !self.exclude_file.is_empty()
             || self.strict
+            || self.hide_parents
             || !self.subagents
             || !self.logins.is_empty()
     }

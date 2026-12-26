@@ -419,12 +419,14 @@ impl<'a> Gate<'a> {
             leads.entry(inner).or_default().push(outer);
             leads.entry(outer).or_default().push(inner);
         }
-        todo.extend(mild.iter().filter_map(|name| children.get(name)).flatten());
-        while let Some(name) = todo.pop() {
-            if out.insert(name) {
-                todo.extend(leads.get(name).into_iter().chain(children.get(name)).flatten());
-                if self.policy.hide_parents {
-                    todo.extend(parents.get(name).into_iter().flatten());
+        // An archive or a subagent that the caller may not ask for counts against
+        // what came out of it, but not against the one that it came from.
+        let below = mild.iter().filter_map(|name| children.get(name)).flatten().copied().collect();
+        for (mut todo, goes_up) in [(todo, self.policy.hide_parents), (below, false)] {
+            while let Some(name) = todo.pop() {
+                if out.insert(name) {
+                    todo.extend(leads.get(name).into_iter().chain(children.get(name)).flatten());
+                    todo.extend(parents.get(name).into_iter().flatten().filter(|_| goes_up));
                 }
             }
         }

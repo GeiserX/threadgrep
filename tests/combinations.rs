@@ -372,11 +372,29 @@ fn a_subagent_can_hide_the_one_that_started_it() {
     let open = s.at("open");
     assert_eq!(s.found(&["--only-under", &open]), ["claude:a"]);
     assert_eq!(s.found(&["--only-under", &open, "--hide-parents"]), [""; 0]);
+    // `show` hides the same as a search, also when this is the only rule.
+    let s = site();
+    s.session("a", "open", json!({}));
+    s.session("ok", "open", json!({}));
+    s.write(".claude/projects/p/a/subagents/agent-b.jsonl", "{\"type\n");
+    assert_eq!(s.found(&["--hide-parents"]), ["claude:ok"]);
+    assert_eq!(s.ask(&["--hide-parents"], &show("claude:a")).1, 2);
+    assert_eq!(s.ask(&["--hide-parents"], &show("claude:ok")).1, 0);
     // A forbidden subagent says nothing against its parent.
     let s = site();
     s.session("ok", "open", json!({}));
     s.session("ok/subagents/agent-ok", "open", json!({"sessionId": "ok"}));
     assert_eq!(s.found(&["--strict", "--hide-parents", "--no-subagents"]), ["claude:ok"]);
+    // Neither does one that it started itself, unless that breaks a rule.
+    let rules = ["--strict", "--hide-parents", "--no-subagents", "--only-under", &s.at("open")];
+    let below = |folder| {
+        let mut nested = s.lines(folder, json!({"sessionId": "agent-ok"}), "a lantern");
+        nested.push_str(&s.lines(folder, json!({"sessionId": "ok"}), "a lantern"));
+        s.write(".claude/projects/p/ok/subagents/agent-ok/subagents/agent-deep.jsonl", &nested);
+        s.found(&rules)
+    };
+    assert_eq!(below("open"), ["claude:ok"]);
+    assert_eq!(below("secret"), [""; 0]);
 }
 
 /// A broken link or a file that cannot be read hides what it belongs to, and
