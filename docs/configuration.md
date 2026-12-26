@@ -53,6 +53,13 @@ Only messages that pass your filters count. A misspelling in another message add
 `scoring.context_weight` sets how much each extra term counts toward the score and `scoring.min_share`.
 The default is 0.5. Set it to 1 for full weight or 0 to score each message on its own.
 
+## Rare words and hiding rules
+
+With an exclusion list, `serve` starts with a fixed store size to estimate how rare each search word is.
+If it finishes checking the candidates before it has enough hits, it tries the misses again.
+This time it counts the messages in matching conversations that passed the rules.
+Both attempts use `scoring.min_share`. A conversation that qualified on the first attempt keeps its score.
+
 ## Several computers
 
 Install threadgrep on each computer. Check that ssh can reach the other computer without a password prompt. Start with one entry in the config on the computer where you search.

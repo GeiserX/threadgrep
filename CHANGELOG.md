@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.2.0] - 2026-12-26
 
+### Update before you use `serve` with restrictions
+
+In 0.1.0, `threadgrep serve` does not check everything that belongs to a conversation. It can return conversations or messages that your rules should hide.
+
+- **Do not rely on an exclusion list in 0.1.0.** It is not a protection there.
+- `--only-under` and `--no-hidden` also have gaps in 0.1.0.
+- Install 0.2.0 on every computer that answers with `serve`. Until then, remove the `serve` line from `authorized_keys` if a caller must not see everything.
+- Update the computer that asks, too. Version 0.1.0 shows zeros when a computer does not tell how much it searched.
+
+If you only search on your own computer, or let nobody else use `serve`, the leaks do not affect you. "Leaks of `serve` in 0.1.0" below lists each case.
+
 ### Added
 
 - `--source` can name a source that only another computer has. Each computer checks the name itself.
@@ -21,6 +32,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- With hiding rules, `serve` could miss a conversation when a rare word carried too little weight. It now checks misses against the visible messages when it runs short of hits.
 - The exclusion list also looks at git remotes and at the title of a project in T3 Code. It checks every file in the folders of a conversation, such as the long tool results of Claude Code. The name of a file never decides that it goes unchecked.
 - The `read:` line in the results keeps `--config` and `--include-hidden`, so that the command finds the same message.
 - A link from another computer is dropped unless it has the whole form of a link that this computer uses. Until now only its first part was compared.
@@ -29,10 +41,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A broken link below the folder of a tool hides only the conversation that it belongs to. Until now it hid every conversation of that tool. A project folder of Claude Code that cannot be read no longer hides the sessions in other folders, and the answer says that something could not be read.
 - A search no longer reads Codex runs without a person to their end, only to leave them out. A request to `serve` with rules is faster too, and more so with `serve.cache`.
 - An exclusion list no longer reads the tool text of every conversation before each answer. `serve` ranks first and then checks only the conversations that it is about to return, with everything that belongs to them. On a made-up store of 37 GB, a request with a word rule went from 97 to 9 seconds.
-- A damaged record of a tool call in T3 Code hides its conversation from a caller of `serve` with a word rule. Until now it was skipped without a word.
 - With `hidden_text = false`, a word that is only in tool text hides a conversation only from a caller who gets hidden messages.
-- `hide = "messages"` also counts a word in an attachment, a reminder, a linked pull request or a tool result that belongs to a message. Until now the message stayed visible.
-- A search in a large T3 Code database reads several threads at the same time. With 33 GB that are not in memory, it takes 4 seconds instead of 11.
+- A search in a large T3 Code database reads several threads at the same time.
 
 #### Leaks of `serve` in 0.1.0
 
@@ -47,6 +57,15 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - A subagent of Cline without the usual header counted as a conversation of its own, and stayed visible when its session was hidden.
 - A word in a database text that is almost JSON was not seen, when an escape or a line break in the same text is not valid.
 - An older title of a thread in T3 Code was not seen when the database stores the id of the thread as a number.
+- A word, title or folder name with several marks on one letter, as in Hebrew and Arabic, was not found when the conversation stored those marks in another order. Some other scripts have this too. Ordinary accents on Latin letters are not affected.
+- A fork or a subagent of a hidden conversation stayed visible when the two stored the id of that conversation with its accents or marks in different forms.
+- A database row can store the id of its conversation with the accents or marks in another form. A word or an old title in such a row was not seen.
+- A word in a T3 Code table with both a `thread_id` and a `stream_id` column was not seen when only `stream_id` named the conversation.
+- A word in a field that threadgrep does not know, in a part of an OpenCode message, was not seen when only the message, and not the part itself, named the conversation.
+- A word in a database table was not seen when SQLite generates the id column of that table, or when the name of the column has other capitals.
+- With `hide = "messages"`, a message stayed visible when the word was only in an attachment, a reminder, a linked pull request or a tool result that belongs to the message.
+- A damaged record of a tool call in T3 Code was skipped, so a word in it did not hide the conversation.
+- With `hide = "messages"`, the number of excluded conversations changed when a caller also asked for hidden text. So the caller could learn that a hidden text has the word.
 - `show` with `--no-hidden` returned messages that another agent wrote in the name of the user through T3 Code.
 - The number of conversations in other folders followed the date in a request, so a caller could learn when one of them changed.
 - A caller could tell the name of a source that is switched off in the config from an unknown name.
@@ -60,7 +79,7 @@ The time that an answer takes can still differ. [docs/security.md](https://githu
 ### Changed
 
 - When three search terms match together, words in other messages of the same conversation also count. Set `scoring.context_weight = 0` to score each message on its own.
-- With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, `serve` no longer tells how much it searched, how much it left out and whether something could not be read. Set `serve.totals = true` to tell it again. `--json` has `totals_withheld: true` for such a computer.
+- With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, `serve` no longer tells how much it searched, how much it left out and whether something could not be read. Set `serve.totals = true` to tell it again. `--json` has `totals_withheld: true` for such a computer. Update the computer that asks too: 0.1.0 does not know this field and shows the zeros as real numbers.
 - An empty search, an unknown computer and an unknown `THREADGREP_` variable now say what to do next. A mistyped source name also suggests your custom sources.
 - `excluded` counts what a title, a folder, a store or a visible message hides. Conversations that only their tool text hides are not mentioned.
 

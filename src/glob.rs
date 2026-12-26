@@ -21,6 +21,9 @@ pub fn may_contain(pattern: &str, folder: &str) -> bool {
 }
 
 fn part(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return walk(pattern.as_bytes(), text.as_bytes(), &|a, b| *a == b'?' || a == b);
+    }
     let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
     walk(&p, &t, &|a, b| *a == '?' || a == b)
 }
@@ -50,6 +53,12 @@ fn walk<T: Wild>(pattern: &[T], text: &[T], same: &dyn Fn(&T, &T) -> bool) -> bo
 
 trait Wild {
     fn wild(&self) -> bool;
+}
+
+impl Wild for u8 {
+    fn wild(&self) -> bool {
+        *self == b'*'
+    }
 }
 
 impl Wild for char {

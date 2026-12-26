@@ -226,11 +226,6 @@ pub trait Adapter: Send + Sync {
         None
     }
 
-    /// The id in the name of a transcript, or `None` when only its content tells it.
-    fn state_id(&self, unit: &Unit) -> Option<String> {
-        self.id_in_name(unit)
-    }
-
     /// False when a message can be newer than the last change of its file,
     /// because it is in another file. A date filter then always reads it.
     fn dated_by_file(&self) -> bool {
@@ -435,7 +430,7 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
 
 /// The id of the conversation in a transcript, from its name or else from the file.
 fn id_of(adapter: &dyn Adapter, unit: &Unit, ctx: &Ctx) -> Option<String> {
-    adapter.state_id(unit).or_else(|| {
+    adapter.id_in_name(unit).or_else(|| {
         // Whoever reads it later reports what is wrong with it.
         let (mut ctx, mut id) = (ctx.survey(), None);
         // A damaged pack still tells whose it is.
@@ -948,6 +943,7 @@ fn files_below(source: &str, place: &Path, ctx: &Ctx) -> Vec<(PathBuf, String)> 
 
 fn hear_file(source: &str, path: &Path, spot: Spot, ctx: &Ctx) {
     if !ctx.expired()
+        && !ctx.is_cancelled()
         && let Some(bytes) = side_file(source, path, ctx)
     {
         ctx.hear(&String::from_utf8_lossy(&bytes), spot);
@@ -1010,6 +1006,10 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
     let (mut bad, mut long, mut half) = (0, 0, 0);
     let mut is_empty = true;
     loop {
+        if ctx.is_cancelled() {
+            ctx.leave_out("the family is already hidden");
+            break;
+        }
         if ctx.expired() {
             break;
         }
@@ -1333,6 +1333,23 @@ pub mod testing {
             let packed = files.is_some_and(|f| f.iter().any(|p| p.ends_with(".gz")));
             assert_eq!(cells[3] == "Yes", packed, "{name}");
             assert_eq!(cells[4], if adapter.packs() { "Yes" } else { "No" }, "{name}");
+        }
+    }
+
+    /// A folder can hold thousands of files. After the time limit none is listed or read.
+    #[test]
+    fn files_beside_a_transcript_are_left_when_the_time_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "Juniper Bay").unwrap();
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]";
+        let env = crate::context::Env::default();
+        let list = std::sync::Arc::new(crate::exclude::Exclusions::load(None, Some(rules), &env).unwrap());
+        for (deadline, is_read) in [(None, true), (Some(std::time::Instant::now()), false)] {
+            let ctx = Ctx::new(crate::context::Env::default(), deadline).quiet(Some(list.clone()));
+            assert_eq!(files_below("t", dir.path(), &ctx).len(), usize::from(is_read), "listed");
+            hear_file("t", &file, Spot::About, &ctx);
+            assert_eq!(!ctx.heard("a").is_empty(), is_read, "read");
         }
     }
 }

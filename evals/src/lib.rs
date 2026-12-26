@@ -4,8 +4,11 @@
 
 pub mod corpus;
 pub mod filler;
+mod fixture;
 pub mod floor;
+mod long_work;
 pub mod measure;
 pub mod perf;
 pub mod prng;
+pub mod rules;
 pub mod topics;

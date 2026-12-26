@@ -9,7 +9,7 @@ use crate::entities;
 use crate::model::{Conversation, Message, Role};
 use crate::needles::needles;
 use crate::policy::resolve;
-use crate::squeeze::{entity_end, is_accent, may_have, squeeze};
+use crate::squeeze::{entity_end, is_accent, may_have, squeeze, with_marks};
 use crate::{glob, json, text};
 use memchr::memmem::Finder;
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
@@ -19,6 +19,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use unicode_normalization::UnicodeNormalization;
 
 const MAX_GIT_CONFIG: u64 = 1 << 20;
 /// In how many ways a text can be read. A link that went through several tools has a
@@ -293,47 +294,71 @@ fn unescaped(text: &str, step: Step) -> Option<String> {
     (from > 0).then(|| out + &text[from..])
 }
 
-/// True when the order in which the kinds of escapes are resolved can matter:
+/// How far the start of a text can belong to one escape, without what is escaped itself.
+fn body(text: &[u8]) -> usize {
+    let is_hex = |b: &u8| b.is_ascii_hexdigit();
+    let (skip, most) = match text {
+        [b'&', rest @ ..] => {
+            return 1 + rest.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'#').count();
+        }
+        [_, b'u', ..] => (2, 4),
+        [b'\\', b'x', ..] | [b'%', ..] => (usize::from(text[0] == b'\\') + 1, 2),
+        _ => return 1,
+    };
+    skip + text[skip..].iter().take(most).take_while(|b| is_hex(b)).count()
+}
+
+/// True unless it is sure that the order in which the kinds of escapes are resolved does
+/// not matter. It is sure when there is only one kind, or when these two hold:
 ///
-/// - An entity by number or `&amp` has no `;`, which can also be escaped itself.
-/// - A backslash, also an escaped one, is right before another escape. `\%75` can be
-///   `u` with a useless backslash, or the backslash belongs to what is below, as in
-///   `\u004a`. In the same way, `\\x75` can begin with a second backslash.
-/// - One of several kinds stands for the sign of an escape. All that is below must
-///   then be resolved at the same time.
+/// - No escape stands for the sign of another one. One with parts that are escaped
+///   themselves can stand for anything, as in `%7&#53;`.
+/// - No backslash is right before another escape. `\%75` can be `u` with a useless
+///   backslash, or the backslash belongs to what is below, as in `\u004a`.
+///
+/// Two are never sure: two backslashes before a number, because `\\x75` can begin with the
+/// second, and `&#..` or `&amp` without a `;`, which can also be escaped itself.
 fn is_ambiguous(text: &str) -> bool {
-    let any = |text: &str| escape(text, Step::Open).or_else(|| escape(text, Step::Links));
-    let (mut kinds, mut has_sign) = (Vec::new(), false);
-    let mut at = 0;
-    while let Some(next) = next_sign(text, at) {
-        let (here, kind) = (&text[next..], text.as_bytes()[next]);
+    let bytes = text.as_bytes();
+    let (mut kinds, mut has_sign, mut end) = ([false; 3], false, bytes.len());
+    // From the end, because an escape is open when the next one is in it. This is the
+    // place of the next one, and whether it is a backslash with a number.
+    let mut last: Option<(usize, bool)> = None;
+    while let Some(at) = memchr::memrchr3(b'&', b'%', b'\\', &bytes[..end]) {
+        end = at;
+        let (here, kind) = (&text[at..], bytes[at]);
+        let is_next = |place: usize| last.is_some_and(|(next, _)| next == place);
         let is_raw = kind == b'\\';
-        if kind == b'&' && escape(here, Step::Entities).is_none() {
-            // Other names without `;` stand for no sign, so they can wait.
-            let found = escape(here, Step::Open);
-            if found.is_some_and(|(_, piece)| here.starts_with("&#") || piece == "&") {
-                return true;
-            }
-        }
-        let Some((len, piece)) = any(here).or_else(|| escape(here, Step::Backslashes)) else {
-            at = next + 1;
-            continue;
+        let (class, step) = match kind {
+            b'%' => (0, Step::Links),
+            b'&' => (1, Step::Open),
+            _ => (2, Step::Backslashes),
         };
-        if !kinds.contains(&kind) {
-            kinds.push(kind);
+        let found = escape(here, step);
+        // Other names without `;` stand for no sign, so they can wait.
+        let is_no_end = kind == b'&'
+            && found.as_ref().is_some_and(|(_, piece)| here.starts_with("&#") || piece == "&")
+            && escape(here, Step::Entities).is_none();
+        let is_open = found.is_none() && is_next(at + body(&bytes[at..]));
+        if found.is_none() && !is_open {
+            continue;
         }
-        has_sign |= len > 2 && matches!(&*piece, "\\" | "%" | "&");
-        if has_sign && kinds.len() > 1 {
+        let (len, piece) = found.unwrap_or_default();
+        let is_short = is_raw && len == 2;
+        let is_number = is_raw && !is_short;
+        has_sign |= is_open || len > 2 && matches!(&*piece, "\\" | "%" | "&");
+        kinds[class] = true;
+        let after = at + if is_short { 1 } else { len };
+        if is_no_end
+            || has_sign && kinds.iter().filter(|k| **k).count() > 1
+            || is_short && last == Some((at + 1, true))
+            || (is_short || piece == "\\")
+                && is_next(after)
+                && (bytes[after] != kind || !is_raw && bytes[after] == b'\\')
+        {
             return true;
         }
-        at = next + if is_raw && len == 2 { 1 } else { len };
-        let after = text.as_bytes().get(at).filter(|b| matches!(b, b'%' | b'&' | b'\\') && **b != kind);
-        if is_raw && escape(&text[next + 1..], Step::Numbers).is_some() {
-            return true;
-        }
-        if (is_raw && len == 2 || piece == "\\") && after.is_some_and(|b| *b == b'\\' || any(&text[at..]).is_some()) {
-            return true;
-        }
+        last = Some((at, is_number));
     }
     false
 }
@@ -448,14 +473,15 @@ fn is_random(text: &str) -> bool {
 
 /// Letters without which no word and no pattern of some rules is in a text.
 struct Signs<'a> {
-    all: Vec<&'a Finder<'static>>,
+    any: &'a Regex,
+    is_empty: bool,
     /// One of the patterns has none.
     is_blind: bool,
 }
 
 impl Signs<'_> {
     fn may_be_in(&self, text: &str, is_json: bool) -> bool {
-        self.is_blind || !self.all.is_empty() && may_have(text, is_json, &self.all)
+        self.is_blind || !self.is_empty && may_have(text, is_json, |s| self.any.is_match(s))
     }
 }
 
@@ -493,7 +519,8 @@ impl Term {
                 true => usize::from(c.is_ascii_alphanumeric()),
                 false => squeeze(c.encode_utf8(&mut [0; 4])).len(),
             };
-            if len == before && !is_accent(c) && gaps.last() != Some(&before) {
+            // A mark that counts as a letter was left out, but it ends no word.
+            if len == before && !is_accent(c) && !c.is_alphanumeric() && gaps.last() != Some(&before) {
                 gaps.push(before);
             }
         }
@@ -513,6 +540,9 @@ struct Forms {
     /// The same with escapes in the names resolved. They only help to hide: the
     /// folder is not really there.
     read: Vec<String>,
+    /// The first ones with the marks that `squeeze` drops. An exception asks these, so
+    /// that two names that differ only in such marks stay two.
+    exact: Vec<String>,
 }
 
 /// What the recorded folders of a conversation are compared as. `None` when a
@@ -524,7 +554,7 @@ type Places = Option<Vec<Forms>>;
 struct Folders(Vec<String>);
 
 impl Folders {
-    fn new(patterns: &[String], env: &Env) -> Result<Self, String> {
+    fn new(patterns: &[String], env: &Env, squeeze: fn(&str) -> String) -> Result<Self, String> {
         let mut out = Vec::new();
         for (i, pattern) in patterns.iter().enumerate() {
             let at = |what: &str| format!("number {}: {what}", i + 1);
@@ -566,7 +596,7 @@ impl Folders {
 }
 
 /// A folder in the form in which patterns are compared.
-fn comparable(path: &Path) -> String {
+fn comparable(path: &Path, squeeze: fn(&str) -> String) -> String {
     let mut out = String::new();
     for part in path.to_string_lossy().split('/').filter(|p| !p.is_empty() && *p != ".") {
         let low = squeeze(part);
@@ -581,7 +611,7 @@ fn comparable(path: &Path) -> String {
 fn unescaped_forms(path: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     readings(path, &mut |text, _| {
-        out.push(comparable(Path::new(text)));
+        out.push(comparable(Path::new(text), squeeze));
         true
     })
     .then(|| out.split_off(1))
@@ -615,7 +645,7 @@ impl TermRule {
     fn applies(&self, places: &Places) -> bool {
         let Some(places) = places else { return true };
         self.only.as_ref().is_none_or(|f| places.iter().any(|p| f.may_have(p)))
-            && !places.iter().all(|p| self.except.has(&p.own))
+            && !places.iter().all(|p| self.except.has(&p.exact))
     }
 }
 
@@ -706,7 +736,60 @@ fn remotes_of(folder: &Path) -> Option<Vec<String>> {
 fn as_folder(line: &str) -> Option<Forms> {
     let address = line.split_once('=').map_or(line, |(_, address)| address).trim().trim_matches('"');
     let path = address.trim_end_matches('/').trim_end_matches(".git").replace(':', "/");
-    Some(Forms { own: vec![comparable(Path::new(&path))], read: unescaped_forms(&path)? })
+    Some(Forms { own: vec![comparable(Path::new(&path), squeeze)], read: unescaped_forms(&path)?, exact: vec![] })
+}
+
+/// Replaces Unicode word-boundary look-arounds with empty matches so the fast
+/// lazy DFA can prefilter non-ASCII text before falling back to PikeVM.
+fn strip_unicode_word_bounds(hir: &regex_syntax::hir::Hir, stripped: &mut bool) -> regex_syntax::hir::Hir {
+    use regex_syntax::hir::{Capture, Hir, HirKind, Look, Repetition};
+    match hir.kind() {
+        HirKind::Look(
+            Look::WordUnicode
+            | Look::WordUnicodeNegate
+            | Look::WordStartUnicode
+            | Look::WordEndUnicode
+            | Look::WordStartHalfUnicode
+            | Look::WordEndHalfUnicode,
+        ) => {
+            *stripped = true;
+            Hir::empty()
+        }
+        HirKind::Empty | HirKind::Literal(_) | HirKind::Class(_) | HirKind::Look(_) => hir.clone(),
+        HirKind::Repetition(r) => Hir::repetition(Repetition {
+            min: r.min,
+            max: r.max,
+            greedy: r.greedy,
+            sub: Box::new(strip_unicode_word_bounds(&r.sub, stripped)),
+        }),
+        HirKind::Capture(c) => Hir::capture(Capture {
+            index: c.index,
+            name: c.name.clone(),
+            sub: Box::new(strip_unicode_word_bounds(&c.sub, stripped)),
+        }),
+        HirKind::Concat(all) => Hir::concat(all.iter().map(|h| strip_unicode_word_bounds(h, stripped)).collect()),
+        HirKind::Alternation(all) => {
+            Hir::alternation(all.iter().map(|h| strip_unicode_word_bounds(h, stripped)).collect())
+        }
+    }
+}
+
+/// Builds a strictly looser RegexSet without Unicode word boundaries for fast
+/// prefiltering of non-ASCII text. `None` if no pattern has Unicode word
+/// boundaries or if stripping them could match empty text.
+fn fast_patterns(patterns: &[String], size: usize) -> Option<RegexSet> {
+    let mut had_word = false;
+    let mut fast = Vec::with_capacity(patterns.len());
+    for p in patterns {
+        let parsed = regex_syntax::ParserBuilder::new().case_insensitive(true).build().parse(p).ok()?;
+        let looser = strip_unicode_word_bounds(&parsed, &mut had_word);
+        fast.push(looser.to_string());
+    }
+    if !had_word {
+        return None;
+    }
+    let set = RegexSetBuilder::new(&fast).case_insensitive(true).size_limit(size).build().ok()?;
+    (!set.is_match("")).then_some(set)
 }
 
 pub struct Exclusions {
@@ -716,6 +799,9 @@ pub struct Exclusions {
     rules: Vec<TermRule>,
     /// The patterns of all rules, so that a text is read once for all of them.
     patterns: RegexSet,
+    /// The same patterns without Unicode word boundaries, so non-ASCII text stays
+    /// on the fast DFA unless something actually looks like a match.
+    patterns_fast: Option<RegexSet>,
     /// Without any of these, no pattern can match. `None` when one of the patterns
     /// has none, so that all are always asked.
     needles: Option<Vec<Finder<'static>>>,
@@ -780,7 +866,7 @@ impl Exclusions {
 
     fn new(file: File, env: &Env) -> Result<Self, String> {
         let mut patterns: Vec<String> = Vec::new();
-        let folders = |key: &str, list: &[String]| Folders::new(list, env).map_err(|e| format!("{key}, {e}"));
+        let folders = |key: &str, list: &[String]| Folders::new(list, env, squeeze).map_err(|e| format!("{key}, {e}"));
         let mut titles = Vec::new();
         for (i, title) in file.titles.iter().enumerate() {
             let low: Vec<String> = title.split('*').map(squeeze).collect();
@@ -802,6 +888,11 @@ impl Exclusions {
             for (n, text) in section.patterns.iter().enumerate() {
                 pattern(text).map_err(|e| format!("{}, number {}: {e}", at("patterns"), n + 1))?;
                 patterns.push(text.clone());
+                // Also with each accent in one form. After a backslash, that can be no pattern.
+                let composed: String = text.nfc().collect();
+                if composed != *text && pattern(&composed).is_ok() {
+                    patterns.push(composed);
+                }
             }
             let terms = section.words.iter().enumerate().map(|(n, w)| {
                 Term::new(w, section.whole_words).map_err(|e| format!("{}, number {}: {e}", at("words"), n + 1))
@@ -811,11 +902,13 @@ impl Exclusions {
                 patterns: first..patterns.len(),
                 hide: section.hide,
                 only: section.folders.as_ref().map(|f| folders(&at("folders"), f)).transpose()?,
-                except: folders(&at("except_folders"), &section.except_folders)?,
+                except: Folders::new(&section.except_folders, env, with_marks)
+                    .map_err(|e| format!("{}, {e}", at("except_folders")))?,
             });
         }
         let size = PATTERN_SIZE.saturating_mul(patterns.len().max(1));
         let set = RegexSetBuilder::new(&patterns).case_insensitive(true).size_limit(size).build();
+        let patterns_fast = fast_patterns(&patterns, size);
         let needles = patterns.iter().map(|p| needles(p)).collect::<Option<Vec<_>>>();
         let needles: Option<Vec<Finder>> =
             needles.map(|all| all.concat().iter().map(|n| Finder::new(n).into_owned()).collect());
@@ -828,6 +921,7 @@ impl Exclusions {
             any: any.map_err(|_| "the list is too large")?,
             needles,
             patterns: set.map_err(|_| "the patterns are too large together")?,
+            patterns_fast,
             folders: folders("folders", &file.folders)?,
             titles,
             roots: folders("roots", &file.roots)?,
@@ -856,7 +950,8 @@ impl Exclusions {
             let main = main_of_worktree(&real);
             let mut out = Forms::default();
             for path in [Some(Path::new(folder)), Some(&*real), main.as_deref()].into_iter().flatten() {
-                out.own.push(comparable(path));
+                out.own.push(comparable(path, squeeze));
+                out.exact.push(comparable(path, with_marks));
                 out.read.extend(unescaped_forms(&path.to_string_lossy())?);
             }
             out.own.dedup();
@@ -886,12 +981,10 @@ impl Exclusions {
 
     /// What to look for first, for these rules.
     fn signs(&self, rules: &[usize]) -> Signs<'_> {
-        let mut all: Vec<_> = rules.iter().flat_map(|i| &self.rules[*i].terms).map(|t| &t.find).collect();
+        let has_terms = rules.iter().any(|i| !self.rules[*i].terms.is_empty());
         let has_patterns = rules.iter().any(|i| !self.rules[*i].patterns.is_empty());
-        if has_patterns {
-            all.extend(self.needles.iter().flatten());
-        }
-        Signs { all, is_blind: has_patterns && self.needles.is_none() }
+        let has_needles = has_patterns && self.needles.as_ref().is_some_and(|n| !n.is_empty());
+        Signs { any: &self.any, is_empty: !has_terms && !has_needles, is_blind: has_patterns && self.needles.is_none() }
     }
 
     /// Which of these rules find something in a text, whatever escapes it has.
@@ -910,10 +1003,16 @@ impl Exclusions {
                 found.extend(rules.iter().filter(|i| self.rules[**i].terms.iter().any(|t| t.is_in(text, &low))));
             }
             if has_patterns && (is_near || self.needles.is_none()) {
-                // In the text as it is, and with plain letters.
-                let plain = (!text.is_ascii())
-                    .then(|| text::normalize(&text::plain_letters(text), true).replace(is_invisible, ""));
-                for text in std::iter::once(text).chain(plain.as_deref()) {
+                // In the text as it is, with each accent in one form or as a sign of its own,
+                // and with plain letters.
+                let composed = (!text.is_ascii()).then(|| text::plain_letters(text));
+                let plain = composed.as_ref().map(|c| text::normalize(c, true).replace(is_invisible, ""));
+                let apart: Option<String> = composed.as_ref().map(|c| c.nfd().collect());
+                let forms = [Some(text), composed.as_deref(), apart.as_deref(), plain.as_deref()];
+                for text in forms.into_iter().flatten() {
+                    if self.patterns_fast.as_ref().is_some_and(|fast| !fast.is_match(text)) {
+                        continue;
+                    }
                     if self.patterns.is_match(text) {
                         let hits = self.patterns.matches(text);
                         found
@@ -1256,10 +1355,10 @@ mod tests {
             if !json::texts(&record, &mut hear) {
                 hear("", &record);
             }
-            proptest::prop_assert!(!exact || may_have(&record, json::is_json(&record), &words), "{record}");
+            proptest::prop_assert!(!exact || may_have(&record, json::is_json(&record), |s| words.iter().any(|w| w.find(s.as_bytes()).is_some())), "{record}");
             let mut plain = false;
             plain |= list.find(&record, &[0]).is_none_or(|f| !f.is_empty());
-            proptest::prop_assert!(!plain || may_have(&record, false, &words), "{record}");
+            proptest::prop_assert!(!plain || may_have(&record, false, |s| words.iter().any(|w| w.find(s.as_bytes()).is_some())), "{record}");
         }
     }
 
@@ -1609,6 +1708,77 @@ mod tests {
         }
     }
 
+    /// Mixing an inert HTML entity and an inert `%XX`
+    /// code in the same text must not be skipped by `squeeze::may_have`.
+    #[test]
+    fn mixed_inert_entity_and_percent_is_not_skipped_by_prefilter() {
+        for (word, text) in [("amp Bay", "lantern &amp; %20Bay"), ("amp Bay", "lantern &amp;%2FBay")] {
+            let rules = format!("[[terms]]\nwords = [\"{word}\"]");
+            let ex = list(&rules);
+            assert!(
+                may_have(text, false, |s| ex.any.is_match(s)),
+                "may_have wrongly returned false for word={word:?} text={text:?}"
+            );
+            assert!(!ex.listen(text, Spot::Whole, &Heard::default()).is_empty(), "word={word:?} text={text:?}");
+            let tool = serde_json::json!({"a": text}).to_string();
+            assert!(
+                may_have(&tool, true, |s| ex.any.is_match(s)),
+                "may_have(json) wrongly returned false for word={word:?} tool={tool:?}"
+            );
+            assert!(!ex.listen(&tool, Spot::Whole, &Heard::default()).is_empty(), "word={word:?} tool={tool:?}");
+        }
+        // Any mixed inert HTML entity + inert %XX text must fall through to exact comparison.
+        let ex = list("[[terms]]\nwords = [\"lt Bay\", \"quot Bay\", \"nbsp Bay\"]");
+        for text in ["lantern &lt; %20Bay", "lantern &quot;%2FBay", "lantern &nbsp;%20Bay"] {
+            assert!(may_have(text, false, |s| ex.any.is_match(s)), "expected may_have=true for {text:?}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 2_000, ..ProptestConfig::default() })]
+
+        /// Compares `squeeze::may_have` ("no") against the exact comparison over
+        /// mixed escape layers, including entities with and without `;`, `%XX`,
+        /// `\u` and other backslash escapes, nested depths, and rule words
+        /// containing entity names ("amp", "lt", "quot", "nbsp").
+        #[test]
+        fn prefilter_never_says_no_when_exact_matches_over_mixed_layers(
+            parts in prop::collection::vec(prop::sample::select(vec![
+                "Bay", "amp", "lt", "quot", "nbsp", "lantern", " ",
+                "&amp;", "&amp", "&lt;", "&lt", "&quot;", "&quot", "&nbsp;", "&nbsp", "&#32;", "&#32",
+                "%20", "%2F", "%25", "%61", "%",
+                "\\n", "\\\\n", "\\t", "\\u0020", "\\\\u0020", "\\u0061", "\\x20", "\\\\", "\\", "%\\u0032\\u0030", "%2\\u0030", "\\u0026amp;", "&amp;nbsp;", "\\u002520", "+", "\\/", "&copy;", "%C2%A0", "&#x20;", "&", ";", "-", "\u{e9}", "&Tab;", "\\&amp;", "%5C", "%26amp;", "\u{200b}", "&zwnj;", "&shy;", "\n", "u0020", "x20", "20",
+            ]), 1..10),
+            depth in 0..3usize,
+        ) {
+            let mut record: String = parts.into_iter().collect();
+            for _ in 0..depth {
+                record = serde_json::json!({"a": ["x", record], "b": 1}).to_string();
+            }
+            let ex = list(
+                "[[terms]]\nwords = [\"amp Bay\", \"lt Bay\", \"quot Bay\", \"nbsp Bay\", \"amp lt\", \"Bay quot\"]\n"
+            );
+            let mut exact = false;
+            let mut hear = |_: &str, text: &str| exact |= ex.find(text, &[0]).is_none_or(|f| !f.is_empty());
+            if !json::texts(&record, &mut hear) {
+                hear("", &record);
+            }
+            if exact {
+                prop_assert!(
+                    may_have(&record, json::is_json(&record), |s| ex.any.is_match(s)),
+                    "prefilter missed exact json match: {record:?}"
+                );
+            }
+            let plain = ex.find(&record, &[0]).is_none_or(|f| !f.is_empty());
+            if plain {
+                prop_assert!(
+                    may_have(&record, false, |s| ex.any.is_match(s)),
+                    "prefilter missed exact plain match: {record:?}"
+                );
+            }
+        }
+    }
+
     /// Rules from a request are added to the ones here.
     #[test]
     fn more_rules_only_hide_more() {
@@ -1626,6 +1796,144 @@ mod tests {
         assert!(both.needs_hidden_text());
         for bad in ["", "# nothing", "words = 1", "[[terms]]\npatterns = ['(']"] {
             assert!(load(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    /// Three correct levels, where the last one writes only a digit of the code below.
+    #[test]
+    fn a_backslash_stays_before_a_code_whose_digits_are_escaped() {
+        let ex = list("[[terms]]\nwords = [\"Cedar Creek\"]");
+        for text in [
+            r"cedar\%7&#56;2Fcreek",
+            r"cedar\%&#55;82Fcreek",
+            r"cedar\%7&#56;&#50;Fcreek",
+            r"c\%7&#56;65dar creek",
+            r"c\%&#55;5&#48;065dar creek",
+            r"c\%u00&#55;865dar creek",
+            r"c\%7\u003865dar creek",
+            r"c\&#x7&#56;;65dar creek",
+            r"c\&#12&#48;;65dar creek",
+            r"c\&#0012&#48;;65dar creek",
+            r"c\%7%3865dar creek",
+        ] {
+            assert!(!ex.listen(text, Spot::Whole, &Heard::default()).is_empty(), "{text}");
+            let record = serde_json::json!({ "a": text }).to_string();
+            assert!(!ex.listen(&record, Spot::Whole, &Heard::default()).is_empty(), "{record}");
+        }
+        assert!(ex.listen(r"cedar\%7&#56;2Fcreel", Spot::Whole, &Heard::default()).is_empty());
+    }
+
+    type Form = (char, fn(char) -> String);
+
+    /// The ways to write one character, and the sign that each has to escape itself.
+    const FORMS: [Form; 11] = [
+        ('%', |c| format!("%{:02X}", u32::from(c))),
+        ('%', |c| format!("%u{:04x}", u32::from(c))),
+        ('&', |c| format!("&#{};", u32::from(c))),
+        ('&', |c| format!("&#{:040};", u32::from(c))),
+        ('&', |c| format!("&#x{:x};", u32::from(c))),
+        ('&', |c| match c {
+            '&' => "&amp;".into(),
+            '%' => "&percnt;".into(),
+            '#' => "&num;".into(),
+            ';' => "&semi;".into(),
+            '\\' => "&bsol;".into(),
+            ' ' => "&nbsp;".into(),
+            _ => format!("&#X{:06X};", u32::from(c)),
+        }),
+        ('\\', |c| format!("\\u{:04x}", u32::from(c))),
+        ('\\', |c| format!("\\x{:02X}", u32::from(c))),
+        // Such as JSON: a short form for the sign and other punctuation.
+        ('\\', |c| if c.is_ascii_punctuation() { format!("\\{c}") } else { format!("\\u{:04X}", u32::from(c)) }),
+        ('\\', |c| if c == '\\' { "\\\\".into() } else { format!("\\x{:02x}", u32::from(c)) }),
+        ('\\', |c| if c == '\\' { "\\\\".into() } else { format!("\\u{:04x}", u32::from(c)) }),
+    ];
+
+    /// One level of a correct encoder. It always escapes its own sign, and the
+    /// characters that `is_chosen` names.
+    fn level(text: &str, form: usize, is_chosen: impl Fn(usize) -> bool) -> String {
+        let (sign, write) = FORMS[form];
+        let chars = text.chars().enumerate();
+        chars.map(|(i, c)| if c == sign || is_chosen(i) { write(c) } else { c.into() }).collect()
+    }
+
+    /// Two levels, without exception: each form in each other one, and each choice of
+    /// characters of the inner escape and of its neighbours.
+    #[test]
+    fn every_mix_of_two_levels_is_read() {
+        let ex = list("[[terms]]\nwords = [\"cedar creek\"]");
+        let (mut count, mut missed) = (0, vec![]);
+        for (form, (_, write)) in FORMS.iter().enumerate() {
+            for (before, c, after) in [("ce", 'd', "ar creek"), ("cedar", ' ', "creek")] {
+                let one = write(c);
+                // Of forty digits, the last ones stand for all zeros before them.
+                let hidden = one.len().saturating_sub(10);
+                for outer in 0..FORMS.len() {
+                    for which in 0..1u32 << (one.len() - hidden + 2) {
+                        let first = before.len() - 1;
+                        let place = |i: usize| match i.checked_sub(first) {
+                            Some(0) => Some(0),
+                            Some(i) if i > hidden => Some(i - hidden),
+                            _ => None,
+                        };
+                        let text = level(&format!("{before}{one}{after}"), outer, |i| {
+                            place(i).is_some_and(|at| at < 32 && which >> at & 1 == 1)
+                        });
+                        count += 1;
+                        if ex.listen(&text, Spot::Whole, &Heard::default()).is_empty() {
+                            missed.push((form, outer, text));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(missed.is_empty(), "{} of {count}: {:?}", missed.len(), &missed[..missed.len().min(5)]);
+    }
+
+    /// Three levels, with choices by chance. The last one also writes single digits of
+    /// the codes below it.
+    #[test]
+    fn mixes_of_three_levels_are_read() {
+        let ex = list("[[terms]]\nwords = [\"cedar creek\"]");
+        let total: u64 = std::env::var("THREADGREP_LEVELS").ok().and_then(|n| n.parse().ok()).unwrap_or(20_000);
+        let depth: usize = std::env::var("THREADGREP_DEPTH").ok().and_then(|n| n.parse().ok()).unwrap_or(3);
+        let mut state = 0x5eed_c0de_u64;
+        let mut next = |most: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % most
+        };
+        let mut missed = vec![];
+        for _ in 0..total {
+            let mut text = String::from("cedar creek");
+            let mut forms = vec![];
+            for _ in 0..depth {
+                let (form, rate) = (next(FORMS.len()), [3, 8, 20, 60][next(4)]);
+                let len = text.chars().count();
+                let chosen: Vec<bool> = (0..len).map(|_| next(100) < rate).collect();
+                text = level(&text, form, |i| chosen[i]);
+                forms.push(form);
+            }
+            if ex.listen(&text, Spot::Whole, &Heard::default()).is_empty() {
+                missed.push((forms, text));
+            }
+        }
+        missed.sort_by_key(|(_, text)| text.len());
+        assert!(missed.is_empty(), "{} of {total}: {:?}", missed.len(), &missed[..missed.len().min(5)]);
+    }
+
+    /// Found by an independent list of three levels: digits that are escaped behind two
+    /// backslashes, and a number with many zeros.
+    #[test]
+    fn escaped_digits_have_no_limit() {
+        let ex = list("[[terms]]\nwords = [\"cedar creek\"]");
+        let zeros = "0".repeat(500);
+        for text in [
+            r"cedar \\\u&#48;0750063reek".to_owned(),
+            r"cedar \\\x&#54;3reek".into(),
+            format!(r"cedar\&#{zeros}12&#48;;2Fcreek"),
+            format!(r"cedar\&#{zeros}9&#50;;x2Fcreek"),
+        ] {
+            assert!(!ex.listen(&text, Spot::Whole, &Heard::default()).is_empty(), "{text}");
         }
     }
 }

@@ -396,6 +396,15 @@ fn states_are_told_apart_by_the_id_of_the_conversation() {
     home.write("packs/c/other.tar.gz", pack(&[("other.jsonl", &pi("p2", "a newer green lantern"), 9)]));
     let (names, searched, _) = found(&home, "lantern");
     assert_eq!((names, searched), (vec!["pi:p1".into(), "pi:p2".into()], 2));
+
+    // An id in the name that is not the one in the file.
+    let home = Home::new();
+    home.config(&config("pi"));
+    for (day, id, text) in [("02", "p1", "a red lantern"), ("03", "p2", "a blue lantern")] {
+        let name = format!("2030-01-{day}T10-00-00-000Z_s1");
+        home.write(&format!("packs/{name}.tar.gz"), pack(&[(&format!("{name}.jsonl"), &pi(id, text), 9)]));
+    }
+    assert_eq!(found(&home, "lantern").0, ["pi:p1", "pi:p2"]);
 }
 
 #[test]

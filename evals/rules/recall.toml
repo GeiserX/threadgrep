@@ -1,0 +1,801 @@
+# Half-remembered everyday queries (5 to 12 everyday words, no file names,
+# commands, or code ids). The right conversation discusses the subject in one
+# or two messages and only some of the query words match: roughly half are
+# partial-overlap everyday paraphrases (only 2 words match, the rest reworded),
+# and roughly half share 3-4 common work words that also appear scattered
+# across long unrelated sessions in the corpus.
+# Tune uses conversational question phrasing on one set of subjects; held-out
+# uses fragmented memory notes on a completely different set of subjects.
+# 30 tune + 30 held-out = 60 distinct conversations.
+
+# --- TUNE (30 conversations, conversational question style) ---
+
+# Part A: partial-overlap everyday paraphrases (reworded weeks later)
+
+[[scenario]]
+id = "rec-t-01"
+class = "recall"
+split = "tune"
+title = "Morning espresso tasted sour all week"
+messages = [
+  "My morning espresso started tasting sharply sour after I switched to lighter beans.",
+  "Grind slightly finer and raise the water temperature by two degrees so extraction balances out.",
+  "Much smoother today.",
+  "Write down the grinder notch so you do not lose it.",
+]
+query = "remember why my hot coffee drink tasted weird after changing beans"
+
+[[scenario]]
+id = "rec-t-02"
+class = "recall"
+split = "tune"
+title = "Bicycle chain skips on steep hills"
+messages = [
+  "My commuter bicycle chain slips forward whenever I stand up to pedal uphill.",
+  "A stretched chain wears down the smallest rear cogs first. Replace both chain and cassette together.",
+  "Measured it and it was way past the mark.",
+  "New teeth will stop the slipping immediately.",
+]
+query = "how did we tell when my bike chain was worn climbing hills"
+
+[[scenario]]
+id = "rec-t-03"
+class = "recall"
+split = "tune"
+title = "Guest bedroom radiator stays cold at top"
+messages = [
+  "The upstairs guest radiator is hot along the bottom pipe but completely cold near the top.",
+  "Trapped air sits at the top of the panel. Turn off the pump and open the bleed valve with a brass key.",
+  "Lots of air hissed out and now it heats evenly.",
+  "Check the gauge again tomorrow morning.",
+]
+query = "what did we do when the upstairs heater stayed chilly from air"
+
+[[scenario]]
+id = "rec-t-04"
+class = "recall"
+split = "tune"
+title = "Wooden cutting board warped after washing"
+messages = [
+  "My thick maple cutting board bowed in the middle after someone left it soaking in the sink.",
+  "Wet the dry side with a damp towel, weigh it down overnight, then rub both sides with mineral oil.",
+  "It flattened out almost completely.",
+  "Always dry wood standing upright on its edge.",
+]
+query = "how can you flatten a bent maple chopping block soaked overnight"
+
+[[scenario]]
+id = "rec-t-05"
+class = "recall"
+split = "tune"
+title = "Cast iron skillet food sticks every time"
+messages = [
+  "Eggs stick badly to my cast iron skillet even though I oiled it last month.",
+  "Thick oil turns gummy instead of polymerizing. Wipe a microscopic coat of grapeseed oil and bake upside down.",
+  "Did two rounds and eggs slide right off.",
+  "Rinse hot and dry on the burner after cooking.",
+]
+query = "why did breakfast eggs stick to my iron skillet after oiling"
+
+[[scenario]]
+id = "rec-t-06"
+class = "recall"
+split = "tune"
+title = "Basil plant on kitchen sill droops daily"
+messages = [
+  "My potted basil on the sunny windowsill wilts every afternoon even when I water it.",
+  "Supermarket pots pack twelve stems into tiny peat cups. Divide them into wider pots with fresh compost.",
+  "They perked up within two days.",
+  "Pinch the top leaves so they grow bushy.",
+]
+query = "why does our kitchen basil droop every afternoon on the windowsill"
+
+[[scenario]]
+id = "rec-t-07"
+class = "recall"
+split = "tune"
+title = "Old leather boots cracked near the toes"
+messages = [
+  "My winter leather boots developed dry creases across the toe box after walking through salted slush.",
+  "Wipe them with diluted white vinegar, let them dry away from heat, and rub in beeswax conditioner.",
+  "The white salt rings vanished right away.",
+  "Use cedar shoe trees overnight so they keep their shape.",
+]
+query = "how do you clean white salt marks off winter leather shoes"
+
+[[scenario]]
+id = "rec-t-08"
+class = "recall"
+split = "tune"
+title = "Acoustic guitar buzzes on the second fret"
+messages = [
+  "My steel string acoustic guitar buzzes on the low string whenever I play the second fret.",
+  "Dry winter air shrinks the spruce top. Put a soundhole humidifier in the case for four days.",
+  "After three days the buzz stopped.",
+  "Keep the room near forty five percent humidity.",
+]
+query = "why did my wooden acoustic instrument buzz during dry winter months"
+
+[[scenario]]
+id = "rec-t-09"
+class = "recall"
+split = "tune"
+title = "Wool sweater shrank slightly in the wash"
+messages = [
+  "I accidentally washed my merino pullover on warm and the sleeves shrank two inches.",
+  "Soak it in lukewarm water with hair conditioner for twenty minutes and gently stretch the sleeves flat.",
+  "Got almost all the length back.",
+  "Hand wash cold from now on.",
+]
+query = "how did we rescue a shrunk merino jumper using hair lotion"
+
+[[scenario]]
+id = "rec-t-10"
+class = "recall"
+split = "tune"
+title = "Front door deadbolt sticks in humid weather"
+messages = [
+  "Our wooden front door bolt scrapes hard against the metal strike plate every July.",
+  "Summer humidity swells the timber frame upward. Rub candle wax on the latch and file two millimeters off.",
+  "Turns smoothly with one finger now.",
+  "Check the top hinge screws too.",
+]
+query = "what fixed the sticky timber entryway deadbolt during humid summer weather"
+
+[[scenario]]
+id = "rec-t-11"
+class = "recall"
+split = "tune"
+title = "Headphones crackle when laptop charges"
+messages = [
+  "My wired studio headphones pick up a faint buzz whenever the laptop charger is plugged in.",
+  "That is a ground loop from the ungrounded brick. Switch to a grounded three-prong extension cord.",
+  "Swapped the cord and the buzz disappeared.",
+  "Keep audio cables away from power strips.",
+]
+query = "why did studio headphones hum whenever my computer brick was plugged"
+
+[[scenario]]
+id = "rec-t-12"
+class = "recall"
+split = "tune"
+title = "Pancakes burn outside and stay raw inside"
+messages = [
+  "Sunday pancakes brown too fast on the outside while the batter in the center stays gooey.",
+  "The griddle is too hot. Lower to medium-low heat and flip only when bubbles pop and stay open.",
+  "Much fluffier and cooked right through.",
+  "Wipe the pan lightly between batches.",
+]
+query = "why were weekend pancakes dark outside while staying uncooked inside"
+
+[[scenario]]
+id = "rec-t-13"
+class = "recall"
+split = "tune"
+title = "Car windshield fogs up inside every rainstorm"
+messages = [
+  "My car windshield keeps fogging up on the inside whenever it rains heavily.",
+  "Turn the cooling compressor on with warm air and switch off cabin recirculation so dry air clears the glass.",
+  "Cleared in ten seconds once I turned off recirculation.",
+  "Clean the inside glass with alcohol too.",
+]
+query = "how do you clear foggy car glass fast during heavy downpours"
+
+[[scenario]]
+id = "rec-t-14"
+class = "recall"
+split = "tune"
+title = "Office chair gas cylinder slowly sinks down"
+messages = [
+  "My desk chair slowly drops to the lowest height over an hour of sitting.",
+  "The pneumatic cylinder seal is worn out. Clamp a metal hose clamp around the piston at your preferred height.",
+  "The clamp held solid all week.",
+  "Wrap a strip of rubber underneath so it does not scratch.",
+]
+query = "quick trick when an office chair keeps sinking while working"
+
+[[scenario]]
+id = "rec-t-15"
+class = "recall"
+split = "tune"
+title = "La lavadora deja olor a humedad en las toallas"
+messages = [
+  "Las toallas salen de la lavadora con olor a humedad aunque use buen detergente.",
+  "Haz un ciclo vacío a sesenta grados con vinagre blanco y deja la puerta entreabierta siempre.",
+  "Ya huelen a limpio otra vez.",
+  "Limpia el filtro inferior una vez al trimestre.",
+]
+query = "cómo quitamos el olor raro de las toallas limpias con vinagre"
+
+# Part B: shared everyday work vocabulary (short right answer vs mega-threads)
+
+[[scenario]]
+id = "rec-t-16"
+class = "recall"
+split = "tune"
+title = "Weekend sale left old price in cart"
+messages = [
+  "After the weekend promotion ended, shoppers still saw the discounted amount in their basket.",
+  "The checkout screen kept an outdated price label until we forced a fresh load on open.",
+  "Looks right now.",
+  "Good, no more complaints.",
+]
+query = "why did the cart page keep showing an old price from the cache"
+
+[[scenario]]
+id = "rec-t-17"
+class = "recall"
+split = "tune"
+title = "Slow morning report during nightly backup"
+messages = [
+  "Our morning summary on the orders table crawled to two minutes while the backup ran.",
+  "Adding a date index and shifting the job one hour later brought it back to normal.",
+  "Much better.",
+  "Zero slowdowns since.",
+]
+query = "why was the report query slow on the orders table during backup"
+
+[[scenario]]
+id = "rec-t-18"
+class = "recall"
+split = "tune"
+title = "Header layout jumps while scrolling user list"
+messages = [
+  "Scrolling down the user table made the navigation sidebar jump around on first load.",
+  "Giving the header a fixed height stopped the layout jump cleanly.",
+  "Confirmed in Chrome.",
+  "Shipped.",
+]
+query = "why did the dashboard sidebar jump when scrolling the user table"
+
+[[scenario]]
+id = "rec-t-19"
+class = "recall"
+split = "tune"
+title = "Monday import drains database connections"
+messages = [
+  "Every Monday morning the connection pool ran empty while the bulk import held a lock.",
+  "Running small batches with a short timeout kept the pool healthy.",
+  "Clean all week.",
+  "Done.",
+]
+query = "why did the connection pool run empty during the nightly import lock"
+
+[[scenario]]
+id = "rec-t-20"
+class = "recall"
+split = "tune"
+title = "Deploy drops active user sessions"
+messages = [
+  "Restarting the cache instance during a release signed everyone out at once.",
+  "Moving sessions off the page cache stopped the logouts.",
+  "Verified on staging.",
+  "No more forced sign-ins.",
+]
+query = "why did users lose their session store after cache deploy restart"
+
+[[scenario]]
+id = "rec-t-21"
+class = "recall"
+split = "tune"
+title = "Gift card blocked at checkout"
+messages = [
+  "A zero-dollar gift card order failed on the payment page because address was blank.",
+  "Skipping the required address check for zero balance fixed it.",
+  "Tested with two cards.",
+  "Works now.",
+]
+query = "why was a gift card refused on the payment page empty field"
+
+[[scenario]]
+id = "rec-t-22"
+class = "recall"
+split = "tune"
+title = "White borders visible in dark mode"
+messages = [
+  "Switching the dashboard to dark theme left bright white borders around every chart.",
+  "Replacing the light border color and clearing the old style file fixed it.",
+  "Looks sharp.",
+  "Done.",
+]
+query = "why did the dark theme dashboard show white borders old style file"
+
+[[scenario]]
+id = "rec-t-23"
+class = "recall"
+split = "tune"
+title = "Mobile shoppers see blank order list"
+messages = [
+  "Opening order history on a phone returned empty before the login cookie settled.",
+  "Waiting for sign-in before requesting orders fixed the blank screen.",
+  "Checked on iPhone.",
+  "Fixed.",
+]
+query = "why was the order history empty on the phone not signed in"
+
+[[scenario]]
+id = "rec-t-24"
+class = "recall"
+split = "tune"
+title = "Size selector clears colour choice"
+messages = [
+  "Picking a size on the product page cleared the colour filter already selected.",
+  "Storing both filters in the page address kept both selections.",
+  "Works cleanly.",
+  "Shipped.",
+]
+query = "why did the size filter forget the colour on the product page"
+
+[[scenario]]
+id = "rec-t-25"
+class = "recall"
+split = "tune"
+title = "Replica lag hides profile edits"
+messages = [
+  "Editing a profile showed stale data for ten seconds because the read replica fell behind.",
+  "Reading from primary briefly right after a write hid the lag.",
+  "No more support tickets.",
+  "Done.",
+]
+query = "why was the read replica ten seconds behind after the update"
+
+[[scenario]]
+id = "rec-t-26"
+class = "recall"
+split = "tune"
+title = "Calendar column starts on Sunday"
+messages = [
+  "European teammates asked why the date picker started on Sunday instead of Monday.",
+  "Reading the browser locale fixed the first day of the week.",
+  "Looks right now.",
+  "Merged.",
+]
+query = "why did the dashboard date picker start on Sunday every week"
+
+[[scenario]]
+id = "rec-t-27"
+class = "recall"
+split = "tune"
+title = "Duplicate chart requests on start page"
+messages = [
+  "Opening the start page loaded every bar chart twice because each component fetched alone.",
+  "Loading the summary once at the top removed the second request.",
+  "Twice as fast now.",
+  "Done.",
+]
+query = "why did the dashboard load all charts twice with two requests"
+
+[[scenario]]
+id = "rec-t-28"
+class = "recall"
+split = "tune"
+title = "Address locked right after purchase"
+messages = [
+  "Shoppers could not fix a street typo right after ordering even before warehouse packing.",
+  "Leaving the delivery address editable while pending solved it.",
+  "Support volume dropped.",
+  "Good.",
+]
+query = "why could customers not change the address of an order after payment"
+
+[[scenario]]
+id = "rec-t-29"
+class = "recall"
+split = "tune"
+title = "El portátil se calienta en videollamadas"
+messages = [
+  "El ventilador del portátil subía al máximo en cada reunión con pantalla compartida.",
+  "Quitar el desenfoque de fondo y limpiar las rejillas bajó veinte grados.",
+  "Mucho más silencioso.",
+  "Perfecto.",
+]
+query = "por qué el laptop se calentaba during video calls con pantalla"
+
+[[scenario]]
+id = "rec-t-30"
+class = "recall"
+split = "tune"
+title = "Espesar caldo de lentejas sin harina"
+messages = [
+  "Las lentejas quedaban muy aguadas aunque cocieran despacio.",
+  "Triturar dos cucharones con zanahoria y patata al final las dejó cremosas.",
+  "Quedaron estupendas.",
+  "Anotado.",
+]
+query = "truco para espesar lentejas aguadas con zanahoria sin usar harina"
+
+# --- HELD-OUT (30 conversations, fragmented memory notes, different subjects) ---
+
+# Part A: partial-overlap everyday paraphrases (reworded weeks later)
+
+[[scenario]]
+id = "rec-h-01"
+class = "recall"
+split = "held-out"
+title = "Passport renewal timing before summer trip"
+messages = [
+  "Our family flights to Rome are in July, and my daughter's passport expires in November.",
+  "Many European countries require three months validity beyond return, so renew it in April for safety.",
+  "Booked an appointment for Thursday.",
+  "Bring fresh photos and consent forms.",
+]
+query = "daughter passport expiry timing before July Italy summer holiday"
+
+[[scenario]]
+id = "rec-h-02"
+class = "recall"
+split = "held-out"
+title = "Bathroom mirror stays foggy after showers"
+messages = [
+  "Even with the exhaust fan running, our bathroom mirror stays misted over after every hot shower.",
+  "Hold tissue paper against the grille; if it does not stick, the outside duct flap is jammed.",
+  "The outside flap was packed with dry leaves.",
+  "Steam clears fast now.",
+]
+query = "steamy bathroom glass tissue test blocked outside duct flap"
+
+[[scenario]]
+id = "rec-h-03"
+class = "recall"
+split = "held-out"
+title = "Running shoes caused blisters on long jog"
+messages = [
+  "My new trail running shoes rubbed a blister on my right heel after eight kilometers.",
+  "Lace the top eyelets with a heel lock loop and wear thin synthetic socks instead of cotton.",
+  "Zero rubbing on Saturday.",
+  "Break them in on short runs.",
+]
+query = "heel blister trail sneakers lacing trick synthetic socks"
+
+[[scenario]]
+id = "rec-h-04"
+class = "recall"
+split = "held-out"
+title = "Dishwasher leaves cloudy film on glasses"
+messages = [
+  "Clear drinking glasses come out of the dishwasher covered in a chalky white haze.",
+  "Hard tap water leaves mineral scale when rinse aid is empty. Refill softening salt and wipe with vinegar.",
+  "Vinegar cleared it immediately.",
+  "Check the hardness dial too.",
+]
+query = "cloudy drinking cups hard tap water softening salt vinegar"
+
+[[scenario]]
+id = "rec-h-05"
+class = "recall"
+split = "held-out"
+title = "Houseplant fungus gnats around potting soil"
+messages = [
+  "Tiny black flies keep hovering around our living room monstera pot.",
+  "Let the top two inches of soil dry between waterings and set out yellow sticky traps.",
+  "Traps caught dozens already.",
+  "Empty standing saucer water.",
+]
+query = "tiny black bugs indoor monstera wet soil sticky traps"
+
+[[scenario]]
+id = "rec-h-06"
+class = "recall"
+split = "held-out"
+title = "Bike tire goes flat every three days"
+messages = [
+  "My rear road tire loses all its air over three days even though I see no puncture.",
+  "Submerge the inflated tube in a sink of water to spot tiny bubbles from a hidden glass splinter.",
+  "Found a wire thorn inside the rubber.",
+  "Check inside the casing before fitting a tube.",
+]
+query = "slow bicycle tire leak water sink bubbles hidden splinter"
+
+[[scenario]]
+id = "rec-h-07"
+class = "recall"
+split = "held-out"
+title = "Smoke detector chirps at three in the morning"
+messages = [
+  "The hallway smoke alarm chirped every minute at night even with a fresh battery.",
+  "Dust inside the optical chamber or a ten-year end-of-life sensor triggers the chirp. Check the date stamp.",
+  "Date stamp said eleven years old.",
+  "Replace the whole unit.",
+]
+query = "hallway alarm chirping night new battery ten year stamp"
+
+[[scenario]]
+id = "rec-h-08"
+class = "recall"
+split = "held-out"
+title = "Squeaky bedroom floorboards near the doorway"
+messages = [
+  "Two oak floorboards outside the nursery door creak loudly whenever someone walks past.",
+  "Drive a break-off trim screw through the board into the joist below to stop nail rubbing.",
+  "Two screws silenced it completely.",
+  "Fill tiny holes with oak putty.",
+]
+query = "creaking oak floorboard nursery doorway loose nail trim screw"
+
+[[scenario]]
+id = "rec-h-09"
+class = "recall"
+split = "held-out"
+title = "Stainless steel pan scorched after searing"
+messages = [
+  "Brown burnt oil stuck to my stainless steel saute pan and regular soap will not budge it.",
+  "Simmer water with baking soda for five minutes and scrape gently with a wooden spatula.",
+  "Looks brand new again.",
+  "Preheat before adding oil next time.",
+]
+query = "burnt marks steel frying pan baking soda wooden spatula"
+
+[[scenario]]
+id = "rec-h-10"
+class = "recall"
+split = "held-out"
+title = "Outdoor patio cushions faded unevenly"
+messages = [
+  "Our navy balcony seat cushions faded to purple on top after one summer.",
+  "Direct sun breaks down cotton dye. Pick solution-dyed acrylic fabric when replacing covers.",
+  "Ordered acrylic covers for spring.",
+  "Store them dry over winter.",
+]
+query = "sun bleached balcony cushions purple solution dyed acrylic covers"
+
+[[scenario]]
+id = "rec-h-11"
+class = "recall"
+split = "held-out"
+title = "Luggage wheel jammed on cobblestone street"
+messages = [
+  "One spinner wheel on my carry-on suitcase locked up after rolling through rain.",
+  "Cut tangled hair off the axle with tweezers and add a drop of silicone spray.",
+  "Spins freely again.",
+  "Avoid heavy grease.",
+]
+query = "stuck suitcase spinner tangled threads axle silicone spray"
+
+[[scenario]]
+id = "rec-h-12"
+class = "recall"
+split = "held-out"
+title = "Homemade pizza dough tears when stretching"
+messages = [
+  "My pizza dough springs back and rips whenever I try to stretch it thin.",
+  "Cold dough straight from the fridge has tight gluten. Warm dough balls on the counter for two hours.",
+  "Stretched cleanly without tearing.",
+  "Dust the peel with semolina.",
+]
+query = "pizza crust ripping cold fridge tight gluten counter warm"
+
+[[scenario]]
+id = "rec-h-13"
+class = "recall"
+split = "held-out"
+title = "Dog pulls hard on leash during morning walks"
+messages = [
+  "Our rescue dog lunges forward every time we pass another dog in the park.",
+  "Use a front-clip harness, stop walking when the leash tightens, and reward eye contact with cheese.",
+  "Much calmer after one week.",
+  "Keep training sessions short.",
+]
+query = "rescue puppy lunging park walks front harness cheese cubes"
+
+[[scenario]]
+id = "rec-h-14"
+class = "recall"
+split = "held-out"
+title = "Laptop battery drains overnight in backpack"
+messages = [
+  "My work laptop loses thirty percent battery overnight inside my backpack with the lid closed.",
+  "Disable network wake during modern standby or switch lid close to hibernate after thirty minutes.",
+  "Lost only one percent overnight.",
+  "Unplug USB dongles too.",
+]
+query = "notebook power drain overnight bag closed lid hibernate wake"
+
+[[scenario]]
+id = "rec-h-15"
+class = "recall"
+split = "held-out"
+title = "Goteras en el grifo de la cocina al cerrarlo"
+messages = [
+  "El grifo monomando de la cocina gotea cada diez segundos aunque esté cerrado.",
+  "Cierra la llave de paso bajo el fregadero y cambia el cartucho cerámico interior.",
+  "Ni una gota más.",
+  "Mide el diámetro del cartucho viejo.",
+]
+query = "grifo cocina goteo cerrado cambiar cartucho cerámico fregadero"
+
+# Part B: shared everyday work vocabulary (short right answer vs mega-threads)
+
+[[scenario]]
+id = "rec-h-16"
+class = "recall"
+split = "held-out"
+title = "Import stopped on duplicate Tuesday rows"
+messages = [
+  "The nightly customer import stopped with a duplicate key on overlapping Tuesday rows.",
+  "Skipping existing references and splitting into small batches fixed it.",
+  "Clean run last night.",
+  "Done.",
+]
+query = "nightly import stops duplicate key orders table small batches"
+
+[[scenario]]
+id = "rec-h-17"
+class = "recall"
+split = "held-out"
+title = "Shared office network hit rate limit"
+messages = [
+  "Everyone behind the office router got blocked by the rate limiter on Monday.",
+  "Counting authenticated requests by user account instead of IP solved it.",
+  "Office unblocked.",
+  "Verified.",
+]
+query = "rate limiter blocks office cache key worker pool monitoring"
+
+[[scenario]]
+id = "rec-h-18"
+class = "recall"
+split = "held-out"
+title = "Browser freezes on large user table export"
+messages = [
+  "Clicking export on the user table froze the tab while building a huge string.",
+  "Streaming the download from the server kept the browser fast.",
+  "Tested with fifty thousand rows.",
+  "Good.",
+]
+query = "dashboard export button slow user table many rows browser"
+
+[[scenario]]
+id = "rec-h-19"
+class = "recall"
+split = "held-out"
+title = "Migration hung waiting on long report"
+messages = [
+  "A schema migration waited ten minutes for a lock held by a long report query.",
+  "Setting a short statement timeout prevented the queue buildup.",
+  "Applied cleanly.",
+  "Done.",
+]
+query = "migration waits lock long transaction report query statement timeout"
+
+[[scenario]]
+id = "rec-h-20"
+class = "recall"
+split = "held-out"
+title = "Welcome mail sent three times on slowdown"
+messages = [
+  "Slow mail responses caused workers to retry and send duplicate welcome messages.",
+  "Tracking sent keys and raising retry backoff stopped duplicates.",
+  "Zero duplicates today.",
+  "Shipped.",
+]
+query = "job queue worker pool retry count wrong order duplicate"
+
+[[scenario]]
+id = "rec-h-21"
+class = "recall"
+split = "held-out"
+title = "Sleep wake breaks parallel token refresh"
+messages = [
+  "Waking a laptop triggered two token refresh calls at once and dropped the session.",
+  "Sharing one in-flight refresh promise fixed the logout.",
+  "No more morning logouts.",
+  "Done.",
+]
+query = "token refresh session store two requests same data cache"
+
+[[scenario]]
+id = "rec-h-22"
+class = "recall"
+split = "held-out"
+title = "Anonymous wish list cleared on reload"
+messages = [
+  "Reloading the shop page wiped items from an anonymous wish list.",
+  "Saving locally and merging after sign-in kept the items.",
+  "Works across reloads.",
+  "Good.",
+]
+query = "shop wish list empty reload signed in browser cache"
+
+[[scenario]]
+id = "rec-h-23"
+class = "recall"
+split = "held-out"
+title = "Spinner spins forever on zero results"
+messages = [
+  "When a filter returned zero rows, the loading spinner never switched to empty state.",
+  "Clearing loading on empty responses fixed the table view.",
+  "Confirmed.",
+  "Done.",
+]
+query = "dashboard loading spinner empty state user table many rows"
+
+[[scenario]]
+id = "rec-h-24"
+class = "recall"
+split = "held-out"
+title = "Currency column sorted alphabetically"
+messages = [
+  "Clicking the price header sorted formatted strings so 100 appeared before 20.",
+  "Sorting by the raw number fixed the column order.",
+  "Looks right now.",
+  "Merged.",
+]
+query = "user table column header sort order price label wrong"
+
+[[scenario]]
+id = "rec-h-25"
+class = "recall"
+split = "held-out"
+title = "Flash sale pushed stock below zero"
+messages = [
+  "Parallel checkouts read stale inventory and showed minus three in stock.",
+  "Checking stock atomically inside the update stopped overselling.",
+  "Tested under load.",
+  "Done.",
+]
+query = "product page stock counter order history cache price label"
+
+[[scenario]]
+id = "rec-h-26"
+class = "recall"
+split = "held-out"
+title = "Chart tooltip clipped off right edge"
+messages = [
+  "Hovering over the rightmost bar cut the tooltip off the screen.",
+  "Flipping tooltip placement left near the edge fixed it.",
+  "Clean on narrow screens.",
+  "Shipped.",
+]
+query = "bar chart tooltip dashboard start page fixed height header"
+
+[[scenario]]
+id = "rec-h-27"
+class = "recall"
+split = "held-out"
+title = "Stale navigation banner after deploy"
+messages = [
+  "Returning visitors saw the old header for an hour after Friday's release.",
+  "Shortening page cache expiry and purging on deploy fixed it.",
+  "Fresh immediately now.",
+  "Done.",
+]
+query = "page cache deploy header browser keeps old file TTL"
+
+[[scenario]]
+id = "rec-h-28"
+class = "recall"
+split = "held-out"
+title = "Cart badge stuck after checkout"
+messages = [
+  "The top cart badge still showed two items after finishing an order.",
+  "Resetting the badge store on confirmation cleared it immediately.",
+  "Verified.",
+  "Shipped.",
+]
+query = "cart badge old price order history reload payment page"
+
+[[scenario]]
+id = "rec-h-29"
+class = "recall"
+split = "held-out"
+title = "Freno de disco trasero roza en la bici"
+messages = [
+  "El freno trasero hacía un chirrido metálico en cada vuelta.",
+  "Aflojar la pinza, apretar la maneta y volver a fijar los tornillos lo centró.",
+  "Dejó de rozar.",
+  "Listo.",
+]
+query = "bike rear disc brake rubbing chirrido centrar pinza tornillos"
+
+[[scenario]]
+id = "rec-h-30"
+class = "recall"
+split = "held-out"
+title = "Pintura desconchada en pared del balcón"
+messages = [
+  "La pintura exterior del balcón se levantaba en escamas por la humedad.",
+  "Raspar, dar fijador sellador y pintura acrílica transpirable lo solucionó.",
+  "Quedó perfecto.",
+  "Anotado.",
+]
+query = "peeling balcony paint humedad fijador sellador pintura fachadas"

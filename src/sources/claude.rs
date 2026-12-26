@@ -8,6 +8,7 @@ use crate::injected;
 use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub struct Claude;
@@ -19,8 +20,8 @@ const ID: &str = "claude";
 struct Record<'a> {
     #[serde(borrow, rename = "type")]
     kind: Raw<'a>,
-    #[serde(borrow)]
-    message: Raw<'a>,
+    #[serde(borrow, default, deserialize_with = "de_body")]
+    message: Option<Body<'a>>,
     #[serde(borrow)]
     timestamp: Raw<'a>,
     #[serde(borrow)]
@@ -53,10 +54,165 @@ struct Record<'a> {
     content: Raw<'a>,
 }
 
-#[derive(Deserialize)]
 struct Body<'a> {
-    #[serde(borrow)]
-    content: Raw<'a>,
+    content: Content<'a>,
+}
+
+#[derive(Default)]
+enum Content<'a> {
+    #[default]
+    None,
+    Text(Cow<'a, str>),
+    Blocks(Vec<Block<'a>>),
+}
+
+fn de_body<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Body<'de>>, D::Error> {
+    struct BodyVisitor;
+    impl<'de> serde::de::Visitor<'de> for BodyVisitor {
+        type Value = Option<Body<'de>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a message body")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut content = Content::None;
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                if key == "content" {
+                    content = map.next_value_seed(ContentSeed)?;
+                } else {
+                    let _: serde::de::IgnoredAny = map.next_value()?;
+                }
+            }
+            Ok(Some(Body { content }))
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    d.deserialize_any(BodyVisitor)
+}
+
+struct ContentSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for ContentSeed {
+    type Value = Content<'de>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        struct ContentVisitor;
+        impl<'de> serde::de::Visitor<'de> for ContentVisitor {
+            type Value = Content<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("message content")
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(Content::Text(Cow::Borrowed(v)))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Content::Text(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Content::Text(Cow::Owned(v)))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(block) = seq.next_element_seed(BlockSeed)? {
+                    if let Some(block) = block {
+                        out.push(block);
+                    }
+                }
+                Ok(Content::Blocks(out))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Content::None)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(Content::None)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Content::None)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Content::None)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Content::None)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(Content::None)
+            }
+        }
+        d.deserialize_any(ContentVisitor)
+    }
+}
+
+struct BlockSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for BlockSeed {
+    type Value = Option<Block<'de>>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        struct BlockVisitor;
+        impl<'de> serde::de::Visitor<'de> for BlockVisitor {
+            type Value = Option<Block<'de>>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a content block")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut block = Block { kind: None, text: None, thinking: None, input: None, content: None };
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match &*key {
+                        "type" => block.kind = map.next_value()?,
+                        "text" => block.text = map.next_value()?,
+                        "thinking" => block.thinking = map.next_value()?,
+                        "input" => block.input = map.next_value()?,
+                        "content" => block.content = map.next_value()?,
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(Some(block))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+        d.deserialize_any(BlockVisitor)
+    }
 }
 
 #[derive(Deserialize)]
@@ -245,22 +401,35 @@ impl Adapter for Claude {
 
 /// What the person answered to a question of the agent, or wrote when refusing
 /// a tool. Claude Code records both as the result of the tool.
-fn said_to_tool(r: &Record, content: Raw) -> Vec<String> {
+fn said_to_tool(r: &Record, content: &Content) -> Vec<String> {
     const REFUSED: &str = "the user said:";
-    let has =
+    const ANSWERED: &str = "questions have been answered";
+    let has_raw =
         |raw: Raw, what: &str| raw.is_some_and(|c| memchr::memmem::find(c.get().as_bytes(), what.as_bytes()).is_some());
     let mut out = Vec::new();
-    if has(content, REFUSED) {
-        for block in blocks(content).iter().filter(|b| json::cow(b.kind).as_deref() == Some("tool_result")) {
-            let text = texts(block.content).join("\n");
-            if text.starts_with("The user doesn't want to")
-                && let Some((_, said)) = text.split_once(REFUSED)
-            {
-                out.push(said.trim().to_owned());
+    let mut answered = false;
+    match content {
+        Content::Blocks(blocks) => {
+            for block in blocks {
+                if has_raw(block.content, ANSWERED) || has_raw(block.text, ANSWERED) {
+                    answered = true;
+                }
+                if json::cow(block.kind).as_deref() == Some("tool_result") && has_raw(block.content, REFUSED) {
+                    let text = texts(block.content).join("\n");
+                    if text.starts_with("The user doesn't want to")
+                        && let Some((_, said)) = text.split_once(REFUSED)
+                    {
+                        out.push(said.trim().to_owned());
+                    }
+                }
             }
         }
+        Content::Text(t) => {
+            answered = memchr::memmem::find(t.as_bytes(), ANSWERED.as_bytes()).is_some();
+        }
+        Content::None => {}
     }
-    if has(content, "questions have been answered")
+    if answered
         && let Some(result) = json::value(r.tool_use_result)
         && let Some(answers) = result["answers"].as_object()
     {
@@ -268,6 +437,18 @@ fn said_to_tool(r: &Record, content: Raw) -> Vec<String> {
     }
     out.retain(|t| !t.trim().is_empty());
     out
+}
+
+fn content_texts(content: &Content) -> Vec<String> {
+    match content {
+        Content::Text(t) => vec![t.as_ref().to_owned()],
+        Content::Blocks(blocks) => blocks
+            .iter()
+            .filter(|b| json::cow(b.kind).as_deref() == Some("text"))
+            .filter_map(|b| json::string(b.text))
+            .collect(),
+        Content::None => vec![],
+    }
 }
 
 fn messages(kind: &str, r: &Record, number: u64, ask: &Ask, out: &mut Vec<Message>) {
@@ -302,30 +483,33 @@ fn messages(kind: &str, r: &Record, number: u64, ask: &Ask, out: &mut Vec<Messag
             }
         }
         "user" => {
-            let Some(body) = r.message.and_then(|m| serde_json::from_str::<Body>(m.get()).ok()) else { return };
+            let Some(body) = &r.message else { return };
             let by_tool = json::flag(r.is_meta) || json::flag(r.is_compact_summary) || not_human(r.origin);
-            for text in texts(body.content) {
+            for text in content_texts(&body.content) {
                 user(&text, by_tool);
             }
-            for text in said_to_tool(r, body.content) {
+            for text in said_to_tool(r, &body.content) {
                 out.push(Message::new(number, when, Role::User, text));
             }
-            if ask.hidden {
-                for block in blocks(body.content).iter().filter(|b| json::cow(b.kind).as_deref() == Some("tool_result"))
-                {
+            if ask.hidden
+                && let Content::Blocks(blocks) = &body.content
+            {
+                for block in blocks.iter().filter(|b| json::cow(b.kind).as_deref() == Some("tool_result")) {
                     let text = texts(block.content).join("\n");
                     out.push(Message::new(number, when, Role::Tool, text).hidden());
                 }
             }
         }
         _ => {
-            let Some(body) = r.message.and_then(|m| serde_json::from_str::<Body>(m.get()).ok()) else { return };
-            let text = texts(body.content).join("\n");
+            let Some(body) = &r.message else { return };
+            let text = content_texts(&body.content).join("\n");
             if !text.trim().is_empty() {
                 out.push(Message::new(number, when, Role::Assistant, text));
             }
-            if ask.hidden {
-                for block in blocks(body.content) {
+            if ask.hidden
+                && let Content::Blocks(blocks) = &body.content
+            {
+                for block in blocks {
                     if let Some(text) = json::string(block.thinking).filter(|t| !t.trim().is_empty()) {
                         out.push(Message::new(number, when, Role::Assistant, text).hidden());
                     } else if let Some(input) = block.input {

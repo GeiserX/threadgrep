@@ -5,8 +5,8 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::time::Instant;
 
-/// A longer line is skipped and counted. The largest real lines seen are about
-/// 15 MB (a tool result with an embedded image).
+/// A longer line is skipped and counted. A tool result with an embedded
+/// image makes a long line, but one far below this.
 pub const MAX_LINE: usize = 64 << 20;
 pub const MAX_UNPACKED: u64 = 4096 << 20;
 

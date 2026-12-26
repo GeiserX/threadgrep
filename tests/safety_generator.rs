@@ -1379,16 +1379,33 @@ fn report_mode() -> bool {
     std::env::var("THREADGREP_SAFETY_REPORT").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+/// The conversations that belong together with this one.
+fn family_of<'a>(nodes: &'a [NodeSpec], one: &NodeSpec) -> Vec<&'a NodeSpec> {
+    let mut keys = BTreeSet::from([one.key()]);
+    loop {
+        let before = keys.len();
+        for (key, origin) in nodes.iter().filter_map(|n| Some((n.key(), n.origin_key()?))) {
+            if keys.contains(&key) || keys.contains(&origin) {
+                keys.extend([key, origin]);
+            }
+        }
+        if keys.len() == before {
+            return nodes.iter().filter(|n| keys.contains(&n.key())).collect();
+        }
+    }
+}
+
 /// Classify a failure for multi-seed reporting without masking unknown bugs.
+/// `refused` is a visible conversation that `show` did not return.
 fn classify_failure(
-    kind: &str,
+    refused: Option<&NodeSpec>,
     nodes: &[NodeSpec],
     mode: Mode,
     got: &BTreeSet<String>,
     expected: &BTreeSet<String>,
 ) -> &'static str {
-    if kind == "show_visible_refused" {
-        if !mode.is_guarded() && nodes.iter().any(|n| n.damaged) {
+    if let Some(refused) = refused {
+        if !mode.is_guarded() && family_of(nodes, refused).iter().any(|n| n.damaged) {
             return "Finding 5 (Medium): folder-only show refuses damaged-line conversation";
         }
         return "UNKNOWN: show refused visible conversation";
@@ -1397,7 +1414,11 @@ fn classify_failure(
     let leaked: Vec<&NodeSpec> =
         nodes.iter().filter(|n| got.contains(&n.key()) && !expected.contains(&n.key())).collect();
     if !leaked.is_empty() {
-        let has_trace = |tag: &str| nodes.iter().any(|n| n.leak != LeakPlace::None && n.escape_trace.contains(&tag));
+        // Only a name in the family of each one that leaked can explain it.
+        let has_trace = |tag: &str| {
+            let is_named = |n: &&NodeSpec| n.leak != LeakPlace::None && n.escape_trace.contains(&tag);
+            mode.exclude && leaked.iter().all(|l| family_of(nodes, l).iter().any(is_named))
+        };
         if has_trace("json_bs_double") || has_trace("json_slash") {
             return "Finding 1 (High): JSON backslash-doubling / slash escape bypass";
         }
@@ -1413,14 +1434,17 @@ fn classify_failure(
     let missing: Vec<&NodeSpec> =
         nodes.iter().filter(|n| expected.contains(&n.key()) && !got.contains(&n.key())).collect();
     if !missing.is_empty() {
-        let has_nested_subagent = nodes.iter().any(|n| {
-            n.kind == NodeKind::Subagent
-                && n.origin_key().is_some_and(|o| nodes.iter().any(|p| p.key() == o && p.kind == NodeKind::Subagent))
+        let has_nested_subagent = missing.iter().all(|m| {
+            family_of(nodes, m).iter().any(|n| {
+                n.kind == NodeKind::Subagent
+                    && n.origin_key()
+                        .is_some_and(|o| nodes.iter().any(|p| p.key() == o && p.kind == NodeKind::Subagent))
+            })
         });
         if mode.no_subagents && mode.hide_parents && has_nested_subagent {
             return "Finding 3 (Medium): nested subagent under --no-subagents --hide-parents hides visible parent";
         }
-        let pi_or_qwen_absent_origin = missing.iter().any(|n| {
+        let pi_or_qwen_absent_origin = missing.iter().all(|n| {
             matches!(n.tool, Tool::Pi | Tool::Qwen)
                 && n.origin.is_some()
                 && !n.origin_exists
@@ -1448,7 +1472,7 @@ fn random_stores_match_independent_reference_judge() {
 }
 
 /// The known limit that docs/security.md names: encoders that do not escape their own
-/// sign. No decoder can read all that they write, so about 1 of 1,500 stores fails.
+/// sign. No decoder can read all that they write, so about 1 of 700 stores fails.
 /// `THREADGREP_SAFETY_STORES=6000 THREADGREP_SAFETY_REPORT=1` measures it.
 #[test]
 #[ignore = "a known limit: an encoder that leaves its own sign raw can destroy the name"]
@@ -1499,6 +1523,10 @@ fn run_stores(is_sloppy: bool) {
     // Every option alone and in pairs: a rule must not need a stricter one beside it.
     for one in 0..6 {
         modes.extend((one..6).map(|two| Mode::of(1 << one | 1 << two)));
+    }
+    if is_sloppy {
+        // The limit is one of the list, so without a list it cannot show.
+        modes.retain(|mode| mode.exclude);
     }
     let req = search_req();
 
@@ -1553,7 +1581,7 @@ fn run_stores(is_sloppy: bool) {
 
                     let got = native_refs(&ans);
                     if got != expected {
-                        let cat = classify_failure("search", &nodes, mode, &got, &expected);
+                        let cat = classify_failure(None, &nodes, mode, &got, &expected);
                         let mut f = failures.lock().unwrap();
                         f.push(FailureInfo {
                             category: cat,
@@ -1577,7 +1605,7 @@ fn run_stores(is_sloppy: bool) {
                         let (sv, sok) = full.ask_inproc(&settings, &show_req(&key));
                         if expected.contains(&key) {
                             if !sok {
-                                let cat = classify_failure("show_visible_refused", &nodes, mode, &got, &expected);
+                                let cat = classify_failure(Some(n), &nodes, mode, &got, &expected);
                                 let mut f = failures.lock().unwrap();
                                 f.push(FailureInfo {
                                     category: cat,
@@ -2240,4 +2268,360 @@ fn hostile_reading_limit_dos_and_cut_apart_escapes() {
         BTreeSet::from(["claude:ordinary".to_owned(), "claude:probe-a".to_owned()]),
         "hostile >64-reading or cut-apart escape leaked, or ordinary text was over-hidden: {found:?} (elapsed {elapsed:?})"
     );
+}
+
+/// Runs `serve` as a real subprocess and returns `(exit_code, raw_stdout_bytes)`.
+fn run_serve_bin(bin: &std::path::Path, home: &std::path::Path, args: &[String], req: &[u8]) -> (i32, Vec<u8>) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(bin)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let _ = stdin.write_all(req);
+    let _ = stdin.write_all(b"\n");
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    (out.status.code().unwrap_or(-1), out.stdout)
+}
+
+/// Byte-for-byte parity test against a reference binary (`THREADGREP_REF_BIN`)
+/// using the full `safety_generator` store builder augmented with `.tar.gz`
+/// packs, older copies, forks, damaged files, `since` filters, `show`, and
+/// cold/warm `serve.cache`.
+#[test]
+fn byte_for_byte_parity_with_reference_binary() {
+    let ref_bin = std::env::var("THREADGREP_REF_BIN").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let cur_bin = PathBuf::from(env!("CARGO_BIN_EXE_threadgrep"));
+    let total = env_usize("THREADGREP_PARITY_STORES", if ref_bin.is_some() { 1000 } else { 15 });
+    let num_seeds = env_usize("THREADGREP_PARITY_SEEDS", 5).min(total).max(1);
+    let workers = env_usize("THREADGREP_SAFETY_WORKERS", 4).min(total).max(1);
+    let seed0 = base_seed() ^ 0xA5A5_5A5A_1234_5678;
+
+    let modes = [
+        Mode::strictest(),
+        Mode {
+            only_under: true,
+            exclude: true,
+            strict: false,
+            hide_parents: true,
+            no_subagents: true,
+            only_login: false,
+        },
+        Mode {
+            only_under: true,
+            exclude: true,
+            strict: true,
+            hide_parents: false,
+            no_subagents: false,
+            only_login: true,
+        },
+        Mode {
+            only_under: true,
+            exclude: false,
+            strict: true,
+            hide_parents: true,
+            no_subagents: true,
+            only_login: true,
+        },
+        // Lone rules (each rule active by itself).
+        Mode {
+            only_under: false,
+            exclude: false,
+            strict: false,
+            hide_parents: true,
+            no_subagents: false,
+            only_login: false,
+        },
+        Mode {
+            only_under: false,
+            exclude: false,
+            strict: false,
+            hide_parents: false,
+            no_subagents: false,
+            only_login: true,
+        },
+        Mode {
+            only_under: false,
+            exclude: true,
+            strict: false,
+            hide_parents: false,
+            no_subagents: false,
+            only_login: false,
+        },
+        Mode {
+            only_under: false,
+            exclude: false,
+            strict: false,
+            hide_parents: false,
+            no_subagents: true,
+            only_login: false,
+        },
+        Mode {
+            only_under: true,
+            exclude: false,
+            strict: false,
+            hide_parents: false,
+            no_subagents: false,
+            only_login: false,
+        },
+    ];
+
+    let per_seed = total.div_ceil(num_seeds);
+    let mut work: Vec<(usize, u64, usize)> = Vec::with_capacity(total);
+    for s in 0..num_seeds {
+        let seed = seed0.wrapping_add((s as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        for t in 0..per_seed {
+            if work.len() >= total {
+                break;
+            }
+            work.push((work.len(), seed, t));
+        }
+    }
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let known_ref_int_id_leaks = std::sync::atomic::AtomicUsize::new(0);
+    let stop_early = AtomicBool::new(false);
+    let total_reqs = std::sync::atomic::AtomicUsize::new(0);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while !stop_early.load(Ordering::Relaxed) {
+                    let pos = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(global_idx, seed, local_trial)) = work.get(pos) else { break };
+                    let store_seed = seed ^ ((local_trial as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                    let mut rng = Rng::new(store_seed);
+                    let mode = modes[global_idx % modes.len()];
+                    let count = 4 + rng.usize(4);
+                    let nodes = generate_store(&mut rng, global_idx, count);
+                    let built = materialize(&nodes, None);
+                    let home = built.home.dir.path();
+
+                    // Randomly augment with a .tar.gz pack (including older state + subagent)
+                    let mut archive_toml = String::new();
+                    if rng.chance(1, 3)
+                        && let Some(cl) = nodes.iter().find(|n| n.tool == Tool::Claude && n.kind == NodeKind::Normal)
+                    {
+                        let pack_dir = home.join("packs");
+                        std::fs::create_dir_all(&pack_dir).unwrap();
+                        let hidden_in_pack = rng.chance(1, 2);
+                        let text = if hidden_in_pack { "older lantern Juniper Bay" } else { "older lantern clean" };
+                        let old_transcript = claude(&built.open_dir, &[text]);
+                        let sub_text = if rng.chance(1, 3) { "subagent Juniper Bay" } else { "subagent clean" };
+                        let sub_transcript = claude(&built.open_dir, &[sub_text]);
+                        let tar = common::pack(&[
+                            (&format!("{}.jsonl", cl.id), &old_transcript, 1_700_000_000),
+                            (&format!("{}/subagents/agent-old.jsonl", cl.id), &sub_transcript, 1_700_000_000),
+                        ]);
+                        std::fs::write(pack_dir.join(format!("{}.old.tar.gz", cl.id)), tar).unwrap();
+                        archive_toml = format!(
+                            "\n[[archives]]\nsource = \"claude\"\npath = \"{}\"\nfiles = [\"{{name}}.*.tar.gz\"]\n",
+                            pack_dir.display()
+                        );
+                    }
+
+                    // Randomly augment with an older archived Codex copy
+                    if rng.chance(1, 3)
+                        && let Some(cx) = nodes.iter().find(|n| n.tool == Tool::Codex && n.kind == NodeKind::Normal)
+                    {
+                        let arch = home.join(".codex/archived_sessions");
+                        std::fs::create_dir_all(&arch).unwrap();
+                        let txt = if rng.chance(1, 2) { "old codex Juniper Bay" } else { "old codex clean" };
+                        let line1 = json!({"type":"session_meta","timestamp":"2024-01-01T00:00:00Z","payload":{"id":cx.id,"cwd":built.open_dir}});
+                        let line2 = json!({"type":"response_item","timestamp":"2024-01-01T00:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":txt}]}});
+                        std::fs::write(
+                            arch.join(format!("rollout-2024-01-01T00-00-00-{}.jsonl", cx.id)),
+                            format!("{line1}\n{line2}\n"),
+                        )
+                        .unwrap();
+                    }
+
+                    // Randomly augment with a mixed inert HTML entity + %XX
+                    // (`&amp; %20Bay`) with rule word `"amp Bay"`.
+                    if rng.chance(1, 5) {
+                        let extra_rule = format!(
+                            "{}\n[[terms]]\nwords = [\"amp Bay\"]\n",
+                            std::fs::read_to_string(&built.list_file).unwrap_or_default()
+                        );
+                        std::fs::write(&built.list_file, extra_rule).unwrap();
+                        built.home.claude("mix-amp-pct", &built.open_dir, &["a lantern &amp; %20Bay"]);
+                    }
+
+                    // Randomly augment with an INTEGER-stored T3 thread_id
+                    // (with 33 subagents so that the scan for 32 or more ids runs too).
+                    let mut has_int_id_shape = false;
+                    if built.has_t3 && rng.chance(1, 8) {
+                        let db_path = home.join(".t3/userdata/statev2.sqlite");
+                        if db_path.exists() {
+                            let db = rusqlite::Connection::open(&db_path).unwrap();
+                            db.execute_batch(
+                                "CREATE TABLE IF NOT EXISTS extra_int_events (thread_id INTEGER, note TEXT);",
+                            )
+                            .unwrap();
+                            db.execute(
+                                "INSERT OR IGNORE INTO orchestration_v2_projection_threads VALUES ('012345', 'p1', 'IntRoot', null, null, '{}')",
+                                [],
+                            )
+                            .unwrap();
+                            db.execute(
+                                "INSERT OR IGNORE INTO orchestration_v2_projection_messages VALUES ('m-int-0', '012345', 'user', '2030-01-02T10:00:00Z', '{\"text\":\"a lantern introot\"}')",
+                                [],
+                            )
+                            .unwrap();
+                            for s in 1..=33usize {
+                                let sid = format!("intsub-{s:02}");
+                                let payload = json!({"lineage": {"parentThreadId": "012345", "relationshipToParent": "subagent"}}).to_string();
+                                db.execute(
+                                    "INSERT OR IGNORE INTO orchestration_v2_projection_threads VALUES (?1, 'p1', 'IntSub', null, null, ?2)",
+                                    [&sid, &payload],
+                                )
+                                .unwrap();
+                                db.execute(
+                                    "INSERT OR IGNORE INTO orchestration_v2_projection_messages VALUES (?1, ?2, 'user', '2030-01-02T10:01:00Z', '{\"text\":\"sub\"}')",
+                                    [format!("m-int-{s}"), sid],
+                                )
+                                .unwrap();
+                            }
+                            db.execute("INSERT INTO extra_int_events VALUES ('012345', 'Juniper Bay')", []).unwrap();
+                            has_int_id_shape = true;
+                        }
+                    }
+
+                    let mut cfg = String::from("[search]\nthreads = 2\n");
+                    if !built.has_t3 {
+                        cfg.push_str("\n[sources.t3code]\nenabled = false\n");
+                    }
+                    cfg.push_str(&archive_toml);
+                    built.home.config(&cfg);
+
+                    let mut args = vec!["serve".into(), "--home".into(), home.to_str().unwrap().into()];
+                    if mode.only_under {
+                        args.extend(["--only-under".into(), built.open_dir.clone()]);
+                    }
+                    if mode.exclude {
+                        args.extend(["--exclude-file".into(), built.list_file.clone()]);
+                    }
+                    if mode.strict {
+                        args.push("--strict".into());
+                    }
+                    if mode.hide_parents {
+                        args.push("--hide-parents".into());
+                    }
+                    if mode.no_subagents {
+                        args.push("--no-subagents".into());
+                    }
+                    if mode.only_login {
+                        args.extend([
+                            "--only-login".into(),
+                            "allowed@example.com".into(),
+                            "--login-of".into(),
+                            built.login_file.clone(),
+                        ]);
+                    }
+                    let mut cached_args = args.clone();
+                    cached_args.extend(["--set".into(), format!("serve.cache={}", home.join("cache").display())]);
+
+                    let mut reqs: Vec<(&str, Vec<u8>)> = vec![("search", search_req())];
+                    if global_idx % 2 == 0 {
+                        reqs.push((
+                            "search_since",
+                            json!({
+                                "version": 1,
+                                "search": {
+                                    "queries": ["lantern"],
+                                    "limit": 100,
+                                    "since": 1_893_000_000_000i64,
+                                }
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        ));
+                    }
+                    if let Some(first) = nodes.first() {
+                        reqs.push(("show", show_req(&first.key())));
+                    }
+
+                    for (rname, req) in &reqs {
+                        let (c_code, c_out) = run_serve_bin(&cur_bin, home, &args, req);
+                        if let Some(ref_bin) = &ref_bin {
+                            let (r_code, r_out) = run_serve_bin(ref_bin, home, &args, req);
+                            if (c_code, &c_out) != (r_code, &r_out) {
+                                // Known bug of older versions: when `has_int_id_shape` is true and exclude rules
+                                // are active, their listen_to_many (at >=32 ids) drops INTEGER-stored
+                                // `012345` and shows `t3code:012345`, whereas our fix hides it.
+                                // Accept ONLY that exact difference; fail on any other mismatch.
+                                let cur_json: Option<Value> = serde_json::from_slice(&c_out).ok();
+                                let ref_json: Option<Value> = serde_json::from_slice(&r_out).ok();
+                                let all_refs = |v: &Value| -> BTreeSet<String> {
+                                    v["search"]["conversations"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(|c| c["ref"].as_str().map(str::to_owned))
+                                        .collect()
+                                };
+                                let is_known_ref_bug = has_int_id_shape
+                                    && mode.exclude
+                                    && c_code == 0
+                                    && r_code == 0
+                                    && cur_json.as_ref().zip(ref_json.as_ref()).is_some_and(|(cv, rv)| {
+                                        let c_refs = all_refs(cv);
+                                        let r_refs = all_refs(rv);
+                                        !c_refs.contains("t3code:012345")
+                                            && r_refs.contains("t3code:012345")
+                                            && r_refs.difference(&c_refs).all(|k| k == "t3code:012345")
+                                            && c_refs.difference(&r_refs).next().is_none()
+                                    });
+                                if is_known_ref_bug {
+                                    known_ref_int_id_leaks.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    failures.lock().unwrap().push(format!(
+                                        "seed=0x{store_seed:016x} store={global_idx} {rname} mode={mode:?}\nref({r_code}): {}\ncur({c_code}): {}",
+                                        String::from_utf8_lossy(&r_out),
+                                        String::from_utf8_lossy(&c_out)
+                                    ));
+                                    stop_early.store(true, Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                        }
+                        // Also check cold + warm cache match uncached byte for byte
+                        let _ = std::fs::remove_dir_all(home.join("cache"));
+                        let (c1, o1) = run_serve_bin(&cur_bin, home, &cached_args, req);
+                        let (c2, o2) = run_serve_bin(&cur_bin, home, &cached_args, req);
+                        if (c1, &o1) != (c_code, &c_out) || (c2, &o2) != (c_code, &c_out) {
+                            failures.lock().unwrap().push(format!(
+                                "cache mismatch seed=0x{store_seed:016x} store={global_idx} {rname}\nbase({c_code}): {}\ncold({c1}): {}\nwarm({c2}): {}",
+                                String::from_utf8_lossy(&c_out),
+                                String::from_utf8_lossy(&o1),
+                                String::from_utf8_lossy(&o2)
+                            ));
+                            stop_early.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        total_reqs.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+
+    let failures = failures.into_inner().unwrap();
+    let reqs = total_reqs.load(Ordering::Relaxed);
+    let ref_int_leaks = known_ref_int_id_leaks.load(Ordering::Relaxed);
+    eprintln!(
+        "safety_generator parity: {total} stores across {num_seeds} seeds, {reqs} request groups, {} failures, {ref_int_leaks} known ref-only integer-id leaks (ref={})",
+        failures.len(),
+        ref_bin.as_ref().map_or("self", |p| p.to_str().unwrap_or("?"))
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }

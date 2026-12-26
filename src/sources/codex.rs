@@ -10,8 +10,11 @@ use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
 
 pub struct Codex;
 
@@ -23,11 +26,81 @@ struct Record<'a> {
     kind: Raw<'a>,
     #[serde(borrow)]
     timestamp: Raw<'a>,
-    #[serde(borrow)]
-    payload: Raw<'a>,
+    #[serde(borrow, default, deserialize_with = "de_payload")]
+    payload: PayloadSlot<'a>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default)]
+enum PayloadSlot<'a> {
+    #[default]
+    Missing,
+    Other,
+    Object(Box<Payload<'a>>),
+}
+
+fn de_payload<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PayloadSlot<'de>, D::Error> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = PayloadSlot<'de>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a codex payload")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut p = Payload::default();
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                match &*key {
+                    "type" => p.kind = map.next_value()?,
+                    "role" => p.role = map.next_value()?,
+                    "content" => p.content = map.next_value()?,
+                    "message" => p.message = map.next_value()?,
+                    "item" => p.item = map.next_value()?,
+                    "cwd" => p.cwd = map.next_value()?,
+                    "id" => p.id = map.next_value()?,
+                    "session_id" => p.session_id = map.next_value()?,
+                    "forked_from_id" => p.forked_from_id = map.next_value()?,
+                    "parent_thread_id" => p.parent_thread_id = map.next_value()?,
+                    "source" => p.source = map.next_value()?,
+                    "originator" => p.originator = map.next_value()?,
+                    "thread_source" => p.thread_source = map.next_value()?,
+                    "thread_name" => p.thread_name = map.next_value()?,
+                    "output" => p.output = map.next_value()?,
+                    "arguments" => p.arguments = map.next_value()?,
+                    "input" => p.input = map.next_value()?,
+                    "summary" => p.summary = map.next_value()?,
+                    _ => {
+                        let _: serde::de::IgnoredAny = map.next_value()?;
+                    }
+                }
+            }
+            Ok(PayloadSlot::Object(Box::new(p)))
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(PayloadSlot::Missing)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(PayloadSlot::Other)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(PayloadSlot::Other)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(PayloadSlot::Other)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(PayloadSlot::Other)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(PayloadSlot::Other)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(PayloadSlot::Other)
+        }
+    }
+    d.deserialize_any(Visitor)
+}
+
+#[derive(Default, Deserialize)]
 struct Payload<'a> {
     #[serde(borrow, rename = "type")]
     kind: Raw<'a>,
@@ -146,15 +219,17 @@ impl Adapter for Codex {
         records_while(ID, unit, ctx, |number, line| {
             let r: Record = serde_json::from_str(line).ok()?;
             let when = json::time(r.timestamp);
-            let Some(payload) = r.payload else {
-                // Versions of early 2025 wrote the items without a wrapper.
-                let p: Payload = serde_json::from_str(line).ok()?;
-                item(&p, number, when, ask, &mut c.messages, &mut known);
-                return Some(true);
+            let p = match r.payload {
+                PayloadSlot::Missing => {
+                    // Versions of early 2025 wrote the items without a wrapper.
+                    let p: Payload = serde_json::from_str(line).ok()?;
+                    item(&p, number, when, ask, &mut c.messages, &mut known);
+                    return Some(true);
+                }
+                PayloadSlot::Other => return Some(true),
+                PayloadSlot::Object(p) => p,
             };
             let kind = json::cow(r.kind)?;
-            // An unknown record of a newer version is not a damaged line.
-            let Ok(p) = serde_json::from_str::<Payload>(payload.get()) else { return Some(true) };
             match &*kind {
                 "session_meta" => {
                     // A fork repeats the records of its origin. Only the first
@@ -185,7 +260,11 @@ impl Adapter for Codex {
                     }
                 }
                 "response_item" => item(&p, number, when, ask, &mut c.messages, &mut known),
-                "realtime_item" => c.messages.extend(spoken(payload.get(), number, when)),
+                "realtime_item" => {
+                    if let Ok(v) = serde_json::from_str::<Value>(line) {
+                        c.messages.extend(spoken_value(&v["payload"], number, when));
+                    }
+                }
                 "event_msg" => {
                     if let Some(name) = json::string(p.thread_name) {
                         ctx.title_at(number);
@@ -245,10 +324,9 @@ fn without(text: &str, open: &str, close: &str) -> String {
 }
 
 /// What was said in a voice conversation (`codex-rs/protocol/src/realtime.rs`).
-fn spoken(payload: &str, number: u64, when: Option<i64>) -> Option<Message> {
-    let v: Value = serde_json::from_str(payload).ok()?;
+fn spoken_value(v: &Value, number: u64, when: Option<i64>) -> Option<Message> {
     let said = match v["type"].as_str()? {
-        "transcript_segment" => &v,
+        "transcript_segment" => v,
         "frame" => &v["channels"]["voice_transcript"],
         _ => return None,
     };
@@ -257,10 +335,74 @@ fn spoken(payload: &str, number: u64, when: Option<i64>) -> Option<Message> {
     Some(Message::new(number, when, role, text))
 }
 
+type IndexStamp = (u64, u64, u64, i128, i128);
+
+struct SessionIndex {
+    /// For each session id: `(thread_names, raw_lines)` so `ctx.hear` sees every line.
+    entries: HashMap<String, (Vec<String>, Vec<String>)>,
+    bad_lines: Vec<String>,
+}
+
+fn index_stamp(path: &Path) -> Option<IndexStamp> {
+    let m = path.metadata().ok()?;
+    let time = |s: i64, ns: i64| i128::from(s) * 1_000_000_000 + i128::from(ns);
+    Some((m.dev(), m.ino(), m.len(), time(m.mtime(), m.mtime_nsec()), time(m.ctime(), m.ctime_nsec())))
+}
+
+type IndexCache = HashMap<PathBuf, (IndexStamp, Arc<SessionIndex>)>;
+
+static INDEX_CACHE: LazyLock<Mutex<IndexCache>> = LazyLock::new(Mutex::default);
+
 /// The user's names for a session are in an index file at the root. The last
-/// entry for an id counts.
+/// entry for an id counts. Cached in memory per `(path, stamp)` so reading
+/// thousands of sessions in one root parses `session_index.jsonl` once.
 fn names_of(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<String> {
     let index = unit.root.join("session_index.jsonl");
+    if let Some(stamp) = index_stamp(&index) {
+        let cached = INDEX_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&index)
+            .filter(|(s, _)| *s == stamp)
+            .map(|(_, idx)| idx.clone());
+        let parsed = match cached {
+            Some(idx) => idx,
+            None => {
+                let Some(text) = side_file(ID, &index, ctx).map(json::text_of) else { return vec![] };
+                let mut entries: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
+                let mut bad_lines = Vec::new();
+                for line in text.lines() {
+                    match serde_json::from_str::<Value>(line) {
+                        Ok(entry) => {
+                            if let Some(eid) = entry["id"].as_str() {
+                                let slot = entries.entry(eid.to_owned()).or_default();
+                                slot.1.push(line.to_owned());
+                                if let Some(name) = entry["thread_name"].as_str() {
+                                    slot.0.push(name.to_owned());
+                                }
+                            }
+                        }
+                        Err(_) => bad_lines.push(line.to_owned()),
+                    }
+                }
+                let idx = Arc::new(SessionIndex { entries, bad_lines });
+                if index_stamp(&index) == Some(stamp) {
+                    INDEX_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(index.clone(), (stamp, idx.clone()));
+                }
+                idx
+            }
+        };
+        for _ in parsed.bad_lines.iter().filter(|l| l.contains(id)) {
+            ctx.warn(ID, "names of sessions are not valid records and were skipped", Some(&index));
+        }
+        if let Some((names, lines)) = parsed.entries.get(id) {
+            for line in lines {
+                ctx.hear(line, Spot::Whole);
+            }
+            return names.clone();
+        }
+        return vec![];
+    }
     let Some(text) = side_file(ID, &index, ctx).map(json::text_of) else { return vec![] };
     let mut names = Vec::new();
     for line in text.lines().filter(|l| l.contains(id)) {

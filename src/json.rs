@@ -41,6 +41,7 @@ fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
 /// `None` when there is nothing to repair.
 pub fn repaired(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
+    memchr::memmem::find(bytes, b"\\u")?;
     if memchr::memmem::find(bytes, b"\\ud").is_none() && memchr::memmem::find(bytes, b"\\uD").is_none() {
         return None;
     }

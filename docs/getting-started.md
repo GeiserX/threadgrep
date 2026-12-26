@@ -59,7 +59,7 @@ cd threadgrep
 cargo install --locked --path .
 ```
 
-This build keeps your home folder path out of the program. `cargo install --git` cannot do that.
+This build keeps your home folder path out of the program and turns off SQLite's global allocation lock (`LIBSQLITE3_FLAGS=-DSQLITE_DEFAULT_MEMSTATUS=0` from `.cargo/config.toml`). `cargo install --git` or `cargo install threadgrep` from outside the repo ignores `.cargo/config.toml`, so pass `LIBSQLITE3_FLAGS=-DSQLITE_DEFAULT_MEMSTATUS=0` in the environment if you install that way.
 
 Windows is not supported.
 

@@ -209,6 +209,10 @@ pub fn run(suite: &Suite, corpus: &Corpus, settings: &Settings, split: Split, se
         classes.insert(class, score(&results));
         every.extend(results);
     }
+    // Keep the large working sessions out of the other classes' corpus.
+    let results = crate::long_work::run(settings, split, seed, &mut misses)?;
+    classes.insert("long_work", score(&results));
+    every.extend(results);
     best_scores.sort_by(f64::total_cmp);
     let median = best_scores.get(best_scores.len() / 2).copied().unwrap_or(f64::INFINITY);
     let eval_none = |all: &[crate::topics::Unanswerable]| -> Result<NoAnswer, String> {

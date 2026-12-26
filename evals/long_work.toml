@@ -1,0 +1,138 @@
+# One exchange in a running project. Each short thread has the same
+# symptom under a different condition. The optional message rewords the query.
+
+[[case]]
+split = "tune"
+messages = 60
+subject = "invoice"
+query = "invoice preview repeats discount after changing currency"
+other = "The invoice preview repeats the discount after changing"
+conditions = ["quantity", "country", "tax band", "account", "paper size"]
+
+[[case]]
+split = "held-out"
+messages = 60
+subject = "calendar"
+query = "calendar reminders disappear after timezone change"
+message = "After a change to the timezone, reminders disappear from the calendar."
+other = "Calendar reminders disappear after a change to the"
+conditions = ["owner", "colour", "meeting location", "invitation list", "recurrence interval"]
+
+[[case]]
+split = "tune"
+messages = 90
+subject = "printer"
+query = "printer skips blank pages during duplex scans"
+message = "During duplex scans, the printer skips pages that are blank."
+other = "The printer skips blank pages during"
+conditions = ["single sided scans", "colour scans", "batch scans", "receipt scans", "high resolution scans"]
+
+[[case]]
+split = "held-out"
+messages = 90
+subject = "player"
+query = "player loses subtitles when casting downloaded movies"
+other = "The player loses subtitles when casting"
+conditions = ["live movies", "streamed movies", "rented movies", "foreign movies", "preview clips"]
+
+[[case]]
+split = "tune"
+messages = 120
+subject = "warehouse"
+query = "warehouse scanner rejects labels printed on recycled paper"
+other = "The warehouse scanner rejects labels printed on"
+conditions = ["glossy paper", "coloured paper", "thin paper", "thermal paper", "adhesive sheets"]
+
+[[case]]
+split = "held-out"
+messages = 120
+subject = "editor"
+query = "editor drops comments when exporting nested tables"
+message = "Exporting tables with nested rows drops the comments in the editor."
+other = "The editor drops comments when exporting"
+conditions = ["merged tables", "empty tables", "linked tables", "wide tables", "embedded forms"]
+
+[[case]]
+split = "tune"
+messages = 180
+subject = "dashboard"
+query = "dashboard shows outdated totals after region switch"
+message = "After I switch the region, the dashboard still shows the outdated totals."
+other = "The dashboard shows outdated totals after a switch of"
+conditions = ["team", "date range", "billing period", "language", "comparison mode"]
+
+[[case]]
+split = "held-out"
+messages = 180
+subject = "router"
+query = "router forgets guest password after battery replacement"
+other = "The router forgets the guest password after"
+conditions = ["cable replacement", "antenna replacement", "modem replacement", "a power outage", "a firmware upgrade"]
+
+[[case]]
+split = "tune"
+messages = 260
+subject = "checkout"
+query = "checkout blocks refunds for expired vouchers"
+other = "Checkout blocks refunds for"
+conditions = ["partial vouchers", "gift vouchers", "promotional vouchers", "unclaimed vouchers", "split payments"]
+
+[[case]]
+split = "held-out"
+messages = 260
+subject = "camera"
+query = "camera rotation resets after loading portrait preset"
+message = "After loading the portrait preset, the camera resets its rotation."
+other = "Camera rotation resets after loading the"
+conditions = ["landscape preset", "night preset", "macro preset", "studio preset", "default settings"]
+
+[[case]]
+split = "tune"
+messages = 400
+subject = "archive"
+query = "archive restore changes permissions on shared folders"
+message = "When I restore shared folders from the archive it changes their permissions."
+other = "Archive restore changes permissions on"
+conditions = ["personal folders", "empty folders", "system folders", "hidden folders", "symbolic links"]
+
+[[case]]
+split = "held-out"
+messages = 400
+subject = "keyboard"
+query = "keyboard repeats letters after switching bluetooth devices"
+other = "The keyboard repeats letters after switching"
+conditions = ["input devices", "audio devices", "regional settings", "layouts", "power profiles"]
+
+[[case]]
+split = "tune"
+messages = 600
+subject = "booking"
+query = "booking confirmation omits infants on connecting flights"
+other = "The booking confirmation omits infants on"
+conditions = ["charter flights", "overnight flights", "return flights", "domestic flights", "standby tickets"]
+
+[[case]]
+split = "held-out"
+messages = 600
+subject = "map"
+query = "map hides ferry stops when offline mode starts"
+message = "Once offline mode starts the map hides the stops served by the ferry."
+other = "The map hides ferry stops when"
+conditions = ["night mode starts", "cycling mode starts", "walking mode starts", "navigation starts", "a new trip starts"]
+
+[[case]]
+split = "tune"
+messages = 800
+subject = "compiler"
+query = "compiler crashes reading recursive type aliases"
+message = "Reading type aliases that are recursive crashes the compiler."
+other = "The compiler crashes reading"
+conditions = ["generic type aliases", "private type aliases", "imported type aliases", "empty type declarations", "nested modules"]
+
+[[case]]
+split = "held-out"
+messages = 800
+subject = "payroll"
+query = "payroll rounds overtime twice for weekend shifts"
+other = "Payroll rounds overtime twice for"
+conditions = ["evening shifts", "split shifts", "holiday shifts", "overnight shifts", "emergency cover"]

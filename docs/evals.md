@@ -1,6 +1,6 @@
 # Search quality
 
-`evals/` measures how well threadgrep finds a conversation that somebody half remembers. It writes a corpus of invented conversations as real store files, runs 1,114 queries across 17 classes plus two unanswerable sets (`none` and `none_mixed`) through the search engine, and counts where the right conversation lands.
+`evals/` measures how well threadgrep finds a conversation that somebody half remembers. It writes invented conversations in the formats the tools use and records the rank of each answer. The 1,130 queries cover 18 classes and two sets with no answer (`none` and `none_mixed`).
 
 ## Run it
 
@@ -16,11 +16,30 @@ cargo build --release && cargo run --release -p threadgrep-evals -- --perf
 
 `--check` ends with exit code 1 and names each result that is below the floor. It also prints any unguarded classes whose floor is `0.00`, so near-zero classes are never mistaken for passing checks. Size, split and seed come from `evals/floor.toml` unless you give a flag. The floors belong to that seed: another seed writes other conversations and can move a class by one to three queries.
 
+## How many answers do hiding rules cost?
+
+Run `cargo run --release -p threadgrep-evals -- --rules` to compare the same visible conversations with and without an exclusion list.
+The check uses the `recall`, `reword` and `none_everyday` questions. It accepts `--split`, `--seed`, `--set` and `--json`.
+
+For each question the check draws up to 100 conversations that contain at least one search word or a form of it.
+It draws from the titles and messages of the topics, siblings, scenarios and decoys. It keeps the target even if no word matches.
+It writes everything as Claude Code conversations to keep the source and file format the same.
+
+The check keeps half, a tenth or a hundredth of the matches, rounded up.
+For each visible match it adds 1, 9 or 99 hidden conversations containing the whole question.
+This hides 50%, 90% or 99% of the matches. When there are no matches it adds none.
+The run fails if these additions change even one byte of the search answer with rules on.
+
+Read `lost` for the number of targets in the first five without rules that fell out with rules on.
+`gained` counts the reverse. For `none_everyday`, compare the numbers of searches that returned anything.
+Each store contains only the sampled conversations, so compare each pair within its row. The ordinary evaluation uses a larger mix of sources and unrelated conversations.
+
 ## What is in the corpus
 
 - **64 topics**, written by hand: web, databases, mobile, CI, servers, data, games, hardware, planning, office work and everyday subjects. 50 are in English, 10 in Spanish, 2 in French, 1 in German and 1 in Portuguese.
 - **A sibling for each topic**: a second conversation on the same subject with another outcome. A search that returns the sibling and not the topic is a miss.
 - **308 structural scenarios** (154 `tune`, 154 `held-out`) in `evals/scenarios/`: conversations with tool calls (`tool_text`), custom project folder names (`folder_name`), rough-date/project filters with same-context decoys (`context`), near-duplicate forks and copies (`near_dup`), 40 to 60 message multi-task sessions with one buried exchange (`long`), and parent/subagent pairs (`subagent`).
+- **16 long working sessions** in [long_work.toml](../evals/long_work.toml). Each question has a separate store with the right answer and five short conversations about a similar problem. This keeps the message counts in the main corpus and speed test unchanged.
 - **Distractors** up to the wanted size. They are built from sentence templates, share common words with the topics, and share the named project pool with `context` scenarios so filters alone cannot identify the answer. Tests check that no distractor answers a query.
 - **Noise**, as in real files: tool output, thinking, injected instructions and subagent files.
 
@@ -50,7 +69,10 @@ Each of the 64 topics has one query of each core class and each of the four extr
 | context | 24 | a short, broad query plus a rough date window (20 to 30 days) and/or a project folder |
 | near_dup | 20 | the detail that separates a branch or continuation from near-duplicate forks or copies |
 | long | 20 | one relevant exchange buried in a 40 to 60 message session whose title is about an unrelated task |
+| long_work | 8 | one relevant message among 60 to 800 that mention the subject, competing with five conversations of one to five messages each |
 | subagent | 30 | a parent conversation with a spawned subagent (15 with the detail in the parent, 15 only in the subagent) |
+
+Each half of `long_work` has four literal questions and four rewordings. The five short conversations describe the same symptom under different conditions. The seed sets where the answer appears in the long conversation.
 
 There are also two separate unanswerable sets:
 
@@ -81,12 +103,13 @@ Topics, scenarios and unanswerable queries belong to `tune` and `held-out` in ba
 | context | 24 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
 | near_dup | 20 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
 | long | 20 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
+| long_work | 8 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
 | subagent | 30 | 0.50 | 0.50 | 0.50 | 0.50 | 0.50 | yes |
 | cross | 32 | 0.03 | 0.03 | 0.03 | 0.03 | 0.84 | no (floor 0.00) |
 | vague | 32 | 0.00 | 0.00 | 0.00 | 0.00 | 0.84 | no (floor 0.00) |
 | tool_text | 30 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | no (floor 0.00) |
 | folder_name | 30 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | no (floor 0.00) |
-| all | 506 | 0.66 | 0.66 | 0.66 | 0.66 | 0.31 | |
+| all | 514 | 0.66 | 0.67 | 0.67 | 0.66 | 0.31 | |
 
 Top 1, 3 and 10 are the shares of queries whose conversation is among the first 1, 3 or 10 results. MRR is the mean of 1 / rank. Empty is the share of queries that returned nothing at all.
 

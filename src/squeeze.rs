@@ -5,7 +5,7 @@
 use crate::{entities, json};
 use std::cell::RefCell;
 use std::sync::LazyLock;
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{UnicodeNormalization, char::canonical_combining_class};
 
 /// What a character becomes. It depends on nothing around the character, so a
 /// text can be compared in pieces.
@@ -18,11 +18,19 @@ fn of_char(c: char, out: &mut Vec<u8>) {
     }
     let mut add = |c: char| out.extend(c.encode_utf8(&mut [0; 4]).as_bytes());
     for part in std::iter::once(c).nfkd().flat_map(char::to_lowercase) {
-        // Accents, and the marks that turn one Japanese letter into another.
-        if part.is_alphanumeric() && !is_accent(part) {
+        // Accents, the marks that turn one Japanese letter into another, and all other
+        // marks that can be stored in any order on one letter, such as Hebrew points.
+        if part.is_alphanumeric() && !is_accent(part) && canonical_combining_class(part) == 0 {
             add(part);
         }
     }
+}
+
+/// The same as `squeeze`, but only accents are left out. All other marks count, and
+/// so does their order.
+pub fn with_marks(text: &str) -> String {
+    let parts = text.chars().flat_map(|c| std::iter::once(c).nfkd()).flat_map(char::to_lowercase);
+    parts.filter(|part| part.is_alphanumeric() && !is_accent(*part)).collect()
 }
 
 pub fn is_accent(c: char) -> bool {
@@ -126,12 +134,30 @@ pub fn entity_end(rest: &[u8]) -> Option<usize> {
     (end > 0 && rest[end] == b';').then_some(end)
 }
 
+/// True when an HTML entity's decoded text has no letters, digits or escape signs.
+fn is_inert_entity(val: &str, after: Option<u8>) -> bool {
+    if val == "\u{a0}" {
+        return true;
+    }
+    if val == "&" {
+        return after.is_none_or(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'#' | b'\\' | b'%' | b'&'));
+    }
+    val.is_ascii() && val.bytes().all(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'\\' | b'&' | b'%' | b'#' | b';'))
+}
+
 /// Squeezes a whole record at once, with its field names and punctuation. An
-/// error when it has an escape that only [`super::exclude`] resolves. The other
-/// value says whether two backslashes in a row came before a letter. A text
-/// inside of which escapes have different depths or kinds has more readings than [`Escapes`]
-/// tells apart, so that is an error too.
-fn record(text: &str, is_json: bool, escapes: Escapes, out: &mut Vec<u8>) -> Result<bool, ()> {
+/// error when it has an escape that only [`super::exclude`] resolves. Returns
+/// `(doubled_backslash, has_inert_code)` so [`may_have`] knows which alternate
+/// readings must also be checked. A text inside of which escapes have different
+/// depths or kinds, or that mixes inert HTML entities with `%XX` codes, goes to
+/// the exact comparison.
+fn record(
+    text: &str,
+    is_json: bool,
+    escapes: Escapes,
+    drop_codes: bool,
+    out: &mut Vec<u8>,
+) -> Result<(bool, bool), ()> {
     let bytes = text.as_bytes();
     let hex = |at: usize, len: usize| u32::from_str_radix(text.get(at..at + len)?, 16).ok();
     // The parts of an entity can have backslashes in front, which go away first. A
@@ -142,15 +168,55 @@ fn record(text: &str, is_json: bool, escapes: Escapes, out: &mut Vec<u8>) -> Res
             || rest.find(|b| !b.is_ascii_alphanumeric() && **b != b'#') == Some(&b';')
             || text.get(at..).is_some_and(|rest| entities::open(rest).is_some())
     };
-    let is_code = |at: usize| hex(at, 2).is_some() || bytes.get(at) == Some(&b'u') && hex(at + 1, 4).is_some();
-    let (mut at, mut depth, mut doubled) = (0, None, false);
+    let (mut at, mut depth, mut doubled, mut saw_entity, mut saw_percent) = (0, None, false, false, false);
     loop {
         at += plain(&bytes[at..], out);
-        let Some(b) = bytes.get(at) else { return Ok(doubled) };
+        let Some(b) = bytes.get(at) else { return Ok((doubled, saw_entity || saw_percent)) };
         match b {
-            b'&' if is_entity(at + 1) => return Err(()),
-            b'%' if is_code(at + 1) => return Err(()),
-            b'&' | b'%' => at += 1,
+            b'&' => {
+                if let Some(end) = entity_end(&bytes[at + 1..])
+                    && let Ok(name) = std::str::from_utf8(&bytes[at + 1..at + 1 + end])
+                    && !name.starts_with('#')
+                    && let Some(val) = entities::named(name)
+                    && is_inert_entity(val, bytes.get(at + 2 + end).copied())
+                {
+                    if saw_percent {
+                        return Err(());
+                    }
+                    saw_entity = true;
+                    if drop_codes {
+                        at += 2 + end;
+                    } else {
+                        at += 1;
+                    }
+                } else if is_entity(at + 1) {
+                    return Err(());
+                } else {
+                    at += 1;
+                }
+            }
+            b'%' => {
+                if let Some(code) = hex(at + 1, 2) {
+                    let c = code as u8;
+                    if code < 0x80 && !c.is_ascii_alphanumeric() && !matches!(c, b'\\' | b'&' | b'%' | b'#' | b';') {
+                        if saw_entity {
+                            return Err(());
+                        }
+                        saw_percent = true;
+                        if drop_codes {
+                            at += 3;
+                        } else {
+                            at += 1;
+                        }
+                    } else {
+                        return Err(());
+                    }
+                } else if bytes.get(at + 1) == Some(&b'u') && hex(at + 2, 4).is_some() {
+                    return Err(());
+                } else {
+                    at += 1;
+                }
+            }
             b'\\' => {
                 let run = bytes[at..].iter().take_while(|b| **b == b'\\').count();
                 at += run;
@@ -194,7 +260,7 @@ fn record(text: &str, is_json: bool, escapes: Escapes, out: &mut Vec<u8>) -> Res
                 }
             }
             _ => {
-                let Some(c) = text[at..].chars().next() else { return Ok(doubled) };
+                let Some(c) = text[at..].chars().next() else { return Ok((doubled, saw_entity || saw_percent)) };
                 push(c, out);
                 at += c.len_utf8();
             }
@@ -203,23 +269,36 @@ fn record(text: &str, is_json: bool, escapes: Escapes, out: &mut Vec<u8>) -> Res
 }
 
 /// False when the exact comparison, which costs much more, cannot find any of
-/// these words in the text or in a JSON record. True says nothing.
-pub fn may_have(text: &str, is_json: bool, words: &[&memchr::memmem::Finder]) -> bool {
+/// the rules' words or needles in the text or in a JSON record. True says nothing.
+pub fn may_have(text: &str, is_json: bool, matches: impl Fn(&str) -> bool) -> bool {
     thread_local! {
         static SPARE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
     SPARE.with_borrow_mut(|out| {
-        let mut has = |escapes| {
-            out.clear();
-            let doubled = record(text, is_json, escapes, out)?;
-            if words.iter().any(|w| w.find(out).is_some()) { Err(()) } else { Ok(doubled) }
-        };
-        let first = has(Escapes::Drop);
-        match first {
-            Err(()) => true,
-            Ok(false) if is_json => json::has_raw_control(text),
-            Ok(_) => has(if is_json { Escapes::Json } else { Escapes::Keep }).is_err(),
+        if is_json && json::has_raw_control(text) {
+            return true;
         }
+        let mut has = |escapes, drop_codes| {
+            out.clear();
+            let flags = record(text, is_json, escapes, drop_codes, out)?;
+            let matched = std::str::from_utf8(out).map_or(true, &matches);
+            if matched { Err(()) } else { Ok(flags) }
+        };
+        let Ok((doubled, coded)) = has(Escapes::Drop, true) else { return true };
+        let other = if is_json { Escapes::Json } else { Escapes::Keep };
+        let need_other = !is_json || doubled;
+        if need_other && has(other, true).is_err() {
+            return true;
+        }
+        if coded {
+            if has(Escapes::Drop, false).is_err() {
+                return true;
+            }
+            if need_other && has(other, false).is_err() {
+                return true;
+            }
+        }
+        false
     })
 }
 
@@ -241,6 +320,19 @@ mod tests {
             ("—…\u{200b}", ""),
         ] {
             assert_eq!(squeeze(text), low, "{text}");
+        }
+    }
+
+    proptest::proptest! {
+        /// All ways to store the same text have one squeezed form.
+        #[test]
+        fn the_order_and_the_form_of_marks_do_not_matter(
+            s in "([a-cé한\u{5e9}\u{fb2a}\u{628}\u{e1b}]|[\u{301}\u{323}\u{338}\u{5b0}\u{5b7}\u{5bc}\u{64e}\u{651}\u{e38}\u{e48}\u{94d}\u{3099}]|\\PC){0,12}"
+        ) {
+            let forms = [s.nfc().collect::<String>(), s.nfd().collect(), s.nfkc().collect(), s.nfkd().collect()];
+            for form in forms {
+                proptest::prop_assert_eq!(squeeze(&form), squeeze(&s));
+            }
         }
     }
 }

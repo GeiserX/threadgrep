@@ -217,5 +217,250 @@ fn an_earlier_login_counts_when_its_id_has_another_form() {
         .unwrap();
         let show = json!({"version": 1, "show": {"ref": "t3code:Abc"}}).to_string();
         assert_eq!(home.serve(&["--only-login", "me"], show.as_bytes()).1 == 0, is_open, "{login}");
+        for (one, two) in [("caf\u{e9}", "cafe\u{301}"), ("cafe\u{301}", "caf\u{e9}")] {
+            let home = Home::new();
+            let db = family(&home, one, 1);
+            db.execute(
+                "update orchestration_v2_projection_threads set payload_json = '{\"providerInstanceId\":\"me\"}'",
+                [],
+            )
+            .unwrap();
+            let sql = "insert into orchestration_v2_projection_provider_threads values('x', ?1, 'someOther', json_object('providerInstanceId', ?2))";
+            db.execute(sql, [two, login]).unwrap();
+            let show = json!({"version": 1, "show": {"ref": format!("t3code:{one}")}}).to_string();
+            assert_eq!(home.serve(&["--only-login", "me"], show.as_bytes()).1 == 0, is_open, "{login} {one:?}");
+        }
     }
+}
+
+/// A row belongs to every conversation that one of its columns names, however the
+/// table is indexed and however many conversations are asked about.
+#[test]
+fn table_with_two_owner_id_columns_checks_both_columns() {
+    let tables = [
+        "create table log(thread_id text, stream_id text, note text)",
+        "create table log(stream_id text, thread_id text, note text)",
+        "create table log(thread_id text, stream_id text, note text); create index a on log(thread_id)",
+        "create table log(thread_id text, stream_id text, note text); create index a on log(stream_id)",
+        "create table log(thread_id text, stream_id text, note text); create index a on log(thread_id); create index b on log(stream_id)",
+        "create table log(thread_id text, stream_id text, note text); create index a on log(note, stream_id)",
+        "create table log(thread_id text, stream_id text, note text); create index a on log(stream_id) where note > 'x'",
+        "create table log(thread_id text, stream_id text collate nocase, note text)",
+        "create table log(thread_id text collate nocase, stream_id text, note text)",
+        "create table log(THREAD_ID text, Stream_Id text, note text)",
+        "create table log(thread_id text, stream_id INTEGER, note text)",
+        "create table log(thread_id INTEGER, stream_id, note text)",
+        "create table log(note text, _rowid_, rowid, oid, thread_id text, stream_id text)",
+        "create table log(note text primary key, thread_id text, stream_id text) without rowid",
+        // As a main table, and one with a row that has an id that is not a text.
+        "create table projection_threads(thread_id text, stream_id text, note text)",
+        "create table log(thread_id text, stream_id text, note text); insert into log values(x'01', x'02', 'none')",
+        "create table log(thread_id text, stream_id text, note text); insert into log values('b', x'02', 'none')",
+    ];
+    let mut wrong = Vec::new();
+    let mut check = |id: &str, count: usize, table: &str, insert: &dyn Fn(&str, &str) -> String| {
+        let (own, note) = (format!("'{id}'"), "for Juniper Bay");
+        let rows =
+            [("null", &*own), ("''", &own), ("'fork-x'", &own), (&own, "null"), (&own, "'fork-x'"), (&own, &own)];
+        for (thread, stream) in rows {
+            let home = Home::new();
+            let db = family(&home, id, count);
+            let name = if table.contains("projection_threads") { "projection_threads" } else { "log" };
+            db.execute_batch(&format!("{table}; {}", insert(thread, stream).replace("NAME", name))).unwrap();
+            db.execute_batch(&format!("update {name} set note = '{note}' where note = 'word'")).unwrap();
+            let reference = format!("t3code:{id}");
+            assert!(is_shown(&home, "[[terms]]\nwords = [\"Maple Bay\"]\n", &reference), "the control: {table}");
+            if is_shown(&home, TERM, &reference) {
+                wrong.push(format!("{count} {table}: {thread} {stream}"));
+            }
+        }
+    };
+    let insert = |thread: &str, stream: &str| {
+        format!(
+            "insert into NAME(thread_id, stream_id, note) values({thread}, {stream}, 'word'); \
+             insert into NAME(thread_id, stream_id, note) values('fork-y', 'fork-z', 'nothing')"
+        )
+    };
+    for count in [1, 40] {
+        tables.iter().for_each(|table| check("012345", count, table, &insert));
+        let made = "create table log(thread_id text, payload text, note text, \
+                    stream_id text generated always as (json_extract(payload, '$.s')) virtual)";
+        check("012345", count, made, &|thread, stream| {
+            format!("insert into NAME(thread_id, payload, note) values({thread}, json_object('s', {stream}), 'word')")
+        });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The word belongs to another conversation, so a table with two ids hides nothing else.
+#[test]
+fn a_row_about_others_hides_nothing() {
+    for count in [1, 40] {
+        let home = Home::new();
+        let db = family(&home, "root", count);
+        db.execute_batch(
+            "create table log(thread_id text, stream_id text, note text);
+             insert into log values('x', 'y', 'for Juniper Bay'), (null, null, 'for Juniper Bay'), ('root', 'root', 'nothing');",
+        )
+        .unwrap();
+        assert!(is_shown(&home, TERM, "t3code:root"), "{count}");
+    }
+}
+
+#[test]
+fn an_old_title_counts_in_every_column_with_an_id() {
+    for (thread, stream) in [("'root'", "'x'"), ("'x'", "'root'"), ("null", "'root'")] {
+        for table in ["orchestration_events", "orchestration_v2_events"] {
+            let home = Home::new();
+            let db = family(&home, "root", 2);
+            db.execute_batch(&format!(
+                "create table {table}(thread_id text, stream_id text, event_type text, payload_json text);
+                 insert into {table} values({thread}, {stream}, 'x', '{{\"title\":\"Payroll\"}}');"
+            ))
+            .unwrap();
+            assert!(is_shown(&home, "titles = [\"no such title\"]\n", "t3code:root"), "the control");
+            assert!(!is_shown(&home, TITLES, "t3code:root"), "{table}: {thread} {stream}");
+        }
+    }
+}
+
+fn open(home: &Home, rel: &str) -> rusqlite::Connection {
+    let path = home.path(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(path).unwrap()
+}
+
+/// Two sessions in the first and in the second layout of OpenCode.
+fn opencode(home: &Home, layout: usize) -> rusqlite::Connection {
+    let db = open(home, ".local/share/opencode/opencode.db");
+    let schema = if layout == 0 {
+        "create table session(id text primary key, project_id text, parent_id text, directory text, title text, time_created integer, time_updated integer, time_archived integer);
+         create table message(id text primary key, session_id text, time_created integer, time_updated integer, data text);
+         create table part(id text primary key, message_id text, session_id text, time_created integer, time_updated integer, data text);
+         create index one on message(session_id); create index two on part(message_id);
+         insert into session values('a', 'p', null, '/w/shop', 'One', 1, 1, null), ('b', 'p', null, '/w/shop', 'Two', 1, 1, null);
+         insert into message values('m-a', 'a', 1, 1, '{\"role\":\"user\"}'), ('m-b', 'b', 1, 1, '{\"role\":\"user\"}');
+         insert into part values('p-a', 'm-a', 'a', 1, 1, '{\"type\":\"text\",\"text\":\"a lantern\"}'),
+            ('p-b', 'm-b', 'b', 1, 1, '{\"type\":\"text\",\"text\":\"a lantern\"}');"
+    } else {
+        "create table session_v2(id text primary key, parent_id, fork_session_id, directory text, title text, time_updated integer, time_archived integer);
+         create table session_message(id text primary key, session_id text, type text, time_created integer, data text);
+         create table session_part(message_id text, session_id text, ordinal integer, type text, time_created integer, data text, primary key(message_id, ordinal));
+         insert into session_v2 values('a', null, null, '/w/shop', 'One', 1, null), ('b', null, null, '/w/shop', 'Two', 1, null);
+         insert into session_message values('m-a', 'a', 'user', 1, '{\"text\":\"a lantern\"}'), ('m-b', 'b', 'user', 1, '{\"text\":\"a lantern\"}');"
+    };
+    db.execute_batch(schema).unwrap();
+    db
+}
+
+/// A part belongs to the session of its message and to the one that it names itself.
+#[test]
+fn a_part_belongs_to_the_session_of_its_message_too() {
+    let mut wrong = Vec::new();
+    for layout in [0, 1] {
+        for index in ["", "drop index if exists two"] {
+            for (session, hidden) in [("null", "a"), ("''", "a"), ("'b'", "a b"), ("'a'", "a"), ("'gone'", "a")] {
+                let home = Home::new();
+                let db = opencode(&home, layout);
+                db.execute_batch(index).unwrap();
+                let data = r#"{"type":"file","filename":"Juniper Bay"}"#;
+                let insert = if layout == 0 {
+                    format!("insert into part values('p-x', 'm-a', {session}, 2, 2, '{data}')")
+                } else {
+                    format!("insert into session_part values('m-a', {session}, 7, 'file', 2, '{data}')")
+                };
+                db.execute_batch(&insert).unwrap();
+                for id in ["a", "b"] {
+                    let reference = format!("opencode:{id}");
+                    assert!(is_shown(&home, "[[terms]]\nwords = [\"Maple Bay\"]\n", &reference), "the control");
+                    if is_shown(&home, TERM, &reference) == hidden.contains(id) {
+                        wrong.push(format!("{layout} {index:?} {session} {id}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The own table of sessions can also have a column with the id of another one.
+#[test]
+fn a_session_that_names_another_one_belongs_to_both() {
+    let home = Home::new();
+    open(&home, ".local/share/goose/sessions/sessions.db")
+        .execute_batch(
+            "create table sessions(id text primary key, name text, description text, working_dir text, session_id text);
+             create table messages(id integer primary key, session_id text, role text, content_json text, created_timestamp integer);
+             insert into sessions values('a', 'One', '', '/w/shop', null), ('x', 'Two', 'for Juniper Bay', '/w/shop', 'a');
+             insert into messages values(1, 'a', 'user', '[{\"type\":\"text\",\"text\":\"a lantern\"}]', 1);",
+        )
+        .unwrap();
+    open(&home, ".local/share/crush/crush.db")
+        .execute_batch(
+            "create table sessions(id text primary key, parent_session_id, title text, session_id text);
+             create table messages(id text primary key, session_id text, role text, parts text, created_at integer);
+             insert into sessions values('a', null, 'One', null), ('x', null, 'for Juniper Bay', 'a');
+             insert into messages values('m', 'a', 'user', '[{\"type\":\"text\",\"data\":{\"text\":\"a lantern\"}}]', 1);",
+        )
+        .unwrap();
+    home.config(&format!("[sources.crush]\nroots = [\"{}\"]\n", home.path(".local/share/crush").display()));
+    for id in ["goose:a", "crush:a"] {
+        assert!(is_shown(&home, "[[terms]]\nwords = [\"Maple Bay\"]\n", id), "the control: {id}");
+        assert!(!is_shown(&home, TERM, id), "{id}");
+    }
+}
+
+/// A row can store the id with an accent in another form than the conversation.
+#[test]
+fn a_row_counts_however_it_stores_the_accents_in_an_id() {
+    let forms = [("caf\u{e9}", "cafe\u{301}"), ("\u{5e9}\u{5b8}\u{5bc}", "\u{5e9}\u{5bc}\u{5b8}")];
+    let mut wrong = Vec::new();
+    for (one, two) in forms.into_iter().flat_map(|(a, b)| [(a, b), (b, a), (a, a)]) {
+        for index in ["", "; create index i on extra(thread_id)"] {
+            for count in [1, 40] {
+                let home = Home::new();
+                let db = family(&home, one, count);
+                db.execute_batch(&format!("create table extra(thread_id text, note text){index}")).unwrap();
+                db.execute("insert into extra values(?1, 'for Juniper Bay')", [two]).unwrap();
+                assert!(is_shown(&home, "[[terms]]\nwords = [\"Maple Bay\"]\n", &format!("t3code:{one}")));
+                if is_shown(&home, TERM, &format!("t3code:{one}")) {
+                    wrong.push(format!("t3code {one:?} {two:?} {index} {count}"));
+                }
+            }
+        }
+        let home = Home::new();
+        family(&home, one, 2)
+            .execute_batch(&format!(
+                "create table orchestration_v2_events(thread_id text, payload_json text);
+                 insert into orchestration_v2_events values('{two}', '{{\"title\":\"Payroll\"}}');"
+            ))
+            .unwrap();
+        if is_shown(&home, TITLES, &format!("t3code:{one}")) {
+            wrong.push(format!("title {one:?} {two:?}"));
+        }
+        for layout in [0, 1] {
+            let home = Home::new();
+            let db = opencode(&home, layout);
+            let (session, message) =
+                if layout == 0 { ("session", "message") } else { ("session_v2", "session_message") };
+            db.execute(&format!("update {session} set id = ?1 where id = 'a'"), [one]).unwrap();
+            db.execute(&format!("update {message} set session_id = ?1 where id = 'm-a'"), [one]).unwrap();
+            let add = if layout == 0 {
+                "insert into message select 'm-x', ?1, 2, 2, '{\"role\":\"user\"}';"
+            } else {
+                "insert into session_message select 'm-x', ?1, 'user', 2, '{}';"
+            };
+            db.execute(add, [two]).unwrap();
+            let part = if layout == 0 {
+                "insert into part values('p-x', 'm-x', '', 2, 2, '{\"a\":\"Juniper Bay\"}')"
+            } else {
+                "insert into session_part values('m-x', '', 7, 'file', 2, '{\"a\":\"Juniper Bay\"}')"
+            };
+            db.execute_batch(part).unwrap();
+            if is_shown(&home, TERM, &format!("opencode:{one}")) {
+                wrong.push(format!("opencode {layout} {one:?} {two:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
