@@ -800,6 +800,7 @@ mod tests {
             place: super::super::Place::Default,
             size: 0,
             changed: 0,
+            pack: None,
         };
         assert!(Kimi.may_hold(&unit(shop("/context.jsonl")), "s1"));
         assert!(!Kimi.may_hold(&unit(shop("/context.jsonl")), "s2"));

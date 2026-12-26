@@ -352,6 +352,7 @@ mod tests {
             place: Place::Default,
             size: 0,
             changed: 0,
+            pack: None,
         };
         assert!(Aider.may_hold(&unit, &format!("{}-start", project(&unit))));
         assert!(!Aider.may_hold(&unit, "shop-2030-01-02T10-00-00"));

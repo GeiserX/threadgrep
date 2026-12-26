@@ -149,3 +149,39 @@ pub fn t3(home: &Home, relation: &str) {
     ))
     .unwrap();
 }
+
+/// A `.tar.gz`. A file has a name, a content and the time of its last change.
+pub fn pack(files: &[(&str, &str, i64)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, text, time) in files {
+        let mut head = [0u8; 512];
+        head[..name.len()].copy_from_slice(name.as_bytes());
+        head[100..108].copy_from_slice(b"0000644\0");
+        head[124..136].copy_from_slice(format!("{:011o}\0", text.len()).as_bytes());
+        head[136..148].copy_from_slice(format!("{time:011o}\0").as_bytes());
+        head[148..156].fill(b' ');
+        // The text of a link is where it leads to.
+        let is_link = name.ends_with(".link");
+        head[156] = if is_link { b'2' } else { b'0' };
+        head[257..265].copy_from_slice(b"ustar\x0000");
+        if is_link {
+            head[124..136].copy_from_slice(b"00000000000\0");
+            head[157..157 + text.len()].copy_from_slice(text.as_bytes());
+        }
+        let sum: u32 = head.iter().map(|b| u32::from(*b)).sum();
+        head[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend(head);
+        if !is_link {
+            out.extend(text.as_bytes());
+            out.resize(out.len().next_multiple_of(512), 0);
+        }
+    }
+    out.resize(out.len() + 1024, 0);
+    gzip(&out)
+}
+
+pub fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+    gz.write_all(bytes).unwrap();
+    gz.finish().unwrap()
+}

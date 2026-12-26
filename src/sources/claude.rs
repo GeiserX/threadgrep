@@ -123,6 +123,10 @@ impl Adapter for Claude {
         vec!["projects/**/*.jsonl".into()]
     }
 
+    fn packs(&self) -> bool {
+        true
+    }
+
     fn resume(&self) -> Option<&str> {
         Some("claude --resume {id}")
     }

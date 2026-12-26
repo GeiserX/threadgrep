@@ -121,6 +121,10 @@ impl Adapter for Pi {
         ["sessions/**/*.jsonl", "--*--/*.jsonl", "*.jsonl"].map(String::from).to_vec()
     }
 
+    fn packs(&self) -> bool {
+        true
+    }
+
     fn resume(&self) -> Option<&str> {
         Some("pi --session {id}")
     }
@@ -443,6 +447,7 @@ mod tests {
             place: super::super::Place::Default,
             size: 0,
             changed: 0,
+            pack: None,
         };
         assert!(Pi.may_hold(&unit("/r/mine.jsonl"), "own-id"));
         assert!(Pi.may_hold(&unit(NAME), "s1") && !Pi.may_hold(&unit(NAME), "s2"));

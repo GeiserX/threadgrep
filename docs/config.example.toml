@@ -194,6 +194,13 @@
 #: source = "claude"
 #: files = ["**/*.jsonl.zst"]
 
+# A .tar.gz with one conversation and the files beside it. {name} stands for the
+# name of the transcript in it, without .jsonl.
+#: [[archives]]
+#: path = "~/archive/packed"
+#: source = "claude"
+#: files = ["**/{name}.*.tar.gz"]
+
 # The same on another computer. That computer must allow it: see "serve".
 #: [[archives]]
 #: path = "/data/old-sessions"

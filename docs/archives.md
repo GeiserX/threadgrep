@@ -2,22 +2,40 @@
 
 An `[[archives]]` section names a folder with old conversations that were moved away from their tool. This is what each tool allows:
 
-| Source | Archive folder | Compressed | What the files need |
-| --- | --- | --- | --- |
-| `claude` | Yes | Yes | Their name. A subagent also needs its folder `<session>/subagents/` |
-| `codex` | Yes | Yes | Their name |
-| `gemini` | Yes | Yes | Their name. A subagent also needs its folder `chats/<session>/` |
-| `qwen` | Yes | Yes | Their name. A subagent also needs its folder |
-| `pi` | Yes | Yes | Nothing |
-| `aider` | Yes | Yes | The name `.aider.chat.history.md`, each in a folder of its own |
-| `continue` | Yes | Yes | Their name. The messages have no date without `sessions.json` beside them |
-| `kimi` | Yes | Yes | The folder of each session |
-| `cline` | Yes | No | The folder of each task or session |
-| `t3code`, `opencode`, `crush`, `goose`, `zed` | No | | They keep a database |
-| Custom, `jsonl` | Yes | Yes | What its `files` say |
-| Custom, `sqlite` | No | | It is a database |
+| Source | Archive folder | Compressed | Packed | What the files need |
+| --- | --- | --- | --- | --- |
+| `claude` | Yes | Yes | Yes | Their name. A subagent also needs its folder `<session>/subagents/` |
+| `codex` | Yes | Yes | Yes | Their name |
+| `gemini` | Yes | Yes | No | Their name. A subagent also needs its folder `chats/<session>/` |
+| `qwen` | Yes | Yes | No | Their name. A subagent also needs its folder |
+| `pi` | Yes | Yes | Yes | Nothing |
+| `aider` | Yes | Yes | No | The name `.aider.chat.history.md`, each in a folder of its own |
+| `continue` | Yes | Yes | No | Their name. The messages have no date without `sessions.json` beside them |
+| `kimi` | Yes | Yes | No | The folder of each session |
+| `cline` | Yes | No | No | The folder of each task or session |
+| `t3code`, `opencode`, `crush`, `goose`, `zed` | No | | No | They keep a database |
+| Custom, `jsonl` | Yes | Yes | No | What its `files` say |
+| Custom, `sqlite` | No | | No | It is a database |
 
-"Compressed" means zstd (`.zst`) or gzip (`.gz`), one file at a time. A `.tar` or `.zip` file is not read.
+"Compressed" means zstd (`.zst`) or gzip (`.gz`), one file at a time. "Packed" means a `.tar.gz` file that holds one conversation and the files beside it. A `.zip` file, or a `.tar.gz` with several conversations, is not read.
+
+## Packed conversations
+
+Name the files with `{name}` in the place of the name that the transcript has, without `.jsonl`:
+
+```toml
+[[archives]]
+path = "~/archive/packed"
+source = "claude"
+files = ["**/{name}.*.tar.gz"]
+```
+
+This finds `session-1.2030-01-02.tar.gz`, and reads `session-1.jsonl` in it. Such a file can be made with `tar czf session-1.2030-01-02.tar.gz session-1.jsonl session-1`. The search reads it only up to the transcript, so put that first. Nothing is written to the disk.
+
+- One conversation can have several files, each with a later state of it. Only one state counts. If the tool still has the conversation, that copy counts. Otherwise the state whose transcript was changed last counts, and an unpacked copy in an archive folder is one of the states.
+- When a file is cut off or damaged, threadgrep reports it and leaves the conversation out. A search does not read what comes after the transcript, so it cannot see damage there. `threadgrep sources` reads each file to its end and compares the checksum.
+- Subagents in the file are not searched.
+- The [exclusion list](security.md#exclusion-list) and [strict mode](security.md#strict-mode) read the whole file, subagents and older states included. If any of them is damaged or contains a hidden word, the conversation is hidden.
 
 For a tool that keeps a database, name the folder of the old copy as a further root instead:
 

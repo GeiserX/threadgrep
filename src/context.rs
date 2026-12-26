@@ -263,6 +263,17 @@ impl Ctx {
         }
     }
 
+    /// Takes over what a part of the file told about a conversation of its own.
+    pub fn adopt(&self, id: &str, part: &Ctx) {
+        let (heard, lost) = (part.heard(id), part.lost());
+        let mut notes = self.notes();
+        notes.lost.unit |= lost.unit;
+        notes.lost.add(lost);
+        if !id.is_empty() {
+            notes.heard_by_id.entry(id.to_owned()).or_default().add(heard);
+        }
+    }
+
     /// The record on this line only gives a title, so it belongs to no message.
     pub fn title_at(&self, line: u64) {
         if self.list.is_some() {

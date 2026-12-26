@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `serve --only-login` allows some accounts only. `--login-of` names a file with the login of each conversation, and `serve.login_of` can also be a command.
 - `serve --no-subagents` never answers about subagents and runs without a person.
 - `patterns` in the exclusion list: regular expressions beside words.
+- [Packed conversations](docs/archives.md#packed-conversations): an archive folder can hold a `.tar.gz` for each conversation of Claude Code, Codex and Pi, with the files beside its transcript.
 
 ### Fixed
 
