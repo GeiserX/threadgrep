@@ -8,6 +8,27 @@ When a command or the config is wrong, the exit code is 2, standard output is em
 
 Times are UTC in ISO 8601, for example `2030-01-02T10:00:00.000Z`. A value that is not known is `null`.
 
+## Read a search in a script
+
+Search returns JSON even with no hits (exit 1) or no computer searched (exit 3). A hit on one computer gives exit 0 even if another computer failed. Check `hosts` before you rely on the results. This Python example prints the first hit in each conversation. It also reports problems and withheld totals.
+
+```python
+import json
+import subprocess
+
+run = subprocess.run(["threadgrep", "--json", "cart empty"], stdout=subprocess.PIPE)
+if run.returncode not in (0, 1, 3):
+    raise SystemExit(run.returncode)
+result = json.loads(run.stdout)
+for host in result["hosts"]:
+    coverage = host.get("coverage", {})
+    if not host["ok"] or coverage["incomplete"] or coverage["warnings"] or coverage.get("totals_withheld"):
+        print(host)
+for chat in result["conversations"]:
+    print(chat["host"], chat["hits"][0]["ref"])
+raise SystemExit(run.returncode)
+```
+
 ## `threadgrep --json "wording"`
 
 ```json
@@ -68,25 +89,29 @@ Times are UTC in ISO 8601, for example `2030-01-02T10:00:00.000Z`. A value that 
 
 | Field | Meaning |
 | --- | --- |
-| `conversations` | The best conversations, best first |
+| `conversations` | The best conversations, best first. When `serve` checks [what belongs together](security.md#what-the-caller-learns), it chooses them from a limited number of candidates. A conversation that would rank just inside the limit can then be missing |
 | `ref` | The name for `threadgrep show`: `source:id`, or `source:id@message` for a hit. When several conversations have one id, `~` and eight characters follow the id |
 | `folder` | The first folder that the conversation ran in |
 | `score` | Higher is better. Compare scores only within one search |
 | `link` | Opens the conversation in its tool |
 | `resume` | A command that continues the conversation. `argv` is a list of words, `folder` is where to run it, and `env`, when present, holds variables to set. Quote the words before you give them to a shell |
+| `mark` | A checksum of the first message and its time. It helps distinguish conversations with the same reference |
 | `also` | Other records of the same conversation |
 | `role` | `user`, `assistant`, `system` or `tool`. The last two appear only with `--include-hidden` |
 | `more` | Matching messages that are not in `hits`. The words of the title count for every message, so a message can match without holding every word |
 | `hosts` | Every computer that was asked |
 | `ok` | `false` when that computer was not searched. `reason` and `code` say why, and `warnings` may say more |
-| `incomplete` | `true` when a time limit ended the search early |
+| `incomplete` | `true` when a time limit ended the search early. A computer that withholds its totals answers with an error instead |
 | `outside_folder`, `unknown_folder` | Conversations that a folder rule of that computer left out |
 | `excluded` | Conversations that an exclusion list of that computer hides, wholly or in part, for something that a search could show. The two numbers above are then 0 |
+| `totals_withheld` | `true` when that computer does not tell how much it searched. All numbers are then 0, `sources` is empty, and there is no warning about damage in a single conversation. Otherwise the field is absent |
 | `warnings` | What could not be read there: `source`, `message`, `count` and, when it may be shown, one `example` path |
 
-Before you conclude that something was never discussed, check that every host has `ok: true` and `incomplete: false`, and read the warnings.
+For each successful host, check `coverage.incomplete` and `coverage.warnings`. With `coverage.totals_withheld: true`, the computer does not say what it left out. For a failed host, check `reason` and any `warnings` on the host itself.
 
 ## `threadgrep --json show REF`
+
+Check the exit code before parsing. If `show` fails, it writes the reason to standard error and leaves standard output empty. Exit 1 means it could not find the conversation or message.
 
 The object has `version`, `host`, `ref`, `source`, `title`, `folder`, `archived`, `subagent`, `link`, `resume` and `warnings` as above, and these fields:
 
@@ -124,17 +149,21 @@ The caller sends one line and gets one line back. The smallest request is:
 | `subagents`, `hidden` | True or false | `false` |
 | `limit`, `hits` | Conversations, and hits for each | 10, 3 |
 | `snippet_chars`, `title_chars` | Lengths | 260, 100 |
-| `seconds` | Time limit. The serving side can set a lower one | `null` |
+| `seconds` | Time limit. The serving side can set a lower one. It ignores this field when it [checks what belongs together](security.md#what-the-caller-learns) | `null` |
 | `scoring`, `language` | The sections of the config with the same names | The defaults |
 | `archives` | Archive folders on the serving side. Usually refused, see [security](security.md) | `[]` |
 
 `show` accepts `ref`, `before`, `after`, `hidden`, `seconds` and `archives`.
 
+Beside `search` or `show`, a request can have `rules`: the text of an [exclusion list](security.md#rules-that-come-with-a-request), which counts for this request alone. If the field is there, it must hold a valid list with at least one rule. `null` and an empty text are errors. The code is `refused` when the serving side does not accept rules, and also when the request names archive folders. It is `bad_request` when the list has a mistake.
+
+The client omits `scoring.context_weight` at its default of 0.5 so older hosts can still answer. They score each message on its own.
+
 A request with a field that the serving side does not know is refused. An old version can thus not ignore a filter that a new one relies on.
 
 The answer has `version`, `tool` and one of these three:
 
-- `search`: an object with `conversations` and `searched`. They are the `conversations` and the `coverage` from above, without `host`. Each conversation also has `mark`, a checksum of its first message and the time of that message. The caller uses it to tell two conversations with the same `ref` apart.
+- `search`: an object with `conversations` and `searched`. They are the `conversations` and the `coverage` from above, without `host`.
 - `show`: the object from above, without `version` and `host`.
 - `error`: an object with `code`, `message` and, if there are any, `warnings`.
 

@@ -42,12 +42,10 @@ pub struct Ask {
     pub id: Option<String>,
     /// Also fill [`Conversation::titles`] when that takes more reading.
     pub old_titles: bool,
-    /// Also return conversations that are never shown, with
-    /// [`Conversation::gone`]: deleted ones, and ones without a message. A rule
-    /// can hide them, and then it hides what belongs to them.
-    pub every: bool,
-    /// Read a pack to its end, only to find damage.
+    /// Read a pack to its end without rules, only to find damage.
     pub whole: bool,
+    /// Stop after the transcript of a pack, because only its id is asked.
+    pub only_id: bool,
 }
 
 /// One file or database to read.
@@ -172,10 +170,65 @@ pub trait Adapter: Send + Sync {
         None
     }
 
+    /// The folders and files that belong to this conversation of a unit. All that is
+    /// in them counts for the rules, whatever its name is, unless it is read as a
+    /// conversation of the same family. By default, tools keep it in a folder that
+    /// has the name of the transcript.
+    fn beside(&self, unit: &Unit, _id: &str, _ctx: &Ctx) -> Vec<PathBuf> {
+        vec![unit.path.with_file_name(stem(&unit.path))]
+    }
+
+    /// The conversations that something in this folder below a root belongs to. An
+    /// empty list means that it can hold the transcripts of any. `None` when the path
+    /// tells nothing. If it cannot be read, the exclusion list hides the whole source.
+    fn owners_in(&self, _folder: &str) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Every folder that the tool made for a thread, with the folder of the project of
+    /// that thread, if the tool knows it.
+    fn worktrees(&self, _unit: &Unit, _ctx: &Ctx) -> Vec<(String, Option<String>)> {
+        vec![]
+    }
+
+    /// The folder in which the tool itself makes the worktrees of this database.
+    fn worktree_folder(&self, _unit: &Unit) -> Option<PathBuf> {
+        None
+    }
+
+    /// The folders of all projects.
+    fn projects(&self, _unit: &Unit, _ctx: &Ctx) -> Vec<String> {
+        vec![]
+    }
+
+    /// Lets the exclusion list hear everything that a database holds about these
+    /// conversations, faster than one by one. False when it did not, or not to the
+    /// end. `left` gets each part and says how many conversations still matter.
+    fn hear_all(
+        &self,
+        _unit: &Unit,
+        _ids: &HashSet<String>,
+        _ctx: &Ctx,
+        _left: &(dyn Fn(&Ctx) -> usize + Sync),
+    ) -> bool {
+        false
+    }
+
+    /// True when a unit is one file, and what it says about a conversation, beside its
+    /// titles, is in that file alone. `serve` can then remember it.
+    fn is_one_file(&self) -> bool {
+        false
+    }
+
     /// The id of the only conversation in a unit, when the file name tells it.
     /// A file that a filter would drop is then never opened.
     fn id_in_name(&self, _unit: &Unit) -> Option<String> {
         None
+    }
+
+    /// The id in the name of a transcript, or `None` when only its content tells it.
+    fn state_id(&self, unit: &Unit) -> Option<String> {
+        self.id_in_name(unit)
     }
 
     /// False when a message can be newer than the last change of its file,
@@ -267,6 +320,9 @@ pub fn reads_packs(id: &str) -> bool {
     builtin().iter().any(|a| a.id() == id && a.packs())
 }
 
+/// For [`Ctx::leave_out`].
+const BESIDE: &str = "it is in the folder of a session, which is checked with that session";
+
 const UNFINISHED: &str = "a packed conversation cannot be read to its end";
 const NO_TRANSCRIPT: &str = "a packed conversation holds no transcript with the name of the file";
 
@@ -292,7 +348,23 @@ pub fn name_in_pack(pattern: &str, path: &str) -> Option<String> {
 /// know about packs.
 pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
     let Some(packed) = unit.pack.as_ref().filter(|p| p.open.is_none()) else {
-        return adapter.read(unit, ask, ctx, sink);
+        let mut ids: Vec<String> = Vec::new();
+        adapter.read(unit, ask, ctx, &mut |c| {
+            ids.extend(Some(&c.id).filter(|id| ctx.checks() && !ids.contains(id)).cloned());
+            sink(c);
+        });
+        // One file or folder can hold several conversations, and then it counts for all.
+        let top = ids.first().and_then(|_| unit.root.canonicalize().ok());
+        let mut places: Vec<PathBuf> = ids.iter().flat_map(|id| adapter.beside(unit, id, ctx)).collect();
+        places.sort();
+        places.dedup();
+        let is_own = |p: &&PathBuf| **p == unit.path || top.as_ref().is_some_and(|top| top.starts_with(p));
+        for place in places.iter().filter(|p| !is_own(p)) {
+            for (path, _) in files_below(adapter.id(), place, ctx) {
+                hear_file(adapter.id(), &path, Spot::About, ctx);
+            }
+        }
+        return;
     };
     let (id, name) = (adapter.id(), stem(&unit.path));
     let mut found: Vec<Conversation> = Vec::new();
@@ -311,22 +383,31 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
                     is_damaged = true;
                     return Ok(());
                 }
-                if !ctx.listens() && !ask.whole {
+                if ask.only_id || !ctx.is_ruled && !ask.whole {
                     return Ok(());
                 }
-            } else if !ctx.listens() || entry.kind == pack::Kind::Folder {
+            } else if !ctx.is_ruled || entry.kind == pack::Kind::Folder {
                 continue;
             } else if entry.kind == pack::Kind::Other {
                 ctx.warn(id, "a link in a packed conversation cannot be followed", Some(&packed.file));
-            } else if entry.name().starts_with("agent-") && entry.name().ends_with(".jsonl") {
+            } else if is_subagent(Path::new(&entry.path)) {
                 // The transcript of a subagent has folders of its own.
                 let own = Unit { path: packed.file.join(&entry.path), pack: at(pack.clone()), ..unit.clone() };
                 let part = ctx.one();
                 let ask = Ask { id: None, ..ask.clone() };
+                let before = found.len();
                 adapter.read(&own, &ask, &part, &mut |c| {
                     ctx.adopt(&c.id, &part);
                     found.push(Conversation { gone: true, ..c });
                 });
+                let own = &found[before..];
+                if own.is_empty() || own.iter().any(|c| c.parent.is_none() && c.family.is_empty()) {
+                    // Nothing says that it is a subagent, so it is a file like the others.
+                    if part.files().is_empty() {
+                        ctx.warn(id, "a file in a packed conversation cannot be read", Some(&packed.file));
+                    }
+                    ctx.adopt_all(&part);
+                }
                 ctx.adopt("", &part);
             } else {
                 let (mut bytes, limit) = (Vec::new(), ctx.max_line as u64);
@@ -334,7 +415,7 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
                 if bytes.len() as u64 > limit {
                     ctx.warn(id, "a file is larger than limits.line_mb and was skipped", Some(&packed.file));
                 }
-                ctx.hear(&String::from_utf8_lossy(&bytes), Spot::Whole);
+                ctx.hear(&String::from_utf8_lossy(&bytes), Spot::About);
             }
         }
         Ok(())
@@ -347,9 +428,21 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
         ctx.warn(id, NO_TRANSCRIPT, Some(&packed.file));
     }
     // Who checks what may be shown needs the names in it.
-    if !is_damaged || ask.every {
+    if !is_damaged || ctx.is_ruled {
         found.into_iter().for_each(sink);
     }
+}
+
+/// The id of the conversation in a transcript, from its name or else from the file.
+fn id_of(adapter: &dyn Adapter, unit: &Unit, ctx: &Ctx) -> Option<String> {
+    adapter.state_id(unit).or_else(|| {
+        // Whoever reads it later reports what is wrong with it.
+        let (mut ctx, mut id) = (ctx.survey(), None);
+        // A damaged pack still tells whose it is.
+        ctx.is_ruled = true;
+        read(adapter, unit, &Ask { subagents: true, only_id: true, ..Ask::default() }, &ctx, &mut |c| id = Some(c.id));
+        id
+    })
 }
 
 /// Leaves one state of each packed conversation: the copy that the tool still
@@ -357,15 +450,18 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
 /// stays. Without a pack, nothing changes.
 pub fn take_older(s: &Configured, units: &mut Vec<Unit>, ctx: &Ctx) -> HashMap<PathBuf, Vec<Unit>> {
     let mut states: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, unit) in units.iter().enumerate().filter(|(_, u)| u.pack.is_some()) {
-        states.entry(stem(&unit.path)).or_default().push(i);
-    }
-    if states.is_empty() {
+    if units.iter().all(|u| u.pack.is_none()) {
         return HashMap::new();
     }
+    // The name of a file can change, and two conversations can have one name. A state
+    // that does not tell its id stays by itself.
+    let ids: Vec<Option<String>> = units.iter().map(|u| id_of(&*s.adapter, u, ctx)).collect();
+    let named = || units.iter().zip(&ids).enumerate().filter_map(|(i, (u, id))| Some((i, u, id.clone()?)));
+    for (i, _, id) in named().filter(|(_, u, _)| u.pack.is_some()) {
+        states.entry(id).or_default().push(i);
+    }
     let mut live: HashMap<String, usize> = HashMap::new();
-    for (i, unit) in units.iter().enumerate().filter(|(_, u)| u.pack.is_none()) {
-        let name = stem(&unit.path);
+    for (i, unit, name) in named().filter(|(_, u, _)| u.pack.is_none()) {
         if unit.place != Place::Archive {
             live.insert(name, i);
         } else if let Some(all) = states.get_mut(&name) {
@@ -454,6 +550,22 @@ impl Configured {
         own.filter(|root| !self.expanded(root, ctx).iter().any(|r| r.exists())).cloned().collect()
     }
 
+    /// True when the tool has a place for conversations here, also an empty one.
+    pub fn has_store(&self, ctx: &Ctx) -> bool {
+        let fixed = |file: &String| {
+            let parts = file.split('/').take_while(|part| !part.contains(['*', '?']));
+            parts.collect::<PathBuf>()
+        };
+        self.roots(ctx)
+            .iter()
+            .any(|(root, _)| root.is_file() || self.files.iter().any(|f| root.join(fixed(f)).exists()))
+    }
+
+    /// True when nothing on this computer matches the folder of an archive.
+    pub fn lacks_archive(&self, root: &Path, ctx: &Ctx) -> bool {
+        !self.expanded(root, ctx).iter().any(|r| r.exists())
+    }
+
     /// The folders that a root with `*` or `?` stands for. Each of them stays
     /// inside one folder name.
     fn expanded(&self, root: &Path, ctx: &Ctx) -> Vec<PathBuf> {
@@ -526,6 +638,26 @@ impl Configured {
             }
             None => ctx.warn(self.adapter.id(), what, Some(path)),
         }
+    }
+
+    /// Reports a folder, or something that can be one, that cannot be read.
+    fn missed_folder(&self, below: &str, path: &Path, what: &str, ctx: &Ctx) {
+        let id = self.adapter.id();
+        let Some(names) = self.adapter.owners_in(below) else { return ctx.warn(id, what, Some(path)) };
+        if names.is_empty() {
+            ctx.lose_absent(id);
+        }
+        names.into_iter().for_each(|name| ctx.lose(name));
+        ctx.note(id, what, Some(path), 1);
+    }
+
+    /// Reports a link that leads nowhere. There is no more than after deleting it, so
+    /// only the conversation with its name is known to miss something.
+    fn missed_link(&self, below: &str, path: &Path, what: &str, ctx: &Ctx) {
+        let id = self.adapter.id();
+        ctx.lose(format!("{id}:{}", stem(path)));
+        self.adapter.owners_in(below).into_iter().flatten().for_each(|name| ctx.lose(name));
+        ctx.note(id, what, Some(path), 1);
     }
 
     /// When this state of a conversation was written. A pack that does not tell is
@@ -606,7 +738,7 @@ impl Configured {
             let entries = match std::fs::read_dir(&folder) {
                 Ok(entries) => entries,
                 Err(e) => {
-                    ctx.warn(id, format!("a folder cannot be read: {}", e.kind()), Some(&folder));
+                    self.missed_folder(&below, &folder, &format!("a folder cannot be read: {}", e.kind()), ctx);
                     continue;
                 }
             };
@@ -614,7 +746,7 @@ impl Configured {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(e) => {
-                        ctx.warn(id, format!("a folder cannot be read: {}", e.kind()), Some(&folder));
+                        self.missed_folder(&below, &folder, &format!("a folder cannot be read: {}", e.kind()), ctx);
                         break;
                     }
                 };
@@ -660,17 +792,25 @@ impl Configured {
                     }
                     Err(e) => {
                         let what = format!("a link or a file cannot be followed: {}", e.kind());
-                        if is_file {
+                        if is_nowhere(&e) && path.is_symlink() {
+                            self.missed_link(&rel, &path, &what, ctx);
+                        } else if is_file {
                             self.missed(&path, root, place, &what, ctx);
                         } else {
                             // It can be a folder with any number of files.
-                            ctx.warn(id, what, Some(&path));
+                            self.missed_folder(&rel, &path, &what, ctx);
                         }
                     }
                 }
             }
         }
     }
+}
+
+/// True for the error of a link whose target does not exist, or that leads to itself.
+fn is_nowhere(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(e.kind(), NotFound | NotADirectory) || e.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32)
 }
 
 /// Reads a small file beside the conversations, such as a list of titles. That
@@ -690,6 +830,22 @@ pub fn side_file(source: &str, path: &Path, ctx: &Ctx) -> Option<Vec<u8>> {
             ctx.warn(source, format!("a file cannot be read: {}", lines::why(&e)), Some(path));
             None
         }
+    }
+}
+
+/// What a list that all conversations of a tool share says about one of them.
+#[derive(Default)]
+pub struct Listing<T> {
+    pub about: T,
+    /// Each of its entries as it was stored.
+    pub raw: Vec<String>,
+}
+
+impl<T: Clone> Listing<T> {
+    /// The list is read once, and the rules hear its entries each time.
+    pub fn hear(&self, ctx: &Ctx) -> T {
+        self.raw.iter().for_each(|raw| ctx.hear(raw, Spot::Whole));
+        self.about.clone()
     }
 }
 
@@ -720,8 +876,14 @@ pub fn stem(path: &Path) -> String {
 /// Calls `each` with every line of a text file and its number. `each` returns
 /// `None` for a line it cannot read. Such lines are counted and reported.
 pub fn records(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &str) -> Option<()>) {
+    records_while(source, unit, ctx, |number, line| each(number, line).map(|()| true));
+}
+
+/// The same, until `each` returns `Some(false)`. A file can have gigabytes after the
+/// record that says that nobody asked for it.
+pub fn records_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &str) -> Option<bool>) {
     let mut beside = Beside::new(source, unit, ctx);
-    records_of_many(source, unit, ctx, |number, line| {
+    lines_while(source, unit, ctx, |number, line| {
         ctx.hear(line, Spot::Line(number));
         beside.look(number, line);
         each(number, line)
@@ -729,8 +891,72 @@ pub fn records(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
     beside.hear(source, ctx);
 }
 
+/// Whether a file in a pack can be the transcript of a subagent. Tools put them in a
+/// folder of their own, and old versions beside the session. What `read` makes of it
+/// decides.
+fn is_subagent(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut above = path.ancestors().skip(1).filter(|a| a.file_name().is_some_and(|n| n != "."));
+    name.starts_with("agent-")
+        && name.ends_with(".jsonl")
+        && (above.clone().next().is_none() || above.any(|a| a.ends_with("subagents")))
+}
+
+/// Whether the transcript with this path, but without its ending, is checked with
+/// other conversations of the family. What lies beside it is checked there too.
+fn is_member(transcript: &Path, ctx: &Ctx) -> bool {
+    ["jsonl", "jsonl.zst", "jsonl.gz"].iter().any(|end| {
+        let mut path = transcript.as_os_str().to_owned();
+        path.push(".");
+        path.push(end);
+        ctx.is_checked(Path::new(&path))
+    })
+}
+
+/// Every file in a folder that nobody checks otherwise, with its name. The place can
+/// be a file too. That it does not exist is normal.
+fn files_below(source: &str, place: &Path, ctx: &Ctx) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    let mut add = |path: PathBuf| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        // A transcript can also be reached by a link.
+        let real = if path.is_symlink() { path.canonicalize().unwrap_or(path) } else { path };
+        if !ctx.is_checked(&real) {
+            out.push((real, name));
+        }
+    };
+    if place.is_file() {
+        add(place.to_owned());
+        return out;
+    }
+    let mut todo = vec![place.to_owned()];
+    while let Some(folder) = todo.pop() {
+        for name in names_in(source, &folder, ctx) {
+            if ctx.expired() {
+                return vec![];
+            }
+            let path = folder.join(&name);
+            match path.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => todo.push(path),
+                Ok(meta) if meta.is_file() || meta.is_symlink() && path.is_file() => add(path),
+                _ => ctx.warn(source, "a file beside a conversation cannot be read", Some(&path)),
+            }
+        }
+    }
+    out
+}
+
+fn hear_file(source: &str, path: &Path, spot: Spot, ctx: &Ctx) {
+    if !ctx.expired()
+        && let Some(bytes) = side_file(source, path, ctx)
+    {
+        ctx.hear(&String::from_utf8_lossy(&bytes), spot);
+        ctx.done(path);
+    }
+}
+
 /// The files in the folder beside a transcript that has its name. Tools put long
-/// results there. Only the exclusion list looks at them.
+/// results there. Only the rules look at them.
 struct Beside {
     /// The name of the folder, as a record would write it.
     folder: String,
@@ -740,24 +966,10 @@ struct Beside {
 
 impl Beside {
     fn new(source: &str, unit: &Unit, ctx: &Ctx) -> Self {
-        let mut files = Vec::new();
-        let mut todo = vec![unit.path.with_file_name(stem(&unit.path))];
-        if !ctx.listens() || todo[0] == unit.path {
-            todo.clear();
-        }
-        while let Some(folder) = todo.pop() {
-            for name in names_in(source, &folder, ctx) {
-                let path = folder.join(&name);
-                match path.symlink_metadata() {
-                    Ok(meta) if meta.is_dir() => todo.push(path),
-                    // The transcript of a subagent is a conversation of its own.
-                    Ok(meta) if meta.is_file() && name.starts_with("agent-") && name.contains(".jsonl") => {}
-                    Ok(meta) if meta.is_file() => files.push((path, name, None)),
-                    Ok(meta) if meta.is_symlink() && path.is_file() => files.push((path, name, None)),
-                    _ => ctx.warn(source, "a file beside a conversation cannot be read", Some(&path)),
-                }
-            }
-        }
+        let folder = unit.path.with_file_name(stem(&unit.path));
+        let is_there = ctx.checks() && unit.pack.is_none() && folder != unit.path;
+        let files = if is_there { files_below(source, &folder, ctx) } else { vec![] };
+        let files = files.into_iter().map(|(path, name)| (path, name, None)).collect();
         Self { folder: format!("{}/", stem(&unit.path)), files }
     }
 
@@ -771,9 +983,7 @@ impl Beside {
 
     fn hear(self, source: &str, ctx: &Ctx) {
         for (path, _, at) in self.files {
-            if let Some(bytes) = side_file(source, &path, ctx) {
-                ctx.hear(&String::from_utf8_lossy(&bytes), at.map_or(Spot::Whole, Spot::Line));
-            }
+            hear_file(source, &path, at.map_or(Spot::About, Spot::Line), ctx);
         }
     }
 }
@@ -781,6 +991,10 @@ impl Beside {
 /// The same for a file that holds several conversations. Here, `each` has to
 /// pass every line to `ctx.hear_about`, with the id of its conversation.
 pub fn records_of_many(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &str) -> Option<()>) {
+    lines_while(source, unit, ctx, |number, line| each(number, line).map(|()| true));
+}
+
+fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &str) -> Option<bool>) {
     let path = Some(unit.path.as_path());
     let open = unit.pack.as_ref().and_then(|p| p.open.clone());
     let opened = match open {
@@ -794,16 +1008,26 @@ pub fn records_of_many(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMu
         }
     };
     let (mut bad, mut long, mut half) = (0, 0, 0);
+    let mut is_empty = true;
     loop {
         if ctx.expired() {
             break;
         }
         match lines.next_line() {
-            Ok(None) => break,
+            Ok(None) => {
+                if is_empty {
+                    ctx.leave_out("it is empty, as a tool can leave it when nothing was said");
+                }
+                break;
+            }
             Ok(Some(Line::TooLong { .. })) => long += 1,
             Ok(Some(Line::Text { number, bytes, ended })) => {
-                if crate::json::with_record(bytes, |text| each(number, text)).is_none() {
-                    if ended { bad += 1 } else { half += 1 }
+                is_empty &= bytes.trim_ascii().is_empty();
+                match crate::json::with_record(bytes, |text| each(number, text)) {
+                    Some(true) => {}
+                    Some(false) => break,
+                    None if ended => bad += 1,
+                    None => half += 1,
                 }
             }
             Err(e) => {
@@ -820,6 +1044,7 @@ pub fn records_of_many(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMu
         // Nobody is still writing it, so this is damage.
         pack.fail();
     }
+    ctx.done(&unit.path);
     ctx.warn_many(source, "lines are not valid records and were skipped", path, bad);
     ctx.warn_many(source, "lines are longer than limits.line_mb and were skipped", path, long);
     ctx.warn_many(source, "last lines are unfinished, probably still being written", path, half);
@@ -852,7 +1077,7 @@ pub mod testing {
     /// Reads one root with one adapter. The conversations are sorted by id.
     /// Each warning is returned as `count message`.
     pub fn read_root(adapter: &dyn Adapter, root: &Path, ask: &Ask) -> (Vec<Conversation>, Vec<String>) {
-        let ctx = Ctx::new(Env { home: "/home/me".into(), ..Env::default() }, None);
+        let ctx = Ctx::new(Env { home: "/nowhere/me".into(), ..Env::default() }, None);
         let source = configured(&Settings::default(), &ctx.env).into_iter().find(|c| c.adapter.id() == adapter.id());
         let mut source = source.expect("the adapter is in builtin()");
         source.roots = vec![(root.to_owned(), Place::Default)];
@@ -867,10 +1092,10 @@ pub mod testing {
     /// Reads one root as the exclusion list does. Returns the conversations in
     /// which the word "Juniper Bay" was heard, and what was lost.
     pub fn listen_to(adapter: &dyn Adapter, root: &Path) -> (Vec<String>, Lost) {
-        let env = Env { home: "/home/me".into(), ..Env::default() };
+        let env = Env { home: "/nowhere/me".into(), ..Env::default() };
         let list = root.join("exclude.toml");
         std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]").unwrap();
-        let list = Arc::new(Exclusions::load(list.to_str().unwrap(), &env).unwrap());
+        let list = Arc::new(Exclusions::load(Some(list.to_str().unwrap()), None, &env).unwrap());
         let ctx = Ctx::new(env, None).quiet(Some(list.clone()));
         let mut source = configured(&Settings::default(), &ctx.env)
             .into_iter()

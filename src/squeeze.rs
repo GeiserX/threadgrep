@@ -2,6 +2,7 @@
 //! in lower case and without accents, with one form for letters that mean the
 //! same, such as wide letters, ligatures and letters in circles.
 
+use crate::{entities, json};
 use std::cell::RefCell;
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
@@ -127,14 +128,22 @@ pub fn entity_end(rest: &[u8]) -> Option<usize> {
 
 /// Squeezes a whole record at once, with its field names and punctuation. An
 /// error when it has an escape that only [`super::exclude`] resolves. The other
-/// value says whether two backslashes in a row came before a letter.
-fn record(text: &str, escapes: Escapes, out: &mut Vec<u8>) -> Result<bool, ()> {
+/// value says whether two backslashes in a row came before a letter. A text
+/// inside of which escapes have different depths or kinds has more readings than [`Escapes`]
+/// tells apart, so that is an error too.
+fn record(text: &str, is_json: bool, escapes: Escapes, out: &mut Vec<u8>) -> Result<bool, ()> {
     let bytes = text.as_bytes();
     let hex = |at: usize, len: usize| u32::from_str_radix(text.get(at..at + len)?, 16).ok();
-    // `&` and `%` as they are, or as the escape that some programs write.
-    let is_entity = |at: usize| entity_end(&bytes[at.min(bytes.len())..]).is_some();
-    let is_code = |at: usize| hex(at, 2).is_some();
-    let (mut at, mut doubled) = (0, false);
+    // The parts of an entity can have backslashes in front, which go away first. A
+    // number and some names need no `;`.
+    let is_entity = |at: usize| {
+        let mut rest = bytes[at..].iter().filter(|b| **b != b'\\').peekable();
+        rest.peek() == Some(&&b'#')
+            || rest.find(|b| !b.is_ascii_alphanumeric() && **b != b'#') == Some(&b';')
+            || text.get(at..).is_some_and(|rest| entities::open(rest).is_some())
+    };
+    let is_code = |at: usize| hex(at, 2).is_some() || bytes.get(at) == Some(&b'u') && hex(at + 1, 4).is_some();
+    let (mut at, mut depth, mut doubled) = (0, None, false);
     loop {
         at += plain(&bytes[at..], out);
         let Some(b) = bytes.get(at) else { return Ok(doubled) };
@@ -145,6 +154,12 @@ fn record(text: &str, escapes: Escapes, out: &mut Vec<u8>) -> Result<bool, ()> {
             b'\\' => {
                 let run = bytes[at..].iter().take_while(|b| **b == b'\\').count();
                 at += run;
+                // A string with an escape that JSON does not have is compared as it is.
+                let next = bytes.get(at).copied().unwrap_or(b' ');
+                let is_valid = b"\"/bfnrt".contains(&next) || next == b'u' && hex(at + 1, 4).is_some();
+                if is_json && run % 2 == 1 && !is_valid {
+                    return Err(());
+                }
                 let (len, char) = match bytes.get(at) {
                     Some(b'n' | b't' | b'r' | b'b' | b'f') => (1, ' '),
                     Some(code @ (b'u' | b'x')) => {
@@ -161,6 +176,12 @@ fn record(text: &str, escapes: Escapes, out: &mut Vec<u8>) -> Result<bool, ()> {
                     _ => continue,
                 };
                 doubled |= run > 1;
+                // JSON itself takes away one level.
+                let inside = if is_json { run / 2 } else { run };
+                let kind = (inside, len > 1);
+                if inside > 0 && *depth.get_or_insert(kind) != kind {
+                    return Err(());
+                }
                 let is_escape = match escapes {
                     Escapes::Drop => true,
                     // JSON has no `\x`.
@@ -190,13 +211,13 @@ pub fn may_have(text: &str, is_json: bool, words: &[&memchr::memmem::Finder]) ->
     SPARE.with_borrow_mut(|out| {
         let mut has = |escapes| {
             out.clear();
-            let doubled = record(text, escapes, out)?;
+            let doubled = record(text, is_json, escapes, out)?;
             if words.iter().any(|w| w.find(out).is_some()) { Err(()) } else { Ok(doubled) }
         };
         let first = has(Escapes::Drop);
         match first {
             Err(()) => true,
-            Ok(false) if is_json => false,
+            Ok(false) if is_json => json::has_raw_control(text),
             Ok(_) => has(if is_json { Escapes::Json } else { Escapes::Keep }).is_err(),
         }
     })

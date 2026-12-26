@@ -575,34 +575,23 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
 
     /// With strict mode and a list of names, a caller cannot tell a store with
-    /// hidden conversations from one without them, except by the one number that is
-    /// the same for every request.
+    /// hidden conversations from one without them.
     #[test]
     fn nothing_tells_that_a_hidden_conversation_exists(talks in talks()) {
         let (full, clean) = (site(), site());
         build(&full, &talks, true);
         build(&clean, &talks, false);
         let (a, b) = (full.write("list.toml", LIST), clean.write("list.toml", LIST));
-        let mut left_out = std::collections::BTreeSet::new();
         for more in [json!({}), json!({"queries": ["Juniper Bay"]}), json!({"queries": ["zeppelin"]})] {
-            let mut answers = [(&full, &a), (&clean, &b)].map(|(s, list)| {
+            let answers = [(&full, &a), (&clean, &b)].map(|(s, list)| {
                 let v = s.home.serve(&["--strict", "--exclude-file", list], &search(more.clone())).0;
                 // Each home folder has a path and a time of its own.
                 let text = v.to_string().replace(&s.shop, "SHOP");
                 serde_json::from_str::<Value>(&text).unwrap()
             });
-            left_out.insert(answers[0]["search"]["searched"]["excluded"].as_u64());
-            for v in &mut answers {
-                let searched = v["search"]["searched"].as_object_mut().unwrap();
-                // Of what only the tool text hides, the totals still hold the number.
-                for key in ["excluded", "conversations", "messages", "sources", "warnings"] {
-                    searched.remove(key);
-                }
-            }
             prop_assert!(!answers[0].to_string().to_lowercase().contains("juniper"), "{:#}", answers[0]);
             prop_assert_eq!(&answers[0], &answers[1], "{}", more);
         }
-        prop_assert_eq!(left_out.len(), 1);
         for i in (0..talks.len()).filter(|i| is_hidden(&talks, *i)) {
             for id in [format!("claude:c{i}"), format!("claude:agent-c{i}"), format!("t3code:c{i}")] {
                 let args = ["--strict", "--exclude-file", &a];

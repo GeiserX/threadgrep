@@ -1,0 +1,843 @@
+# Queries where the remembered word appears ONLY in the workspace folder
+# (project/repo directory path), never in the visible messages or title.
+# 30 tune + 30 held-out = 60 distinct conversations.
+
+[[scenario]]
+id = "fn-atlas"
+class = "folder_name"
+split = "tune"
+folder = "atlas-geo-tiler"
+title = "Tile cache fills up too fast"
+messages = [
+  "The map tile cache hit 95% disk usage in two days.",
+  "High-zoom tiles were cached forever even when viewed once. I added an LRU cap of 20 GB.",
+  "Any drop in hit rate?",
+  "Still above 92%.",
+]
+query = "atlas-geo-tiler"
+
+[[scenario]]
+id = "fn-quartz"
+class = "folder_name"
+split = "held-out"
+folder = "quartz-pdf-stamp"
+title = "Watermark overlaps page footer"
+messages = [
+  "The diagonal watermark overlaps the page number on landscape sheets.",
+  "I moved the watermark anchor to the center of the media box instead of a fixed offset.",
+  "Looks good on A4 and Letter?",
+  "Checked both orientations.",
+]
+query = "quartz-pdf-stamp"
+
+[[scenario]]
+id = "fn-kestrel"
+class = "folder_name"
+split = "tune"
+folder = "kestrel-mail-relay"
+title = "Bounce notifications dropped silently"
+messages = [
+  "Hard bounces from the relay stopped updating the suppression list.",
+  "The parser expected lowercase header names while the provider sends title case. Normalized the keys.",
+  "Backfilled the missed ones?",
+  "Yes, 47 addresses added.",
+]
+query = "kestrel-mail-relay"
+
+[[scenario]]
+id = "fn-cobalt"
+class = "folder_name"
+split = "held-out"
+folder = "cobalt-feed-ingest"
+title = "Duplicate items after feed timeout"
+messages = [
+  "Whenever a feed fetch times out halfway, the next run inserts duplicate items.",
+  "I added a unique index on the external item hash and switched inserts to upsert.",
+  "Cleaned existing duplicates?",
+  "Removed 310 duplicate rows.",
+]
+query = "cobalt-feed-ingest"
+
+[[scenario]]
+id = "fn-beryl"
+class = "folder_name"
+split = "tune"
+folder = "beryl-voice-notes"
+title = "Audio upload cuts off after 60 seconds"
+messages = [
+  "Longer voice memos are truncated right at one minute.",
+  "The upload gateway had a 60-second body timeout. Raised it to 300 seconds and enabled chunked streaming.",
+  "Tested a three-minute clip?",
+  "Uploaded cleanly.",
+]
+query = "beryl-voice-notes"
+
+[[scenario]]
+id = "fn-topaz"
+class = "folder_name"
+split = "held-out"
+folder = "topaz-label-print"
+title = "Thermal printer skips every second sticker"
+messages = [
+  "The warehouse thermal printer feeds a blank label between every printed one.",
+  "The label height was off by 2 mm so the gap sensor missed the first mark. Calibrated the template.",
+  "Printed a test roll?",
+  "Twenty labels in a row aligned cleanly.",
+]
+query = "topaz-label-print"
+
+[[scenario]]
+id = "fn-onyx"
+class = "folder_name"
+split = "tune"
+folder = "onyx-metrics-sink"
+title = "Memory climbs during traffic spikes"
+messages = [
+  "The collector process grows to 4 GB whenever traffic doubles.",
+  "The ring buffer never shrank after a burst. Added a bounded channel with backpressure.",
+  "Memory steady now?",
+  "Stays under 450 MB under load.",
+]
+query = "onyx-metrics-sink"
+
+[[scenario]]
+id = "fn-flint"
+class = "folder_name"
+split = "held-out"
+folder = "flint-search-eval"
+title = "Slow startup when loading synonyms"
+messages = [
+  "Starting the worker takes twelve seconds before it accepts requests.",
+  "The synonym file was parsed with a slow regex per line. Switched to a single split pass.",
+  "How fast now?",
+  "Under 180 milliseconds.",
+]
+query = "flint-search-eval"
+
+[[scenario]]
+id = "fn-amber"
+class = "folder_name"
+split = "tune"
+folder = "amber-payroll-sync"
+title = "Overtime hours rounded down"
+messages = [
+  "Weekly timesheets rounded 37.75 hours down to 37 before payout.",
+  "Replaced integer floor with quarter-hour rounding and added a unit test.",
+  "Recalculated this week?",
+  "All 62 timesheets match.",
+]
+query = "amber-payroll-sync"
+
+[[scenario]]
+id = "fn-basalt"
+class = "folder_name"
+split = "held-out"
+folder = "basalt-backup-vault"
+title = "Snapshot prune kept deleted tenants"
+messages = [
+  "Archived snapshots from deleted workspaces stayed on disk past 90 days.",
+  "The retention sweep only iterated active workspace IDs. Switched to scanning the storage prefix directly.",
+  "Space reclaimed?",
+  "Freed 140 GB.",
+]
+query = "basalt-backup-vault"
+
+[[scenario]]
+id = "fn-cedar"
+class = "folder_name"
+split = "tune"
+folder = "cedar-doc-signer"
+title = "Multi-page contracts missed initials"
+messages = [
+  "Signed agreements only placed initials on the final page instead of every sheet.",
+  "Looped over all pages before flattening annotations.",
+  "Tested on a 12-page contract?",
+  "Initials appear on all 12 pages.",
+]
+query = "cedar-doc-signer"
+
+[[scenario]]
+id = "fn-delta"
+class = "folder_name"
+split = "held-out"
+folder = "delta-price-crawler"
+title = "Scraper stopped on HTTP 308 redirect"
+messages = [
+  "Three supplier catalogs stopped updating this week.",
+  "The HTTP client followed 301 and 302 but not 308 permanent redirects. Enabled 308 handling.",
+  "All three synced?",
+  "Fetched cleanly.",
+]
+query = "delta-price-crawler"
+
+[[scenario]]
+id = "fn-ember"
+class = "folder_name"
+split = "tune"
+folder = "ember-alert-router"
+title = "Weekend pages went to weekday shift"
+messages = [
+  "Saturday incidents paged the Monday engineer instead of the weekend rotation.",
+  "The schedule evaluated weekday numbers in UTC while shifts start in local time. Aligned the timezone.",
+  "Checked next Saturday?",
+  "Routes to the right on-call person.",
+]
+query = "ember-alert-router"
+
+[[scenario]]
+id = "fn-fjord"
+class = "folder_name"
+split = "held-out"
+folder = "fjord-media-proxy"
+title = "Animated WebP thumbnails froze on frame one"
+messages = [
+  "Resized animated previews turned into static images.",
+  "Passed the multi-frame flag to the image decoder when input has animation.",
+  "Still fast?",
+  "Under 90 ms per thumbnail.",
+]
+query = "fjord-media-proxy"
+
+[[scenario]]
+id = "fn-garnet"
+class = "folder_name"
+split = "tune"
+folder = "garnet-ledger-audit"
+title = "Audit export missed voided entries"
+messages = [
+  "The auditor asked why voided journal entries were absent from the annual file.",
+  "The query filtered status equals posted. Included voided rows with their reversal timestamp.",
+  "Totals still balance?",
+  "Net sum is identical.",
+]
+query = "garnet-ledger-audit"
+
+[[scenario]]
+id = "fn-hazel"
+class = "folder_name"
+split = "held-out"
+folder = "hazel-chat-bridge"
+title = "Thread replies posted to main channel"
+messages = [
+  "Bridged replies appeared in the main room instead of nested under the parent post.",
+  "Forwarded the parent thread timestamp in the outbound payload.",
+  "Nested properly now?",
+  "Verified in both directions.",
+]
+query = "hazel-chat-bridge"
+
+[[scenario]]
+id = "fn-indigo"
+class = "folder_name"
+split = "tune"
+folder = "indigo-oauth-broker"
+title = "Refresh token rejected after scope change"
+messages = [
+  "Adding a new read scope invalidated existing desktop sessions.",
+  "Kept previous scope grants valid until explicit re-consent instead of revoking on mismatch.",
+  "Existing users stayed logged in?",
+  "Zero forced sign-outs.",
+]
+query = "indigo-oauth-broker"
+
+[[scenario]]
+id = "fn-jasper"
+class = "folder_name"
+split = "held-out"
+folder = "jasper-fleet-agent"
+title = "Telemetry agent retried offline for days"
+messages = [
+  "Laptops coming back from travel uploaded a huge burst of stale metrics.",
+  "Capped the local spool buffer to 24 hours and dropped older samples first.",
+  "Spool size bounded?",
+  "Never exceeds 10 MB.",
+]
+query = "jasper-fleet-agent"
+
+[[scenario]]
+id = "fn-lapis"
+class = "folder_name"
+split = "tune"
+folder = "lapis-dns-updater"
+title = "Dynamic IP update failed on IPv6"
+messages = [
+  "Home office dynamic DNS stopped updating after the ISP enabled dual-stack.",
+  "Forced IPv4 when querying the public address endpoint so the A record gets an IPv4 value.",
+  "Updated cleanly?",
+  "Record matches now.",
+]
+query = "lapis-dns-updater"
+
+[[scenario]]
+id = "fn-maple"
+class = "folder_name"
+split = "held-out"
+folder = "maple-quote-builder"
+title = "Discount stacked above 100 percent"
+messages = [
+  "Combining a promo code and partner tier produced a negative quote total.",
+  "Clamped the final discount at the subtotal and blocked stacking two percentage rules.",
+  "Regression test added?",
+  "Added four boundary cases.",
+]
+query = "maple-quote-builder"
+
+[[scenario]]
+id = "fn-nickel"
+class = "folder_name"
+split = "tune"
+folder = "nickel-ci-janitor"
+title = "Stale preview environments stayed alive"
+messages = [
+  "Closed pull requests left 19 preview namespaces running all month.",
+  "The webhook handler only listened for merged events, not closed without merge. Handled both.",
+  "Cleaned up the 19 old ones?",
+  "All 19 removed.",
+]
+query = "nickel-ci-janitor"
+
+[[scenario]]
+id = "fn-opal"
+class = "folder_name"
+split = "held-out"
+folder = "opal-schema-diff"
+title = "Diff tool flagged identical default expressions"
+messages = [
+  "Schema comparison reported a drift on every run even with no changes.",
+  "Postgres normalizes type casts in default expressions. Canonicalized both sides before comparing.",
+  "Clean diff now?",
+  "Zero false drift.",
+]
+query = "opal-schema-diff"
+
+[[scenario]]
+id = "fn-pebble"
+class = "folder_name"
+split = "tune"
+folder = "pebble-form-wizard"
+title = "Back button erased step two inputs"
+messages = [
+  "Clicking Previous on step three cleared every checkbox from step two.",
+  "Persisted draft state in the step store on blur instead of only on Next.",
+  "Works across all four steps?",
+  "Verified back and forth.",
+]
+query = "pebble-form-wizard"
+
+[[scenario]]
+id = "fn-raven"
+class = "folder_name"
+split = "held-out"
+folder = "raven-log-scrubber"
+title = "Bearer tokens leaked in debug traces"
+messages = [
+  "Staging traces still showed Authorization headers when debug mode was enabled.",
+  "Moved header redaction ahead of the debug logger hook.",
+  "Checked recent traces?",
+  "All tokens replaced with redacted markers.",
+]
+query = "raven-log-scrubber"
+
+[[scenario]]
+id = "fn-saffron"
+class = "folder_name"
+split = "tune"
+folder = "saffron-menu-sync"
+title = "Sold-out dishes stayed orderable"
+messages = [
+  "Items marked out of stock in the POS remained visible online for 15 minutes.",
+  "Invalidated the item cache immediately when the inventory webhook arrives.",
+  "Updates in real time now?",
+  "Under two seconds.",
+]
+query = "saffron-menu-sync"
+
+[[scenario]]
+id = "fn-timber"
+class = "folder_name"
+split = "held-out"
+folder = "timber-log-archiver"
+title = "Compressed bundles missed midnight hour"
+messages = [
+  "The daily archive skipped events written between 23:55 and 00:00.",
+  "Used an exclusive upper bound on the previous day instead of truncating at 23:55.",
+  "Backfilled last week?",
+  "All seven days complete.",
+]
+query = "timber-log-archiver"
+
+[[scenario]]
+id = "fn-umber"
+class = "folder_name"
+split = "tune"
+folder = "umber-doc-indexer"
+title = "Code blocks polluted search snippets"
+messages = [
+  "Search previews showed raw minified JSON instead of surrounding paragraphs.",
+  "Stripped fenced code blocks when building display excerpts while keeping them searchable.",
+  "Snippets readable now?",
+  "Much cleaner.",
+]
+query = "umber-doc-indexer"
+
+[[scenario]]
+id = "fn-velvet"
+class = "folder_name"
+split = "held-out"
+folder = "velvet-theme-studio"
+title = "Contrast checker ignored alpha channel"
+messages = [
+  "Semi-transparent text passed WCAG checks even when unreadable on dark cards.",
+  "Composited the foreground alpha over the background color before computing luminance.",
+  "Catches low-opacity text now?",
+  "Flagged six buttons immediately.",
+]
+query = "velvet-theme-studio"
+
+[[scenario]]
+id = "fn-willow"
+class = "folder_name"
+split = "tune"
+folder = "willow-cron-runner"
+title = "Missed jobs all fired at once after outage"
+messages = [
+  "After a two-hour maintenance window, 24 missed runs triggered simultaneously.",
+  "Added a coalesce policy so missed ticks collapse into a single catch-up run.",
+  "Tested with a simulated pause?",
+  "Ran once on recovery.",
+]
+query = "willow-cron-runner"
+
+[[scenario]]
+id = "fn-zircon"
+class = "folder_name"
+split = "held-out"
+folder = "zircon-rate-guard"
+title = "Allowlist ignored CIDR ranges"
+messages = [
+  "Adding a /24 subnet to the allowlist had no effect; only single IPs matched.",
+  "Parsed entries as IP networks and matched by containment.",
+  "Works for /24 and /32?",
+  "Both match cleanly.",
+]
+query = "zircon-rate-guard"
+
+[[scenario]]
+id = "fn-acorn"
+class = "folder_name"
+split = "tune"
+folder = "acorn-invoice-ocr"
+title = "Rotated scans returned empty totals"
+messages = [
+  "Sideways phone photos of receipts came back blank.",
+  "Added an EXIF orientation pass before running text extraction.",
+  "Accuracy improved?",
+  "Read 19 of 20 rotated samples.",
+]
+query = "acorn-invoice-ocr"
+
+[[scenario]]
+id = "fn-birch"
+class = "folder_name"
+split = "held-out"
+folder = "birch-feature-flags"
+title = "Flag rollout skewed toward new accounts"
+messages = [
+  "A 10% rollout hit 40% of recent signups because IDs were sequential.",
+  "Hashed the user ID with the flag key using FNV-1a before taking modulo 100.",
+  "Even distribution now?",
+  "10.1% across all cohorts.",
+]
+query = "birch-feature-flags"
+
+[[scenario]]
+id = "fn-coral"
+class = "folder_name"
+split = "tune"
+folder = "coral-webhook-sim"
+title = "Replay tool sent wrong content type"
+messages = [
+  "Replaying captured hooks failed because the receiver saw text/plain.",
+  "Preserved the original Content-Type header in the recorded fixture.",
+  "Receiver accepts replays now?",
+  "All 15 fixtures return 200.",
+]
+query = "coral-webhook-sim"
+
+[[scenario]]
+id = "fn-dune"
+class = "folder_name"
+split = "held-out"
+folder = "dune-cache-warmer"
+title = "Warmer overwhelmed origin during deploy"
+messages = [
+  "Pre-warming 500 pages after deploy spiked origin CPU to 100%.",
+  "Limited concurrency to 4 workers with a 50 ms pause between requests.",
+  "Origin stayed calm?",
+  "CPU peaked at 28%.",
+]
+query = "dune-cache-warmer"
+
+[[scenario]]
+id = "fn-elm"
+class = "folder_name"
+split = "tune"
+folder = "elm-audit-viewer"
+title = "Filter by actor reset on page two"
+messages = [
+  "Clicking next page dropped the selected user filter.",
+  "Preserved existing query parameters when building pagination links.",
+  "Pagination keeps filters?",
+  "Checked across five pages.",
+]
+query = "elm-audit-viewer"
+
+[[scenario]]
+id = "fn-fern"
+class = "folder_name"
+split = "held-out"
+folder = "fern-csv-importer"
+title = "Trailing spaces broke email deduplication"
+messages = [
+  "Importing a spreadsheet created duplicate contacts when an email had a trailing space.",
+  "Trimmed whitespace and lowercased emails before checking uniqueness.",
+  "Cleaned existing duplicates?",
+  "Merged 84 pairs.",
+]
+query = "fern-csv-importer"
+
+[[scenario]]
+id = "fn-grove"
+class = "folder_name"
+split = "tune"
+folder = "grove-asset-cdn"
+title = "Fonts blocked by missing CORS header"
+messages = [
+  "Custom webfonts failed to load on the marketing domain.",
+  "Added Access-Control-Allow-Origin for woff2 files in the bucket response rules.",
+  "Loads in Firefox too?",
+  "Confirmed in all browsers.",
+]
+query = "grove-asset-cdn"
+
+[[scenario]]
+id = "fn-harbor"
+class = "folder_name"
+split = "held-out"
+folder = "harbor-docker-prune"
+title = "Cleanup deleted currently running base image"
+messages = [
+  "Nightly image cleanup removed layers still needed by warm builds.",
+  "Restricted pruning to images unused for more than 72 hours.",
+  "Warm builds stay cached?",
+  "Build time stayed at 40 seconds.",
+]
+query = "harbor-docker-prune"
+
+[[scenario]]
+id = "fn-ivory"
+class = "folder_name"
+split = "tune"
+folder = "ivory-pdf-merger"
+title = "Merged booklet dropped bookmarks"
+messages = [
+  "Combining chapter files erased the outline table of contents.",
+  "Offset bookmark page numbers by each chapter's starting page while merging.",
+  "Outline links jump correctly?",
+  "Checked all 18 chapters.",
+]
+query = "ivory-pdf-merger"
+
+[[scenario]]
+id = "fn-jade"
+class = "folder_name"
+split = "held-out"
+folder = "jade-health-board"
+title = "Status page stayed green during DB outage"
+messages = [
+  "The public status check returned 200 even when the database was unreachable.",
+  "Added a lightweight SELECT 1 check with a 2-second timeout to the readiness endpoint.",
+  "Reports degraded properly?",
+  "Switched to red in three seconds during the drill.",
+]
+query = "jade-health-board"
+
+[[scenario]]
+id = "fn-kelp"
+class = "folder_name"
+split = "tune"
+folder = "kelp-media-transcode"
+title = "Audio drifted out of sync on 4K clips"
+messages = [
+  "Long 4K videos had a half-second audio lag by the end.",
+  "Forced constant frame rate output and resampled audio timestamps during transcoding.",
+  "Synced on a 20-minute clip?",
+  "Dead on at the end.",
+]
+query = "kelp-media-transcode"
+
+[[scenario]]
+id = "fn-larch"
+class = "folder_name"
+split = "held-out"
+folder = "larch-secrets-sync"
+title = "Rotated key took an hour to propagate"
+messages = [
+  "Services kept using the old secret for 60 minutes after rotation.",
+  "Lowered the sync controller poll interval to 2 minutes and triggered an immediate refresh on version change.",
+  "Propagates fast now?",
+  "Under 90 seconds across all pods.",
+]
+query = "larch-secrets-sync"
+
+[[scenario]]
+id = "fn-moss"
+class = "folder_name"
+split = "tune"
+folder = "moss-link-checker"
+title = "Checker flagged valid anchor links"
+messages = [
+  "Documentation CI failed on valid heading anchors containing hyphens.",
+  "Matched the slug generator's punctuation stripping rule.",
+  "Zero false positives now?",
+  "All 120 docs pages pass.",
+]
+query = "moss-link-checker"
+
+[[scenario]]
+id = "fn-nectar"
+class = "folder_name"
+split = "held-out"
+folder = "nectar-sms-gateway"
+title = "Long verification codes split into two texts"
+messages = [
+  "Spanish OTP messages split into two SMS segments because of accented letters.",
+  "Switched the template to GSM-7 safe characters to stay within one segment.",
+  "Cost dropped?",
+  "Cut SMS segment count in half.",
+]
+query = "nectar-sms-gateway"
+
+[[scenario]]
+id = "fn-olive"
+class = "folder_name"
+split = "tune"
+folder = "olive-stock-alerts"
+title = "Low-stock alert sent at 3 AM"
+messages = [
+  "Store managers got low-stock alerts in the middle of the night.",
+  "Queued non-urgent alerts during quiet hours and delivered a single digest at 08:00 local time.",
+  "Managers happy?",
+  "No more night pings.",
+]
+query = "olive-stock-alerts"
+
+[[scenario]]
+id = "fn-pine"
+class = "folder_name"
+split = "held-out"
+folder = "pine-backup-verify"
+title = "Restore drill failed on large blobs"
+messages = [
+  "Monthly restore verification timed out unpacking the attachments archive.",
+  "Streamed decompression directly to disk instead of buffering in temp memory.",
+  "Completed within budget?",
+  "Finished in 14 minutes.",
+]
+query = "pine-backup-verify"
+
+[[scenario]]
+id = "fn-reed"
+class = "folder_name"
+split = "tune"
+folder = "reed-email-parser"
+title = "Quoted replies duplicated ticket body"
+messages = [
+  "Inbound email replies appended the entire previous thread into the ticket comment.",
+  "Trimmed lines starting at the standard reply quote marker.",
+  "Comments clean now?",
+  "Shows only the new reply.",
+]
+query = "reed-email-parser"
+
+[[scenario]]
+id = "fn-slate"
+class = "folder_name"
+split = "held-out"
+folder = "slate-db-seeder"
+title = "Local seed script was not idempotent"
+messages = [
+  "Running the seed script a second time crashed on duplicate primary keys.",
+  "Changed inserts to ON CONFLICT DO NOTHING.",
+  "Safe to re-run?",
+  "Ran three times in a row cleanly.",
+]
+query = "slate-db-seeder"
+
+[[scenario]]
+id = "fn-thyme"
+class = "folder_name"
+split = "tune"
+folder = "thyme-recipe-api"
+title = "Unit conversion lost fraction precision"
+messages = [
+  "Scaling a recipe by three turned 1/3 cup into 0.99 cups.",
+  "Stored ingredient quantities as exact rational fractions until display formatting.",
+  "Displays 1 cup cleanly?",
+  "Exact across all scaling factors.",
+]
+query = "thyme-recipe-api"
+
+[[scenario]]
+id = "fn-vortex"
+class = "folder_name"
+split = "held-out"
+folder = "vortex-job-queue"
+title = "Priority jobs starved behind bulk imports"
+messages = [
+  "Password reset emails waited ten minutes behind a bulk CSV import.",
+  "Split high-priority notifications into their own dedicated worker queue.",
+  "Delivery time now?",
+  "Under one second.",
+]
+query = "vortex-job-queue"
+
+[[scenario]]
+id = "fn-walnut"
+class = "folder_name"
+split = "tune"
+folder = "walnut-cost-report"
+title = "Untagged cloud instances missed in summary"
+messages = [
+  "Monthly cloud spend report undercounted total spend by 12%.",
+  "Grouped resources without a team tag under an explicit untagged bucket instead of dropping them.",
+  "Matches the invoice now?",
+  "Within a few cents.",
+]
+query = "walnut-cost-report"
+
+[[scenario]]
+id = "fn-yarrow"
+class = "folder_name"
+split = "held-out"
+folder = "yarrow-form-spam"
+title = "Contact form flooded by bots overnight"
+messages = [
+  "Support inbox got 400 spam submissions from the public contact form.",
+  "Added a hidden honeypot field and a 3-second minimum submit timer.",
+  "Spam stopped?",
+  "Down to zero today.",
+]
+query = "yarrow-form-spam"
+
+[[scenario]]
+id = "fn-alder"
+class = "folder_name"
+split = "tune"
+folder = "alder-git-hooks"
+title = "Pre-commit hook broke on spaces in filenames"
+messages = [
+  "Committing a document with a space in its name failed in the lint hook.",
+  "Switched the file loop to NUL-delimited xargs -0.",
+  "Handles spaces now?",
+  "Tested with several spaced paths.",
+]
+query = "alder-git-hooks"
+
+[[scenario]]
+id = "fn-breeze"
+class = "folder_name"
+split = "held-out"
+folder = "breeze-map-pins"
+title = "Cluster pins jittered while zooming"
+messages = [
+  "Map markers jumped around slightly on every zoom step.",
+  "Snapped cluster centroids to a deterministic grid cell.",
+  "Smooth zoom now?",
+  "No more jitter.",
+]
+query = "breeze-map-pins"
+
+[[scenario]]
+id = "fn-clover"
+class = "folder_name"
+split = "tune"
+folder = "clover-tax-rates"
+title = "EU VAT lookup timed out during checkout"
+messages = [
+  "Validating a business VAT number blocked checkout for 15 seconds when the EU service was slow.",
+  "Cached valid VAT numbers for 24 hours and added a 3-second timeout with async recheck.",
+  "Checkout fast again?",
+  "P95 back under 400 ms.",
+]
+query = "clover-tax-rates"
+
+[[scenario]]
+id = "fn-drift"
+class = "folder_name"
+split = "held-out"
+folder = "drift-env-check"
+title = "Missing env var crashed only at runtime"
+messages = [
+  "Production failed ten minutes after boot when a rare code path read an unset variable.",
+  "Validated all required environment variables at startup before binding the port.",
+  "Fails fast now?",
+  "Exits immediately with the missing key name.",
+]
+query = "drift-env-check"
+
+[[scenario]]
+id = "fn-fennel"
+class = "folder_name"
+split = "tune"
+folder = "fennel-es-facturas"
+title = "Numeración de abonos saltaba números"
+messages = [
+  "Al cancelar un borrador de factura rectificativa se consumía un número de la serie.",
+  "Asignado el número definitivo solo al emitir, nunca en estado borrador.",
+  "¿Sin huecos ahora?",
+  "Secuencia continua comprobada.",
+]
+query = "fennel-es-facturas"
+
+[[scenario]]
+id = "fn-gorse"
+class = "folder_name"
+split = "held-out"
+folder = "gorse-es-envios"
+title = "Etiquetas de envío cortaban direcciones largas"
+messages = [
+  "Las calles de más de 40 caracteres se truncaban en la pegatina del paquete.",
+  "Dividida la dirección automáticamente en dos líneas antes de generar la etiqueta.",
+  "¿Probado con direcciones reales?",
+  "Se leen enteras.",
+]
+query = "gorse-es-envios"
+
+[[scenario]]
+id = "fn-heath"
+class = "folder_name"
+split = "tune"
+folder = "heath-es-turnos"
+title = "Cambio de hora duplicó un turno nocturno"
+messages = [
+  "En el cambio al horario de invierno el turno de noche contó una hora de menos.",
+  "Calculada la duración en segundos UTC en lugar de restar horas locales.",
+  "¿Funciona en primavera y otoño?",
+  "Probado con ambos cambios.",
+]
+query = "heath-es-turnos"
+
+[[scenario]]
+id = "fn-juniper"
+class = "folder_name"
+split = "held-out"
+folder = "juniper-es-reservas"
+title = "Dos clientes reservaron la misma sala"
+messages = [
+  "Dos personas reservaron la misma sala a la misma hora al pulsar a la vez.",
+  "Añadida una restricción de exclusión por rango de horas en Postgres.",
+  "¿Bloquea solapamientos?",
+  "El segundo intento recibe aviso de conflicto.",
+]
+query = "juniper-es-reservas"

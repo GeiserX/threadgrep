@@ -86,6 +86,23 @@ pub fn compose(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// The text in Unicode form NFKC, with wide letters, ligatures and the like as plain ones.
+///
+/// An ASCII character never changes and never joins what is before it. So only the
+/// others are looked up, each with the ASCII character that a mark can follow.
+pub fn plain_letters(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(first) = rest.bytes().position(|b| !b.is_ascii()) {
+        let from = first.saturating_sub(1);
+        let len = rest[first..].bytes().position(|b| b.is_ascii()).unwrap_or(rest.len() - first);
+        out.push_str(&rest[..from]);
+        out.extend(rest[from..first + len].nfkc());
+        rest = &rest[first + len..];
+    }
+    out + rest
+}
+
 /// The form in which wordings and messages are compared.
 pub fn normalize(text: &str, fold: bool) -> String {
     if text.is_ascii() {
@@ -673,6 +690,11 @@ mod tests {
         #[test]
         fn cleaned_text_has_no_control_characters(s in any::<String>()) {
             prop_assert!(clean(&s).chars().all(|c| !c.is_control() || c == '\n' || c == '\t'));
+        }
+
+        #[test]
+        fn plain_letters_are_the_whole_form_of_unicode(s in "([a-c;< ]|[éﬁＡ①가ᄀ각\u{301}\u{338}\u{308}…😀]|\\PC){0,30}") {
+            prop_assert_eq!(plain_letters(&s), s.nfkc().collect::<String>());
         }
 
         #[test]

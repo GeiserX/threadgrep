@@ -1,7 +1,7 @@
 //! Asks other computers over ssh.
 
-use crate::config::{Host, Settings};
-use crate::context::Warning;
+use crate::config::{Host, Scoring, Settings};
+use crate::context::{Env, Warning};
 use crate::model::Resume;
 use crate::protocol::{ArchiveRoot, Code, Failure, Request, Response, VERSION};
 use crate::text;
@@ -21,12 +21,14 @@ fn command(settings: &Settings, host: &Host, jump: Option<&str>, alias: &str, ow
         c.args(["-J", jump]);
     }
     c.arg("--").arg(alias);
-    c.arg(format!("{} serve{}", host.command, if own_archives { " --allow-caller-roots" } else { "" }));
+    let roots = if own_archives { " --allow-caller-roots" } else { "" };
+    let rules = if host.rules.is_some() { " --allow-caller-rules" } else { "" };
+    c.arg(format!("{} serve{roots}{rules}", host.command));
     c
 }
 
 /// Sends one request to a host and returns its answer, or why there is none.
-pub fn ask(settings: &Settings, host: &Host, request: &Request) -> Result<Response, Failure> {
+pub fn ask(settings: &Settings, env: &Env, host: &Host, request: &Request) -> Result<Response, Failure> {
     let seconds = host.timeout_seconds.unwrap_or(settings.ssh.timeout_seconds);
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let max = settings.limits.answer_mb << 20;
@@ -45,7 +47,22 @@ pub fn ask(settings: &Settings, host: &Host, request: &Request) -> Result<Respon
     } else if let Some(s) = &mut request.show {
         (s.archives, s.seconds) = (archives, far);
     }
-    let body = serde_json::to_vec(&request).map_err(|e| Failure::new(Code::Broken, e.to_string()))?;
+    // Without the rules that it needs, this host is not asked at all.
+    if let Some(path) = &host.rules {
+        let rules = crate::logins::read_list(&env.expand(path));
+        request.rules =
+            Some(rules.map_err(|e| Failure::new(Code::Broken, format!("rules of this host: {path}: {e}")))?);
+    }
+    // Older hosts reject unknown fields. Let each host use its default
+    // unless the caller asked for a different weight.
+    let mut body = serde_json::to_value(&request).map_err(|e| Failure::new(Code::Broken, e.to_string()))?;
+    if let Some(search) = &request.search
+        && search.scoring.context_weight == Scoring::default().context_weight
+        && let Some(scoring) = body["search"]["scoring"].as_object_mut()
+    {
+        scoring.remove("context_weight");
+    }
+    let body = serde_json::to_vec(&body).map_err(|e| Failure::new(Code::Broken, e.to_string()))?;
     let mut why = String::from("no ssh name to try");
     // The name of another entry stands for the ssh names of that entry.
     let jumps: Vec<Option<&str>> = match host.via.as_deref() {
@@ -214,22 +231,21 @@ fn exchange(mut command: Command, body: &[u8], deadline: Instant, max: usize) ->
     Ok(response)
 }
 
-/// Asks all hosts at once, at most `ssh.parallel` at a time. Keeps the order.
-/// Takes out a link that would open something else than a web page or a program
-/// for which this side has a link itself. Whoever controls the other computer
+/// Takes out a link that would open something else than a web page or a conversation in
+/// a program for which this side has a link itself. Whoever controls the other computer
 /// chooses the link, and a person clicks on it here.
 fn only_known_links(mut response: Response, settings: &Settings) -> Response {
-    let known = |link: &String| {
-        let scheme = |link: &str| link.split_once(':').map(|(scheme, _)| scheme.trim().to_ascii_lowercase());
-        let templates = settings.sources.values().map(|s| &s.link).chain(settings.custom.values().map(|c| &c.link));
-        let own: Vec<String> = templates.flatten().filter_map(|t| scheme(t)).collect();
-        let builtin = crate::sources::builtin();
-        scheme(link).is_some_and(|s| {
-            matches!(s.as_str(), "http" | "https")
-                || own.contains(&s)
-                || builtin.iter().filter_map(|a| scheme(a.link()?)).any(|b| b == s)
-        })
+    let own = settings.sources.values().map(|s| &s.link).chain(settings.custom.values().map(|c| &c.link));
+    let builtin = crate::sources::builtin();
+    let templates: Vec<&str> =
+        own.flatten().map(String::as_str).chain(builtin.iter().filter_map(|a| a.link())).collect();
+    let is_web = |link: &str| {
+        let scheme = link.split_once(':').map(|(scheme, _)| scheme.to_ascii_lowercase());
+        scheme.is_some_and(|s| s == "http" || s == "https")
     };
+    // A thread of T3 Code gives its link to the conversation that it drives, so the
+    // template can be the one of another tool.
+    let known = |link: &String| is_web(link) || templates.iter().any(|t| crate::sources::template::fits(t, link));
     let found = response.search.iter_mut().flat_map(|s| &mut s.conversations).map(|c| &mut c.link);
     for link in found.chain(response.show.iter_mut().map(|s| &mut s.link)) {
         *link = link.take().filter(known);
@@ -237,7 +253,8 @@ fn only_known_links(mut response: Response, settings: &Settings) -> Response {
     response
 }
 
-pub fn ask_all(settings: &Settings, hosts: &[&Host], request: &Request) -> Vec<Result<Response, Failure>> {
+/// Asks all hosts at once, at most `ssh.parallel` at a time. Keeps the order.
+pub fn ask_all(settings: &Settings, env: &Env, hosts: &[&Host], request: &Request) -> Vec<Result<Response, Failure>> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -247,8 +264,9 @@ pub fn ask_all(settings: &Settings, hosts: &[&Host], request: &Request) -> Vec<R
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     hosts.get(i).map(|h| (i, h))
                 } {
-                    let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(settings, host, request)))
-                        .unwrap_or_else(|_| Err(Failure::new(Code::Broken, "threadgrep failed while asking it")));
+                    let got =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(settings, env, host, request)))
+                            .unwrap_or_else(|_| Err(Failure::new(Code::Broken, "threadgrep failed while asking it")));
                     done.lock().unwrap_or_else(|e| e.into_inner()).push((i, got));
                 }
             });

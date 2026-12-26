@@ -120,7 +120,7 @@ impl Adapter for Zed {
             if let Some(entry) = sidebar.get(&c.id) {
                 c.archived = entry.archived;
                 c.titles.extend(entry.titles.iter().chain(&c.title).cloned());
-                c.title = title(entry.titles.first().cloned()).or(c.title);
+                c.title = title(entry.named.clone()).or(c.title);
                 entry.folders.iter().for_each(|f| c.add_folder(f));
             }
             sink(c);
@@ -146,9 +146,12 @@ struct Trouble {
     messages: u64,
 }
 
+#[derive(Default)]
 struct Entry {
     archived: bool,
-    /// One for each release channel that has one.
+    /// What the user called it, in the first release channel that has a name.
+    named: Option<String>,
+    /// All titles, in every release channel.
     titles: Vec<String>,
     folders: Vec<String>,
 }
@@ -176,17 +179,32 @@ fn sidebar(threads: &Path, ctx: &Ctx) -> HashMap<String, Entry> {
             }
             let own = db::has_columns(db, &[("sidebar_threads", &["title_override"])])?;
             let own = if own { "title_override" } else { "null" };
+            let given = db::has_columns(db, &[("sidebar_threads", &["title"])])?;
+            let given = if given { "title" } else { "null" };
             let query = format!(
-                "select session_id, coalesce(archived, 0) <> 0, {own}, folder_paths, folder_paths_order \
+                "select session_id, coalesce(archived, 0) <> 0, {own}, folder_paths, folder_paths_order, {given}, * \
                  from sidebar_threads where session_id is not null"
             );
             let mut stmt = db.prepare(&query)?;
+            let columns = stmt.column_count();
             let found = stmt.query_map([], |r| {
                 let (paths, order) = (text(r, 3).unwrap_or_default(), text(r, 4).unwrap_or_default());
                 let folders = in_order(&paths, &order).into_iter().map(str::to_owned).collect();
+                let id = r.get::<_, String>(0)?;
+                for column in 6..columns {
+                    if let ValueRef::Text(t) | ValueRef::Blob(t) = r.get_ref(column)? {
+                        ctx.hear_about(&id, &String::from_utf8_lossy(t), Spot::Whole);
+                    }
+                }
+                let named = text(r, 2);
                 Ok((
-                    r.get::<_, String>(0)?,
-                    Entry { archived: r.get(1)?, titles: text(r, 2).into_iter().collect(), folders },
+                    id,
+                    Entry {
+                        archived: r.get(1)?,
+                        titles: [&named, &text(r, 5)].into_iter().flatten().cloned().collect(),
+                        named,
+                        folders,
+                    },
                 ))
             })?;
             found.collect()
@@ -194,8 +212,9 @@ fn sidebar(threads: &Path, ctx: &Ctx) -> HashMap<String, Entry> {
         match read {
             Ok(found) => {
                 for (id, new) in found {
-                    let entry = out.entry(id).or_insert(Entry { archived: true, titles: vec![], folders: vec![] });
+                    let entry = out.entry(id).or_insert(Entry { archived: true, ..Entry::default() });
                     entry.archived &= new.archived;
+                    entry.named = entry.named.take().or(new.named);
                     entry.titles.extend(new.titles);
                     entry.folders.extend(new.folders);
                 }
@@ -249,10 +268,10 @@ fn rows(
         let mut c = Conversation::new(ID, id);
         c.titles.extend(text(row, 1));
         c.title = title(text(row, 1));
-        c.parent = text(row, 3).filter(|p| !p.is_empty());
+        c.parent = db::origin(row, 3, &c.key(), ctx).filter(|p| !p.is_empty());
         // One that cannot be read still belongs to the thread that started it.
         let skip = |mut c: Conversation, sink: &mut dyn FnMut(Conversation)| {
-            if ask.every {
+            if ctx.is_ruled {
                 c.gone = true;
                 c.parent = c.parent.map(|p| format!("{ID}:{p}"));
                 sink(c);

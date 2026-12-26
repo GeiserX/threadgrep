@@ -5,7 +5,7 @@ use std::process::{Command, Output};
 
 fn check(more: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_threadgrep-evals"))
-        .args(["--check", concat!(env!("CARGO_MANIFEST_DIR"), "/floor.toml"), "--size", "200"])
+        .args(["--check", concat!(env!("CARGO_MANIFEST_DIR"), "/floor.toml"), "--size", "500"])
         .args(more)
         .output()
         .unwrap()

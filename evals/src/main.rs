@@ -67,10 +67,15 @@ fn run(cli: &Cli) -> Result<bool, String> {
     // Only the flags count. The user's own config must not change the numbers.
     let env = Env { home: home.path().to_owned(), ..Env::default() };
     let settings = config::merge(&env, config::default_path(&env), None, &flags, false)?.settings;
-    let corpus = corpus::write(home.path(), &suite.topics, size, seed)?;
+    let corpus = corpus::write(home.path(), &suite.topics, &suite.scenarios, size, seed)?;
     let outcome = measure::run(&suite, &corpus, &settings, split, seed)?;
     print!("{}", if cli.json { to_json(&outcome)? } else { outcome.table() });
+    let unguarded: Vec<String> =
+        floor.as_ref().map(|f| f.unguarded().into_iter().map(str::to_owned).collect()).unwrap_or_default();
     let failures = floor.map(|f| f.failures(&outcome)).unwrap_or_default();
+    if !cli.json && !unguarded.is_empty() {
+        eprintln!("note: unguarded classes (floor 0.00, cannot fail --check): {}", unguarded.join(", "));
+    }
     failures.iter().for_each(|f| eprintln!("{f}"));
     Ok(failures.is_empty())
 }

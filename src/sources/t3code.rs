@@ -34,13 +34,14 @@ fn ours(driver: &str) -> Option<&'static str> {
 /// Where a thread runs: its worktree or the folder of its project. Without the
 /// table of projects the folder stays unknown.
 fn folder(db: &rusqlite::Connection) -> rusqlite::Result<String> {
-    let projects = db::has_columns(db, &[("projection_projects", &["project_id", "workspace_root"])])?;
-    let root = if projects {
-        "(select p.workspace_root from projection_projects p where p.project_id = t.project_id)"
-    } else {
-        "null"
-    };
+    let root = if has_projects(db)? { ROOT } else { "null" };
     Ok(format!("coalesce(json_extract(t.payload_json,'$.worktreePath'), {root})"))
+}
+
+const ROOT: &str = "(select p.workspace_root from projection_projects p where p.project_id = t.project_id)";
+
+fn has_projects(db: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    db::has_columns(db, &[("projection_projects", &["project_id", "workspace_root"])])
 }
 
 impl Adapter for T3Code {
@@ -87,7 +88,7 @@ impl Adapter for T3Code {
         let query = |folder: &str| {
             format!(
                 "select n.driver, case when json_valid(n.payload_json) then json_extract(n.payload_json,'$.nativeThreadRef.nativeId') end, \
-                    n.thread_id, t.title, case when json_valid(t.payload_json) then {SUBAGENT} end, \
+                    coalesce(t.thread_id, n.thread_id), t.title, case when json_valid(t.payload_json) then {SUBAGENT} end, \
                     t.archived_at is not null, case when json_valid(t.payload_json) then {folder} end, \
                     t.thread_id is null or t.deleted_at is not null, json_valid(n.payload_json) is 1, \
                     t.thread_id is null or json_valid(t.payload_json) is 1, \
@@ -165,6 +166,42 @@ impl Adapter for T3Code {
         })
     }
 
+    fn worktrees(&self, unit: &Unit, ctx: &Ctx) -> Vec<(String, Option<String>)> {
+        // A project id with two folders proves nothing.
+        let root = "case when (select count(distinct p.workspace_root) from projection_projects p \
+             where p.project_id = t.project_id) = 1 then";
+        // Also those of deleted threads: a path can have served two projects.
+        let query = format!(
+            "select distinct json_extract(t.payload_json,'$.worktreePath') w, {root} {ROOT} end \
+             from {THREADS} t where json_valid(t.payload_json) and typeof(w) = 'text'"
+        );
+        // Without an answer, a folder that is gone stays unknown.
+        let read = db::read(&unit.path, ctx.deadline, |db| {
+            if !has_projects(db)? {
+                return Ok(vec![]);
+            }
+            db.prepare(&query)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+        });
+        read.unwrap_or_default()
+    }
+
+    fn worktree_folder(&self, unit: &Unit) -> Option<PathBuf> {
+        // `<home>/userdata/statev2.sqlite` and `<home>/worktrees`.
+        Some(unit.path.ancestors().nth(2)?.join("worktrees"))
+    }
+
+    fn projects(&self, unit: &Unit, ctx: &Ctx) -> Vec<String> {
+        let query = "select workspace_root from projection_projects where workspace_root is not null";
+        let read = db::read(&unit.path, ctx.deadline, |db| {
+            db.prepare(query)?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()
+        });
+        read.unwrap_or_default()
+    }
+
+    fn hear_all(&self, unit: &Unit, ids: &HashSet<String>, ctx: &Ctx, left: &(dyn Fn(&Ctx) -> usize + Sync)) -> bool {
+        db::listen_to_many(ID, &unit.path, &OWNERS, ids, ctx, left)
+    }
+
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         // Only for a link that opens the thread.
         let environment = unit
@@ -187,7 +224,7 @@ impl Adapter for T3Code {
                     ctx.note(ID, "messages are damaged or have no text and were skipped", Some(&unit.path), damaged);
                 }
                 c.messages = texts.into_iter().flatten().collect();
-                all.extend(Some(c).filter(|c| ask.every || !c.gone));
+                all.extend(Some(c).filter(|c| ctx.is_ruled || !c.gone));
             }
             Ok(true)
         });
@@ -202,7 +239,7 @@ impl Adapter for T3Code {
         for c in &mut all {
             c.titles.extend(titles.remove(&c.id).unwrap_or_default());
         }
-        if ask.every {
+        if ctx.is_ruled {
             // The log can know a thread that has no record any more.
             all.extend(titles.into_iter().map(|(id, titles)| Conversation {
                 titles,
@@ -250,7 +287,9 @@ fn old_titles(unit: &Unit, ask: &Ask, ctx: &Ctx) -> HashMap<String, Vec<String>>
                 let mut stmt = db.prepare_cached(&query)?;
                 let mut rows = stmt.query([&ask.id])?;
                 while let Some(row) = rows.next()? {
-                    if let (Ok(id), Ok(title)) = (row.get::<_, String>(0), lossy(row, 1)) {
+                    // SQLite has compared the id, and it can be equal in another form.
+                    let id = ask.id.clone().map_or_else(|| row.get(0), Ok);
+                    if let (Ok(id), Ok(title)) = (id, lossy(row, 1)) {
                         out.entry(id).or_default().push(title);
                     }
                 }
@@ -302,7 +341,7 @@ fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>
             folder(db)?
         );
         let mut stmt = db.prepare_cached(&query)?;
-        let mut rows = stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id, ask.every])?;
+        let mut rows = stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id, ctx.is_ruled])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
             let mut c = Conversation::new(ID, row.get::<_, String>(0)?);
@@ -312,16 +351,21 @@ fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>
             if let Some(folder) = row.get::<_, Option<String>>(4).unwrap_or_default() {
                 c.add_folder(&folder);
             }
-            c.parent = row.get::<_, Option<String>>(5).unwrap_or_default().map(|p| format!("{ID}:{p}"));
+            let key = c.key();
+            let origin = |i| db::origin(row, i, &key, ctx);
+            c.parent = origin(5).map(|p| format!("{ID}:{p}"));
             for i in 6..9 {
-                row.get::<_, Option<String>>(i).unwrap_or_default().iter().for_each(|other| c.relate(other));
+                origin(i).iter().for_each(|other| c.relate(other));
             }
+            // A delegated thread can name the one that started it only there.
+            let delegated = origin(8);
+            c.parent = c.parent.or(delegated.filter(|_| c.subagent).map(|p| format!("{ID}:{p}")));
             c.gone = row.get(9)?;
             c.logins.extend(row.get::<_, Option<String>>(10).unwrap_or_default());
             c.titles.extend(row.get::<_, Option<String>>(11).unwrap_or_default());
             out.push(c);
         }
-        if ask.every && db::has_columns(db, &[(NATIVE, &["thread_id", "payload_json"])])? {
+        if ctx.is_ruled && db::has_columns(db, &[(NATIVE, &["thread_id", "payload_json"])])? {
             // A thread can have moved from one account to another.
             let own = if ask.id.is_some() { "thread_id = ?1" } else { "?1 is null" };
             let query = format!(
@@ -332,11 +376,12 @@ fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>
             let mut stmt = db.prepare_cached(&query)?;
             let mut rows = stmt.query([&ask.id])?;
             while let Some(row) = rows.next()? {
-                logins.entry(row.get(0)?).or_default().push(row.get(1).unwrap_or_default());
+                let id = ask.id.clone().map_or_else(|| row.get(0), Ok)?;
+                logins.entry(id).or_default().push(row.get(1).unwrap_or_default());
             }
             out.iter_mut().for_each(|c| c.logins.extend(logins.remove(&c.id).unwrap_or_default()));
         }
-        let shown = if ask.every { "" } else { "deleted_at is null and" };
+        let shown = if ctx.is_ruled { "" } else { "deleted_at is null and" };
         let query = format!(
             "select t.thread_id from {THREADS} t where {shown} json_valid(t.payload_json) is not 1 and {}",
             own.replace("?2", "?1")

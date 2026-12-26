@@ -27,6 +27,29 @@ pub struct Settings {
     pub hosts: Vec<Host>,
 }
 
+fn suggest(id: &str, choices: &[&str]) -> String {
+    let near = choices.iter().filter_map(|k| crate::text::distance(id, k, 2).map(|d| (d, k)));
+    match near.min_by_key(|(d, _)| *d) {
+        Some((_, k)) => format!("there is no source \"{id}\". Did you mean \"{k}\"?"),
+        None => format!("there is no source \"{id}\". Known: {}", choices.join(", ")),
+    }
+}
+
+impl Settings {
+    fn sources(&self) -> Vec<&str> {
+        crate::sources::ids().into_iter().chain(self.custom.keys().map(String::as_str)).collect()
+    }
+
+    pub fn is_source(&self, id: &str) -> bool {
+        self.sources().contains(&id)
+    }
+
+    /// What to say about a source that is not known here.
+    pub fn suggest_source(&self, id: &str) -> String {
+        suggest(id, &self.sources())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Archived {
@@ -111,6 +134,7 @@ impl Default for Search {
 #[serde(deny_unknown_fields, default)]
 pub struct Scoring {
     pub min_share: f64,
+    pub context_weight: f64,
     pub phrase_boost: f64,
     pub user_boost: f64,
     pub length_penalty: f64,
@@ -128,6 +152,7 @@ impl Default for Scoring {
     fn default() -> Self {
         Self {
             min_share: 0.4,
+            context_weight: 0.5,
             phrase_boost: 1.5,
             user_boost: 1.3,
             length_penalty: 0.08,
@@ -150,6 +175,7 @@ impl Scoring {
         (0.0..=1.0).contains(&self.min_share)
             && (0.0..=1.0).contains(&self.typo_weight)
             && (0.0..=1.0).contains(&self.form_weight)
+            && (0.0..=1.0).contains(&self.context_weight)
             && boost.contains(&self.phrase_boost)
             && boost.contains(&self.user_boost)
             && boost.contains(&self.length_penalty)
@@ -250,6 +276,17 @@ pub struct Serve {
     pub strict: bool,
     /// Subagents and runs without a person.
     pub subagents: bool,
+    /// Also hide a conversation when one of its subagents is hidden for its
+    /// folder, its origin or its login.
+    pub hide_parents: bool,
+    /// With `exclude_file`, `strict`, `logins` or `hide_parents`: tell the caller how much was
+    /// searched and left out, although this can show that something is hidden.
+    pub totals: bool,
+    /// Further folders in which T3 Code makes its worktrees. One that was deleted there
+    /// counts as part of its project.
+    pub worktrees: Vec<String>,
+    /// A folder where facts about unchanged transcripts are kept. Empty means none.
+    pub cache: String,
     /// Patterns for the logins that a caller may see. Empty means all.
     pub logins: Vec<String>,
     /// Says which login a conversation belongs to.
@@ -284,6 +321,7 @@ impl Serve {
             || !self.hidden
             || !self.exclude_file.is_empty()
             || self.strict
+            || self.hide_parents
             || !self.subagents
             || !self.logins.is_empty()
     }
@@ -299,6 +337,10 @@ impl Default for Serve {
             exclude_file: String::new(),
             strict: false,
             subagents: true,
+            hide_parents: false,
+            totals: false,
+            worktrees: vec![],
+            cache: String::new(),
             logins: vec![],
             login_of: LoginOf::default(),
             variables: vec![],
@@ -449,6 +491,9 @@ pub struct Host {
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// A file with an exclusion list to send with each request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -561,9 +606,13 @@ pub fn env_name(key: &str) -> String {
 }
 
 /// Reads the text of a flag or a variable as the type that the setting has.
-fn typed(sample: Option<&Value>, text: &str) -> Value {
+fn typed(key: &str, sample: Option<&Value>, text: &str) -> Value {
     let parsed = || toml::from_str::<toml::Table>(&format!("v = {text}")).ok().and_then(|mut t| t.remove("v"));
     match sample {
+        // A path, or a command as a list.
+        Some(Value::String(_)) if key == "serve.login_of" => {
+            parsed().filter(Value::is_array).unwrap_or_else(|| Value::String(text.to_owned()))
+        }
         Some(Value::String(_)) => Value::String(text.to_owned()),
         Some(Value::Array(_)) => match parsed() {
             Some(list @ Value::Array(_)) => list,
@@ -584,7 +633,7 @@ pub fn parse_set(text: &str) -> Result<Override, String> {
     let (key, value) = text.split_once('=').ok_or_else(|| format!("--set {text}: write it as key=value"))?;
     let key = key.trim();
     let singles = single_settings();
-    Ok((key.to_owned(), typed(singles.get(key), value.trim()), format!("--set {key}")))
+    Ok((key.to_owned(), typed(key, singles.get(key), value.trim()), format!("--set {key}")))
 }
 
 fn put(table: &mut toml::Table, key: &str, value: Value) -> Result<(), String> {
@@ -669,14 +718,16 @@ pub fn merge(
         for (key, sample) in &singles {
             let name = env_name(key);
             if let Some(text) = env.vars.get(&name) {
-                put(&mut table, key, typed(Some(sample), text))?;
+                put(&mut table, key, typed(key, Some(sample), text))?;
                 check_one(key, &table).map_err(|e| format!("{name}: {e}"))?;
                 origins.insert(key.clone(), Origin::Env(name));
             }
         }
         let known = |name: &str| name == "THREADGREP_CONFIG" || singles.keys().any(|k| env_name(k) == name);
         if let Some(name) = env.vars.keys().find(|n| n.starts_with("THREADGREP_") && !known(n)) {
-            return Err(format!("{name}: there is no such setting. `threadgrep config show` lists them all"));
+            return Err(format!(
+                "{name}: unknown setting. Unset this variable or find the setting in `threadgrep config example`"
+            ));
         }
     }
     for (key, value, flag) in flags {
@@ -726,17 +777,15 @@ impl Loaded {
             });
         };
         let known = crate::sources::ids();
-        let suggest = |id: &str| {
-            let near = known.iter().filter(|k| crate::text::distance(id, k, 2).is_some()).collect::<Vec<_>>();
-            match near.first() {
-                Some(k) => format!("there is no source \"{id}\". Did you mean \"{k}\"?"),
-                None => format!("there is no source \"{id}\". Known: {}", known.join(", ")),
-            }
-        };
-        let is_source = |id: &str| known.contains(&id) || s.custom.contains_key(id);
         // An empty flag is a mistake, for example a variable that is not set.
         if s.serve.exclude_file.is_empty() && matches!(self.origins.get("serve.exclude_file"), Some(Origin::Flag(_))) {
             bad("serve.exclude_file", "names no file".into());
+        }
+        if !(s.serve.cache.is_empty() || s.serve.cache.starts_with(['/', '~'])) {
+            bad("serve.cache", "must start with / or ~".into());
+        }
+        if s.serve.worktrees.iter().any(|path| !path.starts_with(['/', '~'])) {
+            bad("serve.worktrees", "each folder must start with / or ~".into());
         }
         if s.serve.logins.iter().any(|l| l.trim().is_empty()) {
             bad("serve.logins", "has an empty name".into());
@@ -758,6 +807,7 @@ impl Loaded {
             ("search.days", s.search.days as f64, 0.0, 100_000.0),
             ("search.timeout_seconds", s.search.timeout_seconds as f64, 0.0, 86_400.0),
             ("scoring.min_share", s.scoring.min_share, 0.0, 1.0),
+            ("scoring.context_weight", s.scoring.context_weight, 0.0, 1.0),
             ("scoring.phrase_boost", s.scoring.phrase_boost, 0.0, 100.0),
             ("scoring.user_boost", s.scoring.user_boost, 0.0, 100.0),
             ("scoring.length_penalty", s.scoring.length_penalty, 0.0, 100.0),
@@ -801,13 +851,16 @@ impl Loaded {
                 bad("serve.variables", format!("\"{name}\" is not a variable of a tool"));
             }
         }
-        for (key, ids) in [("search.only_sources", &s.search.only_sources), ("serve.sources", &s.serve.sources)] {
-            for id in ids.iter().filter(|id| !is_source(id)) {
-                bad(key, suggest(id));
+        // Another computer can have a source of its own, and judges the name itself.
+        let is_alone = !s.hosts.iter().any(|h| h.enabled && h.name != s.name);
+        let own = if is_alone { &s.search.only_sources[..] } else { &[] };
+        for (key, ids) in [("search.only_sources", own), ("serve.sources", &s.serve.sources[..])] {
+            for id in ids.iter().filter(|id| !s.is_source(id)) {
+                bad(key, s.suggest_source(id));
             }
         }
         for id in s.sources.keys().filter(|id| !known.contains(&id.as_str())) {
-            bad(&format!("sources.{id}"), suggest(id));
+            bad(&format!("sources.{id}"), suggest(id, &known));
         }
         for (id, c) in &s.custom {
             let key = format!("custom.{id}");
@@ -867,8 +920,8 @@ impl Loaded {
             }
         }
         for (i, a) in s.archives.iter().enumerate() {
-            if !is_source(&a.source) {
-                bad(&format!("archives[{i}].source"), suggest(&a.source));
+            if !s.is_source(&a.source) {
+                bad(&format!("archives[{i}].source"), s.suggest_source(&a.source));
             } else if !crate::sources::reads_files(&a.source, s) {
                 bad(&format!("archives[{i}].source"), format!("\"{}\" keeps a database, not text files", a.source));
             }
@@ -904,6 +957,8 @@ impl Loaded {
             let full = env.expand(path);
             if !full.is_absolute() {
                 out.push(format!("{key}: \"{path}\" is relative to the folder you start threadgrep in"));
+            } else if path.contains(['*', '?']) && (key.ends_with(".roots") || key == "archives.path") {
+                out.push(format!("{key}: run `threadgrep sources` to check the pattern \"{path}\""));
             } else if !full.exists() {
                 out.push(format!("{key}: \"{path}\" does not exist on this computer"));
             }
@@ -916,6 +971,9 @@ impl Loaded {
         }
         for a in s.archives.iter().filter(|a| a.host.is_none()) {
             folder("archives.path".into(), &a.path);
+        }
+        for h in &s.hosts {
+            h.rules.iter().for_each(|r| folder(format!("hosts.{}.rules", h.name), r));
         }
         if !s.serve.exclude_file.is_empty() {
             folder("serve.exclude_file".into(), &s.serve.exclude_file);
@@ -1033,6 +1091,7 @@ mod tests {
             ("[search\n", vec!["line 1"]),
             ("\n[sources.claud]\n", vec!["line 2", "Did you mean \"claude\""]),
             ("[scoring]\nmin_share = 3\n", vec!["line 2", "0 to 1"]),
+            ("[scoring]\ncontext_weight = -1\n", vec!["line 2", "0 to 1"]),
             ("[[hosts]]\nname = \"a\"\n[[hosts]]\nname = \"a\"\n", vec!["line 4", "twice"]),
             ("[[hosts]]\nname = \"a\"\nssh = \"-oProxyCommand=x\"\n", vec!["line 3", "not an ssh host name"]),
             ("[[archives]]\npath = \"/x\"\nsource = \"claude\"\nhost = \"b\"\n", vec!["line 4", "no host named"]),
@@ -1051,9 +1110,33 @@ mod tests {
         let error = merged("", &[("THREADGREP_SEARCH_LIMIT", "many")], &[]).unwrap_err();
         assert!(error.contains("THREADGREP_SEARCH_LIMIT"), "{error}");
         let error = merged("", &[("THREADGREP_SERCH_LIMIT", "1")], &[]).unwrap_err();
-        assert!(error.contains("THREADGREP_SERCH_LIMIT"), "{error}");
+        assert!(error.contains("THREADGREP_SERCH_LIMIT") && error.contains("config example"), "{error}");
         let error = merged("", &[], &[parse_set("search.limt=1").unwrap()]).unwrap_err();
         assert!(error.contains("--set search.limt"), "{error}");
+    }
+
+    #[test]
+    fn a_source_typo_can_suggest_a_custom_tool() {
+        let file = r#"[custom.notes]
+kind = "jsonl"
+roots = ["~/.notes"]
+fields = { text = "text", role = "role" }"#;
+        let error = merged(file, &[], &[parse_set("search.only_sources=note").unwrap()]).unwrap_err();
+        assert!(error.contains("Did you mean \"notes\""), "{error}");
+        let error = merged(file, &[], &[parse_set("search.only_sources=unknown").unwrap()]).unwrap_err();
+        assert!(error.contains("notes"), "{error}");
+    }
+
+    #[test]
+    fn a_root_pattern_is_not_reported_as_a_missing_file() {
+        let home = tempfile::tempdir().unwrap();
+        let env = Env { home: home.path().to_owned(), ..Env::default() };
+        std::fs::create_dir_all(env.home.join("profiles/one/claude")).unwrap();
+        let file = r#"[sources.claude]
+roots = ["~/profiles/*/claude", "~/absent"]"#;
+        let notes = merged(file, &[], &[]).unwrap().doubts(&env);
+        assert!(notes.iter().any(|n| n.contains("absent") && n.contains("does not exist")));
+        assert!(!notes.iter().any(|n| n.contains("profiles") && n.contains("does not exist")), "{notes:?}");
     }
 
     #[test]
@@ -1112,6 +1195,7 @@ mod tests {
             ssh: OneOrMany::One("x".into()),
             command: "x".into(),
             via: some(),
+            rules: some(),
             enabled: true,
             options: vec!["x".into()],
             connect_seconds: Some(1),

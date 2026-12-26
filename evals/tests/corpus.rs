@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use threadgrep_evals::corpus;
 use threadgrep_evals::filler::Filler;
 use threadgrep_evals::prng::Prng;
-use threadgrep_evals::topics::{Split, load};
-use threadgrep_evals::{corpus, topics::CLASSES};
+use threadgrep_evals::topics::{EXTRA_QUERY_CLASSES, SCENARIO_CLASSES, Split, TOPIC_CLASSES, load};
 
 fn words(text: &str) -> Vec<String> {
     let split = |c: char| !(c.is_alphanumeric() || "-_'’".contains(c));
@@ -33,7 +33,43 @@ fn the_splits_are_alike_and_large_enough() {
     for split in [Split::Tune, Split::HeldOut] {
         let topics = suite.topics.iter().filter(|t| t.split == split).count();
         let none = suite.none.iter().filter(|q| q.split == split).count();
-        assert!(topics * CLASSES.len() + none >= 200, "{split:?}");
+        assert!(topics * TOPIC_CLASSES.len() + none >= 200, "{split:?}");
+    }
+}
+
+#[test]
+fn extra_query_classes_are_balanced_and_valid() {
+    let suite = load().unwrap();
+    let by_id: BTreeMap<&str, _> = suite.topics.iter().map(|t| (t.id.as_str(), t)).collect();
+    for class in EXTRA_QUERY_CLASSES {
+        let mine: Vec<_> = suite.topic_queries.iter().filter(|q| q.class == class).collect();
+        let tune = mine.iter().filter(|q| by_id[q.topic.as_str()].split == Split::Tune).count();
+        let held = mine.iter().filter(|q| by_id[q.topic.as_str()].split == Split::HeldOut).count();
+        assert!(tune >= 10 && tune == held, "{class}: tune={tune}, held-out={held}");
+        let mut seen = HashSet::new();
+        for q in mine {
+            let topic = by_id.get(q.topic.as_str()).unwrap_or_else(|| panic!("unknown topic {}", q.topic));
+            assert!(seen.insert(&q.topic), "{class}: duplicate topic {}", q.topic);
+            let all = format!("{}\n{}", topic.title, topic.messages.join("\n"));
+            let sibling = format!("{}\n{}", topic.sibling.title, topic.sibling.messages.join("\n"));
+            assert!(!has_all(&sibling, &q.query), "{class}/{}: fits sibling", topic.id);
+            match class {
+                "reword" => {
+                    assert!(!has_all(&all, &q.query), "reword/{}: is an exact query", topic.id);
+                }
+                "split" => {
+                    assert!(
+                        !topic.messages.iter().any(|m| has_all(&format!("{}\n{m}", topic.title), &q.query)),
+                        "split/{}: all words appear in one message + title",
+                        topic.id
+                    );
+                }
+                "rare" => {
+                    assert!(words(&q.query).len() >= 5, "rare/{}: too few words", topic.id);
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -90,15 +126,18 @@ fn no_distractor_answers_a_query() {
                 assert!(!has_all(&text, query), "{}: {query}", t.id);
             }
         }
-        for query in &suite.none {
+        for query in suite.none.iter().chain(&suite.none_mixed) {
             assert!(!has_all(&text, &query.text), "{}", query.text);
         }
     }
     for t in &suite.topics {
-        for query in &suite.none {
+        for query in suite.none.iter().chain(&suite.none_mixed) {
             assert!(!has_all(&t.messages.join("\n"), &query.text), "{}", query.text);
         }
     }
+    let mixed_tune = suite.none_mixed.iter().filter(|q| q.split == Split::Tune).count();
+    let mixed_held = suite.none_mixed.iter().filter(|q| q.split == Split::HeldOut).count();
+    assert!(mixed_tune >= 25 && mixed_tune == mixed_held, "none_mixed: tune={mixed_tune}, held={mixed_held}");
 }
 
 fn text_files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -118,11 +157,93 @@ fn text_files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 #[test]
+fn scenarios_are_balanced_valid_and_do_not_leak() {
+    let suite = load().unwrap();
+    let mut ids = HashSet::new();
+    for class in SCENARIO_CLASSES {
+        let mine: Vec<_> = suite.scenarios.iter().filter(|s| s.class == class).collect();
+        let tune = mine.iter().filter(|s| s.split == Split::Tune).count();
+        let held = mine.iter().filter(|s| s.split == Split::HeldOut).count();
+        assert!(tune >= 8 && tune == held, "{class}: tune={tune}, held-out={held}");
+        for s in mine {
+            assert!(ids.insert(&s.id), "duplicate scenario id {}", s.id);
+            let visible = format!("{}\n{}", s.title, s.messages.join("\n"));
+            match class {
+                "tool_text" => {
+                    assert!(!s.tool_calls.is_empty(), "tool_text/{}: missing tool_calls", s.id);
+                    let visible_low = visible.to_lowercase();
+                    assert!(
+                        s.query.split_whitespace().all(|w| !visible_low.contains(&w.to_lowercase())),
+                        "tool_text/{}: query word appears in visible prose",
+                        s.id
+                    );
+                    let mut hidden = String::new();
+                    for tc in &s.tool_calls {
+                        for part in [&tc.file, &tc.command, &tc.output].into_iter().flatten() {
+                            hidden.push('\n');
+                            hidden.push_str(part);
+                        }
+                    }
+                    assert!(has_all(&hidden, &s.query), "tool_text/{}: query word missing from tool calls", s.id);
+                }
+                "folder_name" => {
+                    let folder = s.folder.as_deref().unwrap_or("");
+                    assert!(!folder.is_empty(), "folder_name/{}: missing folder", s.id);
+                    let visible_low = visible.to_lowercase();
+                    assert!(
+                        s.query.split_whitespace().all(|w| !visible_low.contains(&w.to_lowercase())),
+                        "folder_name/{}: query word appears in visible prose",
+                        s.id
+                    );
+                    assert!(has_all(folder, &s.query), "folder_name/{}: query word missing from folder", s.id);
+                }
+                "context" => {
+                    assert!(
+                        s.filter_folder.is_some() || s.since_day.is_some() || s.until_day.is_some(),
+                        "context/{}: missing filter",
+                        s.id
+                    );
+                    if let Some(f) = &s.filter_folder {
+                        assert!(
+                            corpus::PROJECT_POOL.contains(&f.as_str()),
+                            "context/{}: folder {f} must be in shared PROJECT_POOL so distractors share it",
+                            s.id
+                        );
+                    }
+                    if let (Some(since), Some(until), Some(day)) = (s.since_day, s.until_day, s.day) {
+                        assert!(day >= since && day < until && until - since >= 14, "context/{}: bad window", s.id);
+                    }
+                    assert!(!s.decoys.is_empty(), "context/{}: needs at least one same-context decoy", s.id);
+                }
+                "near_dup" => {
+                    assert!(s.decoys.len() >= 2, "near_dup/{}: needs at least 2 decoys", s.id);
+                    for d in &s.decoys {
+                        let dtext = format!("{}\n{}", d.title, d.messages.join("\n"));
+                        assert!(!has_all(&dtext, &s.query), "near_dup/{}: decoy answers query", s.id);
+                    }
+                }
+                "long" => {
+                    assert!(
+                        (s.pad_before + s.pad_after) * 2 + s.messages.len() >= 40,
+                        "long/{}: needs at least 40 messages",
+                        s.id
+                    );
+                }
+                "subagent" => {
+                    assert!(s.subagent.is_some(), "subagent/{}: missing subagent thread", s.id);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
 fn a_seed_always_writes_the_same_bytes() {
     let suite = load().unwrap();
     let write = |seed| {
         let home = tempfile::tempdir().unwrap();
-        let targets = corpus::write(home.path(), &suite.topics, 200, seed).unwrap().targets;
+        let targets = corpus::write(home.path(), &suite.topics, &suite.scenarios, 500, seed).unwrap().targets;
         (targets, text_files(home.path()))
     };
     let first = write(7);
@@ -137,7 +258,7 @@ fn a_seed_always_writes_the_same_bytes() {
 fn a_small_corpus_keeps_both_splits() {
     let suite = load().unwrap();
     let home = tempfile::tempdir().unwrap();
-    let targets = corpus::write(home.path(), &suite.topics, 100, 1).unwrap().targets;
+    let targets = corpus::write(home.path(), &suite.topics, &suite.scenarios, 100, 1).unwrap().targets;
     let tune = targets.iter().filter(|(i, _)| suite.topics[*i].split == Split::Tune).count();
     assert_eq!((targets.len(), tune), (32, 16));
 }

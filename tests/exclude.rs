@@ -2,7 +2,7 @@
 //! what it hides. All names are invented.
 
 mod common;
-use common::{Home, claude, whole_t3};
+use common::{Home, TOTALS, claude, whole_t3};
 use serde_json::{Value, json};
 
 const LIST: &str = r#"
@@ -82,7 +82,8 @@ fn without_the_list_everything_is_found() {
 #[test]
 fn what_the_list_names_is_not_found_in_any_source() {
     let home = site();
-    let (v, code) = home.serve(&["--exclude-file", &list(&home)], &search(json!({"hidden": true})));
+    let (v, code) =
+        home.serve(&[&TOTALS[..], &["--exclude-file", &list(&home)]].concat(), &search(json!({"hidden": true})));
     assert_eq!(code, 0, "{v:#}");
     assert_eq!(refs(&v), ["claude:open", "claude:partly"], "{v:#}");
     let text = v.to_string().to_lowercase();
@@ -108,7 +109,7 @@ fn each_rule_works_alone() {
         let home = site();
         let (all, _) = home.serve(&[], &search(json!({})));
         home.write("exclude.toml", rule);
-        let (v, code) = home.serve(&["--exclude-file", &list(&home)], &search(json!({})));
+        let (v, code) = home.serve(&[&TOTALS[..], &["--exclude-file", &list(&home)]].concat(), &search(json!({})));
         if gone.is_empty() {
             assert_eq!((code, v["error"]["code"].as_str()), (2, Some("broken")), "{rule}");
             continue;
@@ -122,7 +123,8 @@ fn each_rule_works_alone() {
 #[test]
 fn the_number_does_not_tell_what_is_hidden() {
     let home = site();
-    let args = ["--exclude-file", &list(&home)];
+    let list = list(&home);
+    let args = [&TOTALS[..], &["--exclude-file", &list]].concat();
     for more in [
         json!({"queries": ["Juniper Bay"]}),
         json!({"queries": ["nothing like it"]}),
@@ -136,6 +138,11 @@ fn the_number_does_not_tell_what_is_hidden() {
         let (v, _) = home.serve(&args, &search(more.clone()));
         assert_eq!(v["search"]["searched"]["excluded"], 9, "{more} {v:#}");
         assert!(refs(&v).iter().all(|r| r == "claude:open" || r == "claude:partly"), "{more}");
+        // Without the switch, there is no number at all.
+        let (v, _) = home.serve(&args[2..], &search(more));
+        let c = &v["search"]["searched"];
+        let numbers = ["conversations", "messages", "excluded"].map(|key| c[key].as_u64());
+        assert_eq!((numbers, &c["sources"], &c["totals_withheld"]), ([Some(0); 3], &json!([]), &json!(true)));
     }
 }
 
@@ -240,10 +247,11 @@ fn a_hidden_title_also_hides_the_copy_in_another_tool() {
     let (v, _) = home.serve(&[], &request);
     assert_eq!(v["search"]["conversations"][0]["also"].as_array().map(Vec::len), Some(1), "the control: {v:#}");
     let file = list(&home);
-    for more in [&["--exclude-file", &file][..], &["--exclude-file", &file, "--only-source", "claude"]] {
-        let (v, code) = home.serve(more, &request);
+    // What is hidden in a source that the caller may not ask for is not counted.
+    for (more, count) in [(&[][..], 2), (&["--only-source", "claude"], 1)] {
+        let (v, code) = home.serve(&[&TOTALS[..], &["--exclude-file", &file], more].concat(), &request);
         assert_eq!((code, refs(&v)), (0, vec![]), "{more:?} {v:#}");
-        assert_eq!(v["search"]["searched"]["excluded"], 2);
+        assert_eq!(v["search"]["searched"]["excluded"], count);
     }
     // Without that database nobody can say what its titles hide.
     home.write(".t3/userdata/statev2.sqlite", "this is not a database, whatever its name says");

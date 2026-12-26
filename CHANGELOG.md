@@ -4,25 +4,64 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
 ### Added
 
+- `--source` can name a source that only another computer has. Each computer checks the name itself.
 - `serve --strict` hides every conversation whose folder, origin or records are not fully known, and refuses to answer when a store is missing.
 - `serve --only-login` allows some accounts only. `--login-of` names a file with the login of each conversation, and `serve.login_of` can also be a command.
+- `serve --hide-parents` also hides a conversation when one of its subagents is hidden for its folder, its origin or its login.
 - `serve --no-subagents` never answers about subagents and runs without a person.
 - `patterns` in the exclusion list: regular expressions beside words.
-- [Packed conversations](docs/archives.md#packed-conversations): an archive folder can hold a `.tar.gz` for each conversation of Claude Code, Codex and Pi, with the files beside its transcript.
+- [Packed conversations](https://github.com/GeiserX/threadgrep/blob/v0.2.0/docs/archives.md#packed-conversations): an archive folder can hold a `.tar.gz` for each conversation of Claude Code, Codex and Pi, with the files beside its transcript.
+- A caller can send an exclusion list with one request, when `serve` runs with `--allow-caller-rules`. `rules` under `[[hosts]]` names the file. The list only hides more, and the serving side does not store it. See [the security page](https://github.com/GeiserX/threadgrep/blob/v0.2.0/docs/security.md#rules-that-come-with-a-request).
+- `serve.cache` names a folder where `serve` remembers which transcripts belong together, so that it reads only new and changed ones. It is off by default.
+- A deleted worktree of T3 Code can count as part of its project. It must have been in the worktree folder of T3 Code, and the records there must prove which project it was. `serve.worktrees` names further folders.
 
 ### Fixed
 
-- The exclusion list also looks at git remotes, at the title of a project in T3 Code and at long tool results that Claude Code keeps beside a transcript.
+- The exclusion list also looks at git remotes and at the title of a project in T3 Code. It checks every file in the folders of a conversation, such as the long tool results of Claude Code. The name of a file never decides that it goes unchecked.
+- The `read:` line in the results keeps `--config` and `--include-hidden`, so that the command finds the same message.
+- A link from another computer is dropped unless it has the whole form of a link that this computer uses. Until now only its first part was compared.
+- `config check` no longer says that a folder pattern such as `~/profiles/*/claude` does not exist.
 - A subagent of Claude Code or Qwen Code that names no session belongs to the session whose folder it is in.
+- A broken link below the folder of a tool hides only the conversation that it belongs to. Until now it hid every conversation of that tool. A project folder of Claude Code that cannot be read no longer hides the sessions in other folders, and the answer says that something could not be read.
+- A search no longer reads Codex runs without a person to their end, only to leave them out. A request to `serve` with rules is faster too, and more so with `serve.cache`.
 - An exclusion list no longer reads the tool text of every conversation before each answer. `serve` ranks first and then checks only the conversations that it is about to return, with everything that belongs to them. On a made-up store of 37 GB, a request with a word rule went from 97 to 9 seconds.
 - A damaged record of a tool call in T3 Code hides its conversation from a caller of `serve` with a word rule. Until now it was skipped without a word.
+- With `hidden_text = false`, a word that is only in tool text hides a conversation only from a caller who gets hidden messages.
 - `hide = "messages"` also counts a word in an attachment, a reminder, a linked pull request or a tool result that belongs to a message. Until now the message stayed visible.
 - A search in a large T3 Code database reads several threads at the same time. With 33 GB that are not in memory, it takes 4 seconds instead of 11.
 
+#### Leaks of `serve` in 0.1.0
+
+Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not check the files beside a transcript, or older copies in another database or archive. Please update. In 0.1.0, a caller could get or notice something that the list hides in these cases:
+
+- A conversation in an allowed folder was returned although it was a fork or a subagent of one that `--only-under` keeps from the caller. Now it is hidden with an exclusion list, `--strict`, `--only-login` or `--hide-parents`. With `--only-under` alone, each conversation still counts by itself.
+- A name that was escaped four times or more, or with several kinds of escapes inside each other, was not seen. The same goes for a name with an HTML entity such as `&percnt;`, or with one that has no `;`.
+- A word in a path of 200 characters or more without a dot, or in a database text with a zero byte, was not seen.
+- A word that is only in an older copy of a conversation was not seen, when the tool keeps that copy beside a newer one. This was so for Goose, OpenCode, Gemini CLI and Qwen Code.
+- What a list or a database says that many conversations share was not checked, except for a few fields. This was so for the lists of Cline, Codex and Continue, and for the sidebar of Zed. A title there was not checked either in Zed.
+- A session of Cline that continues an old task was judged without the folder of that task.
+- A subagent of Cline without the usual header counted as a conversation of its own, and stayed visible when its session was hidden.
+- A word in a database text that is almost JSON was not seen, when an escape or a line break in the same text is not valid.
+- An older title of a thread in T3 Code was not seen when the database stores the id of the thread as a number.
+- `show` with `--no-hidden` returned messages that another agent wrote in the name of the user through T3 Code.
+- The number of conversations in other folders followed the date in a request, so a caller could learn when one of them changed.
+- A caller could tell the name of a source that is switched off in the config from an unknown name.
+- A caller could tell a computer with only hidden conversations from an empty one, because only the empty one answered "no conversation store found". Now both give the same answer.
+- A caller could set a short time limit, and learn from the error how much hidden text there is. Now `serve` ignores that limit when it checks an exclusion list.
+- The number of excluded conversations included tools that the caller may not search, and `show` read those tools before it refused.
+- The totals could show over time that something hidden was added or changed. They are now withheld, see below.
+
+The time that an answer takes can still differ. [docs/security.md](https://github.com/GeiserX/threadgrep/blob/v0.2.0/docs/security.md#what-the-caller-learns) says when.
+
 ### Changed
 
+- When three search terms match together, words in other messages of the same conversation also count. Set `scoring.context_weight = 0` to score each message on its own.
+- With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, `serve` no longer tells how much it searched, how much it left out and whether something could not be read. Set `serve.totals = true` to tell it again. `--json` has `totals_withheld: true` for such a computer.
+- An empty search, an unknown computer and an unknown `THREADGREP_` variable now say what to do next. A mistyped source name also suggests your custom sources.
 - `excluded` counts what a title, a folder, a store or a visible message hides. Conversations that only their tool text hides are not mentioned.
 
 ## [0.1.0] - 2026-12-25

@@ -1,0 +1,440 @@
+//! Many tools leave an older copy of a conversation behind: beside a new database, in
+//! a list of what was typed, or in an archive. A word that only such a copy has counts
+//! for the rules. All names are invented.
+
+mod common;
+use common::{Home, claude, pack};
+use serde_json::{Value, json};
+
+/// What the older copy says, and the same without the word. The word is written as
+/// tools write it: plain, or with escapes inside of the text.
+const WORDS: [(&str, &str); 5] = [
+    ("for Juniper Bay", "for nobody"),
+    ("for Juniper%20Bay", "for%20nobody"),
+    ("for J&#117;niper Bay", "for n&#111;body"),
+    ("for \\u004auniper Bay", "for \\u006eobody"),
+    ("for J&amp;#117;niper\\nBay", "for n&amp;#111;body\\n"),
+];
+
+type Files = Vec<(String, Vec<u8>)>;
+
+struct Case {
+    what: &'static str,
+    id: &'static str,
+    config: &'static str,
+    /// The conversation as it is now, in a folder.
+    now: fn(&str) -> Files,
+    /// The older copy with this text.
+    older: fn(&str, &str) -> Files,
+}
+
+const ID: &str = "11111111-aaaa-4bbb-8ccc-000000000001";
+const OPENCODE: &str = ".local/share/opencode";
+const SAID: &str = "a lantern";
+
+fn lines(all: &[Value]) -> Vec<u8> {
+    all.iter().map(|v| format!("{v}\n")).collect::<String>().into_bytes()
+}
+
+fn file(path: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Files {
+    vec![(path.into(), bytes.into())]
+}
+
+/// A database that this SQL makes.
+fn database(path: &str, sql: &str) -> Files {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("a.db");
+    rusqlite::Connection::open(&at).unwrap().execute_batch(sql).unwrap();
+    file(path, std::fs::read(at).unwrap())
+}
+
+fn goose_database(folder: &str) -> Files {
+    let content = json!([{"type": "text", "text": SAID}]);
+    database(
+        ".local/share/goose/sessions/sessions.db",
+        &format!(
+            "create table sessions(id text primary key, description text not null default '', working_dir text not null);
+             create table messages(id integer primary key, session_id text, role text, content_json text, created_timestamp integer);
+             insert into sessions values('s1', 'Cart', '{folder}');
+             insert into messages values(1, 's1', 'user', '{content}', 1893456000);"
+        ),
+    )
+}
+
+fn goose_file(folder: &str, text: &str) -> Files {
+    let head = json!({"working_dir": folder, "description": "Cart", "message_count": 1});
+    let said = json!({"role": "user", "created": 1893456000, "content": [{"type": "text", "text": text}]});
+    file(".local/share/goose/sessions/s1.jsonl", lines(&[head, said]))
+}
+
+fn opencode_database(folder: &str) -> Files {
+    let (message, part) =
+        (json!({"role": "user", "time": {"created": 1893456000000i64}}), json!({"type": "text", "text": SAID}));
+    database(
+        ".local/share/opencode/opencode.db",
+        &format!(
+            "create table session(id text primary key, project_id text, parent_id text, slug text, directory text,
+               title text, version text, time_created integer, time_updated integer, time_archived integer);
+             create table message(id text primary key, session_id text, time_created integer, time_updated integer, data text);
+             create table part(id text primary key, message_id text, session_id text, time_created integer, time_updated integer, data text);
+             insert into session values('s1', 'global', null, 'x', '{folder}', 'Cart', '1', 1893456000000, 1893456000000, null);
+             insert into message values('m1', 's1', 1893456000000, 1893456000000, '{message}');
+             insert into part values('p1', 'm1', 's1', 1, 1, '{part}');"
+        ),
+    )
+}
+
+fn opencode_files(folder: &str, text: &str, is_first: bool) -> Files {
+    let time = json!({"created": 1893456000000i64, "updated": 1893456000000i64});
+    let session = json!({"id": "s1", "directory": folder, "title": "Cart", "version": "1", "time": time});
+    let message = json!({"id": "m1", "sessionID": "s1", "role": "user", "time": time});
+    let part = json!({"id": "p1", "messageID": "m1", "sessionID": "s1", "type": "text", "text": text});
+    let paths = if is_first {
+        let at = format!("{OPENCODE}/project/w/storage/session");
+        [format!("{at}/info/s1.json"), format!("{at}/message/s1/m1.json"), format!("{at}/part/s1/m1/p1.json")]
+    } else {
+        let at = format!("{OPENCODE}/storage");
+        [format!("{at}/session/p/s1.json"), format!("{at}/message/s1/m1.json"), format!("{at}/part/m1/p1.json")]
+    };
+    paths.into_iter().zip([session, message, part]).map(|(path, v)| (path, v.to_string().into_bytes())).collect()
+}
+
+fn gemini(folder: &str, text: &str) -> Vec<u8> {
+    lines(&[
+        json!({"sessionId": ID, "projectHash": "x", "startTime": "2030-01-02T10:00:00Z", "kind": "main", "directories": [folder]}),
+        json!({"id": "u1", "timestamp": "2030-01-02T10:00:01Z", "type": "user", "content": [{"text": text}]}),
+    ])
+}
+
+fn gemini_now(folder: &str) -> Files {
+    let mut out = file(".gemini/tmp/g/chats/session-2030-01-02T10-00-11111111.jsonl", gemini(folder, SAID));
+    out.extend(file(".gemini/tmp/g/.project_root", folder));
+    out
+}
+
+fn typed(home: &str, folder: &str, text: &str) -> Files {
+    let entry =
+        json!({"sessionId": ID, "messageId": 0, "type": "user", "message": text, "timestamp": "2030-01-02T10:00:01Z"});
+    let mut out = file(format!("{home}/tmp/g/logs.json"), json!([entry]).to_string());
+    out.extend(file(format!("{home}/tmp/g/.project_root"), folder));
+    out
+}
+
+fn qwen(folder: &str, text: &str) -> Vec<u8> {
+    let message = json!({"role": "user", "parts": [{"text": text}]});
+    lines(&[
+        json!({"uuid": "a", "sessionId": ID, "timestamp": "2030-01-02T10:00:00Z", "type": "user", "cwd": folder, "message": message}),
+    ])
+}
+
+/// The folder name of Qwen Code for a project.
+fn dashed(folder: &str) -> String {
+    folder.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
+fn codex(folder: &str, text: &str) -> Vec<u8> {
+    let content = json!([{"type": "input_text", "text": text}]);
+    lines(&[
+        json!({"type": "session_meta", "payload": {"id": ID, "cwd": folder}}),
+        json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": content}}),
+    ])
+}
+
+fn pi(folder: &str, text: &str) -> Vec<u8> {
+    lines(&[
+        json!({"type": "session", "version": 3, "id": "s1", "timestamp": "2030-01-02T10:00:00.000Z", "cwd": folder}),
+        json!({"type": "message", "id": "a1", "timestamp": "2030-01-02T10:00:02.000Z", "message": {"role": "user", "content": text}}),
+    ])
+}
+
+fn kimi(text: &str) -> Vec<u8> {
+    lines(&[json!({"role": "user", "content": text})])
+}
+
+fn cline_task(folder: &str, text: &str) -> Files {
+    let said = json!([{"ts": 1893578400000i64, "type": "say", "say": "text", "text": text}]);
+    let item =
+        json!({"id": "1893578400000", "ts": 1893578400000i64, "task": "Cart", "cwdOnTaskInitialization": folder});
+    let at = ".cline/data/tasks/1893578400000";
+    let mut out = file(format!("{at}/ui_messages.json"), said.to_string());
+    out.extend(file(format!("{at}/history_item.json"), item.to_string()));
+    out
+}
+
+fn cline_session(folder: &str) -> Files {
+    let said =
+        json!([{"id": "m1", "role": "user", "ts": 1893578400000i64, "content": [{"type": "text", "text": SAID}]}]);
+    let at = ".cline/data/sessions/1893578400000/1893578400000";
+    let mut out = file(
+        format!("{at}.messages.json"),
+        json!({"version": 1, "sessionId": "1893578400000", "messages": said}).to_string(),
+    );
+    out.extend(file(format!("{at}.json"), json!({"cwd": folder}).to_string()));
+    out
+}
+
+fn packed(name: &str, transcript: &[u8], time: i64) -> Vec<u8> {
+    pack(&[(&format!("{name}.jsonl"), std::str::from_utf8(transcript).unwrap(), time)])
+}
+
+const ROLLOUT: &str = "rollout-2030-01-02T10-00-00-11111111-aaaa-4bbb-8ccc-000000000001";
+const PI: &str = "2030-01-02T10-00-00-000Z_s1";
+
+/// Files that are no conversation themselves. The one beside them answers for them.
+const BESIDE: &[Case] = &[
+    Case {
+        what: "claude, the journal of a workflow",
+        id: "claude:s1",
+        config: "",
+        now: |f| file(".claude/projects/p/s1.jsonl", claude(f, &[SAID])),
+        older: |_, t| {
+            file(".claude/projects/p/s1/subagents/workflows/w/journal.jsonl", lines(&[json!({"type": "x", "for": t})]))
+        },
+    },
+    Case {
+        what: "qwen, a file with a further ending",
+        id: "qwen:11111111-aaaa-4bbb-8ccc-000000000001",
+        config: "",
+        now: |f| file(format!(".qwen/projects/{}/chats/{ID}.jsonl", dashed(f)), qwen(f, SAID)),
+        older: |f, t| file(format!(".qwen/projects/{}/chats/{ID}.notes.jsonl", dashed(f)), lines(&[json!({"for": t})])),
+    },
+    Case {
+        what: "gemini, a list without a typed message",
+        id: "gemini:11111111-aaaa-4bbb-8ccc-000000000001",
+        config: "",
+        now: gemini_now,
+        older: |_, t| {
+            let entry = json!({"sessionId": ID, "messageId": 0, "type": "info", "message": t, "timestamp": "2030-01-02T10:00:01Z"});
+            file(".gemini/tmp/g/logs.json", json!([entry]).to_string())
+        },
+    },
+    Case {
+        what: "continue, the list of the sessions",
+        id: "continue:s1",
+        config: "",
+        now: |f| {
+            let said = json!({"message": {"role": "user", "content": SAID}, "contextItems": []});
+            let session = json!({"sessionId": "s1", "title": "Cart", "workspaceDirectory": f, "history": [said]});
+            file(".continue/sessions/s1.json", session.to_string())
+        },
+        older: |f, t| {
+            let entry = json!({"sessionId": "s1", "title": t, "dateCreated": "1893578400000", "workspaceDirectory": f});
+            file(".continue/sessions/sessions.json", json!([entry]).to_string())
+        },
+    },
+    Case {
+        what: "cline, what a task sent",
+        id: "cline:1893578400000",
+        config: "",
+        now: |f| cline_task(f, SAID),
+        older: |_, t| {
+            let said = json!([{"role": "user", "content": [{"type": "text", "text": t}]}]);
+            file(".cline/data/tasks/1893578400000/api_conversation_history.json", said.to_string())
+        },
+    },
+    Case {
+        what: "kimi, the wire beside a context",
+        id: "kimi:s1",
+        config: "",
+        now: |_| file(".kimi/sessions/h/s1/context.jsonl", kimi(SAID)),
+        older: |_, t| {
+            file(
+                ".kimi/sessions/h/s1/wire.jsonl",
+                lines(&[json!({"timestamp": 1893456000.0, "message": {"type": "x", "payload": {"for": t}}})]),
+            )
+        },
+    },
+];
+
+const CASES: &[Case] = &[
+    Case { what: "goose, imported", id: "goose:s1", config: "", now: goose_database, older: goose_file },
+    Case {
+        what: "opencode, migrated",
+        id: "opencode:s1",
+        config: "",
+        now: opencode_database,
+        older: |f, t| opencode_files(f, t, false),
+    },
+    Case {
+        what: "opencode, first layout beside a database",
+        id: "opencode:s1",
+        config: "",
+        now: opencode_database,
+        older: |f, t| opencode_files(f, t, true),
+    },
+    Case {
+        what: "opencode, first layout beside the second",
+        id: "opencode:s1",
+        config: "",
+        now: |f| opencode_files(f, SAID, false),
+        older: |f, t| opencode_files(f, t, true),
+    },
+    Case {
+        what: "gemini, typed messages",
+        id: "gemini:11111111-aaaa-4bbb-8ccc-000000000001",
+        config: "",
+        now: gemini_now,
+        older: |f, t| typed(".gemini", f, t),
+    },
+    Case {
+        what: "gemini, an archive",
+        id: "gemini:11111111-aaaa-4bbb-8ccc-000000000001",
+        config: "[[archives]]\npath = \"~/old\"\nsource = \"gemini\"\n",
+        now: gemini_now,
+        older: |f, t| file("old/session-2030-01-02T10-00-11111111.jsonl", gemini(f, t)),
+    },
+    Case {
+        what: "qwen, typed messages",
+        id: "qwen:11111111-aaaa-4bbb-8ccc-000000000001",
+        config: "",
+        now: |f| file(format!(".qwen/projects/{}/chats/{ID}.jsonl", dashed(f)), qwen(f, SAID)),
+        older: |f, t| typed(".qwen", f, t),
+    },
+    Case {
+        what: "qwen, the archive of the tool",
+        id: "qwen:11111111-aaaa-4bbb-8ccc-000000000001",
+        config: "",
+        now: |f| file(format!(".qwen/projects/{}/chats/{ID}.jsonl", dashed(f)), qwen(f, SAID)),
+        older: |f, t| file(format!(".qwen/projects/{}/chats/archive/{ID}.jsonl", dashed(f)), qwen(f, t)),
+    },
+    Case {
+        what: "cline, a task that a session continues",
+        id: "cline:1893578400000",
+        config: "",
+        now: cline_session,
+        older: cline_task,
+    },
+    Case {
+        what: "kimi, an older context",
+        id: "kimi:s1",
+        config: "",
+        now: |_| file(".kimi/sessions/h/s1/context.jsonl", kimi(SAID)),
+        older: |_, t| file(".kimi/sessions/h/s1/context_1.jsonl", kimi(t)),
+    },
+    Case {
+        what: "codex, archived by the tool",
+        id: "codex:11111111-aaaa-4bbb-8ccc-000000000001",
+        config: "",
+        now: |f| file(format!(".codex/sessions/{ROLLOUT}.jsonl"), codex(f, SAID)),
+        older: |f, t| file(format!(".codex/archived_sessions/{ROLLOUT}.jsonl"), codex(f, t)),
+    },
+    Case {
+        what: "codex, before a revert, in a pack",
+        id: "codex:11111111-aaaa-4bbb-8ccc-000000000001",
+        config: "[[archives]]\npath = \"~/old\"\nsource = \"codex\"\nfiles = [\"{name}.tar.gz\"]\n",
+        now: |f| file(format!(".codex/sessions/{ROLLOUT}_22222222-aaaa-4bbb-8ccc-000000000002.jsonl"), codex(f, SAID)),
+        older: |f, t| file(format!("old/{ROLLOUT}.tar.gz"), packed(ROLLOUT, &codex(f, t), 9)),
+    },
+    Case {
+        what: "claude, a pack beside the session",
+        id: "claude:s1",
+        config: "[[archives]]\npath = \"~/old\"\nsource = \"claude\"\nfiles = [\"{name}.tar.gz\"]\n",
+        now: |f| file(".claude/projects/p/s1.jsonl", claude(f, &[SAID])),
+        older: |f, t| file("old/s1.tar.gz", packed("s1", claude(f, &[t]).as_bytes(), 9)),
+    },
+    Case {
+        what: "claude, an older pack",
+        id: "claude:s1",
+        config: "[[archives]]\npath = \"~/old\"\nsource = \"claude\"\nfiles = [\"{name}.*.tar.gz\"]\n",
+        now: |f| file("old/s1.2.tar.gz", packed("s1", claude(f, &[SAID]).as_bytes(), 9)),
+        older: |f, t| file("old/s1.1.tar.gz", packed("s1", claude(f, &[t]).as_bytes(), 8)),
+    },
+    Case {
+        what: "claude, a copy in an archive",
+        id: "claude:s1",
+        config: "[[archives]]\npath = \"~/old\"\nsource = \"claude\"\n",
+        now: |f| file(".claude/projects/p/s1.jsonl", claude(f, &[SAID])),
+        older: |f, t| file("old/s1.jsonl", claude(f, &[t])),
+    },
+    Case {
+        what: "pi, an older pack with another name",
+        id: "pi:s1",
+        config: "[[archives]]\npath = \"~/old\"\nsource = \"pi\"\nfiles = [\"{name}.tar.gz\"]\n",
+        now: |f| file(format!(".pi/agent/sessions/--w--/{PI}.jsonl"), pi(f, SAID)),
+        older: |f, t| file("old/mine.tar.gz", packed("mine", &pi(f, t), 8)),
+    },
+    Case {
+        what: "custom, a copy in an archive",
+        id: "notes:s1",
+        config: "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nroles = { user = [\"me\"], assistant = [] }
+fields = { role = \"who\", text = \"text\", folder = \"dir\" }\n[[archives]]\npath = \"~/old\"\nsource = \"notes\"\n",
+        now: |f| file("notes/s1.jsonl", lines(&[json!({"who": "me", "dir": f, "text": SAID})])),
+        older: |f, t| file("old/s1.jsonl", lines(&[json!({"who": "me", "dir": f, "text": t})])),
+    },
+];
+
+fn is_shown(home: &Home, case: &Case, args: &[&str]) -> bool {
+    let list = home.write("exclude.toml", "[[terms]]\nwords = [\"Juniper Bay\"]").display().to_string();
+    let args = [&["--exclude-file", &list, "--set", "sources.t3code.enabled=false"], args].concat();
+    let search = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 100, "subagents": true}});
+    let v = home.serve(&args, search.to_string().as_bytes()).0;
+    let all = v["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{}: {v:#}", case.what));
+    let found = all.iter().find_map(|c| c["ref"].as_str().filter(|r| r.starts_with(case.id)));
+    let show = json!({"version": 1, "show": {"ref": found.unwrap_or(case.id), "before": 100, "after": 100}});
+    let (shown, code) = home.serve(&args, show.to_string().as_bytes());
+    assert_eq!(found.is_some(), code == 0, "{}: search and show agree: {shown:#}", case.what);
+    code == 0
+}
+
+#[test]
+fn a_word_that_only_an_older_copy_has_hides_the_conversation() {
+    check(CASES);
+}
+
+#[test]
+fn a_file_without_a_conversation_hides_the_one_beside_it_only_for_a_word() {
+    check(BESIDE);
+}
+
+/// Pi: a file of another program says nothing about a session.
+#[test]
+fn a_file_of_another_program_hides_nothing() {
+    let home = Home::new();
+    home.write("shop/readme", "");
+    let folder = home.path("shop").canonicalize().unwrap().display().to_string();
+    home.write(&format!(".pi/agent/sessions/--w--/{PI}.jsonl"), pi(&folder, SAID));
+    home.write(".pi/agent/events.jsonl", lines(&[json!({"type": "started"})]));
+    let case = CASES.iter().find(|c| c.id == "pi:s1").unwrap();
+    for mode in [&[][..], &["--strict", "--hide-parents"]] {
+        assert!(is_shown(&home, case, mode), "{mode:?}");
+    }
+}
+
+fn check(cases: &[Case]) {
+    let wrong = |case: &Case| {
+        let mut wrong = vec![];
+        for (word, other) in WORDS {
+            let home = Home::new();
+            home.config(case.config);
+            home.write("shop/readme", "");
+            let folder = home.path("shop").canonicalize().unwrap().display().to_string();
+            let put = |files: Files| files.iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+            put((case.now)(&folder));
+            // Kimi does not tell its folder here, and a file of Pi that the user named has
+            // an origin that nobody knows. Strict mode refuses both.
+            let modes: &[&[&str]] = if ["kimi", "pi"].iter().any(|s| case.id.starts_with(s)) {
+                &[&[]]
+            } else {
+                &[&[], &["--strict", "--hide-parents"]]
+            };
+            for mode in modes {
+                put((case.older)(&folder, other));
+                if !is_shown(&home, case, mode) {
+                    wrong.push(format!("hidden without the word: {} {other:?} {mode:?}", case.what));
+                }
+                put((case.older)(&folder, word));
+                if is_shown(&home, case, mode) {
+                    wrong.push(format!("shown with the word: {} {word:?} {mode:?}", case.what));
+                }
+            }
+        }
+        wrong
+    };
+    let all: Vec<String> = std::thread::scope(|scope| {
+        let parts = cases.chunks(cases.len().div_ceil(4));
+        let threads: Vec<_> =
+            parts.map(|some| scope.spawn(move || some.iter().flat_map(wrong).collect::<Vec<_>>())).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(all, Vec::<String>::new());
+}

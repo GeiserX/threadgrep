@@ -45,7 +45,7 @@ struct Global {
     /// Change any setting for this run, for example --set scoring.typos=false
     #[arg(long = "set", global = true, value_name = "KEY=VALUE")]
     set: Vec<String>,
-    /// Print JSON
+    /// Print JSON for search, show or sources
     #[arg(long, global = true)]
     json: bool,
     /// Colour the text
@@ -92,7 +92,7 @@ struct SearchArgs {
     /// Search all computers from the config, although it has `local = true`
     #[arg(long, conflicts_with_all = ["host", "local"])]
     all_hosts: bool,
-    /// Search only this computer from the config. Can be repeated
+    /// Search a computer by name from [[hosts]]. Can be repeated
     #[arg(long, value_name = "NAME")]
     host: Vec<String>,
     /// Only messages of the last N days
@@ -101,16 +101,16 @@ struct SearchArgs {
     /// Only messages from this UTC date or time on, for example 2030-01-31
     #[arg(long, value_name = "DATE", value_parser = date)]
     since: Option<i64>,
-    /// Only messages up to this UTC date, that day included
+    /// Include this UTC date. With a time, stop just before it
     #[arg(long, value_name = "DATE", value_parser = last_day)]
     until: Option<i64>,
-    /// Only this source, for example claude. Can be repeated
+    /// Use a name from `threadgrep sources`, such as claude. Can be repeated
     #[arg(long, value_name = "SOURCE")]
     source: Vec<String>,
     /// Only conversations in this folder: a path, or a folder name on the way
     #[arg(long, value_name = "FOLDER")]
     folder: Vec<String>,
-    /// Leave out conversations in this folder
+    /// Leave out this folder. Replaces search.exclude_folders for this run
     #[arg(long, value_name = "FOLDER")]
     exclude_folder: Vec<String>,
     /// Only what this side said
@@ -181,6 +181,10 @@ struct ServeArgs {
     /// Never answer about subagents and runs without a person
     #[arg(long)]
     no_subagents: bool,
+    /// Also leave out a conversation when one of its subagents is left out for its
+    /// folder, its origin or its login
+    #[arg(long)]
+    hide_parents: bool,
     /// Answer only about conversations of this login. * stands for any text. Can
     /// be repeated
     #[arg(long, value_name = "LOGIN")]
@@ -194,6 +198,9 @@ struct ServeArgs {
     /// Accept archive folders that the caller names. Only without restrictions
     #[arg(long)]
     allow_caller_roots: bool,
+    /// Let a request bring rules of its own, which hide more in its answer
+    #[arg(long)]
+    allow_caller_rules: bool,
 }
 
 fn date(text: &str) -> Result<i64, String> {
@@ -301,7 +308,7 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             flags.on(a.include_hidden, "search.hidden", true, "--include-hidden");
             flags.on(a.include_current, "search.current", true, "--include-current");
             flags.word(a.limit.map(|n| n as i64), "search.limit", "--limit");
-            search(&a, &load(flags)?.settings, &env)
+            search(&a, &load(flags)?.settings, &env, path)
         }
         Command::Show(a) => {
             flags.word(a.context.map(|n| n as i64), "output.context", "--context");
@@ -316,7 +323,10 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
                 let loaded = config::load(&env, path, &flags.0, true)?;
                 let mut out = String::new();
                 if !loaded.settings.serve.exclude_file.is_empty() {
-                    Exclusions::load(&loaded.settings.serve.exclude_file, &env)?;
+                    Exclusions::load(Some(&loaded.settings.serve.exclude_file), None, &env)?;
+                }
+                for path in loaded.settings.hosts.iter().filter_map(|h| h.rules.as_ref()) {
+                    Exclusions::load(Some(path), None, &env)?;
                 }
                 Logins::load(&loaded.settings.serve, &env)?;
                 let missing = gate::missing(&loaded.settings, &context(&loaded.settings, &env));
@@ -342,6 +352,7 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             flags.word(a.exclude_file.as_ref(), "serve.exclude_file", "--exclude-file");
             flags.on(a.strict, "serve.strict", true, "--strict");
             flags.on(a.no_subagents, "serve.subagents", false, "--no-subagents");
+            flags.on(a.hide_parents, "serve.hide_parents", true, "--hide-parents");
             flags.list(&a.only_login, "serve.logins", "--only-login");
             flags.word(a.login_of.as_ref(), "serve.login_of", "--login-of");
             flags.word(a.max_seconds.map(|n| n as i64), "serve.max_seconds", "--max-seconds");
@@ -360,7 +371,8 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             {
                 return Err("--allow-caller-roots cannot be used together with a restriction".into());
             }
-            let options = serve::Options { allow_caller_roots: a.allow_caller_roots };
+            let options =
+                serve::Options { allow_caller_roots: a.allow_caller_roots, allow_caller_rules: a.allow_caller_rules };
             Ok((serve::run(loaded, &options, own), String::new()))
         }
     }
@@ -409,7 +421,11 @@ fn places<'a>(settings: &'a Settings, asked: &[String], local: bool) -> Result<(
                 let host = settings.hosts.iter().find(|h| h.name == *name);
                 hosts.push(host.ok_or_else(|| {
                     let known: Vec<_> = settings.hosts.iter().map(|h| h.name.as_str()).collect();
-                    format!("--host {name}: not in the config. Known: {}", known.join(", "))
+                    if known.is_empty() {
+                        format!("--host {name}: add a [[hosts]] entry to the config. See `threadgrep config example`")
+                    } else {
+                        format!("--host {name}: not in the config. Known: {}", known.join(", "))
+                    }
                 })?);
             }
         }
@@ -420,7 +436,7 @@ fn places<'a>(settings: &'a Settings, asked: &[String], local: bool) -> Result<(
     Ok((true, if local { vec![] } else { others.collect() }))
 }
 
-fn search(a: &SearchArgs, settings: &Settings, env: &Env) -> Result<(u8, String), String> {
+fn search(a: &SearchArgs, settings: &Settings, env: &Env, config: Option<&str>) -> Result<(u8, String), String> {
     let s = &settings.search;
     let mut skip = s.exclude_conversations.clone();
     if !s.current {
@@ -449,12 +465,23 @@ fn search(a: &SearchArgs, settings: &Settings, env: &Env) -> Result<(u8, String)
         archives: vec![],
     };
     let (here, hosts) = places(settings, &a.host, s.local)?;
-    let wire = Request { version: VERSION, search: Some(request.clone()), show: None };
+    let wire = Request { version: VERSION, rules: None, search: Some(request.clone()), show: None };
+    // Another computer can have a source of its own, and judges the name itself.
+    let (known, unknown): (Vec<_>, Vec<_>) = s.only_sources.iter().cloned().partition(|id| settings.is_source(id));
+    let unknown = unknown.first().map(|id| settings.suggest_source(id));
+    if let (true, Some(why)) = (hosts.is_empty(), &unknown) {
+        return Err(format!("--source: {why}"));
+    }
     let (own, others) = std::thread::scope(|scope| {
-        let others = scope.spawn(|| remote::ask_all(settings, &hosts, &wire));
+        let others = scope.spawn(|| remote::ask_all(settings, env, &hosts, &wire));
         let own = here.then(|| {
             let ctx = context(settings, env);
-            Engine { settings, policy: &Policy::default(), ctx: &ctx }.search(&request)
+            // An empty list would mean every source.
+            match unknown {
+                Some(why) if known.is_empty() => Err(Failure::new(Code::Refused, why)),
+                _ => Engine { settings, policy: &Policy::default(), ctx: &ctx }
+                    .search(&SearchRequest { sources: known, ..request.clone() }),
+            }
         });
         let failed =
             |_| hosts.iter().map(|_| Err(Failure::new(Code::Broken, "threadgrep failed while asking it"))).collect();
@@ -500,7 +527,7 @@ fn search(a: &SearchArgs, settings: &Settings, env: &Env) -> Result<(u8, String)
         HITS
     };
     let results = Results { version: JSON_VERSION, queries: a.queries.clone(), conversations: found, hosts: reports };
-    Ok((code, output::results(&results, settings)))
+    Ok((code, output::results(&results, settings, config)))
 }
 
 fn empty() -> Failure {
@@ -520,8 +547,8 @@ fn show(a: &ShowArgs, settings: &Settings, env: &Env) -> Result<(u8, String), St
     let (_, hosts) = places(settings, a.host.as_slice(), true)?;
     let (name, answer) = match hosts.first() {
         Some(host) => {
-            let wire = Request { version: VERSION, search: None, show: Some(request) };
-            let answer = remote::ask(settings, host, &wire).and_then(|r| r.show.ok_or_else(empty));
+            let wire = Request { version: VERSION, rules: None, search: None, show: Some(request) };
+            let answer = remote::ask(settings, env, host, &wire).and_then(|r| r.show.ok_or_else(empty));
             (host.name.as_str(), answer)
         }
         None => {
@@ -579,6 +606,82 @@ mod tests {
     fn the_command_line_is_consistent() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn an_unknown_host_explains_how_to_add_the_first_one() {
+        let settings = Settings::default();
+        let error = places(&settings, &["desktop".into()], false).unwrap_err();
+        assert!(error.contains("[[hosts]]") && error.contains("threadgrep config example"), "{error}");
+        let settings: Settings = toml::from_str("[[hosts]]\nname = \"laptop\"").unwrap();
+        let error = places(&settings, &["desktop".into()], false).unwrap_err();
+        assert!(error.contains("Known: laptop"), "{error}");
+    }
+
+    #[test]
+    fn an_empty_search_points_to_sources_without_changing_json() {
+        let home = tempfile::tempdir().unwrap();
+        let env = Env { home: home.path().to_owned(), ..Env::default() };
+        let search = |json| {
+            let mut cli = Cli::try_parse_from(["threadgrep", "search", "cart"]).unwrap();
+            cli.global.json = json;
+            run(cli, env.clone()).unwrap()
+        };
+        let (code, text) = search(false);
+        assert_eq!(code, NOTHING);
+        assert!(text.contains("threadgrep sources"), "{text}");
+        let (code, text) = search(true);
+        assert_eq!(code, NOTHING);
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["hosts"][0]["code"], "nothing_to_search");
+        assert!(!text.contains("threadgrep sources"));
+    }
+
+    #[test]
+    fn the_json_lines_example_finds_the_documented_hit() {
+        let guide = include_str!("../docs/custom-sources.md");
+        let example = |start| guide.split_once(start).unwrap().1.split_once("```").unwrap().0;
+        let home = tempfile::tempdir().unwrap();
+        let env = Env { home: home.path().to_owned(), ..Env::default() };
+        let config = config::default_path(&env);
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(config, example("```toml\n")).unwrap();
+        let chats = env.home.join(".notes/chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        std::fs::write(chats.join("first.jsonl"), example("```json\n")).unwrap();
+        let args = ["threadgrep", "search", "--source", "notes", "cart empty"];
+        let (code, text) = run(Cli::try_parse_from(args).unwrap(), env).unwrap();
+        assert_eq!(code, HITS, "{text}");
+        assert!(text.contains("threadgrep show notes:first@1"), "{text}");
+    }
+
+    #[test]
+    fn the_read_command_keeps_the_config_and_hidden_messages() {
+        let home = tempfile::tempdir().unwrap();
+        let env = Env { home: home.path().to_owned(), ..Env::default() };
+        std::fs::write(
+            env.home.join("my  notes.toml"),
+            r#"[custom.notes]
+kind = "jsonl"
+roots = ["~/chats"]
+fields = { text = "text", role = "role" }"#,
+        )
+        .unwrap();
+        std::fs::create_dir(env.home.join("chats")).unwrap();
+        std::fs::write(
+            env.home.join("chats/first  chat.jsonl"),
+            r#"{"role":"user","text":"basket"}
+{"role":"tool","text":"dandelions"}"#,
+        )
+        .unwrap();
+        let args = ["threadgrep", "search", "--config", "~/my  notes.toml", "--include-hidden", "dandelions"];
+        let (code, text) = run(Cli::try_parse_from(args).unwrap(), env.clone()).unwrap();
+        assert_eq!(code, HITS, "{text}");
+        let read = text.lines().find_map(|line| line.trim().strip_prefix("read: ")).unwrap();
+        let cli = Cli::try_parse_from(sources::template::words(read).unwrap()).unwrap();
+        let (code, text) = run(cli, env).unwrap();
+        assert_eq!(code, HITS);
+        assert!(text.contains("dandelions"));
     }
 
     #[test]

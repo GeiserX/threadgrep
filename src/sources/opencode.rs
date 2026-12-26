@@ -61,6 +61,21 @@ impl Adapter for OpenCode {
         is_json(&unit.path).then(|| stem(&unit.path))
     }
 
+    /// Every message has a folder for its parts.
+    fn beside(&self, unit: &Unit, id: &str, ctx: &Ctx) -> Vec<PathBuf> {
+        let Some((messages, parts, _, first)) = folders(&unit.path, id).filter(|_| is_json(&unit.path)) else {
+            return vec![];
+        };
+        let mut out = vec![unit.path.with_file_name(id)];
+        if first {
+            out.push(parts);
+        } else {
+            out.extend(names_in(ID, &messages, ctx).iter().map(|name| parts.join(stem(Path::new(name)))));
+        }
+        out.push(messages);
+        out
+    }
+
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         if is_json(&unit.path) {
             if let Some(c) = session_file(&unit.path, ask, ctx) {
@@ -414,11 +429,14 @@ impl Run<'_> {
         );
         let mut stmt = self.db.prepare(&query)?;
         let subagents = self.ask.subagents || self.ask.id.is_some();
-        let rows = stmt.query_map(rusqlite::params![subagents, self.ask.id, self.ask.every], |row| {
+        let rows = stmt.query_map(rusqlite::params![subagents, self.ask.id, self.ctx.is_ruled], |row| {
             // A value of another type reads as missing.
             let text = |i| row.get::<_, Option<String>>(i).ok().flatten();
-            let mut c = session(row.get(0)?, text(1), &text(2).unwrap_or_default(), text(3), row.get(4)?);
-            text(5).into_iter().for_each(|origin| c.relate(&origin));
+            let id: String = row.get(0)?;
+            let key = format!("{ID}:{id}");
+            let origin = |i| db::origin(row, i, &key, self.ctx);
+            let mut c = session(id, origin(1), &text(2).unwrap_or_default(), text(3), row.get(4)?);
+            origin(5).into_iter().for_each(|origin| c.relate(&origin));
             c.gone = row.get(6)?;
             Ok(c)
         })?;
@@ -553,6 +571,23 @@ struct SessionFile<'a> {
     time: Raw<'a>,
 }
 
+/// The folder with the messages of a session, the one with the folders of their parts,
+/// the data folder, and whether this is the layout of the first versions. The file is
+/// `storage/session/<project>/<id>.json`, or `project/<name>/storage/session/info/<id>.json`
+/// in the first versions.
+fn folders<'a>(path: &'a Path, id: &str) -> Option<(PathBuf, PathBuf, &'a Path, bool)> {
+    let session_folder = path.ancestors().nth(2)?;
+    let storage = path.ancestors().nth(3)?;
+    let first = path.ancestors().nth(5).and_then(Path::file_name).is_some_and(|n| n == "project")
+        && path.parent()?.file_name().is_some_and(|n| n == "info");
+    Some(if first {
+        let own = |name: &str| session_folder.join(name).join(id);
+        (own("message"), own("part"), path.ancestors().nth(6)?, true)
+    } else {
+        (storage.join("message").join(id), storage.join("part"), storage.parent()?, false)
+    })
+}
+
 /// Reads one session of the JSON layouts from its own file and from the
 /// folders with its messages and their parts.
 fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
@@ -560,20 +595,11 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     if ask.id.as_ref().is_some_and(|wanted| *wanted != id) {
         return None;
     }
-    // storage/session/<project>/<id>.json, or
-    // project/<name>/storage/session/info/<id>.json in the first versions.
-    let session_folder = path.ancestors().nth(2)?;
-    let storage = path.ancestors().nth(3)?;
-    let first = path.ancestors().nth(5).and_then(Path::file_name).is_some_and(|n| n == "project")
-        && path.parent()?.file_name().is_some_and(|n| n == "info");
-    let (messages, parts, data) = if first {
-        (session_folder.join("message").join(&id), session_folder.join("part").join(&id), path.ancestors().nth(6)?)
-    } else {
-        (storage.join("message").join(&id), storage.join("part"), storage.parent()?)
-    };
+    let (messages, parts, data, first) = folders(path, &id)?;
     // The newest copy counts. An older one does not know that the session was
     // archived or went on since.
-    if first && data.join("storage/message").join(&id).is_dir() || !ctx.listens() && in_database(data, &id, ctx) {
+    let is_older = first && data.join("storage/message").join(&id).is_dir() || in_database(data, &id, ctx);
+    if is_older && ctx.may_skip_copies() {
         return None;
     }
     let text = file(path, ctx)?;
@@ -584,6 +610,7 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     let archived = inner(s.time, "/archived").is_some_and(|t| !t.is_null());
     let folder = json::string(s.directory).unwrap_or_default();
     let mut c = session(id, json::string(s.parent), &folder, json::string(s.title), archived);
+    c.gone = is_older;
     if c.subagent && !ask.subagents && ask.id.is_none() {
         return None;
     }
@@ -634,6 +661,7 @@ fn not_json(path: &Path, ctx: &Ctx) {
 fn file(path: &Path, ctx: &Ctx) -> Option<String> {
     let text = json::text_of(side_file(ID, path, ctx)?);
     ctx.hear(&text, Spot::Whole);
+    ctx.done(path);
     Some(text)
 }
 

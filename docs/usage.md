@@ -7,8 +7,14 @@ Write a topic in one or more wordings. A topic in several wordings is found more
 ```sh
 threadgrep "invoice export wrong total"           # find a conversation
 threadgrep "invoice total" "csv export rounding"  # the same topic in two wordings
-threadgrep show claude:<id>@<message>             # read around a hit
+threadgrep show 'claude:s1@12'                    # use the ref from a hit
 threadgrep sources                                # what can be searched here
+```
+
+To search one project and tool on a single day, use the same UTC date twice. A date includes the whole day. With a time, `--until` stops just before that time.
+
+```sh
+threadgrep --folder shop --source claude --since 2030-01-02 --until 2030-01-02 "cart empty"
 ```
 
 - The words of a title count for every message of its conversation.
@@ -18,16 +24,18 @@ threadgrep sources                                # what can be searched here
 
 ## Options
 
-These options narrow a search:
+Use these options to control the search and its output.
 
 | Option | Effect |
 | --- | --- |
 | `--days 14`, `--since 2030-01-01`, `--until 2030-01-31` | Only messages from that time. Dates are UTC |
 | `--source claude` | Only this tool. Can be repeated |
 | `--folder ~/projects/shop` | Only conversations in this folder. A bare name such as `shop` matches a folder with that name |
+| `--exclude-folder scratch` | Skip a folder. See [persistent filters](configuration.md#leave-conversations-out-of-searches) |
 | `--role user` | Only what you wrote |
 | `--archived exclude` | Leave out archived conversations. `only` searches nothing else |
 | `--subagents` | Also search subagents and headless runs |
+| `--include-current` | Include the current conversation when threadgrep recognizes it |
 | `--include-hidden` | Also search injected instructions, thinking and tool text |
 | `--local`, `--host desktop` | Only this computer, or only that one |
 | `--all-hosts` | All computers, although the config has `local = true` |
@@ -36,6 +44,8 @@ These options narrow a search:
 A wording that is the name of a command needs the long form: `threadgrep search config`.
 
 `threadgrep search --help` lists all options. The exit code is 0 for hits, 1 for no hits, 2 for a wrong command or config, and 3 when nothing could be searched.
+
+On a narrow terminal, shorten titles and excerpts with `--set output.title_chars=24 --set output.snippet_chars=40`. Commands and paths can still wrap. Use `--color never` to turn off colour. In auto mode, `NO_COLOR=1` also works.
 
 ## Supported tools
 
@@ -78,13 +88,14 @@ You can add a tool that is not in the table [with a few lines of config](custom-
 ## Limits
 
 - The search compares words. It does not understand meaning: a description in other words, or in another language than the conversation, almost always finds nothing. [The measured numbers](evals.md) show how often. Give several wordings.
-- There is no index. Every search reads the stores again, except subagents and files that are older than `--days` or `--since`. [The measurements](evals.md) have the times for different sizes.
+- There is no index. Every search reads the stores again, except subagents and files that are older than `--days` or `--since`. For `serve` with rules, [a small cache](security.md#a-faster-answer) can be switched on. [The measurements](evals.md) have the times for different sizes.
 - A conversation that T3 Code started in another tool is read in both places. T3 Code keeps only what was said, and the other tool can hold messages that T3 Code does not have.
 - A misspelled word is recognized only when it has five letters or more, one of them is wrong, and nobody wrote it that way anywhere.
 - Text in Chinese, Japanese and other scripts without spaces is found as an exact run of characters. A term of fewer than four characters there must stand alone.
 - An image or an attached file is not searched.
+- If a warning names `limits.line_mb`, threadgrep skipped a long line. Try a larger limit, for example `threadgrep --set limits.line_mb=128 "cart empty"`.
 - Times are printed in UTC.
 
 ## AI agents
 
-[The skill](https://github.com/GeiserX/threadgrep/blob/main/skills/threadgrep/SKILL.md) tells an AI agent how to search with threadgrep, and how to report what was not searched. The [JSON format](json.md) is for programs.
+[The skill](https://github.com/GeiserX/threadgrep/blob/main/skills/threadgrep/SKILL.md) tells an AI agent how to search with threadgrep, and how to report what was not searched. Copy the [threadgrep folder](../skills/threadgrep/) into the skills directory your agent uses. Check that `threadgrep sources` works in the agent's shell. Use [JSON](json.md) for scripts.

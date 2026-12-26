@@ -1,0 +1,765 @@
+# Very long multi-task conversations (40-60 messages total) where the title
+# reflects an unrelated opening task and only ONE short exchange buried in the
+# middle answers the query. A short decoy competes on the general topic.
+
+[[scenario]]
+id = "long-ssh-mux"
+class = "long"
+split = "tune"
+title = "Clean up unused CSS variables in marketing site"
+pad_before = 20
+pad_after = 6
+messages = [
+  "Unrelated quick question: why does my SSH ControlMaster socket hang when I switch Wi-Fi networks?",
+  "When the IP changes, the multiplexed TCP connection goes half-open and stays stuck until TCP keepalive expires. Add `ServerAliveInterval 15` and `ServerAliveCountMax 3` in `~/.ssh/config` so the master drops in 45 seconds instead of waiting 15 minutes. Also check `ControlPersist 10m` so idle sockets do not linger across coffee shops.",
+]
+query = "SSH ControlMaster hang Wi-Fi ServerAliveInterval"
+[[scenario.decoys]]
+title = "SSH connection drops on Wi-Fi"
+messages = [
+  "My SSH connection drops when I close my laptop lid on Wi-Fi.",
+  "Use mosh or tmux on the remote server so your session survives reconnects.",
+]
+
+[[scenario]]
+id = "long-git-bisect"
+class = "long"
+split = "held-out"
+title = "Update footer links and privacy page copy"
+pad_before = 22
+pad_after = 5
+messages = [
+  "Before we wrap up, how do I run `git bisect` automatically with a cargo test that returns exit 125 when a commit does not compile?",
+  "Write a tiny script that runs `cargo test --test parser_edge` and exits 125 if `cargo check` fails. Then run `git bisect start HEAD v1.4.0` followed by `git bisect run ./bisect-check.sh`. Git skips every unbuildable commit and pins the exact first bad commit.",
+]
+query = "git bisect exit 125 cargo check"
+[[scenario.decoys]]
+title = "Git bisect skipped commits"
+messages = [
+  "How do I skip a commit manually during git bisect?",
+  "Run `git bisect skip` and git will pick a nearby commit to test instead.",
+]
+
+[[scenario]]
+id = "long-systemd-oom"
+class = "long"
+split = "tune"
+title = "Refactor button component props in React"
+pad_before = 19
+pad_after = 7
+messages = [
+  "Side note: our analytics worker on Linux was killed silently overnight, nothing in the app log.",
+  "Check `journalctl -k | grep -i oom`. If the kernel OOM killer shot it, add `MemoryHigh=1500M` and `MemoryMax=1800M` in the systemd unit so cgroup throttling slows it down before the killer triggers, and set `OOMScoreAdjust=-500` on the database service.",
+]
+query = "systemd OOMScoreAdjust MemoryHigh cgroup"
+[[scenario.decoys]]
+title = "Systemd service restart policy"
+messages = [
+  "Our analytics worker on Linux did not restart after a crash.",
+  "Set `Restart=on-failure` and `RestartSec=5` in the systemd unit.",
+]
+
+[[scenario]]
+id = "long-pg-lock"
+class = "long"
+split = "held-out"
+title = "Add dark mode toggle to settings modal"
+pad_before = 21
+pad_after = 6
+messages = [
+  "Quick Postgres question: why did `ALTER TABLE orders ADD COLUMN note text` block every SELECT for ten minutes?",
+  "Adding a nullable column is instant, but it needs an `ACCESS EXCLUSIVE` lock. A long reporting query was holding a shared lock, so the ALTER queued behind it, and every new SELECT queued behind the ALTER. Always set `lock_timeout = '2s'` in migrations so the migration aborts cleanly instead of forming a lock queue.",
+]
+query = "Postgres ALTER TABLE lock_timeout ACCESS EXCLUSIVE"
+[[scenario.decoys]]
+title = "Postgres ALTER TABLE default value"
+messages = [
+  "Does `ALTER TABLE orders ADD COLUMN status text DEFAULT 'open'` rewrite the whole table?",
+  "Since Postgres 11, a constant default is stored in the catalog and does not rewrite existing rows.",
+]
+
+[[scenario]]
+id = "long-tls-sni"
+class = "long"
+split = "tune"
+title = "Fix pagination arrow alignment on mobile"
+pad_before = 20
+pad_after = 5
+messages = [
+  "By the way, why does `openssl s_client -connect api.example.test:443` return the wrong certificate?",
+  "Older openssl builds do not send the SNI extension unless you pass `-servername api.example.test`. Without SNI, the edge proxy falls back to its default wildcard cert. Add `-servername` and `-showcerts` to inspect the full chain.",
+]
+query = "openssl s_client SNI -servername wrong certificate"
+[[scenario.decoys]]
+title = "Inspect certificate expiry with openssl"
+messages = [
+  "How do I check when a remote TLS certificate expires with openssl?",
+  "Pipe `openssl s_client` into `openssl x509 -noout -dates`.",
+]
+
+[[scenario]]
+id = "long-rust-miri"
+class = "long"
+split = "held-out"
+title = "Translate onboarding tooltips to German"
+pad_before = 23
+pad_after = 4
+messages = [
+  "Quick detour: our custom ring buffer passed all unit tests but crashed on ARM64 release builds.",
+  "Run `cargo +nightly miri test --test ring_buf` with `-Zmiri-strict-provenance`. It caught an aliasing violation where two mutable references overlapped during wrap-around. Replacing the raw pointer cast with `NonNull::as_ptr` fixed both Miri and ARM64.",
+]
+query = "miri strict-provenance ring buffer NonNull"
+[[scenario.decoys]]
+title = "Running Rust tests on ARM64"
+messages = [
+  "How do we cross-compile Rust unit tests for ARM64?",
+  "Use `cross test --target aarch64-unknown-linux-gnu`.",
+]
+
+[[scenario]]
+id = "long-jq-stream"
+class = "long"
+split = "tune"
+title = "Prepare Q3 hiring interview scorecard"
+pad_before = 18
+pad_after = 6
+messages = [
+  "Unrelated: jq ran out of RAM trying to filter a 6 GB NDJSON export.",
+  "Use `jq -cn --stream` or better yet, since it is newline-delimited JSON, drop `-s` so jq processes one line at a time without slurping the whole file into an array. Memory stays under 15 MB.",
+]
+query = "jq 6 GB NDJSON slurping memory"
+[[scenario.decoys]]
+title = "Filtering JSON arrays with jq"
+messages = [
+  "How do I filter an array of objects by status in jq?",
+  "Use `jq '.items[] | select(.status == \"open\")'`.",
+]
+
+[[scenario]]
+id = "long-dns-caa"
+class = "long"
+split = "held-out"
+title = "Update changelog for desktop v2.4"
+pad_before = 20
+pad_after = 6
+messages = [
+  "Quick check: Let's Encrypt failed with `CAA record forbids issuance` on our new subdomain.",
+  "The apex domain has a CAA record allowing only `digicert.com`. Add `0 issue \"letsencrypt.org\"` on the subdomain (or apex) and wait for the 300-second TTL before retrying certbot.",
+]
+query = "CAA record forbids issuance digicert letsencrypt"
+[[scenario.decoys]]
+title = "Let's Encrypt rate limit hit"
+messages = [
+  "Let's Encrypt returned too many certificates already issued for this domain.",
+  "Use the staging endpoint while testing and wait for the sliding 7-day window.",
+]
+
+[[scenario]]
+id = "long-es-rsync"
+class = "long"
+split = "tune"
+title = "Revisar textos de la página de contacto"
+pad_before = 20
+pad_after = 5
+messages = [
+  "Aparte de esto: ¿por qué rsync vuelve a copiar archivos grandes que ya están en el destino?",
+  "Si el sistema de destino es FAT32 o tiene reloj distinto, las marcas de tiempo difieren en un segundo. Usa `--modify-window=2` o `--checksum` para que solo transfiera los cambios reales.",
+]
+query = "rsync vuelve a copiar modify-window FAT32"
+[[scenario.decoys]]
+title = "Copiar carpetas con rsync por SSH"
+messages = [
+  "¿Qué banderas uso en rsync para conservar permisos y enlaces?",
+  "Con `rsync -avz --progress` conservas permisos, fechas y enlaces simbólicos.",
+]
+
+[[scenario]]
+id = "long-es-cron"
+class = "long"
+split = "held-out"
+title = "Ajustar colores del gráfico de ventas"
+pad_before = 22
+pad_after = 5
+messages = [
+  "Una duda rápida: el script en crontab funciona a mano pero falla cuando lo lanza cron.",
+  "Cron arranca con un `PATH` mínimo (`/usr/bin:/bin`) y sin las variables de tu shell. Define `PATH` arriba del crontab o usa rutas absolutas y redirige `2>&1` a un fichero para ver el fallo real.",
+]
+query = "crontab falla PATH mínimo rutas absolutas"
+[[scenario.decoys]]
+title = "Sintaxis de crontab cada cinco minutos"
+messages = [
+  "¿Cómo programo una tarea en crontab cada cinco minutos?",
+  "Escribe `*/5 * * * *` al principio de la línea.",
+]
+
+[[scenario]]
+id = "long-tar-xattr"
+class = "long"
+split = "tune"
+title = "Draft onboarding checklist for summer interns"
+pad_before = 20
+pad_after = 6
+messages = [
+  "Quick macOS question: why do tarballs created on my Mac unpack with dozens of `._*` AppleDouble files on Linux?",
+  "BSD tar packs macOS extended attributes by default. Prefix the command with `COPYFILE_DISABLE=1 tar -czf release.tar.gz dist/` or pass `--no-xattrs --no-mac-metadata` so Linux receives a clean archive.",
+]
+query = "COPYFILE_DISABLE AppleDouble tar no-mac-metadata"
+[[scenario.decoys]]
+title = "Extract tar.gz archive into a folder"
+messages = [
+  "How do I extract a tar.gz file into a specific directory on Linux?",
+  "Run `tar -xzf archive.tar.gz -C /opt/app`.",
+]
+
+[[scenario]]
+id = "long-git-worktree"
+class = "long"
+split = "held-out"
+title = "Review pricing table copy for annual plans"
+pad_before = 21
+pad_after = 5
+messages = [
+  "Quick git question: I deleted a git worktree folder by hand with `rm -rf`, and now git refuses to check out that branch anywhere.",
+  "Git still tracks the missing worktree under `.git/worktrees/`. Run `git worktree prune` to clean the stale metadata, and then `git checkout` works immediately.",
+]
+query = "git worktree prune stale metadata deleted folder"
+[[scenario.decoys]]
+title = "Create a new git worktree for a PR"
+messages = [
+  "How do I check out a pull request into a second git worktree?",
+  "Run `git worktree add ../pr-review origin/feature-branch`.",
+]
+
+[[scenario]]
+id = "long-curl-resolve"
+class = "long"
+split = "tune"
+title = "Tidy up icon SVGs in design system"
+pad_before = 19
+pad_after = 6
+messages = [
+  "How do I test a new origin server with curl using the real HTTPS hostname before changing DNS?",
+  "Pass `--resolve shop.example.test:443:203.0.113.42` to curl. Unlike overriding the `Host` header alone, `--resolve` also sends the matching SNI and validates the TLS certificate for that hostname.",
+]
+query = "curl --resolve SNI HTTPS before changing DNS"
+[[scenario.decoys]]
+title = "Send JSON payload with curl POST"
+messages = [
+  "What flags send a JSON body with curl?",
+  "Use `curl -X POST -H 'Content-Type: application/json' -d '{\"ok\":true}'`.",
+]
+
+[[scenario]]
+id = "long-lsof-deleted"
+class = "long"
+split = "held-out"
+title = "Reorganize docs navigation sidebar"
+pad_before = 22
+pad_after = 5
+messages = [
+  "Weird Linux issue: `df -h` says root disk is 99% full, but `du -sh /*` only adds up to 18 GB.",
+  "A running process still holds an open file descriptor to a deleted log file. Run `lsof +L1` to list unlinked open files; restarting or sending `USR1` to that daemon frees the space at once.",
+]
+query = "df full du smaller lsof +L1 unlinked"
+[[scenario.decoys]]
+title = "Find largest folders on Linux disk"
+messages = [
+  "How do I find which folders take the most disk space on Linux?",
+  "Run `du -xh --max-depth=2 / | sort -hr | head -20`.",
+]
+
+[[scenario]]
+id = "long-pg-btree-gin"
+class = "long"
+split = "tune"
+title = "Update release banner for holiday hours"
+pad_before = 20
+pad_after = 5
+messages = [
+  "Quick Postgres question: why does creating a combined GIN index on `(org_id, tags)` fail with operator class not found?",
+  "GIN does not support scalar integer or UUID columns out of the box. Run `CREATE EXTENSION btree_gin;` first, then Postgres can combine `org_id` and the `tags` array in one GIN index.",
+]
+query = "Postgres GIN operator class btree_gin org_id tags"
+[[scenario.decoys]]
+title = "Create GIN index on JSONB column"
+messages = [
+  "How do I index a JSONB column in Postgres for containment queries?",
+  "Use `CREATE INDEX ON items USING gin (payload jsonb_path_ops);`.",
+]
+
+[[scenario]]
+id = "long-ffmpeg-faststart"
+class = "long"
+split = "held-out"
+title = "Clean up unused feature flags in admin panel"
+pad_before = 21
+pad_after = 5
+messages = [
+  "Quick media question: our demo MP4 waits until the entire 40 MB file downloads before starting playback in Safari.",
+  "The `moov` atom is at the end of the file. Re-mux with `ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4` to move the `moov` atom to the start so streaming begins immediately.",
+]
+query = "ffmpeg moov atom movflags faststart Safari"
+[[scenario.decoys]]
+title = "Convert MOV screen recording to MP4"
+messages = [
+  "How do I convert a macOS MOV recording to a small MP4 with ffmpeg?",
+  "Run `ffmpeg -i input.mov -vcodec libx264 -crf 24 output.mp4`.",
+]
+
+[[scenario]]
+id = "long-tmux-mouse"
+class = "long"
+split = "tune"
+title = "Write customer FAQ for workspace billing"
+pad_before = 19
+pad_after = 6
+messages = [
+  "Random terminal question: how do I copy text inside tmux without dragging across split panes?",
+  "Hold Option (or Shift on Linux) while dragging to bypass tmux mouse capture, or turn on `set -g set-clipboard on` with OSC 52 so tmux yanks straight into your local clipboard even over SSH.",
+]
+query = "tmux OSC 52 set-clipboard SSH copy"
+[[scenario.decoys]]
+title = "Detach and reattach a tmux session"
+messages = [
+  "How do I reattach to a named tmux session after SSH disconnects?",
+  "Run `tmux attach -t work`.",
+]
+
+[[scenario]]
+id = "long-sqlite-fk"
+class = "long"
+split = "held-out"
+title = "Adjust spacing in email receipt template"
+pad_before = 20
+pad_after = 6
+messages = [
+  "Quick SQLite gotcha: why did deleting a parent row not cascade to child rows even though `ON DELETE CASCADE` is in the schema?",
+  "SQLite disables foreign key enforcement by default on every new connection. Run `PRAGMA foreign_keys = ON;` right after opening each connection in the pool.",
+]
+query = "SQLite ON DELETE CASCADE PRAGMA foreign_keys"
+[[scenario.decoys]]
+title = "Enable WAL mode in SQLite"
+messages = [
+  "How do I turn on WAL mode for a SQLite database?",
+  "Execute `PRAGMA journal_mode = WAL;` once on the database file.",
+]
+
+[[scenario]]
+id = "long-es-chmod"
+class = "long"
+split = "tune"
+title = "Actualizar iconos de la barra lateral"
+pad_before = 20
+pad_after = 5
+messages = [
+  "Pregunta aparte: ¿por qué SSH ignora mi clave privada con el aviso `UNPROTECTED PRIVATE KEY FILE`?",
+  "SSH exige que la clave privada no sea legible por otros usuarios. Ejecuta `chmod 600 ~/.ssh/id_ed25519` y `chmod 700 ~/.ssh` y volverá a aceptarla.",
+]
+query = "SSH UNPROTECTED PRIVATE KEY chmod 600"
+[[scenario.decoys]]
+title = "Generar una clave SSH nueva"
+messages = [
+  "¿Qué comando uso para crear una clave SSH ed25519?",
+  "Usa `ssh-keygen -t ed25519 -C 'trabajo'`.",
+]
+
+[[scenario]]
+id = "long-es-git-lf"
+class = "long"
+split = "held-out"
+title = "Revisar traducciones de botones en la app"
+pad_before = 22
+pad_after = 5
+messages = [
+  "Duda rápida: un script `.sh` editado en Windows falla en Linux con `/bin/bash^M: bad interpreter`.",
+  "Tiene saltos de línea CRLF (`\\r\\n`). Ejecuta `dos2unix deploy.sh` y añade `*.sh text eol=lf` en `.gitattributes` para que git siempre guarde LF.",
+]
+query = "bad interpreter CRLF dos2unix gitattributes eol=lf"
+[[scenario.decoys]]
+title = "Dar permisos de ejecución a un script en git"
+messages = [
+  "¿Cómo marco un script como ejecutable en git desde Windows?",
+  "Ejecuta `git update-index --chmod=+x script.sh`.",
+]
+
+# --- Additional 20 scenarios (10 tune + 10 held-out) to reach 20 per split ---
+
+[[scenario]]
+id = "long-strace-open"
+class = "long"
+split = "tune"
+title = "Rewrite hero banner copy for product launch"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Quick Linux tip: how do I see which config file a compiled binary is trying to open without reading its source?",
+  "Run `strace -e trace=openat ./mybin 2>&1 | grep -i conf`. It prints every `openat` syscall and whether the file returned `ENOENT`, so you spot the exact search path in two seconds.",
+]
+query = "strace openat ENOENT config search path"
+[[scenario.decoys]]
+title = "Inspect environment variables of a running process"
+messages = [
+  "How do I view environment variables of a Linux process?",
+  "Read `/proc/<pid>/environ` with `tr '\\0' '\\n'`.",
+]
+
+[[scenario]]
+id = "long-psql-watch"
+class = "long"
+split = "held-out"
+title = "Adjust spacing on mobile pricing cards"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Quick psql trick: how do I re-run a query every two seconds inside psql without leaving the prompt?",
+  "End your query with `\\watch 2` instead of a semicolon. For example `SELECT state, count(*) FROM pg_stat_activity GROUP BY 1 \\watch 2` refreshes live until you press Ctrl-C.",
+]
+query = "psql watch 2 pg_stat_activity refresh"
+[[scenario.decoys]]
+title = "Format wide tables in psql"
+messages = [
+  "How do I make wide rows readable in psql?",
+  "Toggle expanded display with `\\x auto`.",
+]
+
+[[scenario]]
+id = "long-git-rerere"
+class = "long"
+split = "tune"
+title = "Prepare release notes template for Q4"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Side question: I keep resolving the exact same merge conflict every time I rebase my long-lived branch. Can git remember my resolution?",
+  "Enable `git config --global rerere.enabled true`. Git records each conflict resolution under `.git/rr-cache` and replays it automatically the next time the same hunk conflicts.",
+]
+query = "git rerere.enabled rr-cache remember conflict"
+[[scenario.decoys]]
+title = "Abort a git rebase in progress"
+messages = [
+  "How do I cancel a rebase if conflicts look wrong?",
+  "Run `git rebase --abort` to return to the pre-rebase state.",
+]
+
+[[scenario]]
+id = "long-macos-dns"
+class = "long"
+split = "held-out"
+title = "Audit alt text on blog illustrations"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Quick macOS command: my Mac still resolves an old IP after we changed DNS, even though `dig` shows the new one.",
+  "Flush the macOS DNS cache with `sudo dscacheutil -flushcache && sudo killall -HUP mDNSResponder`. Chrome also keeps its own socket pool at `chrome://net-internals/#dns`.",
+]
+query = "dscacheutil flushcache mDNSResponder macOS DNS"
+[[scenario.decoys]]
+title = "Query a specific DNS server with dig"
+messages = [
+  "How do I ask 1.1.1.1 directly with dig?",
+  "Run `dig @1.1.1.1 example.test +short`.",
+]
+
+[[scenario]]
+id = "long-docker-dive"
+class = "long"
+split = "tune"
+title = "Clean up old sprint tickets in board"
+pad_before = 15
+pad_after = 5
+messages = [
+  "By the way, why did `RUN rm -rf /tmp/bigfile` in a second Dockerfile layer not shrink the final image?",
+  "Each `RUN` instruction commits an immutable layer, so deleting a file in a later layer only writes a whiteout marker while the earlier layer still ships the bytes. Chain the download and `rm` inside the same `RUN` command.",
+]
+query = "Dockerfile whiteout marker immutable layer RUN rm"
+[[scenario.decoys]]
+title = "List local Docker images by size"
+messages = [
+  "How do I sort Docker images by size locally?",
+  "Run `docker images --format '{{.Size}} {{.Repository}}'`.",
+]
+
+[[scenario]]
+id = "long-awk-sum"
+class = "long"
+split = "held-out"
+title = "Update cookie consent banner wording"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Quick shell one-liner: how do I sum the third column of a space-separated log file without writing Python?",
+  "Pipe into `awk '{sum += $3} END {printf \"%.2f\\n\", sum}'`. If the file is comma-separated, pass `-F,` right after `awk`.",
+]
+query = "awk sum third column END printf"
+[[scenario.decoys]]
+title = "Count unique lines in a text file"
+messages = [
+  "How do I count occurrences of each unique line in bash?",
+  "Run `sort file.txt | uniq -c | sort -nr`.",
+]
+
+[[scenario]]
+id = "long-ssh-jump"
+class = "long"
+split = "tune"
+title = "Review onboarding slide deck colors"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Quick SSH tip: how do I reach an internal host through a bastion without forwarding my SSH agent key onto the bastion?",
+  "Use `ProxyJump bastion-host` (or `ssh -J bastion-host internal-host`). Your local client opens an end-to-end encrypted tunnel through the bastion, so your private key never touches the jump box.",
+]
+query = "SSH ProxyJump bastion end-to-end tunnel agent"
+[[scenario.decoys]]
+title = "Copy a file over SSH with scp"
+messages = [
+  "How do I copy a folder to a remote server over SSH?",
+  "Run `scp -r ./dist user@host:/var/www/`.",
+]
+
+[[scenario]]
+id = "long-tcpdump-port"
+class = "long"
+split = "held-out"
+title = "Refine empty state illustrations in app"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Quick network check: how do I capture traffic on port 8080 into a file I can open in Wireshark later?",
+  "Run `sudo tcpdump -i any -s 0 -w capture.pcap port 8080`. `-s 0` captures full packets instead of truncating, and `-w` writes raw pcap format.",
+]
+query = "tcpdump -s 0 capture.pcap Wireshark port 8080"
+[[scenario.decoys]]
+title = "Check which process listens on a port"
+messages = [
+  "How do I see what process is bound to port 8080 on Linux?",
+  "Run `ss -tulpn | grep 8080`.",
+]
+
+[[scenario]]
+id = "long-git-stash-u"
+class = "long"
+split = "tune"
+title = "Organize customer feedback tags"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Quick git reminder: `git stash` left my newly created untracked files behind when I switched branches.",
+  "Pass `-u` (`git stash push -u -m 'wip notes'`) so git includes untracked files in the stash entry as well.",
+]
+query = "git stash push -u untracked files"
+[[scenario.decoys]]
+title = "List saved git stashes"
+messages = [
+  "How do I inspect the diff of a saved git stash?",
+  "Run `git stash show -p stash@{0}`.",
+]
+
+[[scenario]]
+id = "long-systemd-edit"
+class = "long"
+split = "held-out"
+title = "Update copyright year in docs footer"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Quick systemd question: I edited `/lib/systemd/system/worker.service`, and a package update overwrote my changes.",
+  "Never edit `/lib/systemd/system` directly. Run `sudo systemctl edit worker.service` to create an override drop-in under `/etc/systemd/system/worker.service.d/override.conf` that survives upgrades.",
+]
+query = "systemctl edit override.conf drop-in survives"
+[[scenario.decoys]]
+title = "View logs of a systemd service"
+messages = [
+  "How do I tail logs for a systemd unit?",
+  "Run `journalctl -u worker.service -f`.",
+]
+
+[[scenario]]
+id = "long-pg-explain"
+class = "long"
+split = "tune"
+title = "Draft agenda for quarterly offsite"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Quick Postgres tip: how do I see actual disk reads and cache hits in an execution plan?",
+  "Run `EXPLAIN (ANALYZE, BUFFERS)` on the query. `shared hit` counts pages served from memory, while `shared read` counts pages fetched from disk.",
+]
+query = "EXPLAIN ANALYZE BUFFERS shared hit shared read"
+[[scenario.decoys]]
+title = "Show running queries in Postgres"
+messages = [
+  "How do I list active queries in Postgres?",
+  "Select pid and query from `pg_stat_activity` where state is active.",
+]
+
+[[scenario]]
+id = "long-xargs-p"
+class = "long"
+split = "held-out"
+title = "Proofread release email for enterprise tier"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Quick shell tip: how do I compress 200 PNG files across 4 CPU cores without installing GNU parallel?",
+  "Use `find assets -name '*.png' -print0 | xargs -0 -n 1 -P 4 optipng`. `-P 4` runs four workers in parallel and `-0` handles spaces safely.",
+]
+query = "xargs -0 -P 4 optipng parallel PNG"
+[[scenario.decoys]]
+title = "Find files modified in the last day"
+messages = [
+  "How do I list files changed in the last 24 hours?",
+  "Run `find . -type f -mtime -1`.",
+]
+
+[[scenario]]
+id = "long-curl-timing"
+class = "long"
+split = "tune"
+title = "Standardize button hover animations"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Quick curl trick: how do I break down DNS, TLS handshake and time-to-first-byte for one URL?",
+  "Run `curl -o /dev/null -s -w 'dns:%{time_namelookup} tls:%{time_appconnect} ttfb:%{time_starttransfer}\\n' https://api.example.test/ping`.",
+]
+query = "curl time_namelookup time_appconnect time_starttransfer"
+[[scenario.decoys]]
+title = "Follow redirects with curl"
+messages = [
+  "Why does curl return a 301 body instead of the target page?",
+  "Pass `-L` to follow HTTP redirects.",
+]
+
+[[scenario]]
+id = "long-rust-expand"
+class = "long"
+split = "held-out"
+title = "Update team vacation calendar links"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Quick Rust tip: how do I inspect the code generated by a derive macro in one module?",
+  "Install `cargo-expand` and run `cargo expand path::to::module` to print the macro-expanded Rust source cleanly formatted.",
+]
+query = "cargo-expand derive macro expanded Rust"
+[[scenario.decoys]]
+title = "Show Rust dependency tree"
+messages = [
+  "How do I see why a crate is in Cargo.lock?",
+  "Run `cargo tree -i <crate-name>`.",
+]
+
+[[scenario]]
+id = "long-sqlite-dump"
+class = "long"
+split = "tune"
+title = "Compare newsletter subject line options"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Quick SQLite question: is it safe to `cp` a live WAL-mode database file while a server is writing to it?",
+  "No, a raw file copy can catch a torn state. Use `sqlite3 live.db \".backup 'snapshot.db'\"` or `VACUUM INTO 'snapshot.db'` for a consistent hot backup.",
+]
+query = "SQLite VACUUM INTO .backup hot snapshot WAL"
+[[scenario.decoys]]
+title = "Check integrity of a SQLite file"
+messages = [
+  "How do I verify a SQLite database is not corrupted?",
+  "Run `sqlite3 app.db 'PRAGMA integrity_check;'`.",
+]
+
+[[scenario]]
+id = "long-git-blame-w"
+class = "long"
+split = "held-out"
+title = "Refine tooltip copy on analytics charts"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Quick git tip: a formatting commit touched every line, so `git blame` only shows the formatter PR.",
+  "Add the formatting commit SHA to `.git-blame-ignore-revs` and run `git blame --ignore-revs-file .git-blame-ignore-revs` (or set `blame.ignoreRevsFile` in git config).",
+]
+query = "git-blame-ignore-revs ignoreRevsFile formatting commit"
+[[scenario.decoys]]
+title = "Show commit history for one file"
+messages = [
+  "How do I view commits that changed a single file even across renames?",
+  "Run `git log --follow -p path/to/file`.",
+]
+
+[[scenario]]
+id = "long-es-du"
+class = "long"
+split = "tune"
+title = "Revisar textos del correo de bienvenida"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Duda rápida en Linux: ¿cómo limpio caché vieja de journald que ocupa 8 GB en `/var/log/journal`?",
+  "Ejecuta `sudo journalctl --vacuum-size=500M` y fija `SystemMaxUse=500M` en `/etc/systemd/journald.conf` para que no vuelva a crecer.",
+]
+query = "journalctl vacuum-size SystemMaxUse 500M"
+[[scenario.decoys]]
+title = "Ver el espacio libre de cada partición"
+messages = [
+  "¿Qué comando muestra el uso de disco por partición en formato legible?",
+  "Ejecuta `df -hT`.",
+]
+
+[[scenario]]
+id = "long-es-ssh"
+class = "long"
+split = "held-out"
+title = "Ordenar iconos del menú principal"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Pregunta aparte: ¿cómo cierro una sesión SSH colgada cuando se corta la VPN sin cerrar toda la ventana del terminal?",
+  "Pulsa Enter y luego escribe `~.` (virgulilla seguida de punto). Es la secuencia de escape de OpenSSH que mata al instante la conexión colgada.",
+]
+query = "SSH colgada virgulilla secuencia de escape OpenSSH"
+[[scenario.decoys]]
+title = "Copiar clave pública SSH a un servidor"
+messages = [
+  "¿Cómo añado mi clave pública a un servidor nuevo?",
+  "Usa `ssh-copy-id usuario@servidor`.",
+]
+
+[[scenario]]
+id = "long-es-tar"
+class = "long"
+split = "tune"
+title = "Ajustar tamaño de fuente en tarjetas de ayuda"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Duda rápida: ¿cómo comprimo una carpeta con `tar` usando `zstd` en varios núcleos para que tarde menos?",
+  "Usa `tar --use-compress-program='zstd -T0 -6' -cf copia.tar.zst carpeta/`. `-T0` aprovecha todos los núcleos disponibles.",
+]
+query = "tar use-compress-program zstd -T0 núcleos"
+[[scenario.decoys]]
+title = "Listar el contenido de un archivo tar.gz"
+messages = [
+  "¿Cómo veo los archivos dentro de un tar.gz sin descomprimirlo?",
+  "Ejecuta `tar -tzf archivo.tar.gz`.",
+]
+
+[[scenario]]
+id = "long-es-pg"
+class = "long"
+split = "held-out"
+title = "Revisar orden de columnas en tabla de clientes"
+pad_before = 15
+pad_after = 5
+messages = [
+  "Pregunta rápida de Postgres: ¿cómo cancelo una consulta pesada sin reiniciar el servidor entero?",
+  "Busca su `pid` en `pg_stat_activity` y ejecuta `SELECT pg_cancel_backend(pid);`. Si no responde, `pg_terminate_backend(pid)` cierra esa conexión.",
+]
+query = "pg_cancel_backend pg_terminate_backend pid Postgres"
+[[scenario.decoys]]
+title = "Ver el tamaño de cada tabla en Postgres"
+messages = [
+  "¿Cómo veo cuánto ocupa cada tabla en Postgres?",
+  "Usa `\\dt+` dentro de psql.",
+]

@@ -223,6 +223,23 @@ fn a_rule_for_messages_works_in_a_pack() {
     assert_eq!(served(&home, &["--exclude-file", &list]), ["claude:ok", "claude:s1"]);
     home.write("packs/s1.1.tar.gz", pack(&[("s1.jsonl", &said, 9), ("s1/a.txt", "a call with Juniper Bay", 9)]));
     assert_eq!(served(&home, &["--exclude-file", &list]), ["claude:ok"]);
+    // The same for names like that of a subagent, wherever they are.
+    let other = claude("/w", &["a letter to Juniper Bay"]);
+    for (name, text) in [
+        ("s1/tool-results/agent-output.jsonl", other.as_str()),
+        ("s1/tool-results/agent-output.jsonl", "{\"for\":\"all at Juniper Bay\"}\n"),
+        ("s1/agent-report.jsonl.txt", "all at Juniper Bay"),
+        ("agent-output.jsonl", other.as_str()),
+        // Where a link leads to is not in the pack.
+        ("s1/subagents/agent-output.jsonl.link", "../../else"),
+        ("s1/subagents/agent-1.jsonl.gz", "all at Juniper Bay"),
+        ("s1/subagents/journal.jsonl", "{\"for\":\"all at Juniper Bay\"}\n"),
+    ] {
+        home.write("packs/s1.1.tar.gz", pack(&[("s1.jsonl", &said, 9), (name, text, 9)]));
+        assert_eq!(served(&home, &["--exclude-file", &list]), ["claude:ok"], "{name}");
+    }
+    home.write("packs/s1.1.tar.gz", pack(&[("s1.jsonl", &said, 9), ("s1/subagents/agent-1.jsonl", &other, 9)]));
+    assert_eq!(served(&home, &["--exclude-file", &list]), ["claude:ok"], "a real subagent");
 }
 
 #[test]
@@ -259,4 +276,141 @@ fn other_tools_can_be_packed_and_mistakes_are_named() {
         let run = home.run(&["config", "check"]);
         assert!(run.code != 0 && (run.out.clone() + &run.err).contains(what), "{file}: {run:?}");
     }
+}
+
+/// Serves with this exclusion list, and with more flags.
+fn listed(home: &Home, list: &str, more: &[&str]) -> Vec<String> {
+    let list = home.write("list.toml", list).display().to_string();
+    served(home, &[&["--exclude-file", list.as_str()], more].concat())
+}
+
+const FOR_MESSAGES: &str = "[[terms]]\nwords = [\"Juniper Bay\"]\nhide = \"messages\"\n";
+
+#[test]
+fn an_older_state_and_a_subagent_count_whole_with_a_rule_for_messages() {
+    let (said, name) = (claude("/w", &["the lantern", "hello"]), claude("/w", &["the lantern", "for Juniper Bay"]));
+    let home = home();
+    home.write("packs/s1.1.tar.gz", pack(&[("s1.jsonl", &said, 9)]));
+    home.write("packs/s1.0.tar.gz", pack(&[("s1.jsonl", &said, 8)]));
+    assert_eq!(listed(&home, FOR_MESSAGES, &[]), ["claude:ok", "claude:s1"], "the control");
+    home.write("packs/s1.0.tar.gz", pack(&[("s1.jsonl", &name, 8)]));
+    assert_eq!(listed(&home, FOR_MESSAGES, &[]), ["claude:ok"], "an older state");
+    std::fs::remove_file(home.path("packs/s1.0.tar.gz")).unwrap();
+    home.write("packs/s1.1.tar.gz", pack(&[("s1.jsonl", &said, 9), ("s1/subagents/agent-1.jsonl", &name, 9)]));
+    assert_eq!(listed(&home, FOR_MESSAGES, &[]), ["claude:ok"], "a subagent");
+}
+
+#[test]
+fn a_side_file_with_the_text_of_a_message_hides_the_rest_too() {
+    let said = claude("/w", &["the lantern", "for Juniper Bay"]);
+    let home = home();
+    home.write("packs/s1.1.tar.gz", pack(&[("s1.jsonl", &said, 9), ("s1/a.txt", "for Juniper Bay", 9)]));
+    assert_eq!(listed(&home, FOR_MESSAGES, &[]), ["claude:ok"], "in a pack");
+    std::fs::remove_file(home.path("packs/s1.1.tar.gz")).unwrap();
+    home.claude("s1", "/w", &["the lantern", "for Juniper Bay"]);
+    assert_eq!(listed(&home, FOR_MESSAGES, &[]), ["claude:ok", "claude:s1"], "the control");
+    let folder = home.path(".claude/projects");
+    let at = std::fs::read_dir(folder).unwrap().next().unwrap().unwrap().file_name().into_string().unwrap();
+    home.write(&format!(".claude/projects/{at}/s1/tool-results/a.txt"), "for Juniper Bay");
+    assert_eq!(listed(&home, FOR_MESSAGES, &[]), ["claude:ok"], "beside a transcript");
+}
+
+#[test]
+fn a_subagent_file_without_a_conversation_is_checked() {
+    let home = home();
+    let said = claude("/w", &["the lantern"]);
+    let rule = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+    for (text, want) in [("hello", vec!["claude:ok", "claude:s1"]), ("Juniper Bay", vec!["claude:ok"])] {
+        let note = format!("{{\"type\":\"file-history-snapshot\",\"note\":\"{text}\"}}\n");
+        home.write("packs/s1.1.tar.gz", pack(&[("s1.jsonl", &said, 9), ("s1/subagents/agent-1.jsonl", &note, 9)]));
+        assert_eq!(listed(&home, rule, &[]), want, "{text}");
+    }
+}
+
+/// What only an older state says about the origin, the folder and the title.
+#[test]
+fn an_older_state_tells_its_origin_its_folder_and_its_title() {
+    let forked = |text: &str| {
+        let line = |key: &str| {
+            json!({"type": "user", "uuid": key, "sessionId": "s1", "cwd": "/w",
+            "timestamp": "2030-01-01T00:00:00Z", "message": {"role": "user", "content": text},
+            "forkedFrom": {"sessionId": "s0", "messageUuid": "u0"}})
+        };
+        format!("{}\n", line("u1"))
+    };
+    let home = home();
+    home.claude("s0", "/quarry", &["hello"]);
+    home.write("packs/s1.1.tar.gz", pack(&[("s1.jsonl", &claude("/w", &["the lantern"]), 9)]));
+    let rule = "folders = [\"/quarry\"]\n";
+    assert_eq!(listed(&home, rule, &[]), ["claude:ok", "claude:s1"], "the control");
+    home.write("packs/s1.0.tar.gz", pack(&[("s1.jsonl", &forked("the lantern"), 8)]));
+    assert_eq!(listed(&home, rule, &[]), ["claude:ok"], "the origin is hidden");
+    // The same origin, which nothing hides.
+    assert_eq!(listed(&home, "folders = [\"/elsewhere\"]\n", &[]), ["claude:ok", "claude:s1"]);
+
+    let titled =
+        claude("/w", &["the lantern"]) + "{\"type\":\"ai-title\",\"aiTitle\":\"pay roll\",\"sessionId\":\"s1\"}\n";
+    home.write("packs/s1.0.tar.gz", pack(&[("s1.jsonl", &titled, 8)]));
+    let list = home.write("list.toml", "titles = [\"pay roll\"]\n").display().to_string();
+    let ask = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 50}}).to_string();
+    let v = home.serve(&["--exclude-file", &list, "--set", "serve.totals=true"], ask.as_bytes()).0;
+    let searched = &v["search"]["searched"];
+    // `ok` and `s0` are left.
+    assert_eq!((&searched["conversations"], &searched["excluded"]), (&json!(2), &json!(1)), "{v:#}");
+}
+
+/// The name of a file can change between two states, and two sessions of Pi can have
+/// one file name.
+#[test]
+fn states_are_told_apart_by_the_id_of_the_conversation() {
+    let id = "0199aaaa-0000-4000-8000-000000000001";
+    let codex = |text: &str| {
+        let content = json!([{"type": "input_text", "text": text}]);
+        let message = json!({"type": "message", "role": "user", "content": content});
+        let meta = json!({"type": "session_meta", "payload": {"id": id, "cwd": "/w"}});
+        format!("{meta}\n{}\n", json!({"type": "response_item", "payload": message}))
+    };
+    let config = |source: &str| {
+        format!("[[archives]]\npath = \"~/packs\"\nsource = \"{source}\"\nfiles = [\"**/{{name}}.tar.gz\"]\n")
+    };
+    let home = Home::new();
+    home.config(&config("codex"));
+    let name = format!("rollout-2030-01-02T10-00-00-{id}");
+    home.write(&format!("packs/{name}.tar.gz"), pack(&[(&format!("{name}.jsonl"), &codex("an old lantern"), 9)]));
+    home.write(
+        &format!(".codex/sessions/2030/01/02/{name}_0199aaaa-0000-4000-8000-000000000002.jsonl"),
+        codex("a new lantern"),
+    );
+    let (names, searched, _) = found(&home, "lantern");
+    assert_eq!((names, searched), (vec![format!("codex:{id}")], 1));
+
+    let home = Home::new();
+    home.config(&config("pi"));
+    let pi = |id: &str, text: &str| {
+        let message = json!({"type": "message", "message": {"role": "user", "content": text}});
+        format!("{}\n{message}\n", json!({"type": "session", "id": id, "cwd": "/w"}))
+    };
+    home.write("packs/a/mine.tar.gz", pack(&[("mine.jsonl", &pi("p1", "a red lantern"), 9)]));
+    home.write("packs/b/mine.tar.gz", pack(&[("mine.jsonl", &pi("p2", "a blue lantern"), 8)]));
+    assert_eq!(found(&home, "lantern").0, ["pi:p1", "pi:p2"]);
+    home.write("packs/c/other.tar.gz", pack(&[("other.jsonl", &pi("p2", "a newer green lantern"), 9)]));
+    let (names, searched, _) = found(&home, "lantern");
+    assert_eq!((names, searched), (vec!["pi:p1".into(), "pi:p2".into()], 2));
+}
+
+#[test]
+fn a_damaged_older_state_is_reported_by_sources() {
+    let home = home();
+    let said = claude("/usr", &["the lantern"]);
+    home.write("packs/s1.1.tar.gz", pack(&[("s1.jsonl", &said, 9)]));
+    let older = pack(&[("s1.jsonl", &said, 8), ("s1/a.txt", &"text ".repeat(20_000), 8)]);
+    home.write("packs/s1.0.tar.gz", &older);
+    let sources = || {
+        let run = home.run(&["sources"]);
+        run.out + &run.err
+    };
+    let before = sources();
+    assert!(!before.contains("cannot be read to its end"), "{before}");
+    home.write("packs/s1.0.tar.gz", &older[..older.len() - 20]);
+    assert!(sources().contains("cannot be read to its end"));
 }

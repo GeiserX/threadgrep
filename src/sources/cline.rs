@@ -25,7 +25,7 @@
 //! `packages/types/src/history.ts`, `packages/types/src/message.ts`,
 //! `packages/vscode-shim/src/utils/paths.ts`.
 
-use super::{Adapter, Ask, Place, Unit};
+use super::{Adapter, Ask, Listing, Place, Unit};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -263,7 +263,7 @@ impl From<&Item<'_>> for About {
 }
 
 /// What the tool's list says about each task, and whether all of it was valid.
-static LISTS: Memo<(HashMap<String, About>, bool)> = Memo::new();
+static LISTS: Memo<(HashMap<String, Listing<About>>, bool)> = Memo::new();
 
 impl Adapter for Cline {
     fn id(&self) -> &str {
@@ -327,6 +327,11 @@ impl Adapter for Cline {
 
     fn root_variable(&self) -> Option<&str> {
         Some("CLINE_DATA_DIR")
+    }
+
+    /// The folder of the task or the session, and the one of the task that it continues.
+    fn beside(&self, unit: &Unit, id: &str, ctx: &Ctx) -> Vec<PathBuf> {
+        unit.path.parent().map(Path::to_owned).into_iter().chain(before(unit, id, ctx)).collect()
     }
 
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
@@ -394,10 +399,16 @@ fn task(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     let id = folder.file_name()?.to_str()?;
     // A task has several files. The first of them stands for all.
     let first = [UI, OLD, API].into_iter().find(|n| folder.join(n).is_file())?;
-    if unit.path.file_name()?.to_str()? != first || continued(unit, id, ctx) {
+    if unit.path.file_name()?.to_str()? != first {
+        ctx.leave_out("it is in the folder of a task, which is checked with its first file");
+        return None;
+    }
+    let is_older = continued(unit, id, ctx);
+    if is_older && ctx.may_skip_copies() {
         return None;
     }
     let mut c = Conversation::new(ID, id);
+    c.gone = is_older;
     let about = about(folder, id, ctx);
     c.subagent = about.parent.is_some();
     c.parent = about.parent.map(|p| format!("{ID}:{p}"));
@@ -439,7 +450,11 @@ fn about(folder: &Path, id: &str, ctx: &Ctx) -> About {
         for raw in items.unwrap_or_default() {
             let item = object::<Item>(raw.get());
             match item.and_then(|i| Some((json::string(i.id)?, About::from(&i)))) {
-                Some((id, about)) => _ = known.insert(id, about),
+                Some((id, about)) => {
+                    let all = known.entry(id).or_insert_with(Listing::default);
+                    all.about = about;
+                    all.raw.push(raw.get().to_owned());
+                }
                 None => whole = false,
             }
         }
@@ -449,7 +464,7 @@ fn about(folder: &Path, id: &str, ctx: &Ctx) -> About {
     if !whole && !known.contains_key(id) {
         ctx.warn(ID, "taskHistory.json is damaged, so the folders of tasks may be missing", Some(&list));
     }
-    known.get(id).cloned().unwrap_or_default()
+    known.get(id).map(|all| all.hear(ctx)).unwrap_or_default()
 }
 
 /// The folder as the first request told it to the model. Versions that kept the
@@ -512,6 +527,7 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
     let root = folder.file_name()?.to_str()?;
     let text = load_own(ID, &unit.path, ctx);
     let mut c = Conversation::new(ID, if stem == root { stem.to_owned() } else { format!("{root}__{stem}") });
+    c.subagent = stem != root;
     let mut records = None;
     if let Some(text) = &text {
         // Cline itself also accepts the bare list.
@@ -521,8 +537,9 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
             if let Some(id) = json::string(file.session_id).filter(|s| !s.is_empty()) {
                 c.id = id;
             }
-            let agent = json::cow(file.agent);
-            c.subagent = agent.map_or(stem != root, |a| a != "lead");
+            if let Some(agent) = json::cow(file.agent) {
+                c.subagent = agent != "lead";
+            }
             let origin = file.origin.and_then(|o| object::<Origin>(o.get()));
             c.parent = origin.and_then(|o| json::string(o.parent)).filter(|p| !p.is_empty());
             records = file.messages.and_then(|m| serde_json::from_str(m.get()).ok());
@@ -536,6 +553,22 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
     if records.is_none() {
         // The file also tells which session started this one.
         ctx.lose_source(ID);
+    }
+    // A session with the id of an old task goes on with it.
+    let task = before(unit, &c.id, ctx).filter(|_| !c.subagent);
+    let mut old_title = None;
+    if let Some(task) = &task {
+        let about = about(task, &c.id, ctx);
+        if let Some(folder) = about.folder.or_else(|| first_folder(&task.join(API), ctx)) {
+            c.add_folder(&folder);
+        }
+        c.titles.extend(about.title.clone());
+        old_title = about.title;
+        for other in [c.parent.take(), about.root].into_iter().flatten() {
+            c.relate(&other);
+        }
+        c.subagent = about.parent.is_some();
+        c.parent = about.parent;
     }
     if c.subagent {
         if !ask.subagents {
@@ -553,14 +586,15 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
     });
     if let Some(at) = resumed {
         // The session starts with a shortened copy of the old task.
-        match before(unit, &c.id, ctx) {
-            Some(old) => talk.messages = task_messages(&old, ask, ctx),
+        match &task {
+            Some(old) => talk.messages = task_messages(old, ask, ctx),
             None => talk.read(&records[..at], 0, true, &unit.path, ctx),
         }
     }
     let start = resumed.unwrap_or(0);
     talk.read(&records[start..], start, false, &unit.path, ctx);
     c.messages = talk.messages;
+    c.title = given(old_title, &c.messages);
 
     // A subagent has no manifest and works in the folder of its session.
     let manifest = folder.join(format!("{root}.json"));
@@ -578,7 +612,7 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
                 }
                 let named = more.and_then(|m| json::string(m.title));
                 c.titles.extend(named.clone());
-                c.title = given(named, &c.messages);
+                c.title = given(named, &c.messages).or(c.title);
             }
         } else if text.is_some() {
             ctx.warn(ID, "a session's manifest is damaged, so its title and folder are missing", Some(&manifest));
@@ -942,7 +976,10 @@ pub(super) fn load(source: &str, path: &Path, ctx: &Ctx) -> Option<String> {
 
 /// The same for a file that belongs to one conversation.
 pub(super) fn load_own(source: &str, path: &Path, ctx: &Ctx) -> Option<String> {
-    load(source, path, ctx).inspect(|text| ctx.hear(text, Spot::Whole))
+    load(source, path, ctx).inspect(|text| {
+        ctx.hear(text, Spot::Whole);
+        ctx.done(path);
+    })
 }
 
 /// Path, size and time of the last change of a file, and what was made of it.
@@ -991,7 +1028,7 @@ mod tests {
     use super::*;
 
     const ALL: Ask =
-        Ask { hidden: true, subagents: true, since: None, id: None, old_titles: false, every: false, whole: false };
+        Ask { hidden: true, subagents: true, since: None, id: None, old_titles: false, whole: false, only_id: false };
 
     const SESSION_FILE: &str = r#"{"version":1,"updated_at":"2030-01-02T10:01:00.000Z","agent":"lead","sessionId":"1893578400000_abcde",
 "origin":{"source":"cli","mode":"user","sessionId":"1893578400000_abcde"},"messages":[

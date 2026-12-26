@@ -327,3 +327,20 @@ fn a_caller_that_never_finishes_is_dropped() {
     assert!(start.elapsed().as_secs() < 20);
     assert!(String::from_utf8(out.stdout).unwrap().contains("bad_request"));
 }
+
+#[test]
+fn a_caller_cannot_tell_a_source_that_is_off_from_an_unknown_one() {
+    let s = site();
+    let custom = "[custom.quarry]\nenabled = false\nroots = [\"~/quarry\"]\nkind = \"jsonl\"\nfields = { role = \"who\", text = \"text\" }\n";
+    let said = |rules: &str, source: &str| {
+        s.home.config(&format!("{rules}{custom}"));
+        let mut body: Value = serde_json::from_slice(&ask(&["harbour"])).unwrap();
+        body["search"]["sources"] = json!([source]);
+        s.home.serve(&[], body.to_string().as_bytes()).0.to_string().replace(source, "SOURCE")
+    };
+    let rules = format!("[serve]\nonly_under = [{:?}]\n", s.open);
+    let (off, unknown) = (said(&rules, "quarry"), said(&rules, "nowhere"));
+    assert!(off.contains("is not available here"), "{off}");
+    assert_eq!(off, unknown);
+    assert_ne!(said("", "quarry"), said("", "nowhere"), "without rules, the reason helps");
+}

@@ -1,6 +1,6 @@
 # Add a tool with config only
 
-If a tool keeps its conversations as JSON lines or in a SQLite database, you can describe it in `~/.config/threadgrep/config.toml`. It then works like a built-in source, with its own name in results, filters and references.
+If a tool keeps its conversations as JSON lines or in a SQLite database, you can describe it in [your config](configuration.md). It then works like a built-in source, with its own name in results, filters and references.
 
 After each change, run `threadgrep config check`. Then run `threadgrep sources`, which shows how many conversations and messages were found.
 
@@ -12,7 +12,7 @@ Say that a tool writes one file per chat, with lines like this one:
 {"kind": "message", "chat": {"dir": "/home/me/projects/shop"}, "at": "2030-01-02T10:00:00Z", "who": "human", "body": [{"text": "Why is the cart empty?"}]}
 ```
 
-This section reads it:
+Save the line as `~/.notes/chats/first.jsonl`. Create the folder first and use a new file. Add this section to your config.
 
 ```toml
 [custom.notes]
@@ -23,6 +23,8 @@ only = { "kind" = ["message"] }
 fields = { folder = "chat.dir", time = "at", role = "who", text = "body[].text" }
 resume = "notes open {id}"
 ```
+
+Run `threadgrep --source notes "cart empty"`, then `threadgrep show 'notes:first@1'`. Replace `notes` with your own source name when you adapt the example. Use lowercase letters, digits and hyphens. Remove `resume` if your tool has no command to reopen a chat.
 
 - A field is a path into the line. `a.b` goes into an object, and `a[].b` takes `b` from each item of a list and joins the texts.
 - `text` and `role` are required. `id`, `title`, `folder` and `time` are optional.
@@ -54,7 +56,7 @@ When a root is a folder, every `.db`, `.sqlite` and `.sqlite3` file below it is 
 
 ## Roles
 
-These names mean you: `user`, `human`. These mean the agent: `assistant`, `agent`, `ai`, `model`. Messages with any other role are hidden text, which `--include-hidden` searches. If your tool uses other names, list them:
+These names mean you: `user`, `human`. These mean the agent: `assistant`, `agent`, `ai`, `model`. Messages with any other role are hidden text, which `--include-hidden` searches. Each list replaces the defaults for that role. Keep every name your tool uses.
 
 ```toml
 roles = { user = ["me"], assistant = ["bot"] }
@@ -63,6 +65,10 @@ roles = { user = ["me"], assistant = ["bot"] }
 ## Links and commands
 
 `link` and `resume` are templates. They can use `{id}`, `{source}`, `{folder}`, `{title}` and `{root}`. In `resume`, write the command as you would type it. A value that is filled in always stays one word, whatever it contains.
+
+## On another computer
+
+Configure the source where the files live. Search with `threadgrep --host desktop "cart empty"`. `--source notes` works too: each computer checks the name against its own config, and the end of the results names a computer that does not know it.
 
 ## When this is not enough
 

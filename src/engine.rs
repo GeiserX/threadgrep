@@ -31,6 +31,8 @@ const UNDATED: &str = "messages have no date, so the date filter left them out";
 pub const UNCHECKED: &str = "some data could not be read to check what may be shown, so every conversation that it can \
                          belong to was left out. `threadgrep sources` on that computer names it";
 
+const NOT_FOR_YOU: &str = "no such conversation here, or it may not be shown, or the time was too short";
+
 /// One bit per distinct term of all wordings.
 type Mask = [u64; 4];
 const MAX_TERMS: usize = 256;
@@ -272,6 +274,18 @@ impl Engine<'_> {
 
     /// Everything there is to read, the largest first.
     fn jobs(&self, all: &[Configured], only: &[String], archived: Archived, extra: &[ArchiveRoot]) -> Vec<Job> {
+        self.states(all, only, archived, extra).0
+    }
+
+    /// Also returns the older states of packed conversations.
+    fn states(
+        &self,
+        all: &[Configured],
+        only: &[String],
+        archived: Archived,
+        extra: &[ArchiveRoot],
+    ) -> (Vec<Job>, Vec<Job>) {
+        let mut older = Vec::new();
         // One set for each source: two of them can read the same file.
         let mut seen: Vec<HashSet<_>> = vec![HashSet::new(); all.len()];
         let mut jobs: Vec<Job> = Vec::new();
@@ -298,12 +312,12 @@ impl Engine<'_> {
         for (i, s) in all.iter().enumerate().filter(|(_, s)| s.adapter.packs()) {
             let (own, rest): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|(j, _)| *j == i);
             let mut own = own.into_iter().map(|(_, u)| u).collect();
-            sources::take_older(s, &mut own, self.ctx);
+            older.extend(sources::take_older(s, &mut own, self.ctx).into_values().flatten().map(|u| (i, u)));
             jobs = rest;
             jobs.extend(own.into_iter().map(|u| (i, u)));
         }
         jobs.sort_by_key(|(_, u)| std::cmp::Reverse(u.size));
-        jobs
+        (jobs, older)
     }
 
     /// Links are read even when the search or the policy leaves their source
@@ -352,6 +366,9 @@ impl Engine<'_> {
             if !all.iter().any(|s| s.adapter.id() == id) {
                 let why = if !self.policy.source(id) {
                     "is not allowed here"
+                } else if self.policy.is_restricted() {
+                    // The caller must not learn which names the config has.
+                    "is not available here"
                 } else if sources::ids().contains(&id.as_str()) || self.settings.custom.contains_key(id) {
                     "is switched off in the config here"
                 } else {
@@ -359,6 +376,10 @@ impl Engine<'_> {
                 };
                 return Err(Failure::new(Code::Refused, format!("source \"{id}\" {why}")));
             }
+        }
+        // Before anything depends on what is there.
+        if self.policy.is_guarded() {
+            return self.search_checked(request, &matcher);
         }
         let archived = request.archived;
         let mut jobs = self.jobs(&all, &request.sources, archived, &request.archives);
@@ -378,13 +399,11 @@ impl Engine<'_> {
             warnings.extend(absent);
             return Err(Failure { warnings, ..Failure::new(Code::NothingToSearch, "no conversation store found") });
         }
-        if self.policy.is_guarded() {
-            return self.search_checked(request, &matcher, absent);
-        }
         let read: BTreeMap<usize, (u64, u64)> = jobs.iter().map(|(i, _)| (*i, (0, 0))).collect();
         // The number of refused conversations must not follow the date, because it
         // would tell when each of them changed.
-        if let Some(since) = request.since.filter(|_| !self.policy.is_restricted()) {
+        let since = request.since.filter(|_| !self.policy.is_restricted());
+        if let Some(since) = since {
             // A date in the future says nothing about files.
             if since < time::now() {
                 jobs.retain(|(i, u)| may_be_since(&*all[*i].adapter, u, since));
@@ -402,7 +421,7 @@ impl Engine<'_> {
         }
         let hidden = self.policy.hidden(request.hidden);
         let filter = self.filter(request, &links, &all, false);
-        let ask = Ask { hidden, subagents: request.subagents, since: request.since, ..Ask::default() };
+        let ask = Ask { hidden, subagents: request.subagents, since, ..Ask::default() };
 
         let kept = std::sync::Arc::new(AtomicUsize::new(0));
         let next = AtomicUsize::new(0);
@@ -452,6 +471,7 @@ impl Engine<'_> {
         Ok(SearchAnswer {
             conversations: found,
             searched: Coverage {
+                totals_withheld: false,
                 conversations: whole.counts.values().map(|c| c.0).sum(),
                 messages,
                 sources: whole
@@ -499,12 +519,7 @@ impl Engine<'_> {
     /// text alone, and then checked from the best one down, until enough of them
     /// passed. The final order and the scores come from those that passed. So the
     /// answer is the same as if the hidden ones did not exist.
-    fn search_checked(
-        &self,
-        request: &SearchRequest,
-        matcher: &Matcher,
-        absent: Vec<Warning>,
-    ) -> Result<SearchAnswer, Failure> {
+    fn search_checked(&self, request: &SearchRequest, matcher: &Matcher) -> Result<SearchAnswer, Failure> {
         let mut gate = Gate::new(self, None)?;
         let links = self.allowed(gate.live_links());
         let all = gate.all.clone();
@@ -512,10 +527,17 @@ impl Engine<'_> {
         let first = self.filter(request, &links, &all, true);
         let parts = gate.survey(
             first.hidden,
+            // The filter leaves the others out, whatever is in them.
+            |c| {
+                let is_agent = c.subagent || links.get(&c.key()).is_some_and(|l| l.subagent);
+                // Something else that is found can have the same id, and then needs its mark.
+                let is_apart = is_unique(&c.key()) || c.id.starts_with("agent-");
+                !is_agent || request.subagents || !is_apart
+            },
             || Part::new(matcher, kept()),
             |(source, unit), c, left, part| first.take(*source, unit, c, left, matcher, part),
         )?;
-        if gate.has_holes {
+        if gate.has_unknown || gate.has_holes && self.policy.totals {
             self.ctx.note("search", UNCHECKED, None, 1);
         }
         let second = self.filter(request, &links, &all, false);
@@ -593,6 +615,7 @@ impl Engine<'_> {
                 || Part::new(matcher, kept()),
                 |(source, unit), c, left, part| second.take(*source, unit, c, left, matcher, part),
             );
+            // An answer in part would depend on how many hidden ones were in the way.
             if gate.was_stopped() {
                 break;
             }
@@ -600,6 +623,10 @@ impl Engine<'_> {
             for talk in checked.into_iter().flatten().flatten().flat_map(|part| part.talks) {
                 heap.extend(Next::new(talk, None, matcher, scoring));
             }
+        }
+        if gate.was_stopped() || self.ctx.expired() {
+            let why = "the time limit passed before it was checked what may be shown, so nothing is returned";
+            return Err(Failure::new(Code::Broken, why));
         }
         // The other records of these conversations add a link or a command.
         passed.extend(heap.into_iter().filter_map(|next| match next.what {
@@ -620,8 +647,12 @@ impl Engine<'_> {
         self.ctx.note("search", UNDATED, None, undated);
         let mut found = score(passed, matcher, request, USUAL_SIZE, &exact, &near);
         name_apart(&mut found, &marks);
-        let mut warnings = self.warnings();
-        warnings.extend(absent);
+        let warnings = self.warnings();
+        if !self.policy.totals {
+            // These would tell that something hidden is there, or when it changes.
+            let searched = Coverage { totals_withheld: true, warnings, ..Coverage::default() };
+            return Ok(SearchAnswer { conversations: found, searched });
+        }
         let searched = gate.jobs.iter().map(|(i, _)| *i).collect::<std::collections::BTreeSet<_>>();
         let searched = searched.into_iter().filter(|i| second.wants(*i));
         let sources: Vec<SourceCount> = searched
@@ -636,7 +667,6 @@ impl Engine<'_> {
                 conversations: sources.iter().map(|s| s.conversations).sum(),
                 messages: sources.iter().map(|s| s.messages).sum(),
                 sources,
-                incomplete: gate.was_stopped(),
                 excluded: gate.excluded,
                 warnings,
                 ..Coverage::default()
@@ -664,14 +694,18 @@ impl Engine<'_> {
         let whole = request.reference.as_str();
         let split = whole.rsplit_once('@').map(|(name, message)| (name, Some(message)));
         let source = whole.split_once(':').filter(|(s, i)| !s.is_empty() && !i.is_empty()).map(|(s, _)| s);
+        // Nothing is looked for in a source that is not allowed.
+        if source.is_some_and(|s| !self.policy.source(s)) {
+            return Err(Failure::new(Code::NotFound, NOT_FOR_YOU));
+        }
         // Decided before the conversation is looked for. A hidden one then costs
-        // the same time as one that does not exist.
+        // about the same time as one that does not exist.
         let gate = source
             .filter(|_| self.policy.is_restricted())
             .map(|s| {
                 let mut gate = Gate::new(self, Some(s))?;
-                gate.survey(self.policy.hidden(request.hidden), || (), |_, _, _, _| ())?;
-                if gate.has_holes {
+                gate.survey(self.policy.hidden(request.hidden), |_| false, || (), |_, _, _, _| ())?;
+                if gate.has_unknown || gate.has_holes && self.policy.totals {
                     self.ctx.note("search", UNCHECKED, None, 1);
                 }
                 Ok(gate)
@@ -701,11 +735,7 @@ impl Engine<'_> {
         let restricted = self.policy.is_restricted();
         // The same words for "does not exist", "not for you" and "no time left".
         let missing = || {
-            let why = if restricted {
-                "no such conversation here, or it may not be shown, or the time was too short"
-            } else {
-                "no such conversation here"
-            };
+            let why = if restricted { NOT_FOR_YOU } else { "no such conversation here" };
             Failure::new(Code::NotFound, why)
         };
         let (source, id) = name.split_once(':').filter(|(s, i)| !s.is_empty() && !i.is_empty()).ok_or_else(|| {
@@ -785,8 +815,10 @@ impl Engine<'_> {
                 missing()
             });
         };
+        let link = links.get(&c.key());
+        hide_not_typed(&mut c, link);
         c.messages.retain(|m| (hidden || !m.hidden) && !(m.sidechain && self.policy.no_subagents));
-        let head = head(i, &all[i], &unit, &c, links.get(&c.key()), 200, left);
+        let head = head(i, &all[i], &unit, &c, link, 200, left);
         // Several messages can share one line of a file.
         let first = message.and_then(|key| c.messages.iter().position(|m| m.key == key));
         if message.is_some() && first.is_none() {
@@ -846,8 +878,9 @@ impl Engine<'_> {
     /// Reads everything once and counts it.
     pub fn inventory(&self) -> Vec<Inventory> {
         let all = sources::configured(self.settings, &self.ctx.env);
-        let mut jobs = self.jobs(&all, &[], Archived::Include, &[]);
+        let (mut jobs, mut older) = self.states(&all, &[], Archived::Include, &[]);
         jobs.retain(|(i, _)| all[*i].enabled);
+        older.retain(|(i, _)| all[*i].enabled);
         let counts: Vec<[AtomicUsize; 2]> = all.iter().map(|_| Default::default()).collect();
         let next = AtomicUsize::new(0);
         let ask = Ask { subagents: true, whole: true, ..Ask::default() };
@@ -855,8 +888,14 @@ impl Engine<'_> {
         std::thread::scope(|scope| {
             for _ in 0..self.threads() {
                 scope.spawn(|| {
-                    while let Some((i, unit)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    loop {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        // Older states do not count, but damage in them hides the conversation.
+                        let Some((i, unit)) = jobs.get(at).or_else(|| older.get(at - jobs.len())) else { break };
                         sources::read(&*all[*i].adapter, unit, &ask, self.ctx, &mut |c| {
+                            if at >= jobs.len() {
+                                return;
+                            }
                             let messages = c.messages.iter().filter(|m| !m.hidden).count();
                             if messages > 0 {
                                 counts[*i][0].fetch_add(1, Ordering::Relaxed);
@@ -954,14 +993,7 @@ impl Filter<'_> {
         {
             return;
         }
-        if let Some(link) = link.filter(|l| !l.not_typed.is_empty()) {
-            for m in c.messages.iter_mut().filter(|m| m.role == Role::User) {
-                if link.not_typed.contains(&sources::mark(&m.text)) {
-                    m.role = Role::System;
-                    m.hidden = true;
-                }
-            }
-        }
+        hide_not_typed(&mut c, link);
         let dated = self.request.since.is_some() || self.request.until.is_some();
         let mut undated = 0;
         let said = |m: &Message| {
@@ -1073,6 +1105,17 @@ impl Filter<'_> {
     }
 }
 
+/// Another agent wrote these in the user's name.
+fn hide_not_typed(c: &mut Conversation, link: Option<&Link>) {
+    let Some(link) = link.filter(|l| !l.not_typed.is_empty()) else { return };
+    for m in c.messages.iter_mut().filter(|m| m.role == Role::User) {
+        if link.not_typed.contains(&sources::mark(&m.text)) {
+            m.role = Role::System;
+            m.hidden = true;
+        }
+    }
+}
+
 /// The title that is searched and shown: the conversation's own, or that of the
 /// conversation in another tool that drives it.
 fn title_of<'a>(c: &'a Conversation, link: Option<&'a Link>, left: Left) -> Option<&'a str> {
@@ -1145,23 +1188,47 @@ struct Scored {
 /// contains, with rare terms counting more, then adjusted for an exact phrase,
 /// for the speaker and for the length.
 fn score_talk(talk: &Talk, matcher: &Matcher, weights: &[(f64, f64)], s: &Scoring) -> Option<Scored> {
+    // Count each term once across the messages that passed the filters.
+    // A typo alone cannot supply a detail from another message.
+    let mut covered = Mask::default();
+    let mut written = Mask::default();
+    if s.context_weight > 0.0 && talk.matches.len() > 1 {
+        for m in &talk.matches {
+            for i in 0..covered.len() {
+                covered[i] |= m.terms.exact[i];
+                written[i] |= m.terms.exact[i] & !m.terms.forms[i];
+            }
+        }
+    }
     let mut hits = Vec::new();
     for (at, m) in talk.matches.iter().enumerate() {
         let mut best: Option<(f64, u8)> = None;
         for (i, w) in matcher.wordings.iter().enumerate() {
             // Another form of a word lowers the score, not the share.
             let (mut sum, mut total, mut lower) = (0.0, 0.0, 0.0);
+            let (mut here, mut elsewhere, mut other_forms) = (0, 0.0, 0.0);
             for t in &w.terms {
                 let (full, slip) = weights[*t];
                 total += full;
                 if has(&m.terms.exact, *t) {
+                    here += 1;
                     sum += full;
                     if has(&m.terms.forms, *t) {
                         lower += full * (1.0 - s.form_weight);
                     }
+                } else if has(&covered, *t) {
+                    elsewhere += full;
+                    if !has(&written, *t) {
+                        other_forms += full;
+                    }
                 } else if has(&m.terms.near, *t) {
                     sum += slip;
                 }
+            }
+            // Require three distinct terms together before borrowing any others.
+            if here >= 3 {
+                sum += s.context_weight * elsewhere;
+                lower += s.context_weight * other_forms * (1.0 - s.form_weight);
             }
             let share = if total > 0.0 { sum / total } else { 0.0 };
             if share <= 0.0 || share < s.min_share {

@@ -30,7 +30,7 @@ pub fn run(suite: &Suite, binary: &Path, seed: u64) -> Result<Vec<Cost>, String>
 
 fn one(suite: &Suite, binary: &Path, size: usize, seed: u64) -> Result<Cost, String> {
     let home = tempfile::tempdir().map_err(|e| e.to_string())?;
-    corpus::write(home.path(), &suite.topics, size, seed)?;
+    corpus::write(home.path(), &suite.topics, &suite.scenarios, size, seed)?;
     let (mut times, mut memory) = (Vec::new(), Vec::new());
     for _ in 0..RUNS {
         let start = Instant::now();

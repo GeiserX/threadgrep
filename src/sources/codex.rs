@@ -2,8 +2,9 @@
 //! Format: `codex-rs/protocol/src/protocol.rs` and `codex-rs/rollout` in
 //! <https://github.com/openai/codex>.
 
-use super::{Adapter, Ask, Unit, records, side_file, stem};
+use super::{Adapter, Ask, Unit, records_while, side_file, stem};
 use crate::context::{Ctx, Env};
+use crate::exclude::Spot;
 use crate::injected;
 use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
@@ -121,6 +122,10 @@ impl Adapter for Codex {
             .collect()
     }
 
+    fn is_one_file(&self) -> bool {
+        true
+    }
+
     fn id_in_name(&self, unit: &Unit) -> Option<String> {
         Some(id_of(unit))
     }
@@ -137,18 +142,19 @@ impl Adapter for Codex {
         let mut events: Vec<(usize, Message)> = Vec::new();
         let mut known: HashSet<String> = HashSet::new();
         let mut has_meta = false;
-        records(ID, unit, ctx, |number, line| {
+        let mut is_wanted = true;
+        records_while(ID, unit, ctx, |number, line| {
             let r: Record = serde_json::from_str(line).ok()?;
             let when = json::time(r.timestamp);
             let Some(payload) = r.payload else {
                 // Versions of early 2025 wrote the items without a wrapper.
                 let p: Payload = serde_json::from_str(line).ok()?;
                 item(&p, number, when, ask, &mut c.messages, &mut known);
-                return Some(());
+                return Some(true);
             };
             let kind = json::cow(r.kind)?;
             // An unknown record of a newer version is not a damaged line.
-            let Ok(p) = serde_json::from_str::<Payload>(payload.get()) else { return Some(()) };
+            let Ok(p) = serde_json::from_str::<Payload>(payload.get()) else { return Some(true) };
             match &*kind {
                 "session_meta" => {
                     // A fork repeats the records of its origin. Only the first
@@ -166,6 +172,8 @@ impl Adapter for Codex {
                         // The programs of Codex itself have it in their names.
                         c.driven = json::cow(p.originator).is_some_and(|o| !o.to_lowercase().starts_with("codex"));
                         c.parent = parent(p.source);
+                        // A run without a person can have written gigabytes.
+                        is_wanted = !c.subagent || ask.subagents || ctx.is_ruled;
                     }
                     if own && let Some(cwd) = json::cow(p.cwd) {
                         c.add_folder(&cwd);
@@ -189,8 +197,11 @@ impl Adapter for Codex {
                 }
                 _ => {}
             }
-            Some(())
+            Some(is_wanted)
         });
+        if !is_wanted {
+            return;
+        }
         if !has_meta && ctx.lost().unit {
             // The first record says which session started this one.
             ctx.lose_source(ID);
@@ -254,7 +265,10 @@ fn names_of(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<String> {
     let mut names = Vec::new();
     for line in text.lines().filter(|l| l.contains(id)) {
         match serde_json::from_str::<Value>(line) {
-            Ok(entry) if entry["id"] == id => names.extend(entry["thread_name"].as_str().map(str::to_owned)),
+            Ok(entry) if entry["id"] == id => {
+                ctx.hear(line, Spot::Whole);
+                names.extend(entry["thread_name"].as_str().map(str::to_owned));
+            }
             Ok(_) => {}
             Err(_) => ctx.warn(ID, "names of sessions are not valid records and were skipped", Some(&index)),
         }
@@ -464,20 +478,21 @@ mod tests {
 
     #[test]
     fn runs_without_a_person_are_recognized() {
+        let ask = Ask { subagents: true, ..Ask::default() };
         for source in [
             r#""source":{"internal":"memory_consolidation"}"#,
             r#""source":"exec""#,
             r#""thread_source":"guardian_review""#,
         ] {
             let meta = format!(r#"{{"type":"session_meta","payload":{{"id":"x","cwd":"/w",{source}}}}}"#);
-            assert!(read_files(&Codex, &[(NAME, meta.as_bytes())], &Ask::default()).0[0].subagent, "{source}");
+            assert!(read_files(&Codex, &[(NAME, meta.as_bytes())], &ask).0[0].subagent, "{source}");
         }
     }
 
     #[test]
     fn subagents_are_recognized() {
         let meta = r#"{"type":"session_meta","payload":{"id":"x","cwd":"/w","source":{"subagent":{"thread_spawn":{"parent_thread_id":"p1","depth":1}}}}}"#;
-        let (all, _) = read_files(&Codex, &[(NAME, meta.as_bytes())], &Ask::default());
+        let (all, _) = read_files(&Codex, &[(NAME, meta.as_bytes())], &Ask { subagents: true, ..Ask::default() });
         assert_eq!((all[0].subagent, all[0].parent.as_deref()), (true, Some("codex:p1")));
     }
 
