@@ -97,10 +97,7 @@ pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) ->
     let policy = match Policy::new(&settings.serve, &env) {
         Ok(policy) => policy,
         Err(_) => {
-            return Response::failure(
-                Code::Broken,
-                "a folder rule or the exclusion list of the serving side is not valid",
-            );
+            return Response::failure(Code::Broken, "a rule of the serving side is not valid");
         }
     };
     let deadline = |asked: Option<u64>| {
@@ -125,6 +122,7 @@ pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) ->
             if !sane {
                 return Response::failure(Code::BadRequest, "a scoring value is out of range");
             }
+            r.subagents &= settings.serve.subagents;
             r.limit = r.limit.clamp(1, settings.serve.max_results);
             r.hits = r.hits.clamp(1, 50);
             r.snippet_chars = r.snippet_chars.clamp(20, 2000);

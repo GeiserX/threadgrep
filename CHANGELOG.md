@@ -4,8 +4,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `serve --strict` hides every conversation whose folder, origin or records are not fully known, and refuses to answer when a store is missing.
+- `serve --only-login` allows some accounts only. `--login-of` names a file with the login of each conversation, and `serve.login_of` can also be a command.
+- `serve --no-subagents` never answers about subagents and runs without a person.
+- `patterns` in the exclusion list: regular expressions beside words.
+
 ### Fixed
 
+- The exclusion list also looks at git remotes, at the title of a project in T3 Code and at long tool results that Claude Code keeps beside a transcript.
+- A subagent of Claude Code or Qwen Code that names no session belongs to the session whose folder it is in.
 - An exclusion list no longer reads the tool text of every conversation before each answer. `serve` ranks first and then checks only the conversations that it is about to return, with everything that belongs to them. On a made-up store of 37 GB, a request with a word rule went from 97 to 9 seconds.
 - A damaged record of a tool call in T3 Code hides its conversation from a caller of `serve` with a word rule. Until now it was skipped without a word.
 - `hide = "messages"` also counts a word in an attachment, a reminder, a linked pull request or a tool result that belongs to a message. Until now the message stayed visible.

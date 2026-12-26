@@ -81,7 +81,7 @@ fn a_file_that_cannot_be_read_hides_all_that_it_can_belong_to() {
         let list = home.path("exclude.toml").display().to_string();
         let (v, _) = home.serve(&["--exclude-file", &list], &search(&["lantern"]));
         let warnings = v["search"]["searched"]["warnings"].to_string();
-        assert!(warnings.contains("could not be read to check the exclusion list"), "{warnings}");
+        assert!(warnings.contains("could not be read to check what may be shown"), "{warnings}");
         assert!(!warnings.contains("s1"), "a restricted caller learns no name: {warnings}");
         // Here, the owner sees which file it is.
         assert!(home.run(&["sources"]).out.contains("s1.jsonl"));
@@ -654,7 +654,7 @@ fn an_empty_id_joins_nothing() {
         ("Qwen, a subagent", &|home, id, text| {
             let said =
                 json!({"type": "user", "cwd": "/w/shop", "sessionId": "", "message": {"parts": [{"text": text}]}});
-            home.write(&format!(".qwen/projects/p/subagents/s/agent-{id}.jsonl"), line(said));
+            home.write(&format!(".qwen/projects/p/subagents/{id}/agent-{id}.jsonl"), line(said));
         }),
         ("Qwen, a session", &|home, id, text| {
             let from = json!({"type": "system", "subtype": "parent_session", "systemPayload": {"parentSessionId": ""}});
@@ -697,7 +697,7 @@ fn an_empty_origin_opens_nothing() {
         let title = json!({"type": "custom-title", "customTitle": title, "sessionId": ""});
         let said = json!({"type": "user", "cwd": folder, "sessionId": "", "forkedFrom": {"sessionId": ""},
             "message": {"content": "a lantern"}});
-        home.write(&format!(".claude/projects/p/x/subagents/agent-{id}.jsonl"), format!("{title}\n{said}\n"));
+        home.write(&format!(".claude/projects/p/{id}/subagents/agent-{id}.jsonl"), format!("{title}\n{said}\n"));
     };
     write("paid", "/w/shop", "Payroll");
     write("quarry", "/w/quarry", "Two");

@@ -224,10 +224,14 @@ impl Adapter for Qwen {
             Some(&unit.path),
             store.missing,
         );
-        if subagent && ctx.lost().unit {
+        if subagent {
             // `subagents/<session>/agent-1.jsonl`
             let session = folder.and_then(std::path::Path::file_name).unwrap_or_default();
-            ctx.lose(format!("{ID}:{}", session.to_string_lossy()));
+            let session = format!("{ID}:{}", session.to_string_lossy());
+            if ctx.lost().unit {
+                ctx.lose(session.clone());
+            }
+            c.parent = c.parent.or(Some(session));
         }
         sink(c);
     }
@@ -239,7 +243,7 @@ fn record(r: &Record, number: u64, ask: &Ask, c: &mut Conversation) {
     }
     if c.subagent
         && c.parent.is_none()
-        && let Some(session) = json::cow(r.session_id)
+        && let Some(session) = json::cow(r.session_id).filter(|s| !s.trim().is_empty())
     {
         c.parent = Some(format!("{ID}:{session}"));
     }

@@ -28,7 +28,7 @@ const TOO_MANY: &str = "too many messages match. Use rarer words, fewer wordings
 const UNDATED: &str = "messages have no date, so the date filter left them out";
 
 /// Does not say how many or which: that can come from what the caller may not see.
-pub const UNCHECKED: &str = "some data could not be read to check the exclusion list, so every conversation that it can \
+pub const UNCHECKED: &str = "some data could not be read to check what may be shown, so every conversation that it can \
                          belong to was left out. `threadgrep sources` on that computer names it";
 
 /// One bit per distinct term of all wordings.
@@ -371,7 +371,7 @@ impl Engine<'_> {
             warnings.extend(absent);
             return Err(Failure { warnings, ..Failure::new(Code::NothingToSearch, "no conversation store found") });
         }
-        if self.policy.exclusions().is_some() {
+        if self.policy.is_guarded() {
             return self.search_checked(request, &matcher, absent);
         }
         let read: BTreeMap<usize, (u64, u64)> = jobs.iter().map(|(i, _)| (*i, (0, 0))).collect();
@@ -707,7 +707,7 @@ impl Engine<'_> {
         if gate.is_some_and(|g| !g.is_open(name)) {
             return Err(missing());
         }
-        let checked = gate.filter(|_| self.policy.exclusions().is_some());
+        let checked = gate.filter(|_| self.policy.is_guarded());
         let own = self.sources();
         let all = checked.map_or(&own, |g| &*g.all);
         let hidden = self.policy.hidden(request.hidden);
@@ -720,7 +720,9 @@ impl Engine<'_> {
         let mut found: Vec<(Conversation, Job, Left, u64)> = Vec::new();
         let mut take = |mut c: Conversation, job: &Job, left: Left| {
             c.archived |= job.1.place == Place::Archive || links.get(&c.key()).is_some_and(|l| l.archived);
-            if c.id != id || checked.is_none() && self.policy.check(&c).is_err() {
+            let is_allowed =
+                checked.is_some() || self.policy.check(&c).is_ok() && self.policy.admits(&c, links.get(&c.key()));
+            if c.id != id || !is_allowed {
                 return;
             }
             let own = mark_of(&c);
@@ -776,7 +778,7 @@ impl Engine<'_> {
                 missing()
             });
         };
-        c.messages.retain(|m| hidden || !m.hidden);
+        c.messages.retain(|m| (hidden || !m.hidden) && !(m.sidechain && self.policy.no_subagents));
         let head = head(i, &all[i], &unit, &c, links.get(&c.key()), 200, left);
         // Several messages can share one line of a file.
         let first = message.and_then(|key| c.messages.iter().position(|m| m.key == key));
@@ -912,12 +914,15 @@ impl Filter<'_> {
         let link = self.links.get(&c.key());
         c.archived |= unit.place == Place::Archive || link.is_some_and(|l| l.archived);
         // The gate asked this already. A rule can have removed the folder since.
-        let checked = if self.policy.exclusions().is_some() { Ok(()) } else { self.policy.check(&c) };
+        let checked = if self.policy.is_guarded() { Ok(()) } else { self.policy.check(&c) };
         match checked {
             Ok(()) => {}
             Err(Refusal::Archived) => return,
             Err(Refusal::Outside) => return part.outside += 1,
             Err(Refusal::UnknownFolder) => return part.unknown += 1,
+        }
+        if !self.policy.admits(&c, link) {
+            return;
         }
         let mark = mark_of(&c);
         if !is_unique(&c.key()) {

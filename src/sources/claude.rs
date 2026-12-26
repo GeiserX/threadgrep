@@ -190,10 +190,11 @@ impl Adapter for Claude {
                     // A session can also be continued once from a script.
                     if let Some(entry) = json::cow(r.entrypoint) {
                         *(if entry == "sdk-cli" { &mut scripted } else { &mut by_hand }) = true;
+                        c.driven |= entry.starts_with("sdk-");
                     }
                     if subagent
                         && c.parent.is_none()
-                        && let Some(session) = json::cow(r.session_id)
+                        && let Some(session) = json::cow(r.session_id).filter(|s| !s.trim().is_empty())
                     {
                         c.parent = Some(format!("{ID}:{session}"));
                     }
@@ -209,6 +210,10 @@ impl Adapter for Claude {
             Some(())
         });
         c.subagent |= scripted && !by_hand;
+        if subagent && c.parent.is_none() {
+            // Then only the name of its folder tells which session it belongs to.
+            c.parent = self.owners(unit).and_then(|names| names.into_iter().nth(1));
+        }
         c.title = custom.or(generated).or(summary);
         c.titles = titles;
         sink(c);
