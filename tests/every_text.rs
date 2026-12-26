@@ -253,10 +253,13 @@ fn search_and_show_hide_the_same_messages() {
     home.write(".claude/projects/p/s1.jsonl", lines(&all));
     let hide = home.write("hide.toml", format!("{WORDS}hide = \"messages\"\n")).display().to_string();
     let other = home.write("other.toml", WORDS.replace("Juniper", "Maple")).display().to_string();
-    let options: [&[&str]; 8] = [
+    let options: [&[&str]; 11] = [
         &[],
         &["--no-hidden"],
         &["--no-subagents"],
+        &["--no-archive", "--no-hidden"],
+        &["--only-source", "claude", "--no-hidden"],
+        &["--only-source", "claude", "--exclude-file", &hide],
         &["--no-hidden", "--no-subagents"],
         &["--strict", "--no-hidden"],
         &["--exclude-file", &other, "--no-hidden"],

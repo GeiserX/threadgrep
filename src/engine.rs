@@ -1105,8 +1105,6 @@ impl Filter<'_> {
     }
 }
 
-/// The title that is searched and shown: the conversation's own, or that of the
-/// conversation in another tool that drives it.
 /// Another agent wrote these in the user's name.
 fn hide_not_typed(c: &mut Conversation, link: Option<&Link>) {
     let Some(link) = link.filter(|l| !l.not_typed.is_empty()) else { return };
@@ -1118,6 +1116,8 @@ fn hide_not_typed(c: &mut Conversation, link: Option<&Link>) {
     }
 }
 
+/// The title that is searched and shown: the conversation's own, or that of the
+/// conversation in another tool that drives it.
 fn title_of<'a>(c: &'a Conversation, link: Option<&'a Link>, left: Left) -> Option<&'a str> {
     if matches!(left, Left::Some { title: false, .. }) {
         return None;
