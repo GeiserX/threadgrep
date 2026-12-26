@@ -227,10 +227,13 @@ fn hidden_conversations_do_not_decide_about_the_second_try() {
         };
         let before = search();
         found.push(before.contains("claude:answer"));
-        // Some rank above everything visible, and some below.
+        // Some rank above everything visible, and some below. Only the full check finds
+        // the word, so all of them are candidates until then.
         for i in 0..35 {
-            home.claude(&format!("best{i}"), "/w", &[query, "quarry"]);
-            home.claude(&format!("last{i}"), "/w", &["garden", "quarry"]);
+            for (name, text) in [(format!("best{i}"), query), (format!("last{i}"), "garden")] {
+                home.claude(&name, "/w", &[text]);
+                home.write(&format!(".claude/projects/p/{name}/tool-results/a.txt"), "quarry");
+            }
         }
         assert_eq!(search(), before, "{visible} visible, whole conversations hidden");
         home.claude("v01", "/w", &[&["garden tomato"][..], &["pebble garden"; 200]].concat());
