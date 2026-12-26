@@ -86,8 +86,8 @@ A rule about folders or sources alone looks at each conversation by itself. The 
 
 `--exclude-file`, `--strict`, `--only-login` and `--hide-parents` also check [what belongs together](#what-belongs-together). With any of them:
 
-- The answer has no totals, no number of excluded conversations and no warning that something could not be read or checked. It says only that these are withheld. A number that changes from one day to the next can show that something is hidden. `threadgrep sources` on the serving computer shows its owner what could not be read.
-- With `totals = true` in `[serve]`, the caller gets these numbers and warnings again.
+- The answer has no totals, no number of excluded conversations and no warning about damage in a single conversation. It says only that these are withheld. One warning stays, see [when something cannot be read](#when-something-cannot-be-read). A number that changes from one day to the next can show that something is hidden. `threadgrep sources` on the serving computer shows its owner what could not be read.
+- With `totals = true` in `[serve]`, the caller gets the numbers again, and the warnings that say nothing about a hidden match.
 - A store that holds only hidden conversations gives the same answer as an empty one.
 - `serve` ignores the time limit in a request, and uses its own. If the time passes before everything is checked, it answers with an error and returns nothing. That error can come from hidden conversations that take long to read. If you see it, raise `max_seconds`.
 
@@ -236,7 +236,9 @@ What cannot be read cannot be checked. With an exclusion list, `serve` then hide
 - For the other tools, a folder that cannot be read hides all conversations of the tool. So does a file whose name does not tell the conversation.
 - A damaged record in a database hides the conversation that it belongs to. That includes a record of a tool call that is not complete JSON.
 
-When it is not known which conversations a folder or a file holds, the answer warns that some data could not be read. It names no tool and no path. The caller is not told about damage in a single conversation. With `totals = true`, the answer warns about that too, unless the damage is in a text that is never shown. Run `threadgrep sources` on the serving computer to see which file it is. Repair the file, or skip it with `exclude_files`.
+When it is not known which conversations a folder or a file holds, the answer warns that some data could not be read. It names no tool and no path. The caller is not told about damage in a single conversation. With `totals = true`, the answer warns about that too, unless the damage is in a text that is never shown.
+
+Some parts of a database, such as its tool calls, are read only for conversations that match the request. If such a part cannot be read, these conversations are left out without a warning. A warning would tell the caller that something hidden matches. Run `threadgrep sources` on the serving computer to see which file it is. Repair the file, or skip it with `exclude_files`.
 
 `serve` refuses every request, without a search, in these cases:
 

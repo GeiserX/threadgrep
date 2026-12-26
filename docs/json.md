@@ -68,7 +68,7 @@ Times are UTC in ISO 8601, for example `2030-01-02T10:00:00.000Z`. A value that 
 
 | Field | Meaning |
 | --- | --- |
-| `conversations` | The best conversations, best first |
+| `conversations` | The best conversations, best first. When `serve` checks [what belongs together](security.md#what-the-caller-learns), it chooses them from a limited number of candidates. A conversation that would rank just inside the limit can then be missing |
 | `ref` | The name for `threadgrep show`: `source:id`, or `source:id@message` for a hit. When several conversations have one id, `~` and eight characters follow the id |
 | `folder` | The first folder that the conversation ran in |
 | `score` | Higher is better. Compare scores only within one search |
@@ -82,7 +82,7 @@ Times are UTC in ISO 8601, for example `2030-01-02T10:00:00.000Z`. A value that 
 | `incomplete` | `true` when a time limit ended the search early. A computer that withholds its totals answers with an error instead |
 | `outside_folder`, `unknown_folder` | Conversations that a folder rule of that computer left out |
 | `excluded` | Conversations that an exclusion list of that computer hides, wholly or in part, for something that a search could show. The two numbers above are then 0 |
-| `totals_withheld` | `true` when that computer does not tell how much it searched. All numbers are then 0, `sources` is empty, and there is no warning when something could not be read or checked. Otherwise the field is absent |
+| `totals_withheld` | `true` when that computer does not tell how much it searched. All numbers are then 0, `sources` is empty, and there is no warning about damage in a single conversation. Otherwise the field is absent |
 | `warnings` | What could not be read there: `source`, `message`, `count` and, when it may be shown, one `example` path |
 
 Before you conclude that something was never discussed, check that every host has `ok: true` and `incomplete: false`, and read the warnings. A computer with `totals_withheld: true` has rules about what it shows, and does not say whether it left something out.
