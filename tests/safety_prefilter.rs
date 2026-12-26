@@ -252,7 +252,7 @@ fn prefilter_never_says_no_when_exact_matches_targeted_and_fuzzed() {
         let blind_toml = dir.path().join(format!("blind_{i}.toml"));
         let base = format!("[[terms]]\nwords = [\"{word}\"]\n");
         fs::write(&fast_toml, &base).unwrap();
-        fs::write(&blind_toml, format!("{base}\n[[terms]]\npatterns = [\"[q][z][q][z][q][z][q][z]\"]\n")).unwrap();
+        fs::write(&blind_toml, format!("{base}\n[[terms]]\npatterns = [\"q[xy]v\"]\n")).unwrap();
         let ex_fast = Exclusions::load(Some(&fast_toml.display().to_string()), None, &env).unwrap();
         let ex_blind = Exclusions::load(Some(&blind_toml.display().to_string()), None, &env).unwrap();
 
@@ -284,7 +284,7 @@ patterns = [
 ]
 "#;
     fs::write(&fast_path, rules_toml).unwrap();
-    fs::write(&blind_path, format!("{rules_toml}\n[[terms]]\npatterns = [\"[q][z][q][z][q][z][q][z]\"]\n")).unwrap();
+    fs::write(&blind_path, format!("{rules_toml}\n[[terms]]\npatterns = [\"q[xy]v\"]\n")).unwrap();
     let ex_fast = Exclusions::load(Some(&fast_path.display().to_string()), None, &env).unwrap();
     let ex_blind = Exclusions::load(Some(&blind_path.display().to_string()), None, &env).unwrap();
 

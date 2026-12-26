@@ -837,7 +837,9 @@ pub fn listen_to_many(
             }
             let before_stamp = stamps(path);
             let table_pieces = build_pieces(numbers);
-            let table_ctx = ctx.one();
+            let mut table_ctx = ctx.one();
+            // The cache keeps this, so it must not keep the cache.
+            table_ctx.db_cache = None;
             let had_error = AtomicBool::new(false);
             let saw_non_text = AtomicBool::new(false);
             let hear_piece = |rows: &Work| {
@@ -1629,6 +1631,11 @@ mod tests {
         let ids3: HashSet<String> = ["c3".into()].into_iter().collect();
         assert!(listen_to_many("t", &path, &owners, &ids3, &b3, &|_| 1));
         assert!(!b3.heard_about("c3").is_empty(), "unscanned id must never be treated as clean");
+
+        // What it keeps goes with the last one that uses it.
+        let kept = Arc::downgrade(ctx.db_cache.as_ref().unwrap());
+        drop((ctx, b1, b2, b3));
+        assert!(kept.upgrade().is_none());
     }
 
     #[test]

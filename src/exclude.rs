@@ -156,6 +156,13 @@ impl Heard {
         self.is_unclear |= other.is_unclear;
     }
 
+    /// Whether a rule has a word here that it did not have before.
+    pub fn is_more_than(&self, before: &Heard) -> bool {
+        !self.whole.is_subset(&before.whole)
+            || !self.parts.is_subset(&before.parts)
+            || self.is_unclear && !before.is_unclear
+    }
+
     pub fn title_at(&mut self, line: u64) {
         self.titles.insert(line);
     }

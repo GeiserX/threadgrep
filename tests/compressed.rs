@@ -319,6 +319,21 @@ fn a_word_in_a_compressed_file_hides_the_whole_family() {
     }
 }
 
+/// The same folder can also be named as an archive, as people did before this was read.
+#[test]
+fn an_archive_of_the_same_folder_changes_nothing() {
+    for (end, pack) in PACKS {
+        let home = Home::new();
+        whole_t3(&home, "human");
+        home.write(&format!(".claude/projects/p/s1.jsonl.{end}"), pack(claude("/work/shop", &[NAMED]).as_bytes()));
+        home.config(&format!(
+            "[[archives]]\npath = \"~/.claude/projects\"\nsource = \"claude\"\nfiles = [\"**/*.jsonl.{end}\"]\n"
+        ));
+        assert_eq!(asked(&home, NOBODY).iter().filter(|r| *r == "claude:s1").count(), 1, "{end}");
+        assert!(asked(&home, RULES).is_empty(), "{end}");
+    }
+}
+
 /// `zstd --long=27` needs a window of 128 MB to unpack.
 #[test]
 fn a_file_with_a_long_window_is_read() {

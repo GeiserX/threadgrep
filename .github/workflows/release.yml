@@ -56,6 +56,10 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.98.1 --profile minimal && rustup default 1.98.1
       - run: cargo test --locked
+      - name: The program of version 0.1.0 still answers
+        env:
+          TARGET: ${{ matrix.target }}
+        run: scripts/test-old-version.sh "$TARGET"
       - run: cargo build --locked --release
       - run: scripts/check-binary.sh target/release/threadgrep
       - name: Pack the program with its licence

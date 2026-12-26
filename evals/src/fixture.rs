@@ -35,6 +35,10 @@ pub(crate) fn search(env: &Env, settings: &Settings, policy: &Policy, query: &st
     let request = SearchRequest {
         queries: vec![query.to_owned()],
         limit: 10,
+        role: settings.search.role,
+        archived: settings.search.archived,
+        subagents: settings.search.subagents,
+        hidden: settings.search.hidden,
         scoring: settings.scoring.clone(),
         language: settings.language.clone(),
         ..SearchRequest::default()

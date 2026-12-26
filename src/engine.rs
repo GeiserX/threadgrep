@@ -25,6 +25,7 @@ const MAX_KEPT: usize = 256 << 20;
 /// about hidden conversations. It decides how much more a rare word counts.
 const USUAL_SIZE: u64 = 20_000;
 const TOO_MANY: &str = "too many messages match. Use rarer words, fewer wordings or a date";
+const LATE: &str = "the time limit passed before it was checked what may be shown, so nothing is returned";
 const UNDATED: &str = "messages have no date, so the date filter left them out";
 
 /// Does not say how many or which: that can come from what the caller may not see.
@@ -658,8 +659,7 @@ impl Engine<'_> {
             }
         }
         if gate.was_stopped() || self.ctx.expired() {
-            let why = "the time limit passed before it was checked what may be shown, so nothing is returned";
-            return Err(Failure::new(Code::Broken, why));
+            return Err(Failure::new(Code::Broken, LATE));
         }
         // The other records of these conversations add a link or a command.
         passed.extend(heap.into_iter().filter_map(|next| match next.what {
@@ -684,6 +684,14 @@ impl Engine<'_> {
         // passed the full check to estimate the size of the sample.
         let sample = (count < enough && scoring.min_share > 0.0).then(|| passed.iter().map(|t| t.messages).sum());
         let mut found = score(passed, matcher, request, USUAL_SIZE, &exact, &near, sample);
+        let families = |f: &Found| -> HashSet<usize> {
+            std::iter::once(&f.reference).chain(&f.also).filter_map(|name| gate.family(name)).collect()
+        };
+        let closed = gate.closed_since(&found.iter().flat_map(families).collect());
+        if gate.was_stopped() {
+            return Err(Failure::new(Code::Broken, LATE));
+        }
+        found.retain(|f| families(f).is_disjoint(&closed));
         name_apart(&mut found, &marks);
         let warnings = self.warnings();
         if !self.policy.totals {
@@ -818,6 +826,9 @@ impl Engine<'_> {
                     own.push((c, job.clone(), left));
                 }
             });
+            if !gate.closed_since(&HashSet::from([family])).is_empty() {
+                return Err(missing());
+            }
             let mut own: Vec<_> = own.into_iter().flatten().flatten().flatten().collect();
             own.sort_by(|a, b| (a.1.0, &a.1.1.path).cmp(&(b.1.0, &b.1.1.path)));
             own.into_iter().for_each(|(c, job, left)| take(c, &job, left));

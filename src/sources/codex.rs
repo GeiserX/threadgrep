@@ -538,6 +538,20 @@ mod tests {
 "##;
 
     #[test]
+    fn a_smaller_limit_counts_for_an_index_that_was_read_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let line = format!("{{\"id\":\"{UUID}\",\"thread_name\":\"Cart\"}}\n");
+        std::fs::write(root.join("session_index.jsonl"), &line).unwrap();
+        let unit = Unit { path: root.join(NAME), root, place: Place::Default, size: 0, changed: 0, pack: None };
+        let mut ctx = Ctx::new(Env::default(), None);
+        assert_eq!(names_of(&unit, UUID, &ctx), ["Cart"]);
+        ctx.max_line = line.len() - 1;
+        assert!(names_of(&unit, UUID, &ctx).is_empty());
+        assert_eq!(ctx.warnings().len(), 1);
+    }
+
+    #[test]
     fn keeps_each_message_once() {
         let index = format!(
             "{{\"id\":\"{UUID}\",\"thread_name\":\"Old\"}}\n{{\"id\":\"{UUID}\",\"thread_name\":\"Empty cart\"}}\n"

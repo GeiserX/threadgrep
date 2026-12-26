@@ -1,5 +1,5 @@
 //! The paired check must keep a rare hit when the visible evidence supports it.
-use threadgrep::config::Settings;
+use threadgrep::config::{RoleFilter, Settings};
 use threadgrep_evals::rules;
 use threadgrep_evals::topics::{Split, Suite, Thread, TopicQuery, load};
 
@@ -36,4 +36,11 @@ fn pairs_keep_the_target_and_report_each_visibility_level() {
         assert_eq!(row.gained_top5, 0);
     }
     assert!(rules::run(&small, &Settings::default(), Split::HeldOut, 1).unwrap().is_empty());
+    // With totals, hidden conversations change the counts and nothing else.
+    let mut settings = Settings::default();
+    settings.serve.totals = true;
+    assert_eq!(rules::run(&small, &settings, Split::Tune, 1).unwrap()[0].local.top5, 1);
+    // The word is only in what the user wrote.
+    settings.search.role = RoleFilter::Assistant;
+    assert_eq!(rules::run(&small, &settings, Split::Tune, 1).unwrap()[0].local.top5, 0);
 }
