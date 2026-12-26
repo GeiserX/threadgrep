@@ -167,6 +167,10 @@ pub struct Ctx {
     /// Files that are checked with other conversations of the same family. The rest
     /// of what lies in the folders of a conversation is checked with it.
     pub checked: Arc<HashSet<PathBuf>>,
+    /// Set once the family being checked is already known to be hidden.
+    pub cancel: Option<Arc<AtomicBool>>,
+    /// Per-request cache for database unindexed table scans.
+    pub db_cache: Option<Arc<crate::db::RequestCache>>,
     notes: Mutex<Notes>,
 }
 
@@ -185,6 +189,8 @@ impl Ctx {
             is_survey: false,
             is_told: false,
             checked: Arc::default(),
+            cancel: None,
+            db_cache: None,
             notes: Mutex::default(),
         }
     }
@@ -204,6 +210,8 @@ impl Ctx {
             is_survey: self.is_survey,
             is_told: false,
             checked: self.checked.clone(),
+            cancel: self.cancel.clone(),
+            db_cache: self.db_cache.clone(),
             notes: Mutex::default(),
         }
     }
@@ -298,13 +306,26 @@ impl Ctx {
         std::mem::take(&mut self.notes().named)
     }
 
+    /// True when the family being checked is already known to be hidden.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
     /// Takes a record as it was stored, before anything is left out of it. It
     /// counts for every conversation in the file.
     pub fn hear(&self, record: &str, spot: Spot) {
+        if self.is_cancelled() {
+            return;
+        }
         if let Some(list) = &self.list {
             let mut notes = self.notes();
             let heard = list.listen(record, spot, &notes.heard);
             notes.heard.add(heard);
+            if let Some(cancel) = &self.cancel
+                && list.hides_anywhere(&notes.heard)
+            {
+                cancel.store(true, Ordering::Relaxed);
+            }
         }
     }
 
@@ -330,6 +351,9 @@ impl Ctx {
                 notes.named.insert(id.to_owned());
             }
         }
+        if self.is_cancelled() {
+            return;
+        }
         let Some(list) = &self.list else { return };
         let mut notes = self.notes();
         let heard = match notes.heard_by_id.get(id) {
@@ -338,6 +362,14 @@ impl Ctx {
         };
         if !heard.is_empty() {
             notes.heard_by_id.entry(id.to_owned()).or_default().add(heard);
+        }
+    }
+
+    /// Cancels the current family check if `id` is already unconditionally hidden.
+    pub fn cancel_if_hidden(&self, id: &str) {
+        let (Some(list), Some(cancel)) = (&self.list, &self.cancel) else { return };
+        if self.notes().heard_by_id.get(id).is_some_and(|h| list.hides_anywhere(h)) {
+            cancel.store(true, Ordering::Relaxed);
         }
     }
 

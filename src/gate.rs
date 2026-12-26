@@ -230,6 +230,7 @@ impl<'a> Gate<'a> {
             counts: BTreeMap::new(),
         };
         gate.quiet.is_ruled = is_guarded;
+        gate.quiet.db_cache = Some(Arc::default());
         for (i, s) in gate.all.iter().enumerate() {
             let ctx = gate.quiet.one();
             let mut seen = HashSet::new();
@@ -279,7 +280,7 @@ impl<'a> Gate<'a> {
     pub fn survey<T: Send>(
         &mut self,
         hidden: bool,
-        wanted: impl Fn(&Conversation) -> bool + Sync,
+        wanted: impl Fn(&Conversation, Option<i64>, Option<i64>) -> bool + Sync,
         new: impl Fn() -> T + Sync,
         visit: impl Fn(&Job, Conversation, Left, &mut T) + Sync,
     ) -> Result<Vec<T>, Failure> {
@@ -312,26 +313,38 @@ impl<'a> Gate<'a> {
                         for older in older.filter(|_| self.is_guarded) {
                             let files = ways_to(older.file(), &self.aliases[*source]);
                             sources::read(&**adapter, older, &ask, &quiet.one(), &mut |mut c| {
-                                records.push(self.record(number, Some(older), &mut c, &files));
+                                records.push(self.record(number, Some(older), &mut c, &files, true));
                             });
                         }
                         let facts = self.facts.as_ref().filter(|_| adapter.is_one_file() && unit.pack.is_none());
                         let known = facts.and_then(|f| f.get(adapter.id(), unit));
-                        if let Some(known) = known.filter(|all| !all.is_empty() && !all.iter().any(&wanted)) {
-                            records.extend(known.into_iter().map(|mut c| self.record(number, None, &mut c, &files)));
+                        if let Some(known) =
+                            known.filter(|all| !all.is_empty() && !all.iter().any(|(c, e, l)| wanted(c, *e, *l)))
+                        {
+                            records.extend(
+                                known.into_iter().map(|(mut c, _, _)| self.record(number, None, &mut c, &files, true)),
+                            );
                             continue;
                         }
                         let own_first = records.len();
                         let before = facts.and_then(|_| Before::new(&unit.path));
                         let mut learned = Vec::new();
                         sources::read(&**adapter, unit, &ask, &ctx, &mut |mut c| {
+                            let (mut earliest, mut latest) = (None::<i64>, None::<i64>);
+                            if facts.is_some() || !self.policy.totals {
+                                for t in c.messages.iter().filter_map(|m| m.time) {
+                                    earliest = Some(earliest.map_or(t, |e| e.min(t)));
+                                    latest = Some(latest.map_or(t, |l| l.max(t)));
+                                }
+                            }
                             if facts.is_some() {
                                 let messages = std::mem::take(&mut c.messages);
-                                learned.push(c.clone());
+                                learned.push((c.clone(), earliest, latest));
                                 c.messages = messages;
                             }
-                            let record = self.record(number, None, &mut c, &files);
-                            let shown = record.left != Left::Nothing && !record.gone && !record.refused;
+                            let is_wanted = self.policy.totals || c.gone || wanted(&c, earliest, latest);
+                            let record = self.record(number, None, &mut c, &files, is_wanted);
+                            let shown = is_wanted && record.left != Left::Nothing && !record.gone && !record.refused;
                             let left = record.left;
                             records.push(record);
                             if shown {
@@ -537,7 +550,14 @@ impl<'a> Gate<'a> {
     }
 
     /// What the rules say about a conversation as far as the survey reads it.
-    fn record(&self, job: usize, older: Option<&Unit>, c: &mut Conversation, files: &[PathBuf]) -> Record {
+    fn record(
+        &self,
+        job: usize,
+        older: Option<&Unit>,
+        c: &mut Conversation,
+        files: &[PathBuf],
+        check_text: bool,
+    ) -> Record {
         let (source, unit) = &self.jobs[job];
         let unit = older.unwrap_or(unit);
         let known = self.links.get(&c.key()).map_or(&[][..], Vec::as_slice);
@@ -558,12 +578,14 @@ impl<'a> Gate<'a> {
         // counts are the same for every request.
         let (hidden, seen) = std::mem::take(&mut c.messages).into_iter().partition(|m| m.hidden);
         c.messages = seen;
-        let mut left = self.list.as_ref().map_or(Left::All, |l| l.apply(c, &titles, files));
+        let mut left =
+            if check_text { self.list.as_ref().map_or(Left::All, |l| l.apply(c, &titles, files)) } else { Left::All };
         // Nobody sees which message it is, so it counts for the whole conversation.
         if left != Left::All && (older.is_some() || unit.pack.is_some() && c.gone) {
             left = Left::Nothing;
         }
-        let messages = c.messages.iter().filter(|m| !m.text.trim().is_empty()).count() as u64;
+        let messages =
+            if self.policy.totals { c.messages.iter().filter(|m| !m.text.trim().is_empty()).count() as u64 } else { 0 };
         c.messages.extend::<Vec<_>>(hidden);
         Record {
             names,
@@ -612,6 +634,33 @@ impl<'a> Gate<'a> {
         self.families.of(key)
     }
 
+    /// Number of known member records in `family`, used to cap check batches so a
+    /// giant family runs alone instead of holding up small ones.
+    pub fn family_size(&self, family: usize) -> usize {
+        self.members.get(&family).map_or(1, Vec::len)
+    }
+
+    /// Records every candidate family that may be checked in this request, so
+    /// unindexed database tables can be scanned once for all of them.
+    pub fn register_candidates(&self, families: &[usize]) {
+        let Some(cache) = &self.quiet.db_cache else { return };
+        let mut by_source: HashMap<String, HashSet<String>> = HashMap::new();
+        for family in families {
+            for (job, id) in self.members.get(family).into_iter().flatten() {
+                let source = self.all[self.jobs[*job].0].adapter.id();
+                by_source.entry(source.to_owned()).or_default().insert(id.clone());
+            }
+            for name in self.names.get(family).into_iter().flatten() {
+                if let Some((source, id)) = name.split_once(':') {
+                    by_source.entry(source.to_owned()).or_default().insert(id.to_owned());
+                }
+            }
+        }
+        for (source, ids) in by_source {
+            cache.register_wanted(source, ids);
+        }
+    }
+
     /// Reads everything that is stored about these families. The result is
     /// `None` for a family with something in it that a rule hides or that
     /// cannot be read. Otherwise `visit` got each of its conversations, with
@@ -637,7 +686,7 @@ impl<'a> Gate<'a> {
             }
         }
         work.sort_by_key(|(_, job, _)| std::cmp::Reverse(self.jobs[*job].1.size));
-        let closed: Vec<AtomicBool> = families.iter().map(|_| AtomicBool::new(false)).collect();
+        let closed: Vec<Arc<AtomicBool>> = families.iter().map(|_| Arc::new(AtomicBool::new(false))).collect();
         let done: Vec<Mutex<Vec<T>>> = families.iter().map(|_| Mutex::default()).collect();
         let told = self.told(&work, &closed);
         let files: Vec<_> = families.iter().map(|family| self.files(*family)).collect();
@@ -654,7 +703,7 @@ impl<'a> Gate<'a> {
                         let is_member = self.is_member(family, *job, id);
                         let mut older = self.older[*source].get(&unit.path).into_iter().flatten();
                         let is_clear = self.is_clear(
-                            (family, &files[*at]),
+                            (family, &files[*at], &closed[*at]),
                             *source,
                             unit,
                             (id, is_member, told.get(job)),
@@ -662,7 +711,13 @@ impl<'a> Gate<'a> {
                         );
                         if is_clear
                             && older.all(|unit| {
-                                self.is_clear((family, &files[*at]), *source, unit, (id, is_member, None), None)
+                                self.is_clear(
+                                    (family, &files[*at], &closed[*at]),
+                                    *source,
+                                    unit,
+                                    (id, is_member, None),
+                                    None,
+                                )
                             })
                         {
                             done[*at].lock().unwrap_or_else(|e| e.into_inner()).push(own);
@@ -674,13 +729,13 @@ impl<'a> Gate<'a> {
             }
         });
         let done = done.into_iter().map(|d| d.into_inner().unwrap_or_else(|e| e.into_inner()));
-        done.zip(closed).map(|(d, closed)| (!closed.into_inner()).then_some(d)).collect()
+        done.zip(closed).map(|(d, closed)| (!closed.load(Ordering::Relaxed)).then_some(d)).collect()
     }
 
     /// What the databases say about all the conversations in `work`, by job, where
     /// reading it at once is faster. It closes the families that it hides, and it
     /// stops when hardly any is left.
-    fn told(&self, work: &[(usize, usize, &str)], closed: &[AtomicBool]) -> HashMap<usize, Ctx> {
+    fn told(&self, work: &[(usize, usize, &str)], closed: &[Arc<AtomicBool>]) -> HashMap<usize, Ctx> {
         let mut jobs: HashMap<usize, HashMap<&str, Vec<usize>>> = HashMap::new();
         for (at, job, id) in work {
             jobs.entry(*job).or_default().entry(id).or_default().push(*at);
@@ -744,7 +799,7 @@ impl<'a> Gate<'a> {
     /// then count as well, because the survey has not seen them.
     fn is_clear(
         &self,
-        (family, files): (usize, &Arc<HashSet<PathBuf>>),
+        (family, files, cancel): (usize, &Arc<HashSet<PathBuf>>, &Arc<AtomicBool>),
         source: usize,
         unit: &Unit,
         (id, is_member, told): (&str, bool, Option<&Ctx>),
@@ -754,6 +809,7 @@ impl<'a> Gate<'a> {
         let mut ctx = self.quiet.one();
         ctx.is_told = told.is_some();
         ctx.checked = files.clone();
+        ctx.cancel = Some(cancel.clone());
         told.into_iter().for_each(|told| ctx.absorb(told, Some(id)));
         let ask = Ask {
             // With `hidden_text = false`, the owner does not want it to count.
@@ -772,7 +828,12 @@ impl<'a> Gate<'a> {
         });
         let missed = ctx.lost();
         let is_ours = |name: &String| self.families.of(name) == Some(family);
-        if ctx.expired() || missed.unit || !missed.sources.is_empty() || missed.names.iter().any(is_ours) {
+        if ctx.is_cancelled()
+            || ctx.expired()
+            || missed.unit
+            || !missed.sources.is_empty()
+            || missed.names.iter().any(is_ours)
+        {
             return false;
         }
         if found.is_empty() {
@@ -986,7 +1047,7 @@ mod tests {
             let all = Arc::get_mut(&mut gate.all).unwrap();
             all.iter_mut().find(|s| s.adapter.id() == "claude").unwrap().adapter = Box::new(Silent);
             gate.is_loud = is_loud;
-            gate.survey(false, |_| false, || (), |_, _, _, _| ()).map_err(|e| e.message)?;
+            gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).map_err(|e| e.message)?;
             Ok::<_, String>(["claude:s1", "claude:s2"].map(|key| gate.is_open(key)))
         };
         for strict in [false, true] {
@@ -1043,7 +1104,7 @@ mod tests {
             let ctx = Ctx::new(env, None);
             let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
             let mut gate = Gate::new(&engine, None).unwrap();
-            gate.survey(false, |_| false, || (), |_, _, _, _| ()).unwrap();
+            gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
             let key = format!("codex:{fork}");
             assert!(gate.is_open(&key), "{what}");
             match what {

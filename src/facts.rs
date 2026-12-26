@@ -16,12 +16,16 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Raise it when the meaning of anything in the file changes.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 /// A file that changed so short ago can change again with the same time.
 const SETTLED: i128 = 2_000_000_000;
+
+/// A cached conversation shell with its earliest and latest message timestamps.
+pub type Cached = (Conversation, Option<i64>, Option<i64>);
 
 /// What tells one state of a file from another. A program can set the size and the
 /// time of the last change of the content back, but not the time of the last change
@@ -47,11 +51,15 @@ struct Fact {
     aliases: Vec<String>,
     family: Vec<String>,
     gone: bool,
+    /// Earliest and latest message timestamps in UTC milliseconds, for skipping
+    /// out-of-range files in `survey` without storing any text.
+    earliest: Option<i64>,
+    latest: Option<i64>,
 }
 
 impl Fact {
     /// Each field is named, so that a new one cannot be forgotten.
-    fn new(c: &Conversation) -> Self {
+    fn new(c: &Conversation, earliest: Option<i64>, latest: Option<i64>) -> Self {
         let Conversation {
             source: _,
             id,
@@ -81,11 +89,14 @@ impl Fact {
             aliases: aliases.clone(),
             family: family.clone(),
             gone: *gone,
+            earliest,
+            latest,
         }
     }
 
-    fn conversation(self, source: &str) -> Conversation {
-        Conversation {
+    fn conversation(self, source: &str) -> (Conversation, Option<i64>, Option<i64>) {
+        let (earliest, latest) = (self.earliest, self.latest);
+        let c = Conversation {
             folders: self.folders,
             archived: self.archived,
             subagent: self.subagent,
@@ -96,7 +107,8 @@ impl Fact {
             family: self.family,
             gone: self.gone,
             ..Conversation::new(source, self.id)
-        }
+        };
+        (c, earliest, latest)
     }
 }
 
@@ -118,8 +130,9 @@ struct Stored {
 pub struct Facts {
     file: PathBuf,
     head: String,
-    old: HashMap<String, Entry>,
-    new: Mutex<(HashMap<String, Entry>, bool)>,
+    /// Existing entries paired with a lock-free flag set when still present.
+    old: HashMap<String, (Entry, AtomicBool)>,
+    new: Mutex<HashMap<String, Entry>>,
 }
 
 /// Only this account may have written it, and may read it.
@@ -164,42 +177,50 @@ impl Facts {
             let stored: Stored = serde_json::from_slice(&std::fs::read(&file).ok().filter(|_| is_good)?).ok()?;
             (stored.head == head).then_some(stored.files)
         };
-        let old = read().unwrap_or_default();
+        let old = read().unwrap_or_default().into_iter().map(|(k, v)| (k, (v, AtomicBool::new(false)))).collect();
         Some(Self { file, head, old, new: Mutex::default() })
     }
 
     /// What is known about a file that did not change since. The conversations have
-    /// no title and no message.
-    pub fn get(&self, source: &str, unit: &Unit) -> Option<Vec<Conversation>> {
+    /// no title and no message, paired with their earliest and latest message times.
+    pub fn get(&self, source: &str, unit: &Unit) -> Option<Vec<Cached>> {
         let key = key(source, unit)?;
-        let entry = self.old.get(&key)?;
+        let (entry, seen) = self.old.get(&key)?;
         if unit.path.metadata().ok().map(|m| stamp(&m)) != Some(entry.stamp) {
             return None;
         }
-        self.new.lock().unwrap_or_else(|e| e.into_inner()).0.insert(key, entry.clone());
+        seen.store(true, Ordering::Relaxed);
         Some(entry.found.iter().map(|f| f.clone().conversation(source)).collect())
     }
 
     /// Remembers a file that was read to its end, without loss, while it did not change.
-    pub fn put(&self, source: &str, unit: &Unit, before: Option<Before>, found: Vec<Conversation>, ctx: &Ctx) {
+    pub fn put(&self, source: &str, unit: &Unit, before: Option<Before>, found: Vec<Cached>, ctx: &Ctx) {
         let is_whole = !ctx.expired() && ctx.lost() == Lost::default();
         let after = unit.path.metadata().ok().map(|m| stamp(&m));
         let (Some(key), Some(Before(stamp)), true) = (key(source, unit), before, is_whole) else { return };
         if after != Some(stamp) {
             return;
         }
+        if let Some((old, seen)) = self.old.get(&key)
+            && old.stamp == stamp
+        {
+            seen.store(true, Ordering::Relaxed);
+            return;
+        }
         let mut new = self.new.lock().unwrap_or_else(|e| e.into_inner());
-        let new = &mut *new;
-        new.0.entry(key).or_insert_with(|| {
-            new.1 = true;
-            Entry { stamp, found: found.iter().map(Fact::new).collect() }
-        });
+        new.entry(key)
+            .or_insert_with(|| Entry { stamp, found: found.iter().map(|(c, e, l)| Fact::new(c, *e, *l)).collect() });
     }
 
     /// Writes what is still there. It is only for speed, so an error here is none.
     pub fn save(self) {
-        let (files, is_new) = self.new.into_inner().unwrap_or_else(|e| e.into_inner());
-        if !is_new && files.len() == self.old.len() {
+        let new = self.new.into_inner().unwrap_or_else(|e| e.into_inner());
+        let old_len = self.old.len();
+        let mut files: HashMap<String, Entry> =
+            self.old.into_iter().filter_map(|(k, (e, seen))| seen.into_inner().then_some((k, e))).collect();
+        let is_new = !new.is_empty();
+        files.extend(new);
+        if !is_new && files.len() == old_len {
             return;
         }
         let Ok(bytes) = serde_json::to_vec(&Stored { head: self.head, files }) else { return };

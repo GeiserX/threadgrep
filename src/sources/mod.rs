@@ -948,6 +948,7 @@ fn files_below(source: &str, place: &Path, ctx: &Ctx) -> Vec<(PathBuf, String)> 
 
 fn hear_file(source: &str, path: &Path, spot: Spot, ctx: &Ctx) {
     if !ctx.expired()
+        && !ctx.is_cancelled()
         && let Some(bytes) = side_file(source, path, ctx)
     {
         ctx.hear(&String::from_utf8_lossy(&bytes), spot);
@@ -1010,6 +1011,10 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
     let (mut bad, mut long, mut half) = (0, 0, 0);
     let mut is_empty = true;
     loop {
+        if ctx.is_cancelled() {
+            ctx.leave_out("the family is already hidden");
+            break;
+        }
         if ctx.expired() {
             break;
         }

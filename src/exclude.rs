@@ -448,14 +448,15 @@ fn is_random(text: &str) -> bool {
 
 /// Letters without which no word and no pattern of some rules is in a text.
 struct Signs<'a> {
-    all: Vec<&'a Finder<'static>>,
+    any: &'a Regex,
+    is_empty: bool,
     /// One of the patterns has none.
     is_blind: bool,
 }
 
 impl Signs<'_> {
     fn may_be_in(&self, text: &str, is_json: bool) -> bool {
-        self.is_blind || !self.all.is_empty() && may_have(text, is_json, &self.all)
+        self.is_blind || !self.is_empty && may_have(text, is_json, |s| self.any.is_match(s))
     }
 }
 
@@ -709,6 +710,59 @@ fn as_folder(line: &str) -> Option<Forms> {
     Some(Forms { own: vec![comparable(Path::new(&path))], read: unescaped_forms(&path)? })
 }
 
+/// Replaces Unicode word-boundary look-arounds with empty matches so the fast
+/// lazy DFA can prefilter non-ASCII text before falling back to PikeVM.
+fn strip_unicode_word_bounds(hir: &regex_syntax::hir::Hir, stripped: &mut bool) -> regex_syntax::hir::Hir {
+    use regex_syntax::hir::{Capture, Hir, HirKind, Look, Repetition};
+    match hir.kind() {
+        HirKind::Look(
+            Look::WordUnicode
+            | Look::WordUnicodeNegate
+            | Look::WordStartUnicode
+            | Look::WordEndUnicode
+            | Look::WordStartHalfUnicode
+            | Look::WordEndHalfUnicode,
+        ) => {
+            *stripped = true;
+            Hir::empty()
+        }
+        HirKind::Empty | HirKind::Literal(_) | HirKind::Class(_) | HirKind::Look(_) => hir.clone(),
+        HirKind::Repetition(r) => Hir::repetition(Repetition {
+            min: r.min,
+            max: r.max,
+            greedy: r.greedy,
+            sub: Box::new(strip_unicode_word_bounds(&r.sub, stripped)),
+        }),
+        HirKind::Capture(c) => Hir::capture(Capture {
+            index: c.index,
+            name: c.name.clone(),
+            sub: Box::new(strip_unicode_word_bounds(&c.sub, stripped)),
+        }),
+        HirKind::Concat(all) => Hir::concat(all.iter().map(|h| strip_unicode_word_bounds(h, stripped)).collect()),
+        HirKind::Alternation(all) => {
+            Hir::alternation(all.iter().map(|h| strip_unicode_word_bounds(h, stripped)).collect())
+        }
+    }
+}
+
+/// Builds a strictly looser RegexSet without Unicode word boundaries for fast
+/// prefiltering of non-ASCII text. `None` if no pattern has Unicode word
+/// boundaries or if stripping them could match empty text.
+fn fast_patterns(patterns: &[String], size: usize) -> Option<RegexSet> {
+    let mut had_word = false;
+    let mut fast = Vec::with_capacity(patterns.len());
+    for p in patterns {
+        let parsed = regex_syntax::ParserBuilder::new().case_insensitive(true).build().parse(p).ok()?;
+        let looser = strip_unicode_word_bounds(&parsed, &mut had_word);
+        fast.push(looser.to_string());
+    }
+    if !had_word {
+        return None;
+    }
+    let set = RegexSetBuilder::new(&fast).case_insensitive(true).size_limit(size).build().ok()?;
+    (!set.is_match("")).then_some(set)
+}
+
 pub struct Exclusions {
     folders: Folders,
     titles: Vec<String>,
@@ -716,6 +770,9 @@ pub struct Exclusions {
     rules: Vec<TermRule>,
     /// The patterns of all rules, so that a text is read once for all of them.
     patterns: RegexSet,
+    /// The same patterns without Unicode word boundaries, so non-ASCII text stays
+    /// on the fast DFA unless something actually looks like a match.
+    patterns_fast: Option<RegexSet>,
     /// Without any of these, no pattern can match. `None` when one of the patterns
     /// has none, so that all are always asked.
     needles: Option<Vec<Finder<'static>>>,
@@ -816,6 +873,7 @@ impl Exclusions {
         }
         let size = PATTERN_SIZE.saturating_mul(patterns.len().max(1));
         let set = RegexSetBuilder::new(&patterns).case_insensitive(true).size_limit(size).build();
+        let patterns_fast = fast_patterns(&patterns, size);
         let needles = patterns.iter().map(|p| needles(p)).collect::<Option<Vec<_>>>();
         let needles: Option<Vec<Finder>> =
             needles.map(|all| all.concat().iter().map(|n| Finder::new(n).into_owned()).collect());
@@ -828,6 +886,7 @@ impl Exclusions {
             any: any.map_err(|_| "the list is too large")?,
             needles,
             patterns: set.map_err(|_| "the patterns are too large together")?,
+            patterns_fast,
             folders: folders("folders", &file.folders)?,
             titles,
             roots: folders("roots", &file.roots)?,
@@ -886,12 +945,10 @@ impl Exclusions {
 
     /// What to look for first, for these rules.
     fn signs(&self, rules: &[usize]) -> Signs<'_> {
-        let mut all: Vec<_> = rules.iter().flat_map(|i| &self.rules[*i].terms).map(|t| &t.find).collect();
+        let has_terms = rules.iter().any(|i| !self.rules[*i].terms.is_empty());
         let has_patterns = rules.iter().any(|i| !self.rules[*i].patterns.is_empty());
-        if has_patterns {
-            all.extend(self.needles.iter().flatten());
-        }
-        Signs { all, is_blind: has_patterns && self.needles.is_none() }
+        let has_needles = has_patterns && self.needles.as_ref().is_some_and(|n| !n.is_empty());
+        Signs { any: &self.any, is_empty: !has_terms && !has_needles, is_blind: has_patterns && self.needles.is_none() }
     }
 
     /// Which of these rules find something in a text, whatever escapes it has.
@@ -914,6 +971,9 @@ impl Exclusions {
                 let plain = (!text.is_ascii())
                     .then(|| text::normalize(&text::plain_letters(text), true).replace(is_invisible, ""));
                 for text in std::iter::once(text).chain(plain.as_deref()) {
+                    if self.patterns_fast.as_ref().is_some_and(|fast| !fast.is_match(text)) {
+                        continue;
+                    }
                     if self.patterns.is_match(text) {
                         let hits = self.patterns.matches(text);
                         found
@@ -1256,10 +1316,10 @@ mod tests {
             if !json::texts(&record, &mut hear) {
                 hear("", &record);
             }
-            proptest::prop_assert!(!exact || may_have(&record, json::is_json(&record), &words), "{record}");
+            proptest::prop_assert!(!exact || may_have(&record, json::is_json(&record), |s| words.iter().any(|w| w.find(s.as_bytes()).is_some())), "{record}");
             let mut plain = false;
             plain |= list.find(&record, &[0]).is_none_or(|f| !f.is_empty());
-            proptest::prop_assert!(!plain || may_have(&record, false, &words), "{record}");
+            proptest::prop_assert!(!plain || may_have(&record, false, |s| words.iter().any(|w| w.find(s.as_bytes()).is_some())), "{record}");
         }
     }
 
@@ -1606,6 +1666,77 @@ mod tests {
         ] {
             let why = parse(text).unwrap_err();
             assert!(why.contains(at) && !why.contains("secret"), "{why}");
+        }
+    }
+
+    /// Mixing an inert HTML entity and an inert `%XX`
+    /// code in the same text must not be skipped by `squeeze::may_have`.
+    #[test]
+    fn mixed_inert_entity_and_percent_is_not_skipped_by_prefilter() {
+        for (word, text) in [("amp Bay", "lantern &amp; %20Bay"), ("amp Bay", "lantern &amp;%2FBay")] {
+            let rules = format!("[[terms]]\nwords = [\"{word}\"]");
+            let ex = list(&rules);
+            assert!(
+                may_have(text, false, |s| ex.any.is_match(s)),
+                "may_have wrongly returned false for word={word:?} text={text:?}"
+            );
+            assert!(!ex.listen(text, Spot::Whole, &Heard::default()).is_empty(), "word={word:?} text={text:?}");
+            let tool = serde_json::json!({"a": text}).to_string();
+            assert!(
+                may_have(&tool, true, |s| ex.any.is_match(s)),
+                "may_have(json) wrongly returned false for word={word:?} tool={tool:?}"
+            );
+            assert!(!ex.listen(&tool, Spot::Whole, &Heard::default()).is_empty(), "word={word:?} tool={tool:?}");
+        }
+        // Any mixed inert HTML entity + inert %XX text must fall through to exact comparison.
+        let ex = list("[[terms]]\nwords = [\"lt Bay\", \"quot Bay\", \"nbsp Bay\"]");
+        for text in ["lantern &lt; %20Bay", "lantern &quot;%2FBay", "lantern &nbsp;%20Bay"] {
+            assert!(may_have(text, false, |s| ex.any.is_match(s)), "expected may_have=true for {text:?}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 2_000, ..ProptestConfig::default() })]
+
+        /// Compares `squeeze::may_have` ("no") against the exact comparison over
+        /// mixed escape layers, including entities with and without `;`, `%XX`,
+        /// `\u` and other backslash escapes, nested depths, and rule words
+        /// containing entity names ("amp", "lt", "quot", "nbsp").
+        #[test]
+        fn prefilter_never_says_no_when_exact_matches_over_mixed_layers(
+            parts in prop::collection::vec(prop::sample::select(vec![
+                "Bay", "amp", "lt", "quot", "nbsp", "lantern", " ",
+                "&amp;", "&amp", "&lt;", "&lt", "&quot;", "&quot", "&nbsp;", "&nbsp", "&#32;", "&#32",
+                "%20", "%2F", "%25", "%61", "%",
+                "\\n", "\\\\n", "\\t", "\\u0020", "\\\\u0020", "\\u0061", "\\x20", "\\\\", "\\",
+            ]), 1..10),
+            depth in 0..3usize,
+        ) {
+            let mut record: String = parts.into_iter().collect();
+            for _ in 0..depth {
+                record = serde_json::json!({"a": ["x", record], "b": 1}).to_string();
+            }
+            let ex = list(
+                "[[terms]]\nwords = [\"amp Bay\", \"lt Bay\", \"quot Bay\", \"nbsp Bay\", \"amp lt\", \"Bay quot\"]\n"
+            );
+            let mut exact = false;
+            let mut hear = |_: &str, text: &str| exact |= ex.find(text, &[0]).is_none_or(|f| !f.is_empty());
+            if !json::texts(&record, &mut hear) {
+                hear("", &record);
+            }
+            if exact {
+                prop_assert!(
+                    may_have(&record, json::is_json(&record), |s| ex.any.is_match(s)),
+                    "prefilter missed exact json match: {record:?}"
+                );
+            }
+            let plain = ex.find(&record, &[0]).is_none_or(|f| !f.is_empty());
+            if plain {
+                prop_assert!(
+                    may_have(&record, false, |s| ex.any.is_match(s)),
+                    "prefilter missed exact plain match: {record:?}"
+                );
+            }
         }
     }
 

@@ -528,11 +528,22 @@ impl Engine<'_> {
         let parts = gate.survey(
             first.hidden,
             // The filter leaves the others out, whatever is in them.
-            |c| {
+            |c, earliest, latest| {
                 let is_agent = c.subagent || links.get(&c.key()).is_some_and(|l| l.subagent);
                 // Something else that is found can have the same id, and then needs its mark.
                 let is_apart = is_unique(&c.key()) || c.id.starts_with("agent-");
-                !is_agent || request.subagents || !is_apart
+                if is_agent && !request.subagents && is_apart {
+                    return false;
+                }
+                if !first.hidden && is_apart {
+                    if request.since.is_some_and(|s| latest.is_none_or(|t| t < s)) {
+                        return false;
+                    }
+                    if request.until.is_some_and(|u| earliest.is_none_or(|t| t >= u)) {
+                        return false;
+                    }
+                }
+                c.messages.is_empty() || self.policy.totals || !is_apart || first.may_match(c, matcher)
             },
             || Part::new(matcher, kept()),
             |(source, unit), c, left, part| first.take(*source, unit, c, left, matcher, part),
@@ -544,6 +555,7 @@ impl Engine<'_> {
         let scoring = &request.scoring;
         let mut marks: HashMap<String, HashSet<u64>> = HashMap::new();
         let mut heap = std::collections::BinaryHeap::new();
+        let mut candidate_families = HashSet::new();
         for part in parts {
             for (name, more) in part.marks {
                 marks.entry(name).or_default().extend(more);
@@ -552,10 +564,15 @@ impl Engine<'_> {
                 let key = &talk.head.keys[0];
                 if gate.is_open(key) {
                     let family = gate.family(key);
+                    if let Some(f) = family {
+                        candidate_families.insert(f);
+                    }
                     heap.extend(Next::new(talk, family, matcher, scoring));
                 }
             }
         }
+        let candidate_families: Vec<usize> = candidate_families.into_iter().collect();
+        gate.register_candidates(&candidate_families);
         // How much each term counts, from what passed alone.
         let weigh = |passed: &[Talk]| {
             let (mut exact, mut near) = (vec![0; matcher.finders.len()], vec![0; matcher.finders.len()]);
@@ -599,13 +616,26 @@ impl Engine<'_> {
                 Candidate::Family(family) if done.contains(&family) => continue,
                 Candidate::Family(family) => family,
             };
-            // The next ones are checked at the same time, to use every thread.
+            // The next ones are checked at the same time, to use every thread, but
+            // capped by member count and remaining need so a giant family runs alone
+            // instead of holding up small ones or being pulled in past `enough`.
             let (mut families, mut back) = (vec![family], Vec::new());
-            while families.len() < self.threads() && back.len() < 4 * step {
+            let mut work_size = gate.family_size(family);
+            let max_members = (self.threads() * 8).max(32);
+            let max_families = self.threads().min(enough.saturating_sub(count).max(1));
+            while families.len() < max_families && work_size < max_members && back.len() < 4 * step {
                 let Some(next) = heap.pop() else { break };
                 match next.what {
                     Candidate::Family(f) if done.contains(&f) || families.contains(&f) => {}
-                    Candidate::Family(f) => families.push(f),
+                    Candidate::Family(f) => {
+                        let sz = gate.family_size(f);
+                        if work_size + sz > max_members {
+                            back.push(next);
+                            break;
+                        }
+                        work_size += sz;
+                        families.push(f);
+                    }
                     Candidate::Checked(_) => back.push(next),
                 }
             }
@@ -704,7 +734,7 @@ impl Engine<'_> {
             .filter(|_| self.policy.is_restricted())
             .map(|s| {
                 let mut gate = Gate::new(self, Some(s))?;
-                gate.survey(self.policy.hidden(request.hidden), |_| false, || (), |_, _, _, _| ())?;
+                gate.survey(self.policy.hidden(request.hidden), |_, _, _| false, || (), |_, _, _, _| ())?;
                 if gate.has_unknown || gate.has_holes && self.policy.totals {
                     self.ctx.note("search", UNCHECKED, None, 1);
                 }
@@ -946,6 +976,44 @@ struct Filter<'a> {
 }
 
 impl Filter<'_> {
+    /// Quick conservative check whether a conversation can produce any search hit.
+    /// Used in `survey` (when totals are withheld) to skip running exclusion rules
+    /// on conversations that cannot match the query; `Gate::check` still checks
+    /// every member of any candidate family in full.
+    fn may_match(&self, c: &Conversation, matcher: &Matcher) -> bool {
+        let link = self.links.get(&c.key());
+        let dated = self.request.since.is_some() || self.request.until.is_some();
+        let title = title_of(c, link, Left::All).map(|t| text::normalize(t, matcher.fold)).filter(|t| !t.is_empty());
+        let title_hit = title.as_deref().is_some_and(|t| {
+            let (terms, _) = matcher.look(t);
+            terms.exact != Mask::default() || terms.near != Mask::default()
+        });
+        for m in &c.messages {
+            if (!self.hidden && m.hidden)
+                || (!self.request.subagents && m.sidechain)
+                || !self.request.role.admits(m.role)
+                || m.text.trim().is_empty()
+            {
+                continue;
+            }
+            if dated {
+                let Some(t) = m.time else { continue };
+                if self.request.since.is_some_and(|s| t < s) || self.request.until.is_some_and(|u| t >= u) {
+                    continue;
+                }
+            }
+            if title_hit {
+                return true;
+            }
+            let low = text::normalize(&m.text, matcher.fold);
+            let (terms, _) = matcher.look(&low);
+            if terms.exact != Mask::default() || terms.near != Mask::default() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Checks one conversation, then counts and matches its messages. What the
     /// policy refuses is dropped before anything about it is counted, because
     /// the counts influence the scores.

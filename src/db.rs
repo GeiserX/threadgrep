@@ -6,19 +6,21 @@ use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// Fewer conversations than this are read one by one.
-const FEW: usize = 32;
 /// A table is read in about this many pieces, several at the same time.
 const PIECES: i64 = 128;
+/// Maximum number of ids bound in a single `IN (?1, ..., ?N)` indexed lookup.
+const INDEX_CHUNK: usize = 256;
+/// Maximum distinct values of the leading column in a 2-column index before falling back to scan.
+const MAX_SKIP_SCAN_KEYS: usize = 64;
 
 fn side_file(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -298,7 +300,7 @@ pub struct Owners<'a> {
 /// in any table and column. It does not depend on what an adapter knows. Without
 /// a list, or without an id, it does nothing.
 pub fn listen(source: &str, path: &Path, owners: &Owners, id: Option<&str>, ctx: &Ctx) {
-    let Some(id) = id.filter(|_| ctx.checks() && !ctx.is_told) else { return };
+    let Some(id) = id.filter(|_| ctx.checks() && !ctx.is_told && !ctx.is_cancelled()) else { return };
     let result =
         read(path, ctx.deadline, |db| rows_about(db, owners)?.iter().try_for_each(|q| hear(db, q, id, source, ctx)));
     if let Err(why) = result {
@@ -306,11 +308,319 @@ pub fn listen(source: &str, path: &Path, owners: &Owners, id: Option<&str>, ctx:
     }
 }
 
-/// The same for many conversations at once. The rows of each one lie all over the
-/// file, so for a large part of them it is much faster to read the tables from start
-/// to end. `left` gets what each part told and says how many conversations still
-/// matter. False when there are too few of them, or when a table does not name them:
-/// then nothing is known about any of them.
+/// Two separate scalar subqueries let SQLite seek the leftmost and rightmost
+/// B-tree leaves in O(log N) instead of doing a full table scan as
+/// `select min(_rowid_), max(_rowid_) from t` does.
+fn rowid_bounds_query(table: &str) -> String {
+    let quoted = name(table);
+    format!("select (select min(_rowid_) from {quoted}), (select max(_rowid_) from {quoted})")
+}
+
+type ScannedTable = (Option<FileStamp>, Option<FileStamp>, Arc<HashSet<String>>, Arc<Ctx>);
+type RowidBounds = Result<(Option<i64>, Option<i64>), ()>;
+type CachedMessages = HashMap<String, Vec<Option<crate::model::Message>>>;
+
+/// Maximum number of full rescans of one unindexed table in a single request
+/// when a busy database keeps changing its stamp; beyond this, fall back to per-id queries.
+const MAX_RESCANS_PER_TABLE: usize = 2;
+
+/// Per-request cache so unindexed tables are scanned at most once per request
+/// for all known candidate ids, without ever treating an unscanned id as clean.
+/// Each cached scan is tied to the database and `-wal` file stamps. Also lets
+/// T3 Code share a single message-table scan between `links` and `read` when
+/// the message table fits within the memory budget.
+#[derive(Default)]
+pub struct RequestCache {
+    wanted: Mutex<HashMap<String, Arc<HashSet<String>>>>,
+    scanned: Mutex<HashMap<(PathBuf, String), ScannedTable>>,
+    rescan_counts: Mutex<HashMap<(PathBuf, String), usize>>,
+    read_ahead_done: Mutex<HashSet<PathBuf>>,
+    t3_messages: Mutex<HashMap<BoundsKey, CachedMessages>>,
+}
+
+impl RequestCache {
+    /// Registers all candidate ids known up front for `source` in this request.
+    pub fn register_wanted(&self, source: String, ids: HashSet<String>) {
+        self.wanted.lock().unwrap_or_else(|e| e.into_inner()).insert(source, Arc::new(ids));
+    }
+
+    /// Stores a completed T3 message-table read for reuse by `T3Code::read` in the
+    /// same request, keyed by the database and WAL file stamps captured before reading.
+    /// Does nothing if the stamps changed during the read.
+    pub fn put_t3_messages(
+        &self,
+        path: &Path,
+        before: (Option<FileStamp>, Option<FileStamp>),
+        messages: CachedMessages,
+    ) {
+        let after = (file_stamp(path), file_stamp(&side_file(path, "-wal")));
+        if before != after {
+            return;
+        }
+        let key = (path.to_path_buf(), after.0, after.1);
+        self.t3_messages.lock().unwrap_or_else(|e| e.into_inner()).insert(key, messages);
+    }
+
+    /// Consumes cached T3 messages if the database and WAL stamps still match.
+    pub fn take_t3_messages(&self, path: &Path) -> Option<CachedMessages> {
+        let key = (path.to_path_buf(), file_stamp(path), file_stamp(&side_file(path, "-wal")));
+        self.t3_messages.lock().unwrap_or_else(|e| e.into_inner()).remove(&key)
+    }
+
+    fn scan_ids(&self, source: &str, ids: &HashSet<String>) -> Arc<HashSet<String>> {
+        let wanted = self.wanted.lock().unwrap_or_else(|e| e.into_inner()).get(source).cloned();
+        match wanted {
+            Some(w) if ids.iter().all(|id| w.contains(id)) => w,
+            Some(w) => {
+                let mut combined = (*w).clone();
+                combined.extend(ids.iter().cloned());
+                Arc::new(combined)
+            }
+            None => Arc::new(ids.clone()),
+        }
+    }
+
+    fn get_scanned(&self, path: &Path, table: &str, ids: &HashSet<String>) -> Option<Arc<Ctx>> {
+        let (db_stamp, wal_stamp) = (file_stamp(path), file_stamp(&side_file(path, "-wal")));
+        let map = self.scanned.lock().unwrap_or_else(|e| e.into_inner());
+        let (s_db, s_wal, scanned_ids, heard) = map.get(&(path.to_path_buf(), table.to_owned()))?;
+        if *s_db == db_stamp && *s_wal == wal_stamp && ids.iter().all(|id| scanned_ids.contains(id)) {
+            Some(heard.clone())
+        } else {
+            None
+        }
+    }
+
+    fn put_scanned(
+        &self,
+        path: &Path,
+        table: &str,
+        before: (Option<FileStamp>, Option<FileStamp>),
+        scanned_ids: Arc<HashSet<String>>,
+        heard: Arc<Ctx>,
+    ) {
+        let after = (file_stamp(path), file_stamp(&side_file(path, "-wal")));
+        if before != after {
+            return;
+        }
+        self.scanned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((path.to_path_buf(), table.to_owned()), (after.0, after.1, scanned_ids, heard));
+    }
+
+    /// Increments the scan count for `(path, table)` and returns `true` if the
+    /// table has exceeded `MAX_RESCANS_PER_TABLE` and should fall back to per-id queries.
+    fn record_scan_and_exceeded(&self, path: &Path, table: &str) -> bool {
+        let mut counts = self.rescan_counts.lock().unwrap_or_else(|e| e.into_inner());
+        let n = counts.entry((path.to_path_buf(), table.to_owned())).or_insert(0);
+        *n += 1;
+        *n > MAX_RESCANS_PER_TABLE
+    }
+
+    fn mark_read_ahead(&self, path: &Path) -> bool {
+        self.read_ahead_done.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf())
+    }
+}
+
+/// SQLite's 5 column affinity rules: only TEXT affinity keeps a bound text
+/// parameter as text without numeric coercion and stores inserted numbers as
+/// text. INTEGER, REAL, NUMERIC, BLOB, and undeclared ("") columns fall back
+/// to SQLite's own `=` via per-id queries (`TablePlan::PerId`).
+fn is_text_affinity(decl_type: &str) -> bool {
+    let u = decl_type.to_ascii_uppercase();
+    !u.contains("INT") && (u.contains("CHAR") || u.contains("CLOB") || u.contains("TEXT"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TablePlan {
+    /// Leading-column non-partial BINARY index on a TEXT-affinity column with only text/null ids.
+    Indexed,
+    /// Two-column non-partial BINARY index `(first, column)` on a TEXT-affinity column
+    /// with few distinct `first` values and only text/null ids.
+    IndexedTwoCol { first: String, can_be_null: bool },
+    /// TEXT-affinity column without a safe index: full-scan in `_rowid_` pieces + open-ended tail
+    /// (falls back to `PerId` if any non-text id is seen while scanning).
+    Scan(RowidBounds),
+    /// Non-TEXT affinity or table holding a non-text id: use SQLite's original per-id `=` query.
+    PerId,
+}
+
+pub type FileStamp = (u64, u64, u64, i128, i128);
+type BoundsKey = (PathBuf, Option<FileStamp>, Option<FileStamp>);
+type TablePlans = Vec<(String, String, TablePlan)>;
+type BoundsCache = HashMap<BoundsKey, Option<TablePlans>>;
+
+static BOUNDS_CACHE: LazyLock<Mutex<BoundsCache>> = LazyLock::new(Mutex::default);
+
+pub fn stamps(path: &Path) -> (Option<FileStamp>, Option<FileStamp>) {
+    (file_stamp(path), file_stamp(&side_file(path, "-wal")))
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let m = path.metadata().ok()?;
+    let time = |s: i64, ns: i64| i128::from(s) * 1_000_000_000 + i128::from(ns);
+    Some((m.dev(), m.ino(), m.len(), time(m.mtime(), m.mtime_nsec()), time(m.ctime(), m.ctime_nsec())))
+}
+
+/// Seeks the leftmost and rightmost `_rowid_` of `table` in O(log N) via two
+/// scalar subqueries. Returns `None` for `WITHOUT ROWID` tables.
+pub fn rowid_bounds_for(db: &Connection, table: &str) -> Option<(Option<i64>, Option<i64>)> {
+    rowid_bounds(db, table).ok()
+}
+
+fn rowid_bounds(db: &Connection, table: &str) -> Result<(Option<i64>, Option<i64>), ()> {
+    let ends = rowid_bounds_query(table);
+    db.query_row(&ends, [], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))).map_err(|_| ())
+}
+
+/// Checks in O(log N) via two index seeks whether a BINARY-indexed column holds
+/// any non-text, non-null value. In SQLite BINARY sort order, INTEGER/REAL sort
+/// before TEXT and BLOB sorts after TEXT, so checking the min and max non-null
+/// values is exact.
+fn indexed_col_is_all_text(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let (q_table, q_col) = (name(table), name(column));
+    let sql = format!(
+        "select \
+         (select typeof({q_col}) from {q_table} where {q_col} is not null order by {q_col} collate binary asc limit 1), \
+         (select typeof({q_col}) from {q_table} where {q_col} is not null order by {q_col} collate binary desc limit 1)"
+    );
+    let (min_t, max_t): (Option<String>, Option<String>) = db.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(min_t.as_deref().is_none_or(|t| t == "text") && max_t.as_deref().is_none_or(|t| t == "text"))
+}
+
+fn classify_table(db: &Connection, table: &str, column: &str) -> rusqlite::Result<TablePlan> {
+    let decl_type: Option<String> = db
+        .prepare_cached("select type from pragma_table_info(?1) where name = ?2")?
+        .query_row([table, column], |r| r.get(0))
+        .ok();
+    let Some(decl_type) = decl_type else {
+        return Ok(TablePlan::PerId);
+    };
+    if !is_text_affinity(&decl_type) {
+        return Ok(TablePlan::PerId);
+    }
+    // Two ids that differ can be equal for such a column.
+    if db.column_metadata(None, table, column)?.1.is_none_or(|c| c != c"BINARY") {
+        return Ok(TablePlan::PerId);
+    }
+    let mut idx_stmt = db.prepare_cached("select name from pragma_index_list(?1) where partial = 0")?;
+    let indexes: Vec<String> = idx_stmt.query_map([table], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let mut two_col: Option<String> = None;
+    for idx in indexes {
+        let mut col_stmt = db
+            .prepare_cached("select seqno, cid, name, coll from pragma_index_xinfo(?1) where key = 1 order by seqno")?;
+        let cols: Vec<(i64, i64, Option<String>, String)> = col_stmt
+            .query_map([&idx], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<_, _>>()?;
+        if let Some((_, cid, Some(col_name), coll)) = cols.first()
+            && *cid >= 0
+            && col_name == column
+            && coll.eq_ignore_ascii_case("BINARY")
+        {
+            return if indexed_col_is_all_text(db, table, column)? {
+                Ok(TablePlan::Indexed)
+            } else {
+                Ok(TablePlan::PerId)
+            };
+        }
+        if two_col.is_none()
+            && let (Some((_, cid0, Some(first), coll0)), Some((_, cid1, Some(second), coll1))) =
+                (cols.first(), cols.get(1))
+            && *cid0 >= 0
+            && *cid1 >= 0
+            && second == column
+            && coll0.eq_ignore_ascii_case("BINARY")
+            && coll1.eq_ignore_ascii_case("BINARY")
+        {
+            two_col = Some(first.clone());
+        }
+    }
+    if let Some(first) = two_col {
+        let (q_first, q_table, q_col) = (name(&first), name(table), name(column));
+        let probe = format!(
+            "with recursive k(x) as (select min({q_first}) from {q_table} union all \
+             select (select min({q_first}) from {q_table} where {q_first} > k.x) from k where k.x is not null) \
+             select count(*) from (select x from k where x is not null limit {})",
+            MAX_SKIP_SCAN_KEYS + 1
+        );
+        if let Ok(distinct) = db.query_row(&probe, [], |r| r.get::<_, i64>(0))
+            && distinct <= MAX_SKIP_SCAN_KEYS as i64
+        {
+            let can_be_null: bool = db
+                .prepare_cached("select \"notnull\" = 0 from pragma_table_info(?1) where name = ?2")?
+                .query_row([table, &first], |r| r.get(0))?;
+            let non_text_probe = format!(
+                "with recursive k(x) as (select min({q_first}) from {q_table} union all \
+                 select (select min({q_first}) from {q_table} where {q_first} > k.x) from k where k.x is not null) \
+                 select exists(\
+                   select 1 from k where k.x is not null and (\
+                     (select typeof({q_col}) from {q_table} where {q_first} = k.x and {q_col} is not null order by {q_col} collate binary asc limit 1) != 'text' or \
+                     (select typeof({q_col}) from {q_table} where {q_first} = k.x and {q_col} is not null order by {q_col} collate binary desc limit 1) != 'text'\
+                   )\
+                 ) or exists(\
+                   select 1 from (select 1) where ?1 and (\
+                     (select typeof({q_col}) from {q_table} where {q_first} is null and {q_col} is not null order by {q_col} collate binary asc limit 1) != 'text' or \
+                     (select typeof({q_col}) from {q_table} where {q_first} is null and {q_col} is not null order by {q_col} collate binary desc limit 1) != 'text'\
+                   )\
+                 )"
+            );
+            let has_non_text: bool = db.query_row(&non_text_probe, [can_be_null], |r| r.get(0))?;
+            if has_non_text {
+                return Ok(TablePlan::PerId);
+            }
+            return Ok(TablePlan::IndexedTwoCol { first, can_be_null });
+        }
+    }
+    Ok(TablePlan::Scan(rowid_bounds(db, table)))
+}
+
+type Work = (String, String, Option<(i64, i64)>);
+
+fn build_pieces_for_table(table: &str, column: &str, ends: &Result<(Option<i64>, Option<i64>), ()>) -> [Vec<Work>; 2] {
+    let (mut out, mut tails): (Vec<Work>, Vec<Work>) = Default::default();
+    match ends {
+        Ok((Some(first), Some(last))) => {
+            let step = (last.saturating_sub(*first) / PIECES).max(256);
+            // A row that is replaced meanwhile gets a new number, behind all others.
+            if *last < i64::MAX {
+                tails.push((table.to_owned(), column.to_owned(), Some((last + 1, i64::MAX))));
+            }
+            let mut from = *first;
+            loop {
+                let to = from.saturating_add(step);
+                out.push((table.to_owned(), column.to_owned(), Some((from, to.min(*last)))));
+                if to >= *last {
+                    break;
+                }
+                from = to + 1;
+            }
+        }
+        Ok(_) => tails.push((table.to_owned(), column.to_owned(), Some((i64::MIN, i64::MAX)))),
+        Err(()) => out.push((table.to_owned(), column.to_owned(), None)),
+    }
+    [out, tails]
+}
+
+fn placeholders(n: usize) -> String {
+    let mut s = String::with_capacity(n.saturating_mul(2));
+    for i in 0..n {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push('?');
+    }
+    s
+}
+
+/// The same for many conversations at once. Tables with a safe BINARY index on a
+/// TEXT/NONE column are queried only for `ids`; unindexed or unsafe-index tables
+/// are scanned in parallel and cached per request in `ctx.db_cache` so each
+/// unindexed table is scanned at most once per request.
+///
+/// `left` gets what each part told and says how many conversations still matter.
+/// Returns false when `ids` is empty, when a table does not name conversations
+/// directly, or when all conversations were already hidden and reading stopped early.
 pub fn listen_to_many(
     source: &str,
     path: &Path,
@@ -319,56 +629,35 @@ pub fn listen_to_many(
     ctx: &Ctx,
     left: &(dyn Fn(&Ctx) -> usize + Sync),
 ) -> bool {
-    /// A table, its column with the id, and a range of rows.
-    type Work = (String, String, Option<(i64, i64)>);
-    if !ctx.checks() || ids.len() < FEW {
+    if !ctx.checks() || ids.is_empty() {
         return false;
     }
-    // Here only SQLite can say which id a row has, so these tables are asked for each
-    // conversation, like in `listen`.
-    let odd = Mutex::new(HashSet::new());
-    let odd = || odd.lock().unwrap_or_else(|e| e.into_inner());
-    let plan = read(path, ctx.deadline, |db| {
-        let (mut out, mut tails): (Vec<Work>, Vec<Work>) = Default::default();
-        let mut known = 0;
-        for (table, column, main) in tables_about(db, owners)? {
-            let Some(column) = column else { return Ok(None) };
-            // Two ids that differ can be equal for this column.
-            if db.column_metadata(None, table.as_str(), column.as_str())?.1.is_none_or(|c| c != c"BINARY") {
-                odd().insert(table);
-                continue;
+    let cache_key = (path.to_path_buf(), file_stamp(path), file_stamp(&side_file(path, "-wal")));
+    let cached = BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).cloned();
+    let plan = match cached {
+        Some(plans) => Ok(plans),
+        None => read(path, ctx.deadline, |db| {
+            let mut tables: Vec<(String, String)> = Vec::new();
+            for (table, column, _main) in tables_about(db, owners)? {
+                let Some(column) = column else {
+                    BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key.clone(), None);
+                    return Ok(None);
+                };
+                tables.push((table, column));
             }
-            if main {
-                known += db.query_row(&format!("select count(*) from {}", name(&table)), [], |r| r.get::<_, i64>(0))?;
+            let mut plans: TablePlans = Vec::with_capacity(tables.len());
+            for (table, column) in tables {
+                let tp = classify_table(db, &table, &column)?;
+                plans.push((table, column, tp));
             }
-            // A table without row numbers is read in one piece.
-            let ends = format!("select min(_rowid_), max(_rowid_) from {}", name(&table));
-            let ends = db.query_row(&ends, [], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)));
-            match ends {
-                Ok((Some(first), Some(last))) => {
-                    let step = (last.saturating_sub(first) / PIECES).max(256);
-                    // A row that is replaced meanwhile gets a new number, behind all others.
-                    if last < i64::MAX {
-                        tails.push((table.clone(), column.clone(), Some((last + 1, i64::MAX))));
-                    }
-                    let mut from = first;
-                    loop {
-                        let to = from.saturating_add(step);
-                        out.push((table.clone(), column.clone(), Some((from, to.min(last)))));
-                        if to >= last {
-                            break;
-                        }
-                        from = to + 1;
-                    }
-                }
-                Ok(_) => tails.push((table, column, Some((i64::MIN, i64::MAX)))),
-                Err(_) => out.push((table, column, None)),
+            if !ctx.expired() && stamps(path) == (cache_key.1, cache_key.2) {
+                BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key.clone(), Some(plans.clone()));
             }
-        }
-        Ok((ids.len() as i64 >= known / 8).then_some(([out, tails], known / 8)))
-    });
-    let (plan, few) = match plan {
-        Ok(Some(plan)) => plan,
+            Ok(Some(plans))
+        }),
+    };
+    let plans = match plan {
+        Ok(Some(plans)) => plans,
         Ok(None) => return false,
         Err(why) => {
             ctx.warn(source, format!("the database {why}"), Some(path));
@@ -377,73 +666,251 @@ pub fn listen_to_many(
     };
     let messages = |table: &str| owners.messages.iter().find(|(t, _)| *t == table).map(|(_, column)| *column);
     let is_main = |table: &str| owners.main.iter().any(|(t, _)| *t == table);
-    read_ahead(path, ctx);
     let is_over = AtomicBool::new(false);
-    let take = |done: Result<Ctx, String>| match done {
-        Ok(part) => {
-            ctx.absorb(&part, None);
-            let left = left(&part);
-            if left < FEW || (left as i64) < few {
-                is_over.store(true, Ordering::Relaxed);
-            }
-        }
-        Err(why) => ctx.warn(source, format!("the database {why}"), Some(path)),
-    };
-    let hear_piece = |(table, column, rows): &Work| {
-        take(read(path, ctx.deadline, |db| {
-            // `read` can start again.
-            let part = ctx.one();
-            let place = if rows.is_some() { " where t._rowid_ between ?1 and ?2" } else { "" };
-            let mut stmt = db.prepare_cached(&format!("select t.* from {} t{place}", name(table)))?;
-            let hearer = Hearer::new(&stmt, messages(table), is_main(table));
-            let own = hearer.columns.iter().position(|c| c == column);
-            let mut found = match rows {
-                Some((from, to)) => stmt.query([from, to])?,
-                None => stmt.query([])?,
-            };
-            while let Some(row) = found.next()? {
-                if part.expired() {
-                    break;
-                }
-                let id = match own.map(|i| row.get_ref(i)).transpose()? {
-                    Some(ValueRef::Text(id)) => id,
-                    Some(ValueRef::Null) => continue,
-                    // The number 12345 can be equal to the text "012345".
-                    _ => {
-                        odd().insert(table.clone());
-                        continue;
-                    }
-                };
-                if let Some(id) = std::str::from_utf8(id).ok().filter(|id| ids.contains(*id)) {
-                    hearer.hear(row, id, source, &part)?;
-                }
-            }
-            Ok(part)
-        }));
-    };
-    for pieces in &plan {
+
+    // 1. Query indexed tables only for the current batch's ids, in parallel chunks.
+    let mut id_list: Vec<&str> = ids.iter().map(String::as_str).collect();
+    id_list.sort_unstable();
+    let indexed_jobs: Vec<(&str, &str, &TablePlan, &[&str])> = plans
+        .iter()
+        .filter(|(_, _, p)| matches!(p, TablePlan::Indexed | TablePlan::IndexedTwoCol { .. }))
+        .flat_map(|(t, c, p)| id_list.chunks(INDEX_CHUNK).map(move |chunk| (t.as_str(), c.as_str(), p, chunk)))
+        .collect();
+
+    if !indexed_jobs.is_empty() {
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
-            for _ in 0..ctx.threads.min(pieces.len()).max(1) {
+            for _ in 0..ctx.threads.min(indexed_jobs.len()).max(1) {
                 scope.spawn(|| {
                     while !is_over.load(Ordering::Relaxed)
-                        && let Some(piece) = pieces.get(next.fetch_add(1, Ordering::Relaxed))
+                        && let Some((table, column, plan, chunk)) = indexed_jobs.get(next.fetch_add(1, Ordering::Relaxed))
                     {
-                        hear_piece(piece);
+                        let done = read(path, ctx.deadline, |db| {
+                            let part = ctx.one();
+                            let ph = placeholders(chunk.len());
+                            let q_table = name(table);
+                            let q_col = name(column);
+                            let queries: Vec<String> = match plan {
+                                TablePlan::Indexed => vec![format!(
+                                    "select t.* from {q_table} t where t.{q_col} collate binary in ({ph})"
+                                )],
+                                TablePlan::IndexedTwoCol { first, can_be_null } => {
+                                    let q_first = name(first);
+                                    let mut qs = vec![format!(
+                                        "select t.* from {q_table} t where t.{q_first} in (\
+                                         with recursive k(x) as (select min({q_first}) from {q_table} union all \
+                                         select (select min({q_first}) from {q_table} where {q_first} > k.x) from k where k.x is not null) \
+                                         select x from k where x is not null) and t.{q_col} collate binary in ({ph})"
+                                    )];
+                                    if *can_be_null {
+                                        qs.push(format!(
+                                            "select t.* from {q_table} t where t.{q_first} is null and t.{q_col} collate binary in ({ph})"
+                                        ));
+                                    }
+                                    qs
+                                }
+                                TablePlan::Scan(_) | TablePlan::PerId => unreachable!(),
+                            };
+                            for query in &queries {
+                                let mut stmt = db.prepare_cached(query)?;
+                                let hearer = Hearer::new(&stmt, messages(table), is_main(table));
+                                let own = hearer.columns.iter().position(|c| c == *column);
+                                let mut found = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+                                while let Some(row) = found.next()? {
+                                    if part.expired() {
+                                        break;
+                                    }
+                                    let Some(ValueRef::Text(id)) = own.map(|i| row.get_ref(i)).transpose()? else {
+                                        continue;
+                                    };
+                                    if let Some(id) = std::str::from_utf8(id).ok().filter(|id| ids.contains(*id)) {
+                                        hearer.hear(row, id, source, &part)?;
+                                    }
+                                }
+                            }
+                            Ok(part)
+                        });
+                        match done {
+                            Ok(part) => {
+                                ctx.absorb(&part, None);
+                                if left(&part) == 0 {
+                                    is_over.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            Err(why) => ctx.warn(source, format!("the database {why}"), Some(path)),
+                        }
                     }
                 });
             }
         });
     }
-    let odd = std::mem::take(&mut *odd());
-    if !odd.is_empty() && !is_over.load(Ordering::Relaxed) {
-        take(read(path, ctx.deadline, |db| {
-            let part = ctx.one();
-            for about in rows_about(db, owners)?.iter().filter(|about| odd.contains(&about.table)) {
-                ids.iter().try_for_each(|id| hear(db, about, id, source, &part))?;
+
+    if is_over.load(Ordering::Relaxed) {
+        return false;
+    }
+
+    // 2. For unindexed (or unsafe-index) tables: reuse a completed per-request scan
+    // when available for every id in `ids`; otherwise scan once for all wanted ids.
+    let mut to_scan: Vec<(&str, &str, &RowidBounds)> = Vec::new();
+    let mut per_id_tables: Vec<(&str, &str)> = Vec::new();
+    for (table, column, plan) in &plans {
+        match plan {
+            TablePlan::PerId => per_id_tables.push((table.as_str(), column.as_str())),
+            TablePlan::Scan(ends) => {
+                if let Some(cached) = ctx.db_cache.as_ref().and_then(|c| c.get_scanned(path, table, ids)) {
+                    for id in ids {
+                        ctx.absorb(&cached, Some(id));
+                    }
+                    if left(&cached) == 0 {
+                        is_over.store(true, Ordering::Relaxed);
+                        return false;
+                    }
+                } else if ctx.db_cache.as_ref().is_some_and(|c| c.record_scan_and_exceeded(path, table)) {
+                    per_id_tables.push((table.as_str(), column.as_str()));
+                } else {
+                    to_scan.push((table.as_str(), column.as_str(), ends));
+                }
             }
-            Ok(part)
-        }));
+            TablePlan::Indexed | TablePlan::IndexedTwoCol { .. } => {}
+        }
+    }
+
+    if !to_scan.is_empty() {
+        // Only read-ahead the whole database file when most tables are being scanned.
+        if to_scan.len() * 2 >= plans.len() && ctx.db_cache.as_ref().is_none_or(|c| c.mark_read_ahead(path)) {
+            read_ahead(path, ctx);
+        }
+
+        let scan_ids: Arc<HashSet<String>> = match &ctx.db_cache {
+            Some(cache) => cache.scan_ids(source, ids),
+            None => Arc::new(ids.clone()),
+        };
+
+        for (table, column, ends) in to_scan {
+            if is_over.load(Ordering::Relaxed) {
+                break;
+            }
+            let before_stamp = stamps(path);
+            let table_pieces = build_pieces_for_table(table, column, ends);
+            let table_ctx = ctx.one();
+            let had_error = AtomicBool::new(false);
+            let saw_non_text = AtomicBool::new(false);
+            let hear_piece = |(table, column, rows): &Work| {
+                let done = read(path, ctx.deadline, |db| {
+                    // `read` can start again.
+                    let part = ctx.one();
+                    let place = if rows.is_some() { " where t._rowid_ between ?1 and ?2" } else { "" };
+                    let mut stmt = db.prepare_cached(&format!("select t.* from {} t{place}", name(table)))?;
+                    let hearer = Hearer::new(&stmt, messages(table), is_main(table));
+                    let own = hearer.columns.iter().position(|c| c == column);
+                    let mut found = match rows {
+                        Some((from, to)) => stmt.query([from, to])?,
+                        None => stmt.query([])?,
+                    };
+                    while let Some(row) = found.next()? {
+                        if part.expired() || saw_non_text.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match own.map(|i| row.get_ref(i)).transpose()? {
+                            Some(ValueRef::Text(id)) => {
+                                if let Some(id) = std::str::from_utf8(id).ok().filter(|id| scan_ids.contains(*id)) {
+                                    hearer.hear(row, id, source, &part)?;
+                                }
+                            }
+                            Some(ValueRef::Null) | None => {}
+                            Some(_) => {
+                                saw_non_text.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(part)
+                });
+                match done {
+                    Ok(part) => {
+                        if !saw_non_text.load(Ordering::Relaxed) {
+                            table_ctx.absorb(&part, None);
+                            ctx.absorb(&part, None);
+                            if left(&part) == 0 {
+                                is_over.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Err(why) => {
+                        had_error.store(true, Ordering::Relaxed);
+                        ctx.warn(source, format!("the database {why}"), Some(path));
+                    }
+                }
+            };
+            for pieces in &table_pieces {
+                let next = AtomicUsize::new(0);
+                std::thread::scope(|scope| {
+                    for _ in 0..ctx.threads.min(pieces.len()).max(1) {
+                        scope.spawn(|| {
+                            while !is_over.load(Ordering::Relaxed)
+                                && !saw_non_text.load(Ordering::Relaxed)
+                                && let Some(piece) = pieces.get(next.fetch_add(1, Ordering::Relaxed))
+                            {
+                                hear_piece(piece);
+                            }
+                        });
+                    }
+                });
+            }
+            if saw_non_text.load(Ordering::Relaxed) {
+                // This TEXT-affinity table holds a non-text id: fall back to SQLite's own `=` per-id query.
+                per_id_tables.push((table, column));
+            } else if !is_over.load(Ordering::Relaxed)
+                && !ctx.expired()
+                && !had_error.load(Ordering::Relaxed)
+                && let Some(cache) = &ctx.db_cache
+            {
+                cache.put_scanned(path, table, before_stamp, scan_ids.clone(), Arc::new(table_ctx));
+            }
+        }
+    }
+
+    // 3. Any table whose id column lacks TEXT affinity or holds a non-text id uses
+    // the original per-id `=` query so SQLite performs its own type conversions.
+    if !per_id_tables.is_empty() && !is_over.load(Ordering::Relaxed) {
+        let per_id_jobs: Vec<(&str, &str, &str)> = per_id_tables
+            .iter()
+            .flat_map(|(table, column)| id_list.iter().map(move |id| (*table, *column, *id)))
+            .collect();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..ctx.threads.min(per_id_jobs.len()).max(1) {
+                scope.spawn(|| {
+                    while !is_over.load(Ordering::Relaxed)
+                        && let Some(&(table, column, id)) = per_id_jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let done = read(path, ctx.deadline, |db| {
+                            let part = ctx.one();
+                            let message = messages(table).map(str::to_owned);
+                            let main = is_main(table);
+                            for condition in is_about(db, table, column)? {
+                                let about = About {
+                                    query: format!("select t.* from {} t where {condition}", name(table)),
+                                    message: message.clone(),
+                                    is_main: main,
+                                };
+                                hear(db, &about, id, source, &part)?;
+                            }
+                            Ok(part)
+                        });
+                        match done {
+                            Ok(part) => {
+                                ctx.absorb(&part, None);
+                                if left(&part) == 0 {
+                                    is_over.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            Err(why) => ctx.warn(source, format!("the database {why}"), Some(path)),
+                        }
+                    }
+                });
+            }
+        });
     }
     !is_over.into_inner()
 }
@@ -472,7 +939,6 @@ fn read_ahead(path: &Path, ctx: &Ctx) {
 
 /// How to read what one table has about a conversation.
 struct About {
-    table: String,
     query: String,
     /// The column with the key of the message that a row is about.
     message: Option<String>,
@@ -521,12 +987,7 @@ fn rows_about(db: &Connection, owners: &Owners) -> rusqlite::Result<Vec<About>> 
             (None, None) => continue,
         };
         let message = owners.messages.iter().find(|(t, _)| t == table).map(|(_, column)| (*column).to_owned());
-        out.extend(queries.into_iter().map(|query| About {
-            table: table.clone(),
-            query,
-            message: message.clone(),
-            is_main: *is_main,
-        }));
+        out.extend(queries.into_iter().map(|query| About { query, message: message.clone(), is_main: *is_main }));
     }
     Ok(out)
 }
@@ -570,14 +1031,18 @@ pub fn is_about(db: &Connection, table: &str, column: &str) -> rusqlite::Result<
 }
 
 fn hear(db: &Connection, about: &About, id: &str, source: &str, ctx: &Ctx) -> rusqlite::Result<()> {
+    if ctx.is_cancelled() {
+        return Ok(());
+    }
     let mut stmt = db.prepare_cached(&about.query)?;
     let hearer = Hearer::new(&stmt, about.message.as_deref(), about.is_main);
     let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
-        if ctx.expired() {
+        if ctx.expired() || ctx.is_cancelled() {
             return Ok(());
         }
         hearer.hear(row, id, source, ctx)?;
+        ctx.cancel_if_hidden(id);
     }
     Ok(())
 }
@@ -719,10 +1184,400 @@ mod tests {
             heard += usize::from(!alone.heard_about(id).is_empty());
         }
         assert_eq!((heard, all.lost().names.len(), all.lost().unit), (5, 1, false));
-        // It ends early when hardly any is left, and then it has told nothing.
+        // It ends early when none are left, and then it has told nothing.
         assert!(!listen_to_many("t", &path, &owners, &ids, &ctx.one(), &|_| 0));
-        let few = ids.into_iter().take(FEW - 1).collect();
-        assert!(!listen_to_many("t", &path, &owners, &few, &ctx.one(), &never));
+        assert!(!listen_to_many("t", &path, &owners, &HashSet::new(), &ctx.one(), &never));
+    }
+
+    #[test]
+    fn per_table_index_vs_scan_matches_per_id_listen_on_all_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edge.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "create table idx_text(thread text, body text);
+             create index i_idx_text on idx_text(thread);
+             create table idx_text_with_blob(thread text, body text);
+             create index i_idx_text_blob on idx_text_with_blob(thread);
+             create table idx_twocol(kind text, thread text, body text);
+             create index i_idx_twocol on idx_twocol(kind, thread);
+             create table idx_int_col(thread integer, body text);
+             create index i_idx_int on idx_int_col(thread);
+             create table idx_real_col(thread real, body text);
+             create index i_idx_real on idx_real_col(thread);
+             create table idx_num_col(thread numeric, body text);
+             create index i_idx_num on idx_num_col(thread);
+             create table idx_blob_col(thread blob, body text);
+             create table idx_undecl_col(thread, body text);
+             create table idx_nocase_col(thread text collate nocase, body text);
+             create index i_idx_nocase_col on idx_nocase_col(thread);
+             create table idx_nocase_idx(thread text, body text);
+             create index i_idx_nocase_idx on idx_nocase_idx(thread collate nocase);
+             create table idx_partial(thread text, flag int, body text);
+             create index i_idx_partial on idx_partial(thread) where flag = 1;
+             create table idx_expr(thread text, body text);
+             create index i_idx_expr on idx_expr(lower(thread));
+             create table unidx_text_with_blob(thread text, body text);
+             create table wr_indexed(thread text primary key, body text) without rowid;
+             create table wr_scan(k1 text, k2 text, thread text, body text, primary key(k1, k2, thread)) without rowid;
+
+             insert into idx_text values
+                ('123', 'Juniper Bay'),
+                (null, 'Juniper Bay'),
+                ('CaseId', 'Juniper Bay'),
+                ('caseid', 'plain');
+             insert into idx_text_with_blob values
+                ('tb1', 'Juniper Bay'),
+                (cast('c_blob' as blob), 'Juniper Bay');
+             insert into idx_twocol values
+                ('k1', 'tw1', 'Juniper Bay'),
+                (null, 'tw2', 'Juniper Bay'),
+                ('k2', 'tw3', 'plain');
+             insert into idx_int_col values
+                (12345, 'Juniper Bay'),
+                ('int_text', 'Juniper Bay');
+             insert into idx_real_col values
+                (100000000000000000000.0, 'Juniper Bay'),
+                (9007199254740992.0, 'Juniper Bay'),
+                (42.5, 'Juniper Bay');
+             insert into idx_num_col values
+                (7, 'Juniper Bay'),
+                ('007a', 'Juniper Bay');
+             insert into idx_blob_col values
+                ('bl1', 'Juniper Bay'),
+                (cast('bl2' as blob), 'Juniper Bay');
+             insert into idx_undecl_col values
+                (98765, 'Juniper Bay'),
+                ('u_text', 'Juniper Bay');
+             insert into idx_nocase_col values
+                ('NC1', 'Juniper Bay');
+             insert into idx_nocase_idx values
+                ('NC2', 'Juniper Bay'),
+                ('nc2', 'plain');
+             insert into idx_partial values
+                ('part_in', 1, 'Juniper Bay'),
+                ('part_out', 0, 'Juniper Bay');
+             insert into idx_expr values
+                ('Expr1', 'Juniper Bay');
+             insert into unidx_text_with_blob values
+                ('ub1', 'Juniper Bay'),
+                (cast('ub_blob' as blob), 'Juniper Bay');
+             insert into wr_indexed values
+                ('wri1', 'Juniper Bay'),
+                ('wri2', 'plain');
+             insert into wr_scan values
+                ('a', 'x', 'wrs1', 'Juniper Bay'),
+                ('b', 'y', 'wrs2', 'plain');",
+        )
+        .unwrap();
+
+        // Verify table classification decisions explicitly.
+        assert_eq!(classify_table(&db, "idx_text", "thread").unwrap(), TablePlan::Indexed);
+        assert_eq!(classify_table(&db, "idx_text_with_blob", "thread").unwrap(), TablePlan::PerId);
+        assert!(matches!(
+            classify_table(&db, "idx_twocol", "thread").unwrap(),
+            TablePlan::IndexedTwoCol { can_be_null: true, .. }
+        ));
+        assert_eq!(classify_table(&db, "idx_int_col", "thread").unwrap(), TablePlan::PerId);
+        assert_eq!(classify_table(&db, "idx_real_col", "thread").unwrap(), TablePlan::PerId);
+        assert_eq!(classify_table(&db, "idx_num_col", "thread").unwrap(), TablePlan::PerId);
+        assert_eq!(classify_table(&db, "idx_blob_col", "thread").unwrap(), TablePlan::PerId);
+        assert_eq!(classify_table(&db, "idx_undecl_col", "thread").unwrap(), TablePlan::PerId);
+        assert_eq!(classify_table(&db, "idx_nocase_col", "thread").unwrap(), TablePlan::PerId);
+        assert!(matches!(classify_table(&db, "idx_nocase_idx", "thread").unwrap(), TablePlan::Scan(_)));
+        assert!(matches!(classify_table(&db, "idx_partial", "thread").unwrap(), TablePlan::Scan(_)));
+        assert!(matches!(classify_table(&db, "idx_expr", "thread").unwrap(), TablePlan::Scan(_)));
+        assert_eq!(classify_table(&db, "wr_indexed", "thread").unwrap(), TablePlan::Indexed);
+        assert!(matches!(classify_table(&db, "wr_scan", "thread").unwrap(), TablePlan::Scan(Err(()))));
+        drop(db);
+
+        let owners = Owners { main: &[], columns: &["thread"], messages: &[], through: &[] };
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        let list = crate::exclude::Exclusions::load(None, Some(rules), &Env::default()).unwrap();
+        let mut ctx = Ctx::new(Env::default(), None).quiet(Some(Arc::new(list)));
+        ctx.threads = 3;
+        let ids: HashSet<String> = [
+            "123",
+            "tb1",
+            "c_blob",
+            "CaseId",
+            "caseid",
+            "tw1",
+            "tw2",
+            "tw3",
+            // INTEGER affinity: '12345', leading zeros '012345', spaces ' 12345 ' all match INTEGER 12345 via SQLite `=`!
+            "12345",
+            "012345",
+            " 12345 ",
+            "int_text",
+            // REAL affinity: >i64::MAX loses precision to 1e20 in SQLite `=`, while 9007199254740992/9007199254740993 stay distinct!
+            "100000000000000000000",
+            "100000000000000000001",
+            "9007199254740992",
+            "9007199254740993",
+            "42.5",
+            "042.50",
+            // NUMERIC affinity: '007' and ' 7 ' match INTEGER 7 via SQLite `=`!
+            "7",
+            "007",
+            " 7 ",
+            "007a",
+            // BLOB and undeclared
+            "bl1",
+            "bl2",
+            "98765",
+            "u_text",
+            // COLLATE NOCASE column: 'nc1' must match 'NC1'!
+            "NC1",
+            "nc1",
+            "NC2",
+            "nc2",
+            "part_in",
+            "part_out",
+            "Expr1",
+            "ub1",
+            "ub_blob",
+            "wri1",
+            "wri2",
+            "wrs1",
+            "wrs2",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let all = ctx.one();
+        assert!(listen_to_many("t", &path, &owners, &ids, &all, &|_| ids.len()));
+
+        // Every single id must match the original per-id `listen()` byte for byte!
+        for id in &ids {
+            let alone = ctx.one();
+            listen("t", &path, &owners, Some(id), &alone);
+            assert_eq!(all.heard_about(id), alone.heard_about(id), "listen_to_many vs listen mismatch for id={id:?}");
+        }
+        // Spot-check ids that SQLite compares as numbers:
+        for must_hear in [
+            "12345",
+            "012345",
+            " 12345 ",
+            "100000000000000000001",
+            "9007199254740992",
+            "007",
+            " 7 ",
+            "nc1",
+            "tb1",
+            "ub1",
+        ] {
+            assert!(!all.heard_about(must_hear).is_empty(), "expected hit for {must_hear:?}");
+        }
+    }
+
+    #[test]
+    fn normal_t3_schema_has_zero_per_id_tables() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table orchestration_v2_projection_threads(thread_id text primary key, project_id text, title text, archived_at text, deleted_at text, payload_json text);
+             create table orchestration_v2_projection_messages(message_id text primary key, thread_id text, role text, created_at text, payload_json text);
+             create index idx_v2_msg_thread on orchestration_v2_projection_messages(thread_id);
+             create table orchestration_v2_projection_provider_threads(provider_thread_id text, thread_id text, driver text, payload_json text);
+             create index idx_v2_prov_thread on orchestration_v2_projection_provider_threads(thread_id);
+             create table orchestration_v2_events(event_id integer primary key, thread_id text, payload_json text);
+             create index idx_v2_evt_thread on orchestration_v2_events(thread_id);
+             insert into orchestration_v2_projection_threads values('t1','p1','hi',null,null,'{}');
+             insert into orchestration_v2_projection_messages values('m1','t1','user','2026-01-01','{}');
+             insert into orchestration_v2_events(thread_id, payload_json) values('t1','{}');",
+        )
+        .unwrap();
+        for (table, col) in [
+            ("orchestration_v2_projection_threads", "thread_id"),
+            ("orchestration_v2_projection_messages", "thread_id"),
+            ("orchestration_v2_projection_provider_threads", "thread_id"),
+            ("orchestration_v2_events", "thread_id"),
+        ] {
+            let plan = classify_table(&db, table, col).unwrap();
+            assert_eq!(plan, TablePlan::Indexed, "T3 table {table} fell out of fast Indexed path: {plan:?}");
+        }
+    }
+
+    #[test]
+    fn rows_arriving_after_cached_bounds_and_live_wal_updates_are_heard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "pragma journal_mode = WAL;
+             create table unidx(id integer primary key, thread text, body text);
+             create table idxed(id integer primary key, thread text, body text);
+             create index i_idxed on idxed(thread);
+             insert into unidx values (1, 'c1', 'plain'), (2, 'c2', 'plain');
+             insert into idxed values (1, 'c1', 'plain'), (2, 'c2', 'plain');",
+        )
+        .unwrap();
+
+        let owners = Owners { main: &[], columns: &["thread"], messages: &[], through: &[] };
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        let list = crate::exclude::Exclusions::load(None, Some(rules), &Env::default()).unwrap();
+        let mut ctx = Ctx::new(Env::default(), None).quiet(Some(Arc::new(list)));
+        ctx.threads = 2;
+        let ids: HashSet<String> = ["c1", "c2", "c3"].into_iter().map(str::to_owned).collect();
+
+        // First call populates BOUNDS_CACHE with last rowid = 2.
+        let first = ctx.one();
+        assert!(listen_to_many("t", &path, &owners, &ids, &first, &|_| 3));
+        assert!(first.heard_about("c2").is_empty());
+        assert!(first.heard_about("c3").is_empty());
+
+        // Now force the same cache entry key? Even if the WAL stamp didn't change (e.g.
+        // coarse filesystem mtime), the open-ended tail (last+1..=i64::MAX) must read new rows.
+        // Also simulate a row added AND a row replaced with a higher rowid while reading.
+        db.execute_batch(
+            "delete from unidx where id = 2;
+             insert into unidx values (100, 'c2', 'Juniper Bay'), (101, 'c3', 'Juniper Bay');
+             insert into idxed values (100, 'c3', 'Juniper Bay');",
+        )
+        .unwrap();
+
+        // Also pin a stale BOUNDS_CACHE entry (last rowid = 2) under the current
+        // file stamps to prove the open-ended tail (last + 1..=i64::MAX) reads rows
+        // 100 and 101 even if a coarse filesystem timestamp caused a cache hit.
+        let stale_key = (path.clone(), file_stamp(&path), file_stamp(&side_file(&path, "-wal")));
+        BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            stale_key,
+            Some(vec![
+                ("unidx".into(), "thread".into(), TablePlan::Scan(Ok((Some(1), Some(2))))),
+                ("idxed".into(), "thread".into(), TablePlan::Indexed),
+            ]),
+        );
+
+        let second = ctx.one();
+        assert!(listen_to_many("t", &path, &owners, &ids, &second, &|_| 3));
+        assert!(second.heard_about("c1").is_empty());
+        assert!(!second.heard_about("c2").is_empty(), "replaced row in unindexed tail must be heard");
+        assert!(!second.heard_about("c3").is_empty(), "new row after cached bounds must be heard");
+    }
+
+    #[test]
+    fn request_cache_never_treats_unscanned_id_as_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "create table unidx(id integer primary key, thread text, body text);
+             insert into unidx values (1, 'c1', 'plain'), (2, 'c2', 'Juniper Bay'), (3, 'c3', 'Juniper Bay');",
+        )
+        .unwrap();
+        drop(db);
+
+        let owners = Owners { main: &[], columns: &["thread"], messages: &[], through: &[] };
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        let list = crate::exclude::Exclusions::load(None, Some(rules), &Env::default()).unwrap();
+        let mut ctx = Ctx::new(Env::default(), None).quiet(Some(Arc::new(list)));
+        ctx.threads = 2;
+        let cache = Arc::new(RequestCache::default());
+        cache.register_wanted("t".into(), ["c1", "c2"].into_iter().map(str::to_owned).collect());
+        ctx.db_cache = Some(cache);
+
+        // Batch 1 asks for c1; scan covers {c1, c2} and caches the scan.
+        let b1 = ctx.one();
+        let ids1: HashSet<String> = ["c1".into()].into_iter().collect();
+        assert!(listen_to_many("t", &path, &owners, &ids1, &b1, &|_| 1));
+        assert!(b1.heard_about("c1").is_empty());
+
+        // Batch 2 asks for c2 (which WAS in wanted): reuses cached scan and still hears c2.
+        let b2 = ctx.one();
+        let ids2: HashSet<String> = ["c2".into()].into_iter().collect();
+        assert!(listen_to_many("t", &path, &owners, &ids2, &b2, &|_| 1));
+        assert!(!b2.heard_about("c2").is_empty());
+
+        // Batch 3 asks for c3 (which was NOT in wanted): MUST NOT treat c3 as clean; must rescan and hear c3.
+        let b3 = ctx.one();
+        let ids3: HashSet<String> = ["c3".into()].into_iter().collect();
+        assert!(listen_to_many("t", &path, &owners, &ids3, &b3, &|_| 1));
+        assert!(!b3.heard_about("c3").is_empty(), "unscanned id must never be treated as clean");
+    }
+
+    #[test]
+    fn request_cache_invalidates_when_db_changes_and_caps_busy_rescans() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "pragma journal_mode = WAL;
+             create table unidx(id integer primary key, thread text, body text);
+             insert into unidx values (1, 'c1', 'plain'), (2, 'c2', 'plain'), (3, 'c3', 'plain');",
+        )
+        .unwrap();
+
+        let owners = Owners { main: &[], columns: &["thread"], messages: &[], through: &[] };
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        let list = crate::exclude::Exclusions::load(None, Some(rules), &Env::default()).unwrap();
+        let mut ctx = Ctx::new(Env::default(), None).quiet(Some(Arc::new(list)));
+        ctx.threads = 2;
+        let cache = Arc::new(RequestCache::default());
+        cache.register_wanted("t".into(), ["c1", "c2", "c3"].into_iter().map(str::to_owned).collect());
+        ctx.db_cache = Some(cache.clone());
+
+        // Batch 1 scans and caches {c1, c2, c3} at stamp S1.
+        let b1 = ctx.one();
+        assert!(listen_to_many("t", &path, &owners, &HashSet::from(["c1".into()]), &b1, &|_| 1));
+        assert!(b1.heard_about("c1").is_empty());
+
+        // A live writer commits a secret row to c2 between batches (WAL grows -> stamp S2 != S1).
+        db.execute("insert into unidx values (10, 'c2', 'Juniper Bay')", []).unwrap();
+        let b2 = ctx.one();
+        assert!(listen_to_many("t", &path, &owners, &HashSet::from(["c2".into()]), &b2, &|_| 1));
+        assert!(!b2.heard_about("c2").is_empty(), "batch 2 must invalidate stale scan when WAL changed");
+
+        // Another write triggers a 3rd miss (> MAX_RESCANS_PER_TABLE = 2), falling back to per-id query
+        // instead of rescanning endlessly, and still hearing c3.
+        db.execute("insert into unidx values (11, 'c3', 'Juniper Bay')", []).unwrap();
+        let b3 = ctx.one();
+        assert!(listen_to_many("t", &path, &owners, &HashSet::from(["c3".into()]), &b3, &|_| 1));
+        assert!(!b3.heard_about("c3").is_empty(), "per-id fallback after rescan cap must still hear c3");
+    }
+
+    #[test]
+    fn deadline_or_error_halfway_leaves_nothing_in_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "create table unidx(id integer primary key, thread text, body text);
+             insert into unidx values (1, 'c1', 'Juniper Bay');",
+        )
+        .unwrap();
+        drop(db);
+
+        let owners = Owners { main: &[], columns: &["thread"], messages: &[], through: &[] };
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        let list = Arc::new(crate::exclude::Exclusions::load(None, Some(rules), &Env::default()).unwrap());
+
+        // 1. Already-expired deadline leaves nothing in BOUNDS_CACHE or RequestCache.
+        let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
+        let mut expired_ctx = Ctx::new(Env::default(), Some(past)).quiet(Some(list.clone()));
+        let cache = Arc::new(RequestCache::default());
+        expired_ctx.db_cache = Some(cache.clone());
+        let ids = HashSet::from(["c1".to_owned()]);
+        let _ = listen_to_many("t", &path, &owners, &ids, &expired_ctx, &|_| 1);
+        assert!(cache.get_scanned(&path, "unidx", &ids).is_none(), "expired scan must not populate RequestCache");
+        let bkey = (path.clone(), file_stamp(&path), file_stamp(&side_file(&path, "-wal")));
+        assert!(
+            !BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&bkey),
+            "expired call must not populate BOUNDS_CACHE"
+        );
+
+        // 2. Exclusive lock error leaves nothing in RequestCache or BOUNDS_CACHE.
+        let locker = Connection::open(&path).unwrap();
+        locker.execute_batch("begin exclusive").unwrap();
+        let mut err_ctx = Ctx::new(Env::default(), None).quiet(Some(list));
+        let err_cache = Arc::new(RequestCache::default());
+        err_ctx.db_cache = Some(err_cache.clone());
+        let _ = listen_to_many("t", &path, &owners, &ids, &err_ctx, &|_| 1);
+        assert!(err_cache.get_scanned(&path, "unidx", &ids).is_none(), "error scan must not populate RequestCache");
+        assert!(
+            !BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&bkey),
+            "errored call must not populate BOUNDS_CACHE"
+        );
     }
 
     #[test]
@@ -861,5 +1716,45 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         db.execute_batch("create table t(x); begin exclusive").unwrap();
         assert_eq!(count(&path), Err("is locked by another program".into()));
+    }
+
+    #[test]
+    fn rowid_bounds_uses_btree_seek_not_full_scan() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table t(id integer primary key, payload text);
+             create table empty_t(id integer primary key, payload text);",
+        )
+        .unwrap();
+        {
+            let mut ins = db.prepare("insert into t(payload) values(?1)").unwrap();
+            for i in 0..5000 {
+                ins.execute([format!("row-{i}")]).unwrap();
+            }
+        }
+        let explain = |sql: &str| -> Vec<String> {
+            let mut stmt = db.prepare(&format!("explain query plan {sql}")).unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect()
+        };
+        let new_sql = rowid_bounds_query("t");
+        let new_plan = explain(&new_sql);
+        assert!(
+            !new_plan.iter().any(|p| p.starts_with("SCAN t"))
+                && new_plan.iter().filter(|p| p.starts_with("SEARCH t")).count() == 2,
+            "expected two B-tree seeks without full table scan, got: {new_plan:?}"
+        );
+        let bounds: (Option<i64>, Option<i64>) = db.query_row(&new_sql, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(bounds, (Some(1), Some(5000)));
+
+        let empty_bounds: (Option<i64>, Option<i64>) =
+            db.query_row(&rowid_bounds_query("empty_t"), [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(empty_bounds, (None, None));
+
+        // Prove the assertion fails on the old single-SELECT min/max query.
+        let old_plan = explain("select min(_rowid_), max(_rowid_) from \"t\"");
+        assert!(
+            old_plan.iter().any(|p| p.starts_with("SCAN t")),
+            "expected old query to trigger full table SCAN, got: {old_plan:?}"
+        );
     }
 }
