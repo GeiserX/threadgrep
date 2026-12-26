@@ -1,4 +1,0 @@
-# Every build in this folder goes through a small script that keeps the path of
-# your home folder out of the program. See scripts/rustc.sh.
-[build]
-rustc-wrapper = "scripts/rustc.sh"

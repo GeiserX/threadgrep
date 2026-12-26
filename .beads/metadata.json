@@ -1,7 +1,0 @@
-{
-  "database": "dolt",
-  "backend": "dolt",
-  "dolt_mode": "embedded",
-  "dolt_database": "tgrep",
-  "project_id": "15540709-33b0-4cfb-a376-396b5b6c4f70"
-}
