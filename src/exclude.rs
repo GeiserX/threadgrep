@@ -9,7 +9,7 @@ use crate::model::{Conversation, Message, Role};
 use crate::policy::resolve;
 use crate::squeeze::{entity_end, is_accent, may_have, squeeze};
 use crate::{glob, json, text};
-use regex::{Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
@@ -19,6 +19,10 @@ use std::sync::{Arc, Mutex};
 use unicode_normalization::UnicodeNormalization;
 
 const MAX_GIT_CONFIG: u64 = 1 << 20;
+/// How often a text can be escaped. A link that went through several tools has a few
+/// levels. A text with more than this counts as hidden.
+const MAX_LEVELS: usize = 64;
+const PATTERN_SIZE: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -76,6 +80,23 @@ enum Place {
     Whole,
 }
 
+impl File {
+    /// The error of the reader would quote the line.
+    fn parse(text: &str) -> Result<Self, String> {
+        let file: Self = toml::from_str(text).map_err(|e| {
+            let line =
+                e.span().map(|s| text.as_bytes()[..s.start.min(text.len())].iter().filter(|b| **b == b'\n').count());
+            let what =
+                e.message().split(['`', '"', '\'']).next().unwrap_or_default().trim().trim_end_matches([':', ',']);
+            format!("line {}: {what}", line.unwrap_or_default() + 1)
+        })?;
+        if file.folders.is_empty() && file.titles.is_empty() && file.roots.is_empty() && file.terms.is_empty() {
+            return Err("the exclusion list has no rule. Remove the setting if nothing is to be left out".into());
+        }
+        Ok(file)
+    }
+}
+
 /// The rules that have a word in some record of a conversation.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Heard {
@@ -85,6 +106,8 @@ pub struct Heard {
     parts: BTreeSet<(usize, Place, String)>,
     /// Lines that only give the conversation a title.
     titles: BTreeSet<u64>,
+    /// A text has too many levels of escapes to know what it says.
+    is_unclear: bool,
 }
 
 impl Heard {
@@ -92,6 +115,7 @@ impl Heard {
         self.whole.extend(other.whole);
         self.parts.extend(other.parts);
         self.titles.extend(other.titles);
+        self.is_unclear |= other.is_unclear;
     }
 
     pub fn title_at(&mut self, line: u64) {
@@ -99,7 +123,7 @@ impl Heard {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.whole.is_empty() && self.parts.is_empty()
+        self.whole.is_empty() && self.parts.is_empty() && !self.is_unclear
     }
 }
 
@@ -175,16 +199,20 @@ fn unescaped(text: &str) -> Option<String> {
     (from > 0).then(|| out + &text[from..])
 }
 
-/// A text as it is, and with its escapes resolved. An entity can be escaped
-/// once more, so this is repeated a few times.
-fn readings(text: &str) -> Vec<Cow<'_, str>> {
-    let mut out = vec![Cow::Borrowed(text)];
-    while out.len() < 4
-        && let Some(next) = unescaped(&out[out.len() - 1])
-    {
-        out.push(Cow::Owned(next));
+/// Calls `each` with the text as it is, and again each time that one more level of
+/// its escapes is resolved, until nothing changes or `each` returns false. The
+/// levels can be of different kinds. False when there are too many of them.
+fn readings(text: &str, each: &mut dyn FnMut(&str) -> bool) -> bool {
+    let mut at = Cow::Borrowed(text);
+    for _ in 0..MAX_LEVELS {
+        if !each(&at) {
+            return true;
+        }
+        // Each level makes the text shorter.
+        let Some(next) = unescaped(&at) else { return true };
+        at = Cow::Owned(next);
     }
-    out
+    false
 }
 
 /// A text without ids and encoded data, in which a short word can appear by
@@ -224,17 +252,6 @@ fn is_random(text: &str) -> bool {
     turns * 5 >= all * 2 && all > 0
 }
 
-/// Every reading of a text, each with its squeezed form.
-fn squeezed(text: &str) -> Vec<(Cow<'_, str>, String)> {
-    readings(text)
-        .into_iter()
-        .map(|t| {
-            let low = squeeze(&t);
-            (t, low)
-        })
-        .collect()
-}
-
 struct Term {
     find: memchr::memmem::Finder<'static>,
     whole: bool,
@@ -246,7 +263,7 @@ impl Term {
         let least = if whole { 2 } else { 3 };
         if low.chars().count() < least {
             return Err(format!(
-                "\"{word}\" is too short: it needs {least} letters or digits{}",
+                "is too short: it needs {least} letters or digits{}",
                 if whole { "" } else { ", or 2 with whole_words = true" }
             ));
         }
@@ -280,9 +297,19 @@ impl Term {
     }
 }
 
+/// The forms in which a folder is compared.
+#[derive(Clone, Default)]
+struct Forms {
+    /// As it is written, its real place, and the repository of a worktree.
+    own: Vec<String>,
+    /// The same with escapes in the names resolved. They only help to hide: the
+    /// folder is not really there.
+    read: Vec<String>,
+}
+
 /// What the recorded folders of a conversation are compared as. `None` when a
 /// folder is not recorded or its real place cannot be known.
-type Places = Option<Vec<Vec<String>>>;
+type Places = Option<Vec<Forms>>;
 
 /// Folder patterns: a path covers everything below it, and a bare name matches
 /// a folder with that name anywhere. `*` stays inside a name, `**` crosses.
@@ -291,24 +318,25 @@ struct Folders(Vec<String>);
 impl Folders {
     fn new(patterns: &[String], env: &Env) -> Result<Self, String> {
         let mut out = Vec::new();
-        for pattern in patterns {
+        for (i, pattern) in patterns.iter().enumerate() {
+            let at = |what: &str| format!("number {}: {what}", i + 1);
             let full = env.expand(pattern);
             if pattern.starts_with('~') && !full.is_absolute() {
-                return Err(format!("\"{pattern}\": write the full path"));
+                return Err(at("write the full path"));
             }
-            let written = full.to_str().ok_or_else(|| format!("\"{pattern}\" is not a path"))?;
+            let written = full.to_str().ok_or_else(|| at("is not a path"))?;
             let real = resolve(&full).and_then(|r| r.to_str().map(str::to_owned));
             for form in [Some(written.to_owned()), real].into_iter().flatten() {
                 let mut parts = Vec::new();
                 for part in form.split('/').filter(|p| !p.is_empty() && *p != ".") {
                     let low: Vec<String> = part.split('*').map(squeeze).collect();
                     if part == ".." || (low.len() == 1 && low[0].is_empty()) {
-                        return Err(format!("\"{pattern}\": \"{part}\" cannot be compared"));
+                        return Err(at("a part of it cannot be compared"));
                     }
                     parts.push(low.join("*"));
                 }
                 if parts.is_empty() {
-                    return Err(format!("\"{pattern}\" names no folder"));
+                    return Err(at("names no folder"));
                 }
                 let start = if full.is_absolute() { "" } else { "**/" };
                 let glob = format!("{start}{}/**", parts.join("/"));
@@ -320,8 +348,12 @@ impl Folders {
         Ok(Self(out))
     }
 
-    fn has(&self, place: &[String]) -> bool {
-        place.iter().any(|form| self.0.iter().any(|g| glob::matches(g, form)))
+    fn has(&self, forms: &[String]) -> bool {
+        forms.iter().any(|form| self.0.iter().any(|g| glob::matches(g, form)))
+    }
+
+    fn may_have(&self, place: &Forms) -> bool {
+        self.has(&place.own) || self.has(&place.read)
     }
 }
 
@@ -335,6 +367,16 @@ fn comparable(path: &Path) -> String {
         out.push_str(if low.is_empty() { "_" } else { &low });
     }
     out
+}
+
+/// The path with the escapes in it resolved. `None` when there are too many.
+fn unescaped_forms(path: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    readings(path, &mut |text| {
+        out.push(comparable(Path::new(text)));
+        true
+    })
+    .then(|| out.split_off(1))
 }
 
 /// The repository that a git worktree belongs to.
@@ -352,7 +394,8 @@ fn main_of_worktree(folder: &Path) -> Option<PathBuf> {
 
 struct TermRule {
     terms: Vec<Term>,
-    patterns: Vec<Regex>,
+    /// Numbers of the patterns in [`Exclusions::patterns`].
+    patterns: std::ops::Range<usize>,
     hide: Hide,
     /// Only in these folders.
     only: Option<Folders>,
@@ -363,29 +406,26 @@ impl TermRule {
     /// Where a folder is unknown, the rule applies.
     fn applies(&self, places: &Places) -> bool {
         let Some(places) = places else { return true };
-        self.only.as_ref().is_none_or(|f| places.iter().any(|p| f.has(p))) && !places.iter().all(|p| self.except.has(p))
-    }
-
-    fn is_in(&self, readings: &[(Cow<str>, String)]) -> bool {
-        readings.iter().any(|(text, low)| {
-            self.terms.iter().any(|t| t.is_in(text, low)) || !self.patterns.is_empty() && self.has_pattern(text)
-        })
-    }
-
-    /// In the text as it is, and with plain letters.
-    fn has_pattern(&self, text: &str) -> bool {
-        let plain = (!text.is_ascii()).then(|| text::normalize(&text.nfkc().collect::<String>(), true));
-        self.patterns.iter().any(|p| p.is_match(text) || plain.as_ref().is_some_and(|t| p.is_match(t)))
+        self.only.as_ref().is_none_or(|f| places.iter().any(|p| f.may_have(p)))
+            && !places.iter().all(|p| self.except.has(&p.own))
     }
 }
 
 /// The engine takes a time that is proportional to the text, whatever the
-/// pattern. The limit is for the memory of a large one.
+/// pattern. The limit is for the memory of a large one. The error does not quote
+/// the pattern, because it can be private.
 fn pattern(text: &str) -> Result<Regex, String> {
-    let made = RegexBuilder::new(text).case_insensitive(true).size_limit(1 << 20).build();
-    let made = made.map_err(|e| format!("\"{text}\" is not a valid pattern: {e}"))?;
+    let made = RegexBuilder::new(text).case_insensitive(true).size_limit(PATTERN_SIZE).build();
+    let made = made.map_err(|e| match e {
+        regex::Error::CompiledTooBig(_) => "is too large".to_owned(),
+        // The last line has the reason. The ones before it show the pattern.
+        e => match e.to_string().lines().last().and_then(|l| l.strip_prefix("error: ")) {
+            Some(why) => format!("is not a valid pattern: {why}"),
+            None => "is not a valid pattern".to_owned(),
+        },
+    })?;
     if made.is_match("") {
-        return Err(format!("\"{text}\" matches an empty text, so it would hide everything"));
+        return Err("matches an empty text, so it would hide everything".into());
     }
     Ok(made)
 }
@@ -446,10 +486,12 @@ fn remotes_of(folder: &Path) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// The parts of an address of a remote, as if they were folders.
-fn as_folder(line: &str) -> String {
+/// The parts of an address of a remote, as if they were folders. `None` when it
+/// has too many levels of escapes.
+fn as_folder(line: &str) -> Option<Forms> {
     let address = line.split_once('=').map_or(line, |(_, address)| address).trim().trim_matches('"');
-    comparable(Path::new(&address.trim_end_matches('/').trim_end_matches(".git").replace(':', "/")))
+    let path = address.trim_end_matches('/').trim_end_matches(".git").replace(':', "/");
+    Some(Forms { own: vec![comparable(Path::new(&path))], read: unescaped_forms(&path)? })
 }
 
 pub struct Exclusions {
@@ -457,9 +499,11 @@ pub struct Exclusions {
     titles: Vec<String>,
     roots: Folders,
     rules: Vec<TermRule>,
+    /// The patterns of all rules, so that a text is read once for all of them.
+    patterns: RegexSet,
     hidden_text: bool,
     /// Folders are looked up on disk, and many conversations share one.
-    known: Mutex<HashMap<String, Option<Vec<String>>>>,
+    known: Mutex<HashMap<String, Option<Forms>>>,
     /// The same for the remotes of their repositories.
     remotes: Mutex<HashMap<String, Option<Arc<Vec<String>>>>>,
 }
@@ -484,26 +528,44 @@ pub enum Left {
 }
 
 impl Exclusions {
-    pub fn load(path: &str, env: &Env) -> Result<Self, String> {
-        let full = env.expand(path);
-        if !full.is_absolute() {
-            return Err(format!("{path}: write the full path of the exclusion list"));
+    /// The list in a file, and the rules that came with a request. All of them
+    /// count, so more rules can only hide more. An error names the place of a
+    /// mistake and does not quote it.
+    pub fn load(path: Option<&str>, more: Option<&str>, env: &Env) -> Result<Self, String> {
+        let mut file = File::default();
+        if let Some(path) = path {
+            let full = env.expand(path);
+            if !full.is_absolute() {
+                return Err(format!("{path}: write the full path of the exclusion list"));
+            }
+            let text = crate::logins::read_list(&full).map_err(|e| format!("{path}: {e}"))?;
+            file = File::parse(&text).map_err(|e| format!("{path}: {e}"))?;
+            if more.is_none() {
+                return Self::new(file, env).map_err(|e| format!("{path}: {e}"));
+            }
         }
-        let text = crate::logins::read_list(&full).map_err(|e| format!("{path}: {e}"))?;
-        Self::parse(&text, env).map_err(|e| format!("{path}: {}", e.trim_end()))
+        if let Some(text) = more {
+            // Alone first, so that a mistake is not blamed on the other list.
+            Self::new(File::parse(text)?, env)?;
+            let own = path.is_some().then_some(file.hidden_text.unwrap_or(true));
+            let more = File::parse(text)?;
+            file.hidden_text = Some(own.unwrap_or_default() || more.hidden_text.unwrap_or(true));
+            file.folders.extend(more.folders);
+            file.titles.extend(more.titles);
+            file.roots.extend(more.roots);
+            file.terms.extend(more.terms);
+        }
+        Self::new(file, env)
     }
 
-    fn parse(text: &str, env: &Env) -> Result<Self, String> {
-        let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
-        if file.folders.is_empty() && file.titles.is_empty() && file.roots.is_empty() && file.terms.is_empty() {
-            return Err("the exclusion list has no rule. Remove the setting if nothing is to be left out".into());
-        }
-        let folders = |key: &str, list: &[String]| Folders::new(list, env).map_err(|e| format!("{key}: {e}"));
+    fn new(file: File, env: &Env) -> Result<Self, String> {
+        let mut patterns: Vec<String> = Vec::new();
+        let folders = |key: &str, list: &[String]| Folders::new(list, env).map_err(|e| format!("{key}, {e}"));
         let mut titles = Vec::new();
-        for title in &file.titles {
+        for (i, title) in file.titles.iter().enumerate() {
             let low: Vec<String> = title.split('*').map(squeeze).collect();
             if low.concat().is_empty() {
-                return Err(format!("titles: \"{title}\" has no letters or digits"));
+                return Err(format!("titles, number {}: has no letters or digits", i + 1));
             }
             titles.push(format!("*{}*", low.join("*")));
         }
@@ -516,25 +578,26 @@ impl Exclusions {
             if section.folders.as_ref().is_some_and(Vec::is_empty) {
                 return Err(format!("{}: is empty, so the section would never apply", at("folders")));
             }
+            let first = patterns.len();
+            for (n, text) in section.patterns.iter().enumerate() {
+                pattern(text).map_err(|e| format!("{}, number {}: {e}", at("patterns"), n + 1))?;
+                patterns.push(text.clone());
+            }
+            let terms = section.words.iter().enumerate().map(|(n, w)| {
+                Term::new(w, section.whole_words).map_err(|e| format!("{}, number {}: {e}", at("words"), n + 1))
+            });
             rules.push(TermRule {
-                terms: section
-                    .words
-                    .iter()
-                    .map(|w| Term::new(w, section.whole_words))
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| format!("{}: {e}", at("words")))?,
-                patterns: section
-                    .patterns
-                    .iter()
-                    .map(|p| pattern(p))
-                    .collect::<Result<_, _>>()
-                    .map_err(|e| format!("{}: {e}", at("patterns")))?,
+                terms: terms.collect::<Result<_, _>>()?,
+                patterns: first..patterns.len(),
                 hide: section.hide,
                 only: section.folders.as_ref().map(|f| folders(&at("folders"), f)).transpose()?,
                 except: folders(&at("except_folders"), &section.except_folders)?,
             });
         }
+        let size = PATTERN_SIZE.saturating_mul(patterns.len().max(1));
+        let set = RegexSetBuilder::new(&patterns).case_insensitive(true).size_limit(size).build();
         Ok(Self {
+            patterns: set.map_err(|_| "the patterns are too large together")?,
             folders: folders("folders", &file.folders)?,
             titles,
             roots: folders("roots", &file.roots)?,
@@ -555,15 +618,20 @@ impl Exclusions {
         self.hidden_text && !self.rules.is_empty()
     }
 
-    fn place(&self, folder: &str) -> Option<Vec<String>> {
+    fn place(&self, folder: &str) -> Option<Forms> {
         if let Some(known) = self.known.lock().unwrap_or_else(|e| e.into_inner()).get(folder) {
             return known.clone();
         }
-        let place = resolve(Path::new(folder)).map(|real| {
-            let mut forms = vec![comparable(Path::new(folder)), comparable(&real)];
-            forms.extend(main_of_worktree(&real).map(|m| comparable(&m)));
-            forms.dedup();
-            forms
+        let place = resolve(Path::new(folder)).and_then(|real| {
+            let main = main_of_worktree(&real);
+            let mut out = Forms::default();
+            for path in [Some(Path::new(folder)), Some(&*real), main.as_deref()].into_iter().flatten() {
+                out.own.push(comparable(path));
+                out.read.extend(unescaped_forms(&path.to_string_lossy())?);
+            }
+            out.own.dedup();
+            out.read.dedup();
+            Some(out)
         });
         self.known.lock().unwrap_or_else(|e| e.into_inner()).insert(folder.to_owned(), place.clone());
         place
@@ -586,9 +654,42 @@ impl Exclusions {
         Some(out)
     }
 
-    /// True when a rule needs a comparison that the quick look cannot replace.
-    fn is_slow(rules: &[&TermRule]) -> bool {
-        rules.iter().any(|r| !r.patterns.is_empty())
+    /// Which of these rules find something in a text, whatever escapes it has.
+    /// `None` when it has too many levels of them. Without `words`, the caller knows
+    /// that there is no word in it, and only the patterns are asked.
+    fn find(&self, text: &str, rules: &[usize], words: bool) -> Option<BTreeSet<usize>> {
+        let mut found = BTreeSet::new();
+        let has_patterns = rules.iter().any(|i| !self.rules[*i].patterns.is_empty());
+        let is_clear = readings(text, &mut |text| {
+            if words {
+                let low = squeeze(text);
+                found.extend(rules.iter().filter(|i| self.rules[**i].terms.iter().any(|t| t.is_in(text, &low))));
+            }
+            if has_patterns {
+                // In the text as it is, and with plain letters.
+                let plain = (!text.is_ascii()).then(|| text::normalize(&text.nfkc().collect::<String>(), true));
+                for text in std::iter::once(text).chain(plain.as_deref()) {
+                    if self.patterns.is_match(text) {
+                        let hits = self.patterns.matches(text);
+                        found
+                            .extend(rules.iter().filter(|i| self.rules[**i].patterns.clone().any(|p| hits.matched(p))));
+                    }
+                }
+            }
+            found.len() < rules.len()
+        });
+        is_clear.then_some(found)
+    }
+
+    /// True when the title breaks a rule about titles, or cannot be read.
+    fn hides_title(&self, title: &str) -> bool {
+        let mut is_hidden = false;
+        let is_clear = readings(title, &mut |text| {
+            let low = squeeze(text);
+            is_hidden = self.titles.iter().any(|pattern| glob::matches(pattern, &low));
+            !is_hidden
+        });
+        is_hidden || !is_clear
     }
 
     /// Looks for the words in a record as a tool stored it. `known` is what was
@@ -601,13 +702,14 @@ impl Exclusions {
                 Hide::Messages => spot != Spot::Aside,
             })
             .collect();
+        if !self.hidden_text || open.is_empty() || known.is_unclear {
+            return heard;
+        }
         let words: Vec<_> = open.iter().flat_map(|i| &self.rules[*i].terms).map(|t| &t.find).collect();
-        let rules: Vec<&TermRule> = open.iter().map(|i| &self.rules[*i]).collect();
+        let has_patterns = open.iter().any(|i| !self.rules[*i].patterns.is_empty());
         // Most records end here. Everything after this is exact and slow.
-        if !self.hidden_text
-            || open.is_empty()
-            || !Self::is_slow(&rules) && !may_have(record, json::is_json(record), &words)
-        {
+        let has_words = !words.is_empty() && may_have(record, json::is_json(record), &words);
+        if !has_words && !has_patterns {
             return heard;
         }
         let place = match spot {
@@ -620,17 +722,18 @@ impl Exclusions {
                 return;
             }
             let Some(plain) = without_code(text) else { return };
-            let readings = squeezed(&plain);
-            open.retain(|i| {
-                let found = self.rules[*i].is_in(&readings);
-                let whole = self.rules[*i].hide == Hide::Conversation;
-                if found && whole {
+            let Some(found) = self.find(&plain, &open, has_words) else {
+                heard.is_unclear = true;
+                return;
+            };
+            for i in &found {
+                if self.rules[*i].hide == Hide::Conversation {
                     heard.whole.insert(*i);
-                } else if found {
+                } else {
                     heard.parts.insert((*i, place.clone(), text.to_owned()));
                 }
-                !(found && whole)
-            });
+            }
+            open.retain(|i| !(found.contains(i) && self.rules[*i].hide == Hide::Conversation));
         };
         if !json::texts(record, &mut hear) {
             hear(record);
@@ -645,10 +748,11 @@ impl Exclusions {
     /// True when what [`Exclusions::listen`] heard hides a conversation that ran
     /// in these folders.
     pub fn hides(&self, folders: &[String], heard: &Heard) -> bool {
-        !heard.whole.is_empty() && {
-            let places = self.places(folders);
-            heard.whole.iter().any(|i| self.rules[*i].applies(&places))
-        }
+        heard.is_unclear
+            || !heard.whole.is_empty() && {
+                let places = self.places(folders);
+                heard.whole.iter().any(|i| self.rules[*i].applies(&places))
+            }
     }
 
     /// Removes the messages whose records have a word that is not in their text,
@@ -708,7 +812,7 @@ impl Exclusions {
     /// and `files` is every path that leads to the file.
     pub fn apply(&self, c: &mut Conversation, titles: &[&str], files: &[PathBuf]) -> Left {
         let places = self.places(&c.folders);
-        if !self.folders.0.is_empty() && places.as_ref().is_none_or(|p| p.iter().any(|p| self.folders.has(p))) {
+        if !self.folders.0.is_empty() && places.as_ref().is_none_or(|p| p.iter().any(|p| self.folders.may_have(p))) {
             return Left::Nothing;
         }
         // Without its address, nobody knows whose repository it is.
@@ -717,10 +821,11 @@ impl Exclusions {
         else {
             return Left::Nothing;
         };
-        if !self.folders.0.is_empty() && remotes.iter().any(|r| self.folders.has(&[as_folder(r)])) {
+        if !self.folders.0.is_empty() && remotes.iter().any(|r| as_folder(r).is_none_or(|p| self.folders.may_have(&p)))
+        {
             return Left::Nothing;
         }
-        let in_root = |file: &PathBuf| self.place(&file.to_string_lossy()).is_none_or(|p| self.roots.has(&p));
+        let in_root = |file: &PathBuf| self.place(&file.to_string_lossy()).is_none_or(|p| self.roots.may_have(&p));
         if !self.roots.0.is_empty() && files.iter().any(in_root) {
             return Left::Nothing;
         }
@@ -729,25 +834,29 @@ impl Exclusions {
         let first = first(true).or_else(|| first(false)).map(|m| text::shorten(&m.text, 1000));
         let names: Vec<&str> =
             c.title.iter().chain(&c.titles).map(String::as_str).chain(titles.iter().copied()).collect();
-        let hidden = |title: &str| {
-            squeezed(title).iter().any(|(_, low)| self.titles.iter().any(|pattern| glob::matches(pattern, low)))
-        };
+        let hidden = |title: &str| self.hides_title(title);
         if !self.titles.is_empty() && names.iter().copied().chain(first.as_deref()).any(hidden) {
             return Left::Nothing;
         }
 
-        let rules: Vec<&TermRule> = self.rules.iter().filter(|r| r.applies(&places)).collect();
+        let rules: Vec<usize> = (0..self.rules.len()).filter(|i| self.rules[*i].applies(&places)).collect();
         if rules.is_empty() {
             return Left::All;
         }
-        let words: Vec<_> = rules.iter().flat_map(|r| &r.terms).map(|t| &t.find).collect();
-        let is_slow = Self::is_slow(&rules);
-        let hit = |hide: Hide, text: &str| {
-            if !is_slow && !may_have(text, false, &words) {
-                return false;
+        let words: Vec<_> = rules.iter().flat_map(|i| &self.rules[*i].terms).map(|t| &t.find).collect();
+        let has_patterns = rules.iter().any(|i| !self.rules[*i].patterns.is_empty());
+        // Whether a rule hides the conversation, and whether one hides this text.
+        let look = |text: &str| {
+            let has_words = !words.is_empty() && may_have(text, false, &words);
+            if !has_words && !has_patterns {
+                return (false, false);
             }
-            let readings = squeezed(text);
-            rules.iter().any(|r| r.hide == hide && r.is_in(&readings))
+            let Some(found) = self.find(text, &rules, has_words) else { return (true, true) };
+            (found.iter().any(|i| self.rules[*i].hide == Hide::Conversation), !found.is_empty())
+        };
+        let hit = |hide: Hide, text: &str| {
+            let (whole, any) = look(text);
+            if hide == Hide::Conversation { whole } else { any }
         };
         let files: Vec<Cow<str>> = files.iter().map(|f| f.to_string_lossy()).collect();
         let folders = || c.folders.iter().map(String::as_str).chain(files.iter().map(AsRef::as_ref));
@@ -763,19 +872,9 @@ impl Exclusions {
         let before = c.messages.len();
         let mut whole = false;
         c.messages.retain(|m| {
-            if whole {
-                return true;
-            }
-            if !is_slow && !may_have(&m.text, false, &words) {
-                return true;
-            }
-            let readings = squeezed(&m.text);
-            let mut keep = true;
-            for rule in rules.iter().filter(|r| r.is_in(&readings)) {
-                whole |= rule.hide == Hide::Conversation;
-                keep = false;
-            }
-            keep
+            let (all, any) = if whole { (true, true) } else { look(&m.text) };
+            whole |= all;
+            !any
         });
         if whole {
             return Left::Nothing;
@@ -803,7 +902,7 @@ mod tests {
     }
 
     fn parse(text: &str) -> Result<Exclusions, String> {
-        Exclusions::parse(text, &Env { home: "/home/me".into(), ..Env::default() })
+        Exclusions::load(None, Some(text), &Env { home: "/home/me".into(), ..Env::default() })
     }
 
     fn talk(folder: &str, said: &[&str]) -> Conversation {
@@ -900,13 +999,13 @@ mod tests {
                 record = serde_json::json!({"a": ["x", record], "b": 1}).to_string();
             }
             let mut exact = false;
-            let mut hear = |text: &str| exact |= list.rules[0].is_in(&squeezed(text));
+            let mut hear = |text: &str| exact |= list.find(text, &[0], true).is_none_or(|f| !f.is_empty());
             if !json::texts(&record, &mut hear) {
                 hear(&record);
             }
             proptest::prop_assert!(!exact || may_have(&record, json::is_json(&record), &words), "{record}");
             let mut plain = false;
-            plain |= list.rules[0].is_in(&squeezed(&record));
+            plain |= list.find(&record, &[0], true).is_none_or(|f| !f.is_empty());
             proptest::prop_assert!(!plain || may_have(&record, false, &words), "{record}");
         }
     }
@@ -1037,6 +1136,133 @@ mod tests {
             let word: String = "juniper".chars().zip(&gaps).map(|(c, g)| format!("{c}{g}")).collect();
             let c = talk("/w", &[&format!("{before}{word}{after}")]);
             prop_assert_eq!(left("[[terms]]\nwords = [\"Juniper\"]", &c), Left::Nothing);
+        }
+    }
+
+    /// One more level of escapes: of a link, of HTML with a number or as hex, or of
+    /// JSON.
+    fn escape(text: &str, kind: usize) -> String {
+        let each = |f: &dyn Fn(char) -> String| text.chars().map(f).collect::<String>();
+        match kind {
+            // Everything, and only what a program must escape.
+            0 => text.bytes().map(|b| format!("%{b:02X}")).collect(),
+            1 => each(&|c| if c.is_ascii_alphanumeric() { c.to_string() } else { format!("%{:02x}", u32::from(c)) }),
+            2 => each(&|c| format!("&#{};", u32::from(c))),
+            3 => each(&|c| format!("&#x{:X};", u32::from(c))),
+            4 => each(&|c| if c == '&' { "&amp;".into() } else { c.to_string() }),
+            _ => each(&|c| format!("\\u{:04x}", u32::from(c))),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
+
+        /// However escapes are inside each other, a name is found in every field.
+        #[test]
+        fn a_name_is_found_below_any_escapes(kinds in prop::collection::vec(1..6usize, 0..12), all in 0..6usize) {
+            // A whole text of escapes grows too fast to be used more than once.
+            let mut name = String::from("Juniper Bay 7");
+            name = escape(&name, all);
+            for (i, kind) in kinds.iter().enumerate() {
+                name = escape(&name, if i < 2 || name.len() < 200 { *kind } else { [1, 4][*kind % 2] });
+            }
+            let words = "[[terms]]\nwords = [\"Juniper Bay\"]";
+            for rules in [words, "[[terms]]\npatterns = ['\\bjuniper bay \\d\\b']"] {
+                let list = list(rules);
+                prop_assert_eq!(left(rules, &talk("/w", &["fine", &name])), Left::Nothing);
+                let tool = serde_json::json!({"input": {"command": format!("open {name} now")}}).to_string();
+                prop_assert!(!list.listen(&tool, Spot::Whole, &Heard::default()).is_empty(), "{}", tool);
+                let mut c = talk("/w", &["fine"]);
+                c.title = Some(name.clone());
+                prop_assert_eq!(left(rules, &c), Left::Nothing);
+                let mut c = talk("/w", &["fine"]);
+                c.id = name.clone();
+                prop_assert_eq!(left(rules, &c), Left::Nothing);
+                prop_assert_eq!(left(rules, &talk(&format!("/w/{name}/x"), &["fine"])), Left::Nothing);
+                let file = [PathBuf::from(format!("/store/{name}/1.jsonl"))];
+                prop_assert_eq!(list.apply(&mut talk("/w", &["fine"]), &[], &file), Left::Nothing);
+            }
+            let mut c = talk("/w", &["fine"]);
+            c.title = Some(name.clone());
+            prop_assert_eq!(left("titles = [\"juniper bay\"]", &c), Left::Nothing);
+            // As the name of a folder, it holds no other folder.
+            if !name.contains('/') {
+                prop_assert_eq!(left("folders = [\"juniper bay*\"]", &talk(&format!("/w/{name}/x"), &["a"])), Left::Nothing);
+            }
+        }
+    }
+
+    /// An id or a link can be escaped many times without a name in it.
+    #[test]
+    fn deep_escapes_alone_hide_nothing() {
+        let deep = |levels: usize| format!("agent%{}3Aa1/b2", "25".repeat(levels));
+        let rules = "titles = [\"pay roll\"]\n[[terms]]\nwords = [\"Juniper Bay\"]\npatterns = ['jb-\\d+']";
+        for levels in [1, 5, 9, 40] {
+            let mut c = talk("/w", &[&deep(levels)]);
+            c.title = Some(deep(levels));
+            assert_eq!(left(rules, &c), Left::All, "{levels}");
+        }
+        // Nobody knows what is below.
+        let list = list(rules);
+        for text in [deep(70), deep(100_000)] {
+            assert_eq!(left(rules, &talk("/w", &[&text])), Left::Nothing);
+            assert_eq!(left(rules, &talk(&format!("/{text}"), &["fine"])), Left::Nothing);
+            let heard = list.listen(&serde_json::json!({ "a": text }).to_string(), Spot::Aside, &Heard::default());
+            assert!(list.hides(&["/w".into()], &heard));
+            let mut c = talk("/w", &["fine"]);
+            c.title = Some(text);
+            assert_eq!(left("titles = [\"pay roll\"]", &c), Left::Nothing);
+        }
+    }
+
+    /// An escaped name is not the place of a folder, so it opens no exception.
+    #[test]
+    fn an_escaped_folder_is_no_exception() {
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\nexcept_folders = [\"/w/shop\"]";
+        assert_eq!(left(rules, &talk("/w/shop", &["Juniper Bay"])), Left::All);
+        assert_eq!(left(rules, &talk("/w%2Fshop", &["Juniper Bay"])), Left::Nothing);
+        assert_eq!(left(rules, &talk("/w/sh%6Fp", &["Juniper Bay"])), Left::Nothing);
+    }
+
+    #[test]
+    fn a_mistake_is_named_without_its_text() {
+        for (text, at) in [
+            (
+                "[[terms]]\npatterns = ['ok1', 'secret(?=name)']",
+                "terms section 1, patterns, number 2: is not a valid pattern: look-around",
+            ),
+            ("[[terms]]\npatterns = ['(secret']", "terms section 1, patterns, number 1"),
+            ("[[terms]]\npatterns = ['(secret)?']", "terms section 1, patterns, number 1: matches an empty text"),
+            ("[[terms]]\npatterns = ['(secret\\w{1000}){1000}']", "terms section 1, patterns, number 1: is too large"),
+            ("[[terms]]\nwords = [\"secret\"]\n[[terms]]\nwords = [\"se\"]", "terms section 2, words, number 1"),
+            ("titles = [\"secret\"]\nsecret = 1", "line 2: unknown field"),
+            ("titles = \"secret\"", "line 1"),
+            ("titles = [\"a\",\n \"secret]", "line 2"),
+            ("folders = [\"~secret\"]", "folders, number 1"),
+            ("folders = [\"/a\", \"/secret/..\"]", "folders, number 2"),
+        ] {
+            let why = parse(text).unwrap_err();
+            assert!(why.contains(at) && !why.contains("secret"), "{why}");
+        }
+    }
+
+    /// Rules from a request are added to the ones here.
+    #[test]
+    fn more_rules_only_hide_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list.toml");
+        std::fs::write(&path, "titles = [\"pay roll\"]\n[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+        let env = Env { home: "/home/me".into(), ..Env::default() };
+        let load = |more| Exclusions::load(path.to_str(), more, &env);
+        let both =
+            load(Some("hidden_text = false\n[[terms]]\nwords = [\"Copper Field\"]\nhide = \"messages\"\n")).unwrap();
+        let left = |said: &[&str]| both.apply(&mut talk("/w", said), &[], &[]);
+        assert_eq!(left(&["fine", "Juniper Bay"]), Left::Nothing);
+        assert_eq!(left(&["fine", "Copper Field"]), SOME);
+        assert_eq!(left(&["fine"]), Left::All);
+        assert!(both.needs_hidden_text());
+        for bad in ["", "# nothing", "words = 1", "[[terms]]\npatterns = ['(']"] {
+            assert!(load(Some(bad)).is_err(), "{bad}");
         }
     }
 }

@@ -105,6 +105,9 @@ pub struct Lost {
     pub sources: BTreeSet<String>,
     /// Something of these conversations, as `source:id`.
     pub names: BTreeSet<String>,
+    /// Transcripts of these sources can be in a place that cannot be read. So one
+    /// that another tool names and that was not found can be there.
+    pub absent: BTreeSet<String>,
 }
 
 impl Lost {
@@ -112,6 +115,7 @@ impl Lost {
     pub fn add(&mut self, other: Lost) {
         self.sources.extend(other.sources);
         self.names.extend(other.names);
+        self.absent.extend(other.absent);
     }
 }
 
@@ -224,6 +228,11 @@ impl Ctx {
     /// Something was not read, and it can belong to any conversation of a source.
     pub fn lose_source(&self, source: &str) {
         self.notes().lost.sources.insert(source.to_owned());
+    }
+
+    /// A folder that can hold any transcript of a source cannot be read.
+    pub fn lose_absent(&self, source: &str) {
+        self.notes().lost.absent.insert(source.to_owned());
     }
 
     pub fn lost(&self) -> Lost {

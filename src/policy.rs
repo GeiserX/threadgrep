@@ -1,7 +1,7 @@
 //! What the caller of `threadgrep serve` may see.
 //!
 //! The rules are fixed when the program starts, from its own flags and config.
-//! Nothing in a request reaches this file.
+//! From a request, only more rules of the exclusion list can come here.
 
 use crate::config::Serve;
 use crate::context::Env;
@@ -42,6 +42,11 @@ pub enum Refusal {
 
 impl Policy {
     pub fn new(serve: &Serve, env: &Env) -> Result<Self, String> {
+        Self::with(serve, None, env)
+    }
+
+    /// `more` has the rules that came with a request. They can only hide more.
+    pub fn with(serve: &Serve, more: Option<&str>, env: &Env) -> Result<Self, String> {
         let under = serve
             .only_under
             .iter()
@@ -52,19 +57,20 @@ impl Policy {
                 if real.is_dir() { Ok(real) } else { Err(format!("only-under {p}: not a folder")) }
             })
             .collect::<Result<_, _>>()?;
-        let list = Some(&serve.exclude_file).filter(|f| !f.is_empty());
+        let list = Some(serve.exclude_file.as_str()).filter(|f| !f.is_empty());
+        let exclusions = (list.is_some() || more.is_some()).then(|| Exclusions::load(list, more, env));
         Ok(Self {
             under,
             sources: serve.sources.clone(),
             no_archive: !serve.archive,
             no_hidden: !serve.hidden,
-            exclusions: list.map(|f| Exclusions::load(f, env).map(Arc::new)).transpose()?,
+            exclusions: exclusions.transpose()?.map(Arc::new),
             strict: serve.strict,
             no_subagents: !serve.subagents,
             hide_parents: serve.hide_parents,
             totals: serve.totals,
             logins: Logins::load(serve, env)?,
-            is_restricted: serve.is_restricted(),
+            is_restricted: serve.is_restricted() || more.is_some(),
         })
     }
 

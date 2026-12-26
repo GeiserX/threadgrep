@@ -90,11 +90,12 @@ fn a_file_that_cannot_be_read_hides_all_that_it_can_belong_to() {
         assert!(home.run(&["sources"]).out.contains("s1.jsonl"));
         lock(&home, ".claude/projects/p/s1.jsonl", 0o644);
 
-        // Nobody knows which sessions are in a folder that is closed.
+        // Nobody knows which sessions are in a folder that is closed. The ones in
+        // other folders are not.
         lock(&home, ".claude/projects/p", 0);
         let got = found(&home, TERM);
         lock(&home, ".claude/projects/p", 0o755);
-        assert_eq!(got, ["codex:rollout-1"], "the folder");
+        assert_eq!(got, ["claude:far", "codex:rollout-1"], "the folder");
     }
 
     // A line that is cut off, a link that leads nowhere, a damaged archive.
@@ -106,7 +107,7 @@ fn a_file_that_cannot_be_read_hides_all_that_it_can_belong_to() {
     symlink(home.path("nowhere"), home.path(".claude/projects/p/s9.jsonl")).unwrap();
     assert_eq!(found(&home, TERM), rest, "a link whose name tells the session");
     symlink(home.path("nowhere"), home.path(".claude/projects/r")).unwrap();
-    assert_eq!(found(&home, TERM), ["codex:rollout-1"], "a link that can be a folder");
+    assert_eq!(found(&home, TERM), rest, "a link to nothing holds nothing");
     std::fs::remove_file(home.path(".claude/projects/r")).unwrap();
     // The first line of a Codex file is lost, and with it the name.
     home.write(".codex/sessions/rollout-2.jsonl", "{\"type\":\"session_me\n");

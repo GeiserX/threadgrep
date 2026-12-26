@@ -172,6 +172,13 @@ pub trait Adapter: Send + Sync {
         None
     }
 
+    /// The conversations that something in this folder below a root belongs to. An
+    /// empty list means that it can hold the transcripts of any. `None` when the path
+    /// tells nothing. If it cannot be read, the exclusion list hides the whole source.
+    fn owners_in(&self, _folder: &str) -> Option<Vec<String>> {
+        None
+    }
+
     /// The id of the only conversation in a unit, when the file name tells it.
     /// A file that a filter would drop is then never opened.
     fn id_in_name(&self, _unit: &Unit) -> Option<String> {
@@ -544,6 +551,26 @@ impl Configured {
         }
     }
 
+    /// Reports a folder, or something that can be one, that cannot be read.
+    fn missed_folder(&self, below: &str, path: &Path, what: &str, ctx: &Ctx) {
+        let id = self.adapter.id();
+        let Some(names) = self.adapter.owners_in(below) else { return ctx.warn(id, what, Some(path)) };
+        if names.is_empty() {
+            ctx.lose_absent(id);
+        }
+        names.into_iter().for_each(|name| ctx.lose(name));
+        ctx.note(id, what, Some(path), 1);
+    }
+
+    /// Reports a link that leads nowhere. There is no more than after deleting it, so
+    /// only the conversation with its name is known to miss something.
+    fn missed_link(&self, below: &str, path: &Path, what: &str, ctx: &Ctx) {
+        let id = self.adapter.id();
+        ctx.lose(format!("{id}:{}", stem(path)));
+        self.adapter.owners_in(below).into_iter().flatten().for_each(|name| ctx.lose(name));
+        ctx.note(id, what, Some(path), 1);
+    }
+
     /// When this state of a conversation was written. A pack that does not tell is
     /// older than all others.
     fn time_of(&self, unit: &Unit, ctx: &Ctx) -> Option<i64> {
@@ -622,7 +649,7 @@ impl Configured {
             let entries = match std::fs::read_dir(&folder) {
                 Ok(entries) => entries,
                 Err(e) => {
-                    ctx.warn(id, format!("a folder cannot be read: {}", e.kind()), Some(&folder));
+                    self.missed_folder(&below, &folder, &format!("a folder cannot be read: {}", e.kind()), ctx);
                     continue;
                 }
             };
@@ -630,7 +657,7 @@ impl Configured {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(e) => {
-                        ctx.warn(id, format!("a folder cannot be read: {}", e.kind()), Some(&folder));
+                        self.missed_folder(&below, &folder, &format!("a folder cannot be read: {}", e.kind()), ctx);
                         break;
                     }
                 };
@@ -676,17 +703,25 @@ impl Configured {
                     }
                     Err(e) => {
                         let what = format!("a link or a file cannot be followed: {}", e.kind());
-                        if is_file {
+                        if is_nowhere(&e) && path.is_symlink() {
+                            self.missed_link(&rel, &path, &what, ctx);
+                        } else if is_file {
                             self.missed(&path, root, place, &what, ctx);
                         } else {
                             // It can be a folder with any number of files.
-                            ctx.warn(id, what, Some(&path));
+                            self.missed_folder(&rel, &path, &what, ctx);
                         }
                     }
                 }
             }
         }
     }
+}
+
+/// True for the error of a link whose target does not exist, or that leads to itself.
+fn is_nowhere(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(e.kind(), NotFound | NotADirectory) || e.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32)
 }
 
 /// Reads a small file beside the conversations, such as a list of titles. That
@@ -886,7 +921,7 @@ pub mod testing {
         let env = Env { home: "/home/me".into(), ..Env::default() };
         let list = root.join("exclude.toml");
         std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]").unwrap();
-        let list = Arc::new(Exclusions::load(list.to_str().unwrap(), &env).unwrap());
+        let list = Arc::new(Exclusions::load(Some(list.to_str().unwrap()), None, &env).unwrap());
         let ctx = Ctx::new(env, None).quiet(Some(list.clone()));
         let mut source = configured(&Settings::default(), &ctx.env)
             .into_iter()

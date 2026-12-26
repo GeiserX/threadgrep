@@ -514,7 +514,7 @@ impl Engine<'_> {
             || Part::new(matcher, kept()),
             |(source, unit), c, left, part| first.take(*source, unit, c, left, matcher, part),
         )?;
-        if gate.has_holes && self.policy.totals {
+        if gate.has_unknown || gate.has_holes && self.policy.totals {
             self.ctx.note("search", UNCHECKED, None, 1);
         }
         let second = self.filter(request, &links, &all, false);
@@ -682,7 +682,7 @@ impl Engine<'_> {
             .map(|s| {
                 let mut gate = Gate::new(self, Some(s))?;
                 gate.survey(self.policy.hidden(request.hidden), || (), |_, _, _, _| ())?;
-                if gate.has_holes && self.policy.totals {
+                if gate.has_unknown || gate.has_holes && self.policy.totals {
                     self.ctx.note("search", UNCHECKED, None, 1);
                 }
                 Ok(gate)

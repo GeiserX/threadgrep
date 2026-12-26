@@ -8,7 +8,7 @@ use crate::injected;
 use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct Claude;
 
@@ -148,6 +148,12 @@ impl Adapter for Claude {
         // `<session>/subagents/agent-1.jsonl`
         let folder = unit.path.ancestors().find(|a| a.ends_with("subagents"))?.parent()?;
         Some(vec![own, format!("{ID}:{}", folder.file_name()?.to_string_lossy())])
+    }
+
+    /// `projects/<project>/<session>/...`
+    fn owners_in(&self, folder: &str) -> Option<Vec<String>> {
+        let mut parts = folder.split('/').skip_while(|part| *part != "projects").skip(2);
+        Some(parts.next().map(|session| format!("{ID}:{}", stem(Path::new(session)))).into_iter().collect())
     }
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {

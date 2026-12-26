@@ -27,6 +27,15 @@ fn refs(v: &Value) -> Vec<String> {
     out
 }
 
+/// The same with the other names of each: a thread and its session are one.
+fn names(v: &Value) -> Vec<String> {
+    let mut out = refs(v);
+    let all = v["search"]["conversations"].as_array().unwrap().iter();
+    out.extend(all.flat_map(|c| c["also"].as_array().unwrap()).map(|n| n.as_str().unwrap().to_owned()));
+    out.sort();
+    out
+}
+
 /// Every store and folder is there, and no conversation. `gone` is not there.
 struct Site {
     home: Home,
@@ -77,7 +86,12 @@ impl Site {
     }
 
     fn drives(&self, id: &str, login: &str) {
-        let payload = json!({"nativeThreadRef": {"nativeId": id}, "providerInstanceId": login});
+        self.drives_as(id, id, login);
+    }
+
+    /// The thread runs a session with another id.
+    fn drives_as(&self, id: &str, session: &str, login: &str) {
+        let payload = json!({"nativeThreadRef": {"nativeId": session}, "providerInstanceId": login});
         let add = "insert into orchestration_v2_projection_provider_threads values(?1, ?1, 'claudeAgent', ?2)";
         self.db.execute(add, [id, &payload.to_string()]).unwrap();
     }
@@ -363,6 +377,84 @@ fn a_subagent_can_hide_the_one_that_started_it() {
     s.session("ok", "open", json!({}));
     s.session("ok/subagents/agent-ok", "open", json!({"sessionId": "ok"}));
     assert_eq!(s.found(&["--strict", "--hide-parents", "--no-subagents"]), ["claude:ok"]);
+}
+
+/// A broken link or a file that cannot be read hides what it belongs to, and
+/// nothing else.
+#[test]
+fn a_broken_link_hides_only_its_own_conversation() {
+    use std::os::unix::fs::symlink;
+    let fill = |s: &Site| {
+        for id in ["s1", "s2", "s3"] {
+            s.session(id, "open", json!({}));
+        }
+        s.session("s1/subagents/agent-a", "open", json!({"sessionId": "s1"}));
+        // One thread has its transcript here, and one no longer.
+        for (thread, session) in [("t3", "s3"), ("t9", "deleted")] {
+            s.thread(thread, "open", json!({"providerInstanceId": "me"}), "a lantern");
+            s.drives_as(thread, session, "me");
+        }
+    };
+    let all = ["claude:agent-a", "claude:s1", "claude:s2", "claude:s3", "t3code:t3", "t3code:t9"];
+    let without = |gone: &[&str]| all.into_iter().filter(|id| !gone.contains(id)).collect::<Vec<_>>();
+    let root = ".claude/projects";
+    let cases: [(&str, &[&str]); 8] = [
+        ("p/notes", &[]),
+        ("latest", &[]),
+        ("p/x.jsonl", &[]),
+        ("p/deleted.jsonl", &["t3code:t9"]),
+        ("p/s2/subagents", &["claude:s2"]),
+        ("p/s2/subagents/agent-b.jsonl", &["claude:s2"]),
+        ("p/s1/tool-results/a.txt", &["claude:s1", "claude:agent-a"]),
+        ("p/s3/tool-results", &["claude:s3", "t3code:t3"]),
+    ];
+    for (link, gone) in cases {
+        for to in ["nowhere", "itself"] {
+            let s = site();
+            fill(&s);
+            let path = s.home.path(&format!("{root}/{link}"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            symlink(if to == "itself" { path.clone() } else { s.home.path("nowhere") }, &path).unwrap();
+            for args in [&["--strict"][..], &["--exclude-file", &s.list()], &["--strict", "--hide-parents"]] {
+                let (v, _) = s.ask(args, &search(json!({})));
+                assert_eq!(names(&v), without(gone), "{link} {to} {args:?}");
+                assert_eq!(v["search"]["searched"]["warnings"], json!([]), "{link}");
+            }
+        }
+    }
+}
+
+/// What is there and cannot be read hides everything that can be in it.
+#[test]
+fn an_unreadable_folder_hides_what_can_be_in_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let close = |path: &std::path::Path, mode| std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+    let s = site();
+    s.session("s1", "open", json!({}));
+    s.session("s2", "open", json!({}));
+    s.session("s2/subagents/agent-a", "open", json!({"sessionId": "s2"}));
+    s.write(".claude/projects/q/s3.jsonl", &s.lines("open", json!({}), "a lantern for Juniper Bay"));
+    for (thread, session) in [("t1", "s1"), ("t3", "s3")] {
+        s.thread(thread, "open", json!({"providerInstanceId": "me"}), "a lantern");
+        s.drives_as(thread, session, "me");
+    }
+    let list = s.list();
+    let folder = s.home.path(".claude/projects/q");
+    let all = ["claude:agent-a", "claude:s1", "claude:s2", "t3code:t1"];
+    for args in [&["--exclude-file", &list][..], &["--exclude-file", &list, "--strict"]] {
+        assert_eq!(s.ask(args, &search(json!({}))).0["search"]["searched"]["warnings"], json!([]), "the control");
+        close(&folder, 0o000);
+        let (v, _) = s.ask(args, &search(json!({})));
+        close(&folder, 0o755);
+        // The thread names a session that can be in there.
+        assert_eq!(names(&v), all, "{args:?}");
+        assert!(v["search"]["searched"]["warnings"].to_string().contains("could not be read"), "{v:#}");
+        let own = s.home.path(".claude/projects/p/s2/subagents");
+        close(&own, 0o000);
+        let (v, _) = s.ask(args, &search(json!({})));
+        close(&own, 0o755);
+        assert_eq!(names(&v), ["claude:s1", "t3code:t1"], "{args:?}");
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -71,6 +71,9 @@ pub struct Gate<'a> {
     lost: Lost,
     /// Something could not be read, so more is hidden than the list names.
     pub has_holes: bool,
+    /// A folder or a file cannot be read, and nobody knows whose it is. That says
+    /// nothing about a single conversation, so the caller may know it.
+    pub has_unknown: bool,
     families: Families,
     /// For each family, its records as a job and an id.
     members: HashMap<usize, Vec<(usize, String)>>,
@@ -162,6 +165,7 @@ impl<'a> Gate<'a> {
             aliases: vec![],
             lost: Lost::default(),
             has_holes: false,
+            has_unknown: false,
             families: Families::default(),
             members: HashMap::new(),
             absent: HashMap::new(),
@@ -186,6 +190,7 @@ impl<'a> Gate<'a> {
             gate.older.push(sources::take_older(s, &mut units, &ctx));
             let missed = ctx.lost();
             gate.has_holes |= missed != Lost::default();
+            gate.has_unknown |= missed.unit || !missed.absent.is_empty();
             if missed.unit {
                 if s.adapter.drives_others() && is_guarded {
                     return Err(unknown());
@@ -215,7 +220,7 @@ impl<'a> Gate<'a> {
     ) -> Result<Vec<T>, Failure> {
         let ask = Ask { hidden, subagents: true, every: self.is_guarded, ..Ask::default() };
         let next = AtomicUsize::new(0);
-        let results = Mutex::new((Vec::new(), std::mem::take(&mut self.lost), false));
+        let results = Mutex::new((Vec::new(), std::mem::take(&mut self.lost), false, false));
         // Nothing listens here: that is the work of `check`.
         let quiet = self.quiet.quiet(None);
         std::thread::scope(|scope| {
@@ -255,6 +260,7 @@ impl<'a> Gate<'a> {
                             let told = records.len() > first && adapter.archive_files().is_some();
                             if missed.unit && adapter.owners(unit).is_none() && !told {
                                 results.1.sources.insert(adapter.id().to_owned());
+                                results.3 = true;
                             }
                             results.1.add(missed);
                             results.2 = true;
@@ -272,13 +278,13 @@ impl<'a> Gate<'a> {
                 "the time limit passed before it was checked what may be shown, so nothing was searched",
             ));
         }
-        let (parts, lost, holes) = results.into_inner().unwrap_or_else(|e| e.into_inner());
+        let (parts, lost, holes, has_unknown) = results.into_inner().unwrap_or_else(|e| e.into_inner());
         let (records, own): (Vec<Vec<Record>>, Vec<T>) = parts.into_iter().unzip();
-        self.settle(records.into_iter().flatten().collect(), lost, holes)?;
+        self.settle(records.into_iter().flatten().collect(), lost, holes, has_unknown)?;
         Ok(own)
     }
 
-    fn settle(&mut self, records: Vec<Record>, lost: Lost, holes: bool) -> Result<(), Failure> {
+    fn settle(&mut self, records: Vec<Record>, lost: Lost, holes: bool, has_unknown: bool) -> Result<(), Failure> {
         if !self.is_guarded {
             // Folders are recorded in the conversation, so nothing else counts.
             self.families = Families::new(&records, &[], &Lost::default());
@@ -287,6 +293,7 @@ impl<'a> Gate<'a> {
         if lost.unit {
             return Err(unknown());
         }
+        self.has_unknown |= has_unknown;
         self.has_holes |= holes;
         let pairs: Vec<_> = self.links.values().flatten().map(|l| [l.inner.clone(), l.outer.clone()]).collect();
         self.families = Families::new(&records, &pairs, &lost);
@@ -654,9 +661,11 @@ impl Families {
         of.values_mut().for_each(|i| *i = find(&mut up, *i));
         let mut closed: HashSet<usize> =
             records.iter().filter(|r| r.left == Left::Nothing).map(|r| of[&r.names[0]]).collect();
+        let there: HashSet<&str> = records.iter().map(|r| r.names[0].as_str()).collect();
         for (name, family) in &of {
             let source = name.split_once(':').map_or("", |(source, _)| source);
-            if lost.names.contains(name) || lost.sources.contains(source) {
+            let is_absent = lost.absent.contains(source) && !there.contains(name.as_str());
+            if lost.names.contains(name) || lost.sources.contains(source) || is_absent {
                 closed.insert(*family);
             }
         }

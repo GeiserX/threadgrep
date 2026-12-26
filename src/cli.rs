@@ -320,7 +320,7 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
                 let loaded = config::load(&env, path, &flags.0, true)?;
                 let mut out = String::new();
                 if !loaded.settings.serve.exclude_file.is_empty() {
-                    Exclusions::load(&loaded.settings.serve.exclude_file, &env)?;
+                    Exclusions::load(Some(&loaded.settings.serve.exclude_file), None, &env)?;
                 }
                 Logins::load(&loaded.settings.serve, &env)?;
                 let missing = gate::missing(&loaded.settings, &context(&loaded.settings, &env));
