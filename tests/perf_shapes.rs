@@ -42,7 +42,21 @@ words = ["qx", "zv"]
 whole_words = true
 
 [[terms]]
-patterns = ['\bzz-\d{4}\b', '\bsecret[-_ ]?token\b', '\bprivate[-_ ]?key[-_ ]?[a-z0-9]{4,}\b']
+patterns = [
+    '\bzz-\d{4}\b',
+    '\bsecret[-_ ]?token\b',
+    '\bprivate[-_ ]?key[-_ ]?[a-z0-9]{4,}\b',
+    '\bconfigur\b',
+    '\bdisen\b',
+    '\banalis\b',
+    '\bstrass\b',
+    '\bnaiv\b',
+    '\bresum\b',
+    '\bcaf\b',
+    '\btecn\b',
+    '\bblo\b',
+    '\bcodif\b',
+]
 "#;
 
 #[derive(Clone, Copy)]
@@ -287,7 +301,7 @@ fn filler_nested_json(target_kb: usize, tag: usize) -> Vec<String> {
 }
 
 fn filler_non_ascii(target_kb: usize, tag: usize) -> Vec<String> {
-    let base = "Información técnica sobre configuración, diseño y análisis: café naïve résumé über straße Größe. 日本語のテキストと漢字のテスト。中文测试内容和标点符号。Кириллица проверка текста и кодировки. 🚀🔧✨ ";
+    let base = "Información técnica sobre configuración, diseño y análisis de codificación: café naïve résumé über straße Größe. 日本語のテキストと漢字のテスト。中文测试内容和标点符号。Кириллица проверка текста и кодировки. 🚀🔧✨ ";
     let target_bytes = target_kb * 1024;
     let chunk_bytes = 8 * 1024;
     let count = (target_bytes / chunk_bytes).max(1);

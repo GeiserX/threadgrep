@@ -13,6 +13,7 @@ use crate::squeeze::{entity_end, is_accent, may_have, squeeze, with_marks};
 use crate::{glob, json, text};
 use memchr::memmem::Finder;
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
+use regex_automata::Input;
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
@@ -781,22 +782,138 @@ fn strip_unicode_word_bounds(hir: &regex_syntax::hir::Hir, stripped: &mut bool) 
     }
 }
 
-/// Builds a strictly looser RegexSet without Unicode word boundaries for fast
-/// prefiltering of non-ASCII text. `None` if no pattern has Unicode word
-/// boundaries or if stripping them could match empty text.
-fn fast_patterns(patterns: &[String], size: usize) -> Option<RegexSet> {
-    let mut had_word = false;
-    let mut fast = Vec::with_capacity(patterns.len());
-    for p in patterns {
-        let parsed = regex_syntax::ParserBuilder::new().case_insensitive(true).build().parse(p).ok()?;
-        let looser = strip_unicode_word_bounds(&parsed, &mut had_word);
-        fast.push(looser.to_string());
+const MAX_WINDOW_PAD: usize = 4096;
+
+enum PatternPlan {
+    /// No Unicode word boundaries: a `fast_set` hit is already exact.
+    Direct,
+    /// Bounded-length pattern with Unicode word boundaries: verify the exact
+    /// pattern only on merged `[m.start(), m.end() + max_len]` windows with
+    /// full haystack context via `regex_automata::Input::span`.
+    BoundedWindow { fast: Regex, exact: regex_automata::meta::Regex, max_len: usize },
+    /// Unbounded pattern with Unicode word boundaries: verify the exact pattern
+    /// only when `fast_set` matches, starting from the first `fast` hit.
+    Unbounded { fast: Regex, exact: regex_automata::meta::Regex },
+    /// Fallback when stripping boundaries would match empty or fail to compile.
+    AlwaysExact(regex_automata::meta::Regex),
+}
+
+struct PatternMatcher {
+    fast_set: RegexSet,
+    plans: Vec<PatternPlan>,
+    has_always_exact: bool,
+}
+
+impl PatternMatcher {
+    fn new(patterns: &[String], size: usize) -> Result<Self, String> {
+        let mut fast_strings: Vec<String> = Vec::with_capacity(patterns.len());
+        let mut plans: Vec<PatternPlan> = Vec::with_capacity(patterns.len());
+        let mut has_always_exact = false;
+        let never = r"[^\s\S]";
+
+        for p in patterns {
+            let mut had_word = false;
+            let parsed = regex_syntax::ParserBuilder::new().case_insensitive(true).build().parse(p).ok();
+            let stripped = parsed.as_ref().map(|hir| strip_unicode_word_bounds(hir, &mut had_word));
+
+            if !had_word {
+                fast_strings.push(p.clone());
+                plans.push(PatternPlan::Direct);
+                continue;
+            }
+
+            let exact = regex_automata::meta::Builder::new()
+                .syntax(regex_automata::util::syntax::Config::new().case_insensitive(true))
+                .configure(regex_automata::meta::Config::new().nfa_size_limit(Some(PATTERN_SIZE)))
+                .build(p)
+                .map_err(|_| "the patterns are too large together".to_owned())?;
+
+            let fast_str = stripped.as_ref().map(ToString::to_string);
+            let fast_re = fast_str
+                .as_deref()
+                .and_then(|s| RegexBuilder::new(s).case_insensitive(true).size_limit(PATTERN_SIZE).build().ok())
+                .filter(|re| !re.is_match(""));
+
+            match (fast_str, fast_re) {
+                (Some(fs), Some(fast)) => {
+                    fast_strings.push(fs);
+                    let max_len = parsed.as_ref().and_then(|hir| hir.properties().maximum_len());
+                    if let Some(max_len) = max_len.filter(|&m| m <= MAX_WINDOW_PAD) {
+                        plans.push(PatternPlan::BoundedWindow { fast, exact, max_len });
+                    } else {
+                        plans.push(PatternPlan::Unbounded { fast, exact });
+                    }
+                }
+                _ => {
+                    fast_strings.push(never.to_owned());
+                    plans.push(PatternPlan::AlwaysExact(exact));
+                    has_always_exact = true;
+                }
+            }
+        }
+
+        let fast_set = RegexSetBuilder::new(&fast_strings)
+            .case_insensitive(true)
+            .size_limit(size)
+            .build()
+            .map_err(|_| "the patterns are too large together".to_owned())?;
+        Ok(Self { fast_set, plans, has_always_exact })
     }
-    if !had_word {
-        return None;
+
+    fn matches_one(&self, idx: usize, text: &str, fast_hits: &regex::SetMatches) -> bool {
+        match &self.plans[idx] {
+            PatternPlan::Direct => fast_hits.matched(idx),
+            PatternPlan::BoundedWindow { fast, exact, max_len } => {
+                fast_hits.matched(idx) && matches_bounded(text, fast, exact, *max_len)
+            }
+            PatternPlan::Unbounded { fast, exact } => {
+                fast_hits.matched(idx)
+                    && fast.find(text).is_some_and(|m| exact.is_match(Input::new(text).span(m.start()..text.len())))
+            }
+            PatternPlan::AlwaysExact(exact) => exact.is_match(Input::new(text)),
+        }
     }
-    let set = RegexSetBuilder::new(&fast).case_insensitive(true).size_limit(size).build().ok()?;
-    (!set.is_match("")).then_some(set)
+
+    fn match_rules(&self, text: &str, rules: &[usize], all_rules: &[TermRule], found: &mut BTreeSet<usize>) {
+        if self.plans.is_empty() {
+            return;
+        }
+        let fast_hits = self.fast_set.matches(text);
+        if !self.has_always_exact && !fast_hits.matched_any() {
+            return;
+        }
+        for &rule_idx in rules {
+            if found.contains(&rule_idx) {
+                continue;
+            }
+            if all_rules[rule_idx].patterns.clone().any(|p| self.matches_one(p, text, &fast_hits)) {
+                found.insert(rule_idx);
+            }
+        }
+    }
+}
+
+/// Verifies a bounded-length pattern with Unicode word boundaries only on the
+/// merged `[m.start(), m.end() + max_len]` windows around each boundary-free
+/// match, keeping the full `text` visible for look-arounds via `Input::span`.
+fn matches_bounded(text: &str, fast: &Regex, exact: &regex_automata::meta::Regex, max_len: usize) -> bool {
+    let len = text.len();
+    let mut cur: Option<(usize, usize)> = None;
+    for m in fast.find_iter(text) {
+        let start = m.start();
+        let end = text.ceil_char_boundary(m.end().saturating_add(max_len).min(len));
+        match cur {
+            Some((cs, ce)) if start <= ce => cur = Some((cs, ce.max(end))),
+            Some((cs, ce)) => {
+                if exact.is_match(Input::new(text).span(cs..ce)) {
+                    return true;
+                }
+                cur = Some((start, end));
+            }
+            None => cur = Some((start, end)),
+        }
+    }
+    cur.is_some_and(|(cs, ce)| exact.is_match(Input::new(text).span(cs..ce)))
 }
 
 pub struct Exclusions {
@@ -804,11 +921,9 @@ pub struct Exclusions {
     titles: Vec<String>,
     roots: Folders,
     rules: Vec<TermRule>,
-    /// The patterns of all rules, so that a text is read once for all of them.
-    patterns: RegexSet,
-    /// The same patterns without Unicode word boundaries, so non-ASCII text stays
-    /// on the fast DFA unless something actually looks like a match.
-    patterns_fast: Option<RegexSet>,
+    /// The patterns of all rules, matched with boundary-free prefiltering and
+    /// windowed exact verification so non-ASCII text stays off PikeVM.
+    patterns: PatternMatcher,
     /// Without any of these, no pattern can match. `None` when one of the patterns
     /// has none, so that all are always asked.
     needles: Option<Vec<Finder<'static>>>,
@@ -914,8 +1029,7 @@ impl Exclusions {
             });
         }
         let size = PATTERN_SIZE.saturating_mul(patterns.len().max(1));
-        let set = RegexSetBuilder::new(&patterns).case_insensitive(true).size_limit(size).build();
-        let patterns_fast = fast_patterns(&patterns, size);
+        let matcher = PatternMatcher::new(&patterns, size)?;
         let needles = patterns.iter().map(|p| needles(p)).collect::<Option<Vec<_>>>();
         let needles: Option<Vec<Finder>> =
             needles.map(|all| all.concat().iter().map(|n| Finder::new(n).into_owned()).collect());
@@ -927,8 +1041,7 @@ impl Exclusions {
         Ok(Self {
             any: any.map_err(|_| "the list is too large")?,
             needles,
-            patterns: set.map_err(|_| "the patterns are too large together")?,
-            patterns_fast,
+            patterns: matcher,
             folders: folders("folders", &file.folders)?,
             titles,
             roots: folders("roots", &file.roots)?,
@@ -1017,13 +1130,9 @@ impl Exclusions {
                 let apart: Option<String> = composed.as_ref().map(|c| c.nfd().collect());
                 let forms = [Some(text), composed.as_deref(), apart.as_deref(), plain.as_deref()];
                 for text in forms.into_iter().flatten() {
-                    if self.patterns_fast.as_ref().is_some_and(|fast| !fast.is_match(text)) {
-                        continue;
-                    }
-                    if self.patterns.is_match(text) {
-                        let hits = self.patterns.matches(text);
-                        found
-                            .extend(rules.iter().filter(|i| self.rules[**i].patterns.clone().any(|p| hits.matched(p))));
+                    self.patterns.match_rules(text, rules, &self.rules, &mut found);
+                    if found.len() >= rules.len() {
+                        break;
                     }
                 }
             }
@@ -1942,5 +2051,279 @@ mod tests {
         ] {
             assert!(!ex.listen(&text, Spot::Whole, &Heard::default()).is_empty(), "{text}");
         }
+    }
+
+    fn verify_pattern_matcher_against_plain(trials: usize) {
+        let raw_patterns: Vec<String> = vec![
+            r"\bfoo\b".into(),
+            r"\b(a|ab)\b".into(),
+            r"\b(a b|b)\b".into(),
+            r"\bsecret[-_ ]?token\b".into(),
+            r"\bzz-\d{4}\b".into(),
+            r"\büber\b".into(),
+            r"\b東京\b".into(),
+            r"\bcafé\b".into(),
+            r"\bkelvin\b".into(),
+            r"^\bfoo\b$".into(),
+            r"(?m)^\bbar\b$".into(),
+            r"\Bfoo\B".into(),
+            r"\b{start}baz\b{end}".into(),
+            r"\bfoo[a-z]+\b".into(),
+            r"\ba.*b\b".into(),
+            r"plain_literal".into(),
+            // Hebrew, Arabic, Thai, Vietnamese, Devanagari with combining marks (NFD + NFC).
+            "\\b\u{05e9}\u{05c1}\u{05b8}\u{05dc}\u{05d5}\u{05b9}\u{05dd}\\b".into(),
+            "\\b\u{0628}\u{064e}\u{0651}\u{0627}\\b".into(),
+            "\\b\u{0e1b}\u{0e38}\u{0e48}\\b".into(),
+            "\\btie\u{0302}\u{0301}ng\\b".into(),
+            "\\b\u{0915}\u{093c}\u{094d}\u{0937}\\b".into(),
+        ];
+        let mut patterns: Vec<String> = Vec::new();
+        for p in raw_patterns {
+            let composed: String = p.nfc().collect();
+            patterns.push(p);
+            if composed != *patterns.last().unwrap() {
+                patterns.push(composed);
+            }
+        }
+        let size = PATTERN_SIZE * patterns.len();
+        let plain = RegexSetBuilder::new(&patterns).case_insensitive(true).size_limit(size).build().unwrap();
+        let fast = PatternMatcher::new(&patterns, size).unwrap();
+        let rules: Vec<TermRule> = (0..patterns.len())
+            .map(|i| TermRule {
+                terms: vec![],
+                patterns: i..i + 1,
+                hide: Hide::Conversation,
+                only: None,
+                except: Folders(vec![]),
+            })
+            .collect();
+        let all_idx: Vec<usize> = (0..patterns.len()).collect();
+
+        let check_one = |text: &str| {
+            let expected = plain.matches(text);
+            let mut got = BTreeSet::new();
+            fast.match_rules(text, &all_idx, &rules, &mut got);
+            for (i, pat) in patterns.iter().enumerate() {
+                assert_eq!(got.contains(&i), expected.matched(i), "pattern {i} ({pat}) mismatch on text {text:?}");
+            }
+        };
+        let check = |text: &str| {
+            // Check all four forms used by Exclusions::find: stored, composed, accents apart (NFD), plain.
+            let composed = (!text.is_ascii()).then(|| text::plain_letters(text));
+            let plain_form = composed.as_ref().map(|c| text::normalize(c, true).replace(is_invisible, ""));
+            let apart: Option<String> = composed.as_ref().map(|c| c.nfd().collect());
+            let forms = [Some(text), composed.as_deref(), apart.as_deref(), plain_form.as_deref()];
+            for form in forms.into_iter().flatten() {
+                check_one(form);
+            }
+        };
+
+        // Hand-crafted edge cases: accents, combining marks, CJK, emoji,
+        // Hebrew, Arabic, Thai, Vietnamese, Devanagari in NFC, NFD, and shuffled mark order,
+        // special Unicode case-folding (ſ, K, ß, İ), overlapping hits, anchors, \B.
+        for text in [
+            "",
+            "foo",
+            "foobar",
+            "xfoo",
+            "foox",
+            "éfoo",
+            "fooé",
+            "foo\u{0301}",
+            "e\u{0301}foo",
+            "x\u{0301}foo\u{0301}y",
+            " 🚀 foo 🚀 ",
+            "👨‍👩‍👧‍👦foo👨‍👩‍👧‍👦",
+            "ab",
+            "xab",
+            "xa b",
+            "a b",
+            "ſecret_token",
+            " \u{017f}ecret token ",
+            "x\u{017f}ecret_token",
+            " \u{212a}elvin ",
+            "x\u{212a}elvin",
+            " über ",
+            "xüber",
+            "überx",
+            "—über—",
+            "東京",
+            "a東京b",
+            " 東京 ",
+            "café",
+            "cafe\u{0301}",
+            "xfoo\nbar\nfoo",
+            "xfooy",
+            "zz-1234",
+            "zz-١٢٣٤",
+            "xzz-1234",
+            "xab y ab z",
+            "xfoobar baz",
+            "plain_literal",
+            // Hebrew (NFC, NFD, shuffled shin-dot/qamats)
+            " \u{fb2a}\u{05b8}\u{05dc}\u{05d5}\u{05b9}\u{05dd} ",
+            " \u{05e9}\u{05c1}\u{05b8}\u{05dc}\u{05d5}\u{05b9}\u{05dd} ",
+            " \u{05e9}\u{05b8}\u{05c1}\u{05dc}\u{05d5}\u{05b9}\u{05dd} ",
+            // Arabic (fatha+shadda and swapped shadda+fatha)
+            " \u{0628}\u{064e}\u{0651}\u{0627} ",
+            " \u{0628}\u{0651}\u{064e}\u{0627} ",
+            // Thai (sara u + mai ek and swapped mai ek + sara u)
+            " \u{0e1b}\u{0e38}\u{0e48} ",
+            " \u{0e1b}\u{0e48}\u{0e38} ",
+            // Vietnamese (NFC, NFD, swapped circumflex/acute)
+            " ti\u{1ebf}ng ",
+            " tie\u{0302}\u{0301}ng ",
+            " tie\u{0301}\u{0302}ng ",
+            // Devanagari (NFC, NFD, swapped nukta/virama)
+            " \u{0958}\u{094d}\u{0937} ",
+            " \u{0915}\u{093c}\u{094d}\u{0937} ",
+            " \u{0915}\u{094d}\u{093c}\u{0937} ",
+        ] {
+            check(text);
+        }
+
+        // Randomized Unicode corpus including Hebrew, Arabic, Thai, Vietnamese, Devanagari marks.
+        let pieces = [
+            " ",
+            "\n",
+            "-",
+            "_",
+            "/",
+            ".",
+            "—",
+            "😀",
+            "🚀",
+            "👨‍👩‍👧‍👦",
+            "a",
+            "b",
+            "x",
+            "foo",
+            "bar",
+            "baz",
+            "ab",
+            "secret",
+            "\u{017f}ecret",
+            "token",
+            "kelvin",
+            "\u{212a}elvin",
+            "zz-",
+            "1234",
+            "١٢٣٤",
+            "über",
+            "ÜBER",
+            "café",
+            "cafe\u{0301}",
+            "e\u{0301}",
+            "\u{0301}",
+            "東京",
+            "日本語",
+            "ß",
+            "İ",
+            "plain_literal",
+            "foobar",
+            "xfooy",
+            "\u{05e9}\u{05b8}\u{05c1}\u{05dc}\u{05d5}\u{05b9}\u{05dd}",
+            "\u{0628}\u{0651}\u{064e}\u{0627}",
+            "\u{0e1b}\u{0e48}\u{0e38}",
+            "tie\u{0301}\u{0302}ng",
+            "ti\u{1ebf}ng",
+            "\u{0915}\u{094d}\u{093c}\u{0937}",
+            "\u{05c1}",
+            "\u{05b8}",
+            "\u{064e}",
+            "\u{0651}",
+            "\u{0e38}",
+            "\u{0e48}",
+            "\u{0302}",
+            "\u{093c}",
+            "\u{094d}",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |n: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % n
+        };
+        let mut buf = String::with_capacity(256);
+        for _ in 0..trials {
+            buf.clear();
+            let count = 1 + next(10);
+            for _ in 0..count {
+                buf.push_str(pieces[next(pieces.len())]);
+            }
+            check(&buf);
+        }
+    }
+
+    #[test]
+    fn exclusions_listen_matches_combining_mark_scripts_in_all_forms() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "hebrew",
+                "\u{05e9}\u{05c1}\u{05b8}\u{05dc}\u{05d5}\u{05b9}\u{05dd}",
+                &[
+                    "note \u{fb2a}\u{05b8}\u{05dc}\u{05d5}\u{05b9}\u{05dd} end",
+                    "note \u{05e9}\u{05c1}\u{05b8}\u{05dc}\u{05d5}\u{05b9}\u{05dd} end",
+                    "note \u{05e9}\u{05b8}\u{05c1}\u{05dc}\u{05d5}\u{05b9}\u{05dd} end",
+                ],
+            ),
+            (
+                "arabic",
+                "\u{0628}\u{064e}\u{0651}\u{0627}\u{0628}",
+                &[
+                    "note \u{0628}\u{064e}\u{0651}\u{0627}\u{0628} end",
+                    "note \u{0628}\u{0651}\u{064e}\u{0627}\u{0628} end",
+                ],
+            ),
+            (
+                "thai",
+                "\u{0e1b}\u{0e38}\u{0e48}\u{0e19}\u{0e21}",
+                &[
+                    "note \u{0e1b}\u{0e38}\u{0e48}\u{0e19}\u{0e21} end",
+                    "note \u{0e1b}\u{0e48}\u{0e38}\u{0e19}\u{0e21} end",
+                ],
+            ),
+            (
+                "vietnamese",
+                "vie\u{0302}\u{0323}t",
+                &["note vi\u{1ec7}t end", "note vie\u{0302}\u{0323}t end", "note vie\u{0323}\u{0302}t end"],
+            ),
+            (
+                "devanagari",
+                "\u{0915}\u{093c}\u{094d}\u{0937}\u{092e}",
+                &[
+                    "note \u{0958}\u{094d}\u{0937}\u{092e} end",
+                    "note \u{0915}\u{093c}\u{094d}\u{0937}\u{092e} end",
+                    "note \u{0915}\u{094d}\u{093c}\u{0937}\u{092e} end",
+                ],
+            ),
+        ];
+
+        for (label, token, texts) in cases {
+            let word_ex = list(&format!("[[terms]]\nwords = [\"{token}\"]"));
+            let pat_ex = list(&format!("[[terms]]\npatterns = ['\\b{token}\\b']"));
+            for text in *texts {
+                assert!(
+                    !word_ex.listen(text, Spot::Whole, &Heard::default()).is_empty(),
+                    "{label} word rule missed {text:?}"
+                );
+                assert!(
+                    !pat_ex.listen(text, Spot::Whole, &Heard::default()).is_empty(),
+                    "{label} pattern rule missed {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pattern_matcher_matches_plain_regex_on_unicode_and_boundaries() {
+        verify_pattern_matcher_against_plain(20_000);
+    }
+
+    #[test]
+    #[ignore = "stress test over 1,000,000 random Unicode texts"]
+    fn pattern_matcher_matches_plain_regex_one_million_random_texts() {
+        let trials = std::env::var("THREADGREP_REGEX_TRIALS").ok().and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
+        verify_pattern_matcher_against_plain(trials);
     }
 }
