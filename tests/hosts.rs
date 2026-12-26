@@ -277,3 +277,44 @@ fn a_search_sends_the_new_weight_only_when_overridden() {
     assert_eq!(sent(&["tomato"]), None);
     assert_eq!(sent(&["--set", "scoring.context_weight=0", "tomato"]), Some(Value::from(0.0)));
 }
+
+/// A source of its own is described in the config of the computer that has it.
+#[test]
+fn another_computer_judges_the_names_of_its_own_sources() {
+    let (me, desktop) = fleet(DESKTOP);
+    let notes =
+        "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nfields = { role = \"who\", text = \"text\" }\n";
+    desktop.config(notes);
+    desktop.write("notes/n1.jsonl", "{\"who\":\"user\",\"text\":\"a cart in the notes\"}\n");
+    let refs = |v: &Value| -> Vec<String> {
+        let all = v["conversations"].as_array().unwrap();
+        all.iter().map(|c| c["ref"].as_str().unwrap().to_owned()).collect()
+    };
+    let v = me.json(&["--source", "notes", "cart"]);
+    assert_eq!(refs(&v), ["notes:n1"]);
+    assert!(host(&v, "laptop")["reason"].as_str().unwrap().contains("notes"), "{v:#}");
+    let v = me.json(&["--source", "notes", "--source", "claude", "cart"]);
+    assert_eq!(refs(&v).len(), 3, "{v:#}");
+    let run = me.run(&["--source", "notse", "cart"]);
+    assert!(run.code == 3 && run.out.contains("notse"), "nobody knows it: {run:?}");
+    let run = me.run(&["--source", "cluade", "cart"]);
+    assert!(run.out.contains("Did you mean \"claude\"?"), "{run:?}");
+    let run = me.run(&["--local", "--source", "cluade", "cart"]);
+    assert!(run.code == 2 && run.err.contains("Did you mean \"claude\"?"), "{run:?}");
+}
+
+/// A computer with version 0.1.0 refuses a field that it does not know. Run it with
+/// `THREADGREP_OLD` as the path of that version.
+#[test]
+#[ignore = "needs the program of version 0.1.0"]
+fn an_older_computer_still_answers() {
+    let (me, desktop) = fleet(DESKTOP);
+    let old = std::env::var("THREADGREP_OLD").unwrap();
+    ssh(&me, &format!("exec '{old}' serve --home '{}'", desktop.dir.path().display()));
+    let v = me.json(&["cart"]);
+    assert_eq!(host(&v, "desktop")["ok"], true, "{v:#}");
+    assert_eq!(v["conversations"].as_array().unwrap().len(), 2);
+    assert_eq!(me.run(&["show", "--host", "desktop", "claude:d1@2"]).code, 0);
+    let v = me.json(&["--set", "scoring.context_weight=0.5", "cart"]);
+    assert_eq!(host(&v, "desktop")["ok"], false, "a setting that it does not have is not dropped in silence");
+}

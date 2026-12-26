@@ -466,11 +466,22 @@ fn search(a: &SearchArgs, settings: &Settings, env: &Env, config: Option<&str>) 
     };
     let (here, hosts) = places(settings, &a.host, s.local)?;
     let wire = Request { version: VERSION, rules: None, search: Some(request.clone()), show: None };
+    // Another computer can have a source of its own, and judges the name itself.
+    let (known, unknown): (Vec<_>, Vec<_>) = s.only_sources.iter().cloned().partition(|id| settings.is_source(id));
+    let unknown = unknown.first().map(|id| settings.suggest_source(id));
+    if let (true, Some(why)) = (hosts.is_empty(), &unknown) {
+        return Err(format!("--source: {why}"));
+    }
     let (own, others) = std::thread::scope(|scope| {
         let others = scope.spawn(|| remote::ask_all(settings, env, &hosts, &wire));
         let own = here.then(|| {
             let ctx = context(settings, env);
-            Engine { settings, policy: &Policy::default(), ctx: &ctx }.search(&request)
+            // An empty list would mean every source.
+            match unknown {
+                Some(why) if known.is_empty() => Err(Failure::new(Code::Refused, why)),
+                _ => Engine { settings, policy: &Policy::default(), ctx: &ctx }
+                    .search(&SearchRequest { sources: known, ..request.clone() }),
+            }
         });
         let failed =
             |_| hosts.iter().map(|_| Err(Failure::new(Code::Broken, "threadgrep failed while asking it"))).collect();

@@ -27,6 +27,29 @@ pub struct Settings {
     pub hosts: Vec<Host>,
 }
 
+fn suggest(id: &str, choices: &[&str]) -> String {
+    let near = choices.iter().filter_map(|k| crate::text::distance(id, k, 2).map(|d| (d, k)));
+    match near.min_by_key(|(d, _)| *d) {
+        Some((_, k)) => format!("there is no source \"{id}\". Did you mean \"{k}\"?"),
+        None => format!("there is no source \"{id}\". Known: {}", choices.join(", ")),
+    }
+}
+
+impl Settings {
+    fn sources(&self) -> Vec<&str> {
+        crate::sources::ids().into_iter().chain(self.custom.keys().map(String::as_str)).collect()
+    }
+
+    pub fn is_source(&self, id: &str) -> bool {
+        self.sources().contains(&id)
+    }
+
+    /// What to say about a source that is not known here.
+    pub fn suggest_source(&self, id: &str) -> String {
+        suggest(id, &self.sources())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Archived {
@@ -750,15 +773,6 @@ impl Loaded {
             });
         };
         let known = crate::sources::ids();
-        let all: Vec<_> = known.iter().copied().chain(s.custom.keys().map(String::as_str)).collect();
-        let suggest = |id: &str, choices: &[&str]| {
-            let near = choices.iter().filter_map(|k| crate::text::distance(id, k, 2).map(|d| (d, k)));
-            match near.min_by_key(|(d, _)| *d) {
-                Some((_, k)) => format!("there is no source \"{id}\". Did you mean \"{k}\"?"),
-                None => format!("there is no source \"{id}\". Known: {}", choices.join(", ")),
-            }
-        };
-        let is_source = |id: &str| known.contains(&id) || s.custom.contains_key(id);
         // An empty flag is a mistake, for example a variable that is not set.
         if s.serve.exclude_file.is_empty() && matches!(self.origins.get("serve.exclude_file"), Some(Origin::Flag(_))) {
             bad("serve.exclude_file", "names no file".into());
@@ -830,9 +844,12 @@ impl Loaded {
                 bad("serve.variables", format!("\"{name}\" is not a variable of a tool"));
             }
         }
-        for (key, ids) in [("search.only_sources", &s.search.only_sources), ("serve.sources", &s.serve.sources)] {
-            for id in ids.iter().filter(|id| !is_source(id)) {
-                bad(key, suggest(id, &all));
+        // Another computer can have a source of its own, and judges the name itself.
+        let is_alone = !s.hosts.iter().any(|h| h.enabled && h.name != s.name);
+        let own = if is_alone { &s.search.only_sources[..] } else { &[] };
+        for (key, ids) in [("search.only_sources", own), ("serve.sources", &s.serve.sources[..])] {
+            for id in ids.iter().filter(|id| !s.is_source(id)) {
+                bad(key, s.suggest_source(id));
             }
         }
         for id in s.sources.keys().filter(|id| !known.contains(&id.as_str())) {
@@ -896,8 +913,8 @@ impl Loaded {
             }
         }
         for (i, a) in s.archives.iter().enumerate() {
-            if !is_source(&a.source) {
-                bad(&format!("archives[{i}].source"), suggest(&a.source, &all));
+            if !s.is_source(&a.source) {
+                bad(&format!("archives[{i}].source"), s.suggest_source(&a.source));
             } else if !crate::sources::reads_files(&a.source, s) {
                 bad(&format!("archives[{i}].source"), format!("\"{}\" keeps a database, not text files", a.source));
             }

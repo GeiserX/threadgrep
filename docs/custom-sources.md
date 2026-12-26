@@ -68,7 +68,7 @@ roles = { user = ["me"], assistant = ["bot"] }
 
 ## On another computer
 
-Configure the source where the files live. Search with `threadgrep --host desktop "cart empty"`. If the source exists only on that computer, omit `--source`. The computer that starts the search checks source names against its own config.
+Configure the source where the files live. Search with `threadgrep --host desktop "cart empty"`. `--source notes` works too: each computer checks the name against its own config, and the end of the results names a computer that does not know it.
 
 ## When this is not enough
 
