@@ -181,10 +181,10 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::R
     // Both joins read sessions first, so that skipped ones cost nothing.
     let join = if ctx.is_ruled { "left" } else { "cross" };
     let query = format!(
-        "select s.id, s.title, s.parent_session_id, m.id, m.role, m.created_at, {summary}, m.parts, m.rowid is null \
+        "select s.id, s.title, s.parent_session_id, m.id, m.role, m.created_at, {summary}, m.parts, m.session_id is null \
          from sessions s {join} join messages m on m.session_id = s.id \
          where (?1 or coalesce(s.parent_session_id, '') = '') and (?2 is null or s.id = ?2) \
-         order by s.rowid, m.created_at, m.rowid"
+         order by s.rowid, s.id, m.created_at, m.rowid"
     );
     let mut stmt = db.prepare(&query)?;
     let mut rows = stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id])?;

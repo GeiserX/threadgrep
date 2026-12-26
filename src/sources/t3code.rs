@@ -19,7 +19,7 @@ const MAX_COMBINED_DB_BYTES: u64 = 256 << 20;
 /// Maximum total message text bytes kept in the one-shot per-request cache
 /// between `T3Code::links` and `T3Code::read`.
 const MAX_CACHED_MSG_BYTES: usize = 128 << 20;
-/// Number of `_rowid_` pieces for parallel sequential scans of `MESSAGES`.
+/// Number of pieces for parallel sequential scans of `MESSAGES`.
 const MSG_PIECES: i64 = 64;
 /// Minimum thread count before choosing a parallel table scan over per-thread lookups.
 const MIN_SCAN_THREADS: usize = 32;
@@ -481,32 +481,33 @@ fn should_scan_messages(path: &Path, ctx: &Ctx, wanted_threads: usize) -> bool {
     }
 }
 
-type RowidRange = Option<(i64, i64)>;
-type PiecePlan = [Vec<RowidRange>; 2];
+/// The name of the row number, and the first and the last one of a piece.
+type RowRange = Option<(&'static str, i64, i64)>;
+type PiecePlan = [Vec<RowRange>; 2];
 type OrderedMsg = (Option<String>, i64, Option<Message>);
 type RowItem = (String, Option<String>, i64, Option<Message>);
 type LinkScanPart = (HashMap<String, HashSet<u64>>, Vec<RowItem>);
 
 fn message_pieces(path: &Path, ctx: &Ctx) -> Result<PiecePlan, String> {
-    let bounds = db::read(path, ctx.deadline, |db| Ok(db::rowid_bounds_for(db, MESSAGES)))?;
+    let numbers = db::read(path, ctx.deadline, |db| Ok(db::row_numbers(db, MESSAGES)))?;
     let (mut main, mut tails) = (Vec::new(), Vec::new());
-    match bounds {
-        Some((Some(first), Some(last))) => {
+    match numbers {
+        Some(db::RowNumbers { name, first: Some(first), last: Some(last) }) => {
             let step = (last.saturating_sub(first) / MSG_PIECES).max(256);
             if last < i64::MAX {
-                tails.push(Some((last + 1, i64::MAX)));
+                tails.push(Some((name, last + 1, i64::MAX)));
             }
             let mut from = first;
             loop {
                 let to = from.saturating_add(step);
-                main.push(Some((from, to.min(last))));
+                main.push(Some((name, from, to.min(last))));
                 if to >= last {
                     break;
                 }
                 from = to + 1;
             }
         }
-        Some(_) => tails.push(Some((i64::MIN, i64::MAX))),
+        Some(numbers) => tails.push(Some((numbers.name, i64::MIN, i64::MAX))),
         None => main.push(None),
     }
     Ok([main, tails])
@@ -548,10 +549,10 @@ fn links_and_cache_messages(
                                 // `read` can start again.
                                 local_rows.truncate(kept);
                                 let (sql, has_range) = match range {
-                                    Some(_) => (
+                                    Some((number, ..)) => (
                                         format!(
-                                            "select thread_id, message_id, role, created_at, payload_json, _rowid_ \
-                                             from {MESSAGES} where _rowid_ between ?1 and ?2"
+                                            "select thread_id, message_id, role, created_at, payload_json, {number} \
+                                             from {MESSAGES} where {number} between ?1 and ?2"
                                         ),
                                         true,
                                     ),
@@ -565,7 +566,7 @@ fn links_and_cache_messages(
                                 };
                                 let mut stmt = db.prepare_cached(&sql)?;
                                 let mut rows = match range {
-                                    Some((from, to)) if has_range => stmt.query([from, to])?,
+                                    Some((_, from, to)) if has_range => stmt.query([from, to])?,
                                     _ => stmt.query([])?,
                                 };
                                 while !ctx.expired() {
@@ -671,10 +672,10 @@ fn not_typed_user_messages(
                             {
                                 db::read(path, ctx.deadline, |db| {
                                     let (sql, has_range) = match range {
-                                        Some(_) => (
+                                        Some((number, ..)) => (
                                             format!(
                                                 "select thread_id, payload_json from {MESSAGES} \
-                                                 where _rowid_ between ?1 and ?2 and role = 'user'"
+                                                 where {number} between ?1 and ?2 and role = 'user'"
                                             ),
                                             true,
                                         ),
@@ -687,7 +688,7 @@ fn not_typed_user_messages(
                                     };
                                     let mut stmt = db.prepare_cached(&sql)?;
                                     let mut rows = match range {
-                                        Some((from, to)) if has_range => stmt.query([from, to])?,
+                                        Some((_, from, to)) if has_range => stmt.query([from, to])?,
                                         _ => stmt.query([])?,
                                     };
                                     while !ctx.expired() {
@@ -746,7 +747,7 @@ fn not_typed_user_messages(
     Ok(threads.iter().map(|t| format!("{ID}:{t}")).zip(marks).collect())
 }
 
-/// Reads messages for many threads via a parallel `_rowid_` scan of `MESSAGES`,
+/// Reads messages for many threads via a parallel scan of `MESSAGES`,
 /// sorting each thread's rows by `(created_at, rowid)` to match SQLite ordering.
 fn messages_by_scan(path: &Path, ctx: &Ctx, threads: &[&str]) -> Result<Vec<Vec<Option<Message>>>, String> {
     let index: HashMap<&str, usize> = threads.iter().enumerate().map(|(i, t)| (*t, i)).collect();
@@ -772,10 +773,10 @@ fn messages_by_scan(path: &Path, ctx: &Ctx, threads: &[&str]) -> Result<Vec<Vec<
                                 // `read` can start again.
                                 local.truncate(kept);
                                 let (sql, has_range) = match range {
-                                    Some(_) => (
+                                    Some((number, ..)) => (
                                         format!(
-                                            "select thread_id, message_id, role, created_at, payload_json, _rowid_ \
-                                             from {MESSAGES} where _rowid_ between ?1 and ?2"
+                                            "select thread_id, message_id, role, created_at, payload_json, {number} \
+                                             from {MESSAGES} where {number} between ?1 and ?2"
                                         ),
                                         true,
                                     ),
@@ -789,7 +790,7 @@ fn messages_by_scan(path: &Path, ctx: &Ctx, threads: &[&str]) -> Result<Vec<Vec<
                                 };
                                 let mut stmt = db.prepare_cached(&sql)?;
                                 let mut rows = match range {
-                                    Some((from, to)) if has_range => stmt.query([from, to])?,
+                                    Some((_, from, to)) if has_range => stmt.query([from, to])?,
                                     _ => stmt.query([])?,
                                 };
                                 while !ctx.expired() {
@@ -834,9 +835,11 @@ fn messages_by_scan(path: &Path, ctx: &Ctx, threads: &[&str]) -> Result<Vec<Vec<
 /// The messages of each of these threads, with `None` for a damaged one. When the
 /// time limit passes, the later threads have none.
 fn messages(path: &Path, ctx: &Ctx, threads: &[&str], only: &str) -> Result<Vec<Vec<Option<Message>>>, String> {
+    let number = db::read(path, ctx.deadline, |db| db::row_number(db, MESSAGES))?;
+    let then = number.map_or(String::new(), |n| format!(", {n}"));
     let query = format!(
         "select message_id, role, created_at, payload_json from {MESSAGES} where thread_id = ?1 {only} \
-         order by created_at, rowid"
+         order by created_at{then}"
     );
     db::read_each(path, ctx, &query, threads, |stmt, thread| {
         let mut out = Vec::new();

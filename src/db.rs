@@ -310,14 +310,40 @@ pub fn listen(source: &str, path: &Path, owners: &Owners, id: Option<&str>, ctx:
 
 /// Two separate scalar subqueries let SQLite seek the leftmost and rightmost
 /// B-tree leaves in O(log N) instead of doing a full table scan as
-/// `select min(_rowid_), max(_rowid_) from t` does.
-fn rowid_bounds_query(table: &str) -> String {
+/// `select min(_rowid_), max(_rowid_) from t` does. `number` is from `row_number`.
+fn row_numbers_query(table: &str, number: &str) -> String {
     let quoted = name(table);
-    format!("select (select min(_rowid_) from {quoted}), (select max(_rowid_) from {quoted})")
+    format!("select (select min({number}) from {quoted}), (select max({number}) from {quoted})")
+}
+
+/// The name that gives SQLite's own number of a row in this table. A column of the
+/// table can have the same name, in any case, and then the name gives that column.
+/// None when all names are taken, and for a view or a table without such numbers.
+pub fn row_number(db: &Connection, table: &str) -> rusqlite::Result<Option<&'static str>> {
+    let has_numbers: bool = db
+        .prepare_cached(
+            "select exists(select 1 from pragma_table_list(?1) where schema = 'main' and type = 'table' and wr = 0)",
+        )?
+        .query_row([table], |r| r.get(0))?;
+    let columns = columns_of(db, table)?;
+    let is_free = |name: &&str| !columns.iter().any(|c| c.eq_ignore_ascii_case(name));
+    Ok(["_rowid_", "rowid", "oid"].into_iter().find(is_free).filter(|_| has_numbers))
+}
+
+/// All columns, also generated ones, which `pragma_table_info` leaves out.
+fn columns_of(db: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+    db.prepare_cached("select name from pragma_table_xinfo(?1)")?.query_map([table], |r| r.get(0))?.collect()
+}
+
+/// The name of SQLite's own row number, and the first and the last number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowNumbers {
+    pub name: &'static str,
+    pub first: Option<i64>,
+    pub last: Option<i64>,
 }
 
 type ScannedTable = (Option<FileStamp>, Option<FileStamp>, Arc<HashSet<String>>, Arc<Ctx>);
-type RowidBounds = Result<(Option<i64>, Option<i64>), ()>;
 type CachedMessages = HashMap<String, Vec<Option<crate::model::Message>>>;
 
 /// Maximum number of full rescans of one unindexed table in a single request
@@ -439,9 +465,10 @@ enum TablePlan {
     /// Two-column non-partial BINARY index `(first, column)` on a TEXT-affinity column
     /// with few distinct `first` values and only text/null ids.
     IndexedTwoCol { first: String, can_be_null: bool },
-    /// TEXT-affinity column without a safe index: full-scan in `_rowid_` pieces + open-ended tail
+    /// TEXT-affinity column without a safe index: full-scan in pieces of row numbers + open-ended tail,
+    /// or in one piece without them
     /// (falls back to `PerId` if any non-text id is seen while scanning).
-    Scan(RowidBounds),
+    Scan(Option<RowNumbers>),
     /// Non-TEXT affinity or table holding a non-text id: use SQLite's original per-id `=` query.
     PerId,
 }
@@ -463,15 +490,12 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     Some((m.dev(), m.ino(), m.len(), time(m.mtime(), m.mtime_nsec()), time(m.ctime(), m.ctime_nsec())))
 }
 
-/// Seeks the leftmost and rightmost `_rowid_` of `table` in O(log N) via two
-/// scalar subqueries. Returns `None` for `WITHOUT ROWID` tables.
-pub fn rowid_bounds_for(db: &Connection, table: &str) -> Option<(Option<i64>, Option<i64>)> {
-    rowid_bounds(db, table).ok()
-}
-
-fn rowid_bounds(db: &Connection, table: &str) -> Result<(Option<i64>, Option<i64>), ()> {
-    let ends = rowid_bounds_query(table);
-    db.query_row(&ends, [], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))).map_err(|_| ())
+/// Seeks the first and the last row number of `table` in O(log N) via two scalar
+/// subqueries. None when the table must be read in one piece.
+pub fn row_numbers(db: &Connection, table: &str) -> Option<RowNumbers> {
+    let name = row_number(db, table).ok()??;
+    db.query_row(&row_numbers_query(table, name), [], |r| Ok(RowNumbers { name, first: r.get(0)?, last: r.get(1)? }))
+        .ok()
 }
 
 /// Checks in O(log N) via two index seeks whether a BINARY-indexed column holds
@@ -491,7 +515,7 @@ fn indexed_col_is_all_text(db: &Connection, table: &str, column: &str) -> rusqli
 
 fn classify_table(db: &Connection, table: &str, column: &str) -> rusqlite::Result<TablePlan> {
     let decl_type: Option<String> = db
-        .prepare_cached("select type from pragma_table_info(?1) where name = ?2")?
+        .prepare_cached("select type from pragma_table_xinfo(?1) where name = ?2")?
         .query_row([table, column], |r| r.get(0))
         .ok();
     let Some(decl_type) = decl_type else {
@@ -548,7 +572,7 @@ fn classify_table(db: &Connection, table: &str, column: &str) -> rusqlite::Resul
             && distinct <= MAX_SKIP_SCAN_KEYS as i64
         {
             let can_be_null: bool = db
-                .prepare_cached("select \"notnull\" = 0 from pragma_table_info(?1) where name = ?2")?
+                .prepare_cached("select \"notnull\" = 0 from pragma_table_xinfo(?1) where name = ?2")?
                 .query_row([table, &first], |r| r.get(0))?;
             let non_text_probe = format!(
                 "with recursive k(x) as (select min({q_first}) from {q_table} union all \
@@ -572,32 +596,32 @@ fn classify_table(db: &Connection, table: &str, column: &str) -> rusqlite::Resul
             return Ok(TablePlan::IndexedTwoCol { first, can_be_null });
         }
     }
-    Ok(TablePlan::Scan(rowid_bounds(db, table)))
+    Ok(TablePlan::Scan(row_numbers(db, table)))
 }
 
 type Work = (String, String, Option<(i64, i64)>);
 
-fn build_pieces_for_table(table: &str, column: &str, ends: &Result<(Option<i64>, Option<i64>), ()>) -> [Vec<Work>; 2] {
+fn build_pieces_for_table(table: &str, column: &str, numbers: Option<RowNumbers>) -> [Vec<Work>; 2] {
     let (mut out, mut tails): (Vec<Work>, Vec<Work>) = Default::default();
-    match ends {
-        Ok((Some(first), Some(last))) => {
-            let step = (last.saturating_sub(*first) / PIECES).max(256);
+    match numbers {
+        Some(RowNumbers { first: Some(first), last: Some(last), .. }) => {
+            let step = (last.saturating_sub(first) / PIECES).max(256);
             // A row that is replaced meanwhile gets a new number, behind all others.
-            if *last < i64::MAX {
+            if last < i64::MAX {
                 tails.push((table.to_owned(), column.to_owned(), Some((last + 1, i64::MAX))));
             }
-            let mut from = *first;
+            let mut from = first;
             loop {
                 let to = from.saturating_add(step);
-                out.push((table.to_owned(), column.to_owned(), Some((from, to.min(*last)))));
-                if to >= *last {
+                out.push((table.to_owned(), column.to_owned(), Some((from, to.min(last)))));
+                if to >= last {
                     break;
                 }
                 from = to + 1;
             }
         }
-        Ok(_) => tails.push((table.to_owned(), column.to_owned(), Some((i64::MIN, i64::MAX)))),
-        Err(()) => out.push((table.to_owned(), column.to_owned(), None)),
+        Some(_) => tails.push((table.to_owned(), column.to_owned(), Some((i64::MIN, i64::MAX)))),
+        None => out.push((table.to_owned(), column.to_owned(), None)),
     }
     [out, tails]
 }
@@ -751,12 +775,12 @@ pub fn listen_to_many(
 
     // 2. For unindexed (or unsafe-index) tables: reuse a completed per-request scan
     // when available for every id in `ids`; otherwise scan once for all wanted ids.
-    let mut to_scan: Vec<(&str, &str, &RowidBounds)> = Vec::new();
+    let mut to_scan: Vec<(&str, &str, Option<RowNumbers>)> = Vec::new();
     let mut per_id_tables: Vec<(&str, &str)> = Vec::new();
     for (table, column, plan) in &plans {
         match plan {
             TablePlan::PerId => per_id_tables.push((table.as_str(), column.as_str())),
-            TablePlan::Scan(ends) => {
+            TablePlan::Scan(numbers) => {
                 if let Some(cached) = ctx.db_cache.as_ref().and_then(|c| c.get_scanned(path, table, ids)) {
                     for id in ids {
                         ctx.absorb(&cached, Some(id));
@@ -768,7 +792,7 @@ pub fn listen_to_many(
                 } else if ctx.db_cache.as_ref().is_some_and(|c| c.record_scan_and_exceeded(path, table)) {
                     per_id_tables.push((table.as_str(), column.as_str()));
                 } else {
-                    to_scan.push((table.as_str(), column.as_str(), ends));
+                    to_scan.push((table.as_str(), column.as_str(), *numbers));
                 }
             }
             TablePlan::Indexed | TablePlan::IndexedTwoCol { .. } => {}
@@ -786,12 +810,12 @@ pub fn listen_to_many(
             None => Arc::new(ids.clone()),
         };
 
-        for (table, column, ends) in to_scan {
+        for (table, column, numbers) in to_scan {
             if is_over.load(Ordering::Relaxed) {
                 break;
             }
             let before_stamp = stamps(path);
-            let table_pieces = build_pieces_for_table(table, column, ends);
+            let table_pieces = build_pieces_for_table(table, column, numbers);
             let table_ctx = ctx.one();
             let had_error = AtomicBool::new(false);
             let saw_non_text = AtomicBool::new(false);
@@ -799,7 +823,9 @@ pub fn listen_to_many(
                 let done = read(path, ctx.deadline, |db| {
                     // `read` can start again.
                     let part = ctx.one();
-                    let place = if rows.is_some() { " where t._rowid_ between ?1 and ?2" } else { "" };
+                    let place = numbers
+                        .filter(|_| rows.is_some())
+                        .map_or(String::new(), |n| format!(" where t.{} between ?1 and ?2", n.name));
                     let mut stmt = db.prepare_cached(&format!("select t.* from {} t{place}", name(table)))?;
                     let hearer = Hearer::new(&stmt, messages(table), is_main(table));
                     let own = hearer.columns.iter().position(|c| c == column);
@@ -954,15 +980,14 @@ fn tables_about(db: &Connection, owners: &Owners) -> rusqlite::Result<Vec<(Strin
     let mut out = Vec::new();
     for table in &tables {
         let main = owners.main.iter().find(|(t, _)| t == table).map(|(_, column)| *column);
-        let mut own = None;
-        for column in main.into_iter().chain(owners.columns.iter().copied()) {
-            if own.is_none() && has_columns(db, &[(table, &[column])])? {
-                own = Some(column);
-            }
-        }
+        let columns = columns_of(db, table)?;
+        let own = main
+            .into_iter()
+            .chain(owners.columns.iter().copied())
+            .find_map(|wanted| columns.iter().find(|c| c.eq_ignore_ascii_case(wanted)).cloned());
         let through = owners.through.iter().find(|(t, ..)| t == table);
         if own.is_some() || through.is_some_and(|(.., messages)| tables.iter().any(|t| t == messages)) {
-            out.push((table.clone(), own.map(str::to_owned), main.is_some()));
+            out.push((table.clone(), own, main.is_some()));
         }
     }
     Ok(out)
@@ -1012,7 +1037,7 @@ pub fn is_about(db: &Connection, table: &str, column: &str) -> rusqlite::Result<
     }
     let first = indexes.iter().find_map(|i| i.split_once('\0').filter(|(_, second)| *second == column));
     let Some((first, _)) = first else { return Ok(vec![own]) };
-    let query = "select \"notnull\" = 0 from pragma_table_info(?1) where name = ?2";
+    let query = "select \"notnull\" = 0 from pragma_table_xinfo(?1) where name = ?2";
     let can_be_null: bool = db.query_row(query, [table, first], |r| r.get(0))?;
     let (first, table) = (name(first), name(table));
     let mut out = vec![
@@ -1117,9 +1142,8 @@ pub fn origin(row: &rusqlite::Row, column: usize, key: &str, ctx: &Ctx) -> Optio
 /// first and reports an unknown version instead of a confusing SQL error.
 pub fn has_columns(db: &Connection, wanted: &[(&str, &[&str])]) -> rusqlite::Result<bool> {
     for (table, columns) in wanted {
-        let mut stmt = db.prepare_cached("select name from pragma_table_info(?1)")?;
-        let have: Vec<String> = stmt.query_map([table], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        if !columns.iter().all(|c| have.iter().any(|h| h == c)) {
+        let have = columns_of(db, table)?;
+        if !columns.iter().all(|c| have.iter().any(|h| h.eq_ignore_ascii_case(c))) {
             return Ok(false);
         }
     }
@@ -1288,7 +1312,7 @@ mod tests {
         assert!(matches!(classify_table(&db, "idx_partial", "thread").unwrap(), TablePlan::Scan(_)));
         assert!(matches!(classify_table(&db, "idx_expr", "thread").unwrap(), TablePlan::Scan(_)));
         assert_eq!(classify_table(&db, "wr_indexed", "thread").unwrap(), TablePlan::Indexed);
-        assert!(matches!(classify_table(&db, "wr_scan", "thread").unwrap(), TablePlan::Scan(Err(()))));
+        assert!(matches!(classify_table(&db, "wr_scan", "thread").unwrap(), TablePlan::Scan(None)));
         drop(db);
 
         let owners = Owners { main: &[], columns: &["thread"], messages: &[], through: &[] };
@@ -1444,7 +1468,11 @@ mod tests {
         BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(
             stale_key,
             Some(vec![
-                ("unidx".into(), "thread".into(), TablePlan::Scan(Ok((Some(1), Some(2))))),
+                (
+                    "unidx".into(),
+                    "thread".into(),
+                    TablePlan::Scan(Some(RowNumbers { name: "_rowid_", first: Some(1), last: Some(2) })),
+                ),
                 ("idxed".into(), "thread".into(), TablePlan::Indexed),
             ]),
         );
@@ -1719,7 +1747,7 @@ mod tests {
     }
 
     #[test]
-    fn rowid_bounds_uses_btree_seek_not_full_scan() {
+    fn row_numbers_are_sought_and_not_scanned() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "create table t(id integer primary key, payload text);
@@ -1736,7 +1764,7 @@ mod tests {
             let mut stmt = db.prepare(&format!("explain query plan {sql}")).unwrap();
             stmt.query_map([], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect()
         };
-        let new_sql = rowid_bounds_query("t");
+        let new_sql = row_numbers_query("t", "_rowid_");
         let new_plan = explain(&new_sql);
         assert!(
             !new_plan.iter().any(|p| p.starts_with("SCAN t"))
@@ -1747,7 +1775,7 @@ mod tests {
         assert_eq!(bounds, (Some(1), Some(5000)));
 
         let empty_bounds: (Option<i64>, Option<i64>) =
-            db.query_row(&rowid_bounds_query("empty_t"), [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            db.query_row(&row_numbers_query("empty_t", "_rowid_"), [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(empty_bounds, (None, None));
 
         // Prove the assertion fails on the old single-SELECT min/max query.

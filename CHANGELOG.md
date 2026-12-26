@@ -48,6 +48,7 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - A subagent of Cline without the usual header counted as a conversation of its own, and stayed visible when its session was hidden.
 - A word in a database text that is almost JSON was not seen, when an escape or a line break in the same text is not valid.
 - An older title of a thread in T3 Code was not seen when the database stores the id of the thread as a number.
+- A word in a database table was not seen when SQLite generates the id column of that table, or when the name of the column has other capitals.
 - `show` with `--no-hidden` returned messages that another agent wrote in the name of the user through T3 Code.
 - The number of conversations in other folders followed the date in a request, so a caller could learn when one of them changed.
 - A caller could tell the name of a source that is switched off in the config from an unknown name.
