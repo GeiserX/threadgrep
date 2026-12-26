@@ -9,6 +9,7 @@ pub mod config;
 pub mod context;
 pub mod db;
 pub mod engine;
+mod entities;
 pub mod exclude;
 mod facts;
 mod gate;

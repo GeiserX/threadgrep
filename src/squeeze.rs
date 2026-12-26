@@ -2,6 +2,7 @@
 //! in lower case and without accents, with one form for letters that mean the
 //! same, such as wide letters, ligatures and letters in circles.
 
+use crate::entities;
 use std::cell::RefCell;
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
@@ -131,9 +132,15 @@ pub fn entity_end(rest: &[u8]) -> Option<usize> {
 fn record(text: &str, escapes: Escapes, out: &mut Vec<u8>) -> Result<bool, ()> {
     let bytes = text.as_bytes();
     let hex = |at: usize, len: usize| u32::from_str_radix(text.get(at..at + len)?, 16).ok();
-    // `&` and `%` as they are, or as the escape that some programs write.
-    let is_entity = |at: usize| entity_end(&bytes[at.min(bytes.len())..]).is_some();
-    let is_code = |at: usize| hex(at, 2).is_some();
+    // The parts of an entity can have backslashes in front, which go away first. A
+    // number and some names need no `;`.
+    let is_entity = |at: usize| {
+        let mut rest = bytes[at..].iter().filter(|b| **b != b'\\').peekable();
+        rest.peek() == Some(&&b'#')
+            || rest.find(|b| !b.is_ascii_alphanumeric() && **b != b'#') == Some(&b';')
+            || text.get(at..).is_some_and(|rest| entities::open(rest).is_some())
+    };
+    let is_code = |at: usize| hex(at, 2).is_some() || bytes.get(at) == Some(&b'u') && hex(at + 1, 4).is_some();
     let (mut at, mut doubled) = (0, false);
     loop {
         at += plain(&bytes[at..], out);

@@ -28,6 +28,39 @@ fn refs(v: &Value) -> Vec<&str> {
     out
 }
 
+/// Each tool on the way can escape in its own way.
+#[test]
+fn a_name_is_found_below_escapes_of_several_kinds() {
+    let home = Home::new();
+    let list = home.write("list.toml", RULE).display().to_string();
+    let args = ["--exclude-file", &list, "--strict", "--hide-parents", "--no-subagents"];
+    let open = home.path("open");
+    std::fs::create_dir_all(&open).unwrap();
+    let ask = |text: &str| {
+        let lines = |text: &str| claude(open.to_str().unwrap(), &["a lantern", text]);
+        home.write(".claude/projects/p/s.jsonl", lines(text));
+        let found = refs(&home.serve(&args, &request(json!({}))).0).len();
+        let shown = home.serve(&args, &show("claude:s", json!({}))).1 == 0;
+        assert_eq!(found == 1, shown, "{text}");
+        shown
+    };
+    std::fs::create_dir_all(home.path(".local/share")).unwrap();
+    whole_t3(&home, "human");
+    for text in [
+        r"J\\u002526\\u002523117\\u00253Bniper\\u002520Bay",
+        r"\\u0025\\u0032\\u0036\\u0025\\u0032\\u0033\\u0025\\u0033\\u0037\\u0025\\u0033\\u0034\\u0025\\u0033\\u0042uniper Bay",
+        r"%4auniper\bay",
+        "J&percnt;75niper Bay",
+        "J&amp;&num;117&semi;niper Bay",
+        "&#74uniper&nbspBay",
+    ] {
+        assert!(!ask(text), "{text}");
+    }
+    for text in [r#"C:\\new\bay \"June\" %4a\\n"#, "?a=1&copy=2&amp;b=%26"] {
+        assert!(ask(text), "{text}");
+    }
+}
+
 /// A link that went through several tools is escaped once by each.
 #[test]
 fn a_name_is_found_however_often_it_is_escaped() {

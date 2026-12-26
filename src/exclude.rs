@@ -5,6 +5,7 @@
 //! accents, spacing and punctuation.
 
 use crate::context::Env;
+use crate::entities;
 use crate::model::{Conversation, Message, Role};
 use crate::needles::needles;
 use crate::policy::resolve;
@@ -20,9 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const MAX_GIT_CONFIG: u64 = 1 << 20;
-/// How often a text can be escaped. A link that went through several tools has a few
-/// levels. A text with more than this counts as hidden.
-const MAX_LEVELS: usize = 64;
+/// In how many ways a text can be read. A link that went through several tools has a
+/// few levels of escapes. A text with more than this counts as hidden.
+const MAX_READINGS: usize = 64;
 const PATTERN_SIZE: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
@@ -128,92 +129,210 @@ impl Heard {
     }
 }
 
-/// The character that an HTML entity stands for, without `&` and `;`. A letter
-/// with an accent gives the letter, and other names give a space.
-fn entity(name: &str) -> Option<char> {
-    if let Some(number) = name.strip_prefix('#') {
-        let hex = number.strip_prefix(['x', 'X']);
-        return char::from_u32(hex.map_or_else(|| number.parse().ok(), |h| u32::from_str_radix(h, 16).ok())?);
-    }
-    const ACCENTS: [&str; 13] =
-        ["acute", "grave", "circ", "uml", "tilde", "cedil", "ring", "caron", "slash", "breve", "macr", "ogon", "strok"];
-    let mut letters = name.chars();
-    let first = letters.next().filter(char::is_ascii_alphabetic)?;
-    match name {
-        "amp" | "AMP" => Some('&'),
-        "szlig" => Some('ß'),
-        "aelig" | "AElig" => Some('æ'),
-        "oelig" | "OElig" => Some('œ'),
-        _ if ACCENTS.contains(&letters.as_str()) => Some(first),
-        _ => name.bytes().all(|b| b.is_ascii_alphanumeric()).then_some(' '),
+/// Which escapes to resolve.
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    /// Those that begin with a backslash and stand for one character.
+    Backslashes,
+    /// `%4A`, as in a link.
+    Links,
+    /// HTML entities, by number or by name.
+    Entities,
+    /// The last two at once.
+    Codes,
+    /// Entities, and `&amp` without `;`, which can begin another one.
+    Ands,
+    /// All entities that need no `;`. A link can have such a name too, as in
+    /// `?a=1&copy=2`.
+    Open,
+    /// Those that only become a space: unknown names in HTML, and letters after a
+    /// backslash. Such a letter can also be a part of the text, as in `C:\new`.
+    Spaces { names: bool, letters: bool },
+}
+
+/// The length of the escape at the start of a text, and what it stands for.
+fn escape(text: &str, step: Step) -> Option<(usize, Cow<'static, str>)> {
+    let hex = |digits: Option<&str>| u32::from_str_radix(digits?, 16).ok();
+    let one = |len: usize, c: char| Some((len, Cow::Owned(c.into())));
+    let space = |len: usize| Some((len, Cow::Borrowed(" ")));
+    let rest = &text[1..];
+    match (text.as_bytes()[0], step) {
+        (b'&', Step::Ands | Step::Open) => escape(text, Step::Entities).or_else(|| {
+            let Some(number) = rest.strip_prefix('#') else {
+                let found = entities::open(rest).filter(|(_, text)| step == Step::Open || *text == "&");
+                return found.map(|(len, text)| (len + 1, Cow::Borrowed(text)));
+            };
+            if step == Step::Ands {
+                return None;
+            }
+            let is_hex = number.starts_with(['x', 'X']);
+            let digits = &number[usize::from(is_hex)..];
+            let is_digit = |b: &u8| if is_hex { b.is_ascii_hexdigit() } else { b.is_ascii_digit() };
+            let len = digits.bytes().take_while(is_digit).count();
+            let code = u32::from_str_radix(&digits[..len], if is_hex { 16 } else { 10 }).ok()?;
+            one(2 + usize::from(is_hex) + len, char::from_u32(code)?)
+        }),
+        (b'&', Step::Entities | Step::Codes | Step::Spaces { names: true, .. }) => {
+            let end = entity_end(rest.as_bytes())?;
+            let (name, len, is_exact) = (&rest[..end], end + 2, !matches!(step, Step::Spaces { .. }));
+            if let Some(number) = name.strip_prefix('#') {
+                let digits = number.strip_prefix(['x', 'X']);
+                let code = digits.map_or_else(|| number.parse().ok(), |h| hex(Some(h)));
+                return one(len, char::from_u32(code?).filter(|_| is_exact)?);
+            }
+            match entities::named(name) {
+                Some(text) => is_exact.then_some((len, Cow::Borrowed(text))),
+                None if is_exact || name.contains('#') => None,
+                None => space(len),
+            }
+        }
+        // Old scripts write `%u0020`.
+        (b'%', Step::Links | Step::Codes) if rest.starts_with('u') => one(6, char::from_u32(hex(rest.get(1..5))?)?),
+        (b'%', Step::Links | Step::Codes) => {
+            // Letters outside ASCII take several of these.
+            let (mut bytes, mut len) = (vec![hex(rest.get(..2))? as u8], 3);
+            while std::str::from_utf8(&bytes).is_err() && bytes.len() < 4 {
+                bytes.push(hex(text[len..].strip_prefix('%')?.get(..2))? as u8);
+                len += 3;
+            }
+            one(len, std::str::from_utf8(&bytes).ok()?.chars().next()?)
+        }
+        (b'\\', Step::Spaces { letters: true, .. }) if rest.starts_with(['n', 't', 'r', 'b', 'f']) => space(2),
+        (b'\\', Step::Backslashes) => match *rest.as_bytes().first()? {
+            // A second backslash too.
+            c if c.is_ascii_punctuation() => one(2, c.into()),
+            b'x' => one(4, char::from_u32(hex(rest.get(1..3))?)?),
+            b'u' => {
+                let code = hex(rest.get(1..5))?;
+                if let Some(c) = char::from_u32(code) {
+                    return one(6, c);
+                }
+                // The first half of a character. The other half is the next escape,
+                // which can have more backslashes.
+                let next = rest.get(5..)?;
+                let other = next.trim_start_matches('\\');
+                let low = hex(other.strip_prefix('u')?.get(..4)).filter(|_| other.len() < next.len())?;
+                one(6 + next.len() - other.len() + 5, char::decode_utf16([code as u16, low as u16]).next()?.ok()?)
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 
-/// The text with its escapes resolved: HTML entities, `%20` and the escapes of
-/// JSON inside a text. `None` when there are none.
-fn unescaped(text: &str) -> Option<String> {
-    let hex = |digits: Option<&str>| u32::from_str_radix(digits?, 16).ok();
+/// The places where an escape can start.
+fn next_sign(text: &str, from: usize) -> Option<usize> {
+    memchr::memchr3(b'&', b'%', b'\\', &text.as_bytes()[from..]).map(|at| from + at)
+}
+
+/// The text with one level of its escapes resolved. `None` when there are none.
+fn unescaped(text: &str, step: Step) -> Option<String> {
     let mut out = String::new();
     let (mut from, mut at) = (0, 0);
-    while let Some(next) = memchr::memchr3(b'&', b'%', b'\\', &text.as_bytes()[at..]) {
-        at += next;
-        let rest = &text[at + 1..];
-        let found: Option<(usize, char)> = match text.as_bytes()[at] {
-            b'&' => entity_end(rest.as_bytes()).and_then(|end| Some((end + 2, entity(&rest[..end])?))),
-            b'%' => hex(rest.get(..2)).and_then(|code| {
-                // Letters outside ASCII take several of these.
-                let (mut bytes, mut len) = (vec![code as u8], 3);
-                while std::str::from_utf8(&bytes).is_err() && bytes.len() < 4 {
-                    bytes.push(hex(text[at + len..].strip_prefix('%')?.get(..2))? as u8);
-                    len += 3;
-                }
-                Some((len, std::str::from_utf8(&bytes).ok()?.chars().next()?))
-            }),
-            _ => match rest.as_bytes().first() {
-                Some(b'n' | b't' | b'r' | b'b' | b'f') => Some((2, ' ')),
-                Some(b'u') => hex(rest.get(1..5)).and_then(|code| match char::from_u32(code) {
-                    Some(c) => Some((6, c)),
-                    // The first half of a character. The other half is the next
-                    // escape, which can have more backslashes.
-                    None => {
-                        let next = rest.get(5..)?;
-                        let other = next.trim_start_matches('\\');
-                        let low = hex(other.strip_prefix('u')?.get(..4)).filter(|_| other.len() < next.len())?;
-                        let c = char::decode_utf16([code as u16, low as u16]).next()?.ok()?;
-                        Some((6 + next.len() - other.len() + 5, c))
-                    }
-                }),
-                Some(b'x') => hex(rest.get(1..3)).and_then(char::from_u32).map(|c| (4, c)),
-                _ => None,
-            },
-        };
-        match found {
-            Some((len, c)) => {
-                out.push_str(&text[from..at]);
-                out.push(c);
-                at += len;
-                from = at;
-            }
-            None => at += 1,
+    while let Some(next) = next_sign(text, at) {
+        at = next + 1;
+        if let Some((len, piece)) = escape(&text[next..], step) {
+            out.push_str(&text[from..next]);
+            out.push_str(&piece);
+            at = next + len;
+            from = at;
         }
     }
     (from > 0).then(|| out + &text[from..])
 }
 
-/// Calls `each` with the text as it is, and again each time that one more level of
-/// its escapes is resolved, until nothing changes or `each` returns false. The
-/// levels can be of different kinds. False when there are too many of them.
-fn readings(text: &str, each: &mut dyn FnMut(&str) -> bool) -> bool {
-    let mut at = Cow::Borrowed(text);
-    for _ in 0..MAX_LEVELS {
-        if !each(&at) {
+/// True when the order in which the kinds of escapes are resolved can matter:
+///
+/// - An entity by number has no `;`, which can also be escaped itself.
+/// - A backslash, also an escaped one, is right before another escape. `\%75` can be
+///   `u` with a useless backslash, or the backslash belongs to what is below, as in
+///   `\u004a`.
+/// - One of several kinds stands for the sign of an escape. All that is below must
+///   then be resolved at the same time.
+fn is_ambiguous(text: &str) -> bool {
+    let any = |text: &str| escape(text, Step::Open).or_else(|| escape(text, Step::Links));
+    let (mut kinds, mut has_sign) = (Vec::new(), false);
+    let mut at = 0;
+    while let Some(next) = next_sign(text, at) {
+        let (here, kind) = (&text[next..], text.as_bytes()[next]);
+        let is_raw = kind == b'\\';
+        if here.starts_with("&#") && escape(here, Step::Entities).is_none() && escape(here, Step::Open).is_some() {
+            return true;
+        }
+        let Some((len, piece)) = any(here).or_else(|| escape(here, Step::Backslashes)) else {
+            at = next + 1;
+            continue;
+        };
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+        has_sign |= len > 2 && matches!(&*piece, "\\" | "%" | "&");
+        if has_sign && kinds.len() > 1 {
+            return true;
+        }
+        at = next + if is_raw && len == 2 { 1 } else { len };
+        let after = text.as_bytes().get(at).filter(|b| matches!(b, b'%' | b'&' | b'\\') && **b != kind);
+        if (is_raw && len == 2 || piece == "\\") && after.is_some_and(|b| *b == b'\\' || any(&text[at..]).is_some()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Calls `each` with the text as it is, and with every text that comes out when its
+/// escapes are resolved one level at a time, until nothing changes or `each`
+/// returns false. The levels can be of different kinds. Backslashes go first,
+/// because one that stays would come between the parts of the escape below. Where
+/// that is not sure, each order is followed. What can take a letter away comes
+/// last. False when there are too many texts.
+///
+/// The other value for `each` is true when the letters and digits are those of the
+/// text just before.
+fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
+    let mut open = vec![(Cow::Borrowed(text), false)];
+    let mut seen: Vec<Cow<str>> = Vec::new();
+    while let Some((at, is_same)) = open.pop() {
+        if seen.contains(&at) {
+            continue;
+        }
+        if seen.len() == MAX_READINGS {
+            return false;
+        }
+        if !each(&at, is_same) {
             return true;
         }
         // Each level makes the text shorter.
-        let Some(next) = unescaped(&at) else { return true };
-        at = Cow::Owned(next);
+        let level = |step| unescaped(&at, step).map(|text| (Cow::Owned(text), false));
+        // This is always the last one here, so it comes next. A backslash before a
+        // sign is no letter, unlike `\u004a`.
+        let backslashes = || {
+            let is_same = !at.contains("\\u") && !at.contains("\\x");
+            unescaped(&at, Step::Backslashes).map(|text| (Cow::Owned(text), is_same))
+        };
+        let before = open.len();
+        if is_ambiguous(&at) {
+            open.extend([Step::Open, Step::Ands, Step::Entities, Step::Links].into_iter().filter_map(level));
+            open.extend(backslashes());
+        } else {
+            open.extend(backslashes().or_else(|| level(Step::Codes)));
+        }
+        if open.len() == before {
+            let spaces = |text: &str, names, letters| unescaped(text, Step::Spaces { names, letters });
+            let (names, letters) = (spaces(&at, true, false), spaces(&at, false, true));
+            let both = names.as_deref().filter(|_| letters.is_some()).and_then(|text| spaces(text, false, true));
+            if ![names, letters, both].into_iter().flatten().all(|text| each(&text, false)) {
+                return true;
+            }
+            open.extend(level(Step::Ands).or_else(|| level(Step::Open)));
+        }
+        seen.push(at);
     }
-    false
+    true
+}
+
+/// Characters without a width, which can be inside a word.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
 }
 
 /// A text without ids and encoded data, in which a short word can appear by
@@ -400,7 +519,7 @@ fn comparable(path: &Path) -> String {
 /// The path with the escapes in it resolved. `None` when there are too many.
 fn unescaped_forms(path: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
-    readings(path, &mut |text| {
+    readings(path, &mut |text, _| {
         out.push(comparable(Path::new(text)));
         true
     })
@@ -712,15 +831,20 @@ impl Exclusions {
     fn find(&self, text: &str, rules: &[usize]) -> Option<BTreeSet<usize>> {
         let mut found = BTreeSet::new();
         let has_patterns = rules.iter().any(|i| !self.rules[*i].patterns.is_empty());
-        let is_clear = readings(text, &mut |text| {
+        let mut is_near = true;
+        let is_clear = readings(text, &mut |text, is_same| {
+            if is_same && !is_near && self.needles.is_some() {
+                return true;
+            }
             let low = squeeze(text);
-            let is_near = self.any.is_match(&low);
+            is_near = self.any.is_match(&low);
             if is_near {
                 found.extend(rules.iter().filter(|i| self.rules[**i].terms.iter().any(|t| t.is_in(text, &low))));
             }
             if has_patterns && (is_near || self.needles.is_none()) {
                 // In the text as it is, and with plain letters.
-                let plain = (!text.is_ascii()).then(|| text::normalize(&text::plain_letters(text), true));
+                let plain = (!text.is_ascii())
+                    .then(|| text::normalize(&text::plain_letters(text), true).replace(is_invisible, ""));
                 for text in std::iter::once(text).chain(plain.as_deref()) {
                     if self.patterns.is_match(text) {
                         let hits = self.patterns.matches(text);
@@ -737,7 +861,7 @@ impl Exclusions {
     /// True when the title breaks a rule about titles, or cannot be read.
     fn hides_title(&self, title: &str) -> bool {
         let mut is_hidden = false;
-        let is_clear = readings(title, &mut |text| {
+        let is_clear = readings(title, &mut |text, _| {
             let low = squeeze(text);
             is_hidden = self.titles.iter().any(|pattern| glob::matches(pattern, &low));
             !is_hidden
@@ -1195,30 +1319,71 @@ mod tests {
 
     /// One more level of escapes: of a link, of HTML with a number or as hex, or of
     /// JSON.
-    fn escape(text: &str, kind: usize) -> String {
-        let each = |f: &dyn Fn(char) -> String| text.chars().map(f).collect::<String>();
+    fn wrap(text: &str, kind: usize) -> String {
+        wrap_some(text, kind, u32::MAX)
+    }
+
+    /// Only the characters that `which` has a bit for, and those that must be.
+    fn wrap_some(text: &str, kind: usize, which: u32) -> String {
+        let own = match kind {
+            0 | 8 => '%',
+            2 | 3 | 9..12 => '&',
+            _ => '\\',
+        };
+        let each = |f: &dyn Fn(char) -> String| {
+            let chars = text.chars().enumerate();
+            chars.map(|(i, c)| if c == own || which >> (i % 32) & 1 == 1 { f(c) } else { c.into() }).collect::<String>()
+        };
         match kind {
             // Everything, and only what a program must escape.
-            0 => text.bytes().map(|b| format!("%{b:02X}")).collect(),
+            0 => each(&|c| format!("%{:02X}", u32::from(c))),
+            1 if which != u32::MAX => wrap_some(text, 0, which),
+            4 | 6 | 7 if which != u32::MAX => wrap(text, kind),
             1 => each(&|c| if c.is_ascii_alphanumeric() { c.to_string() } else { format!("%{:02x}", u32::from(c)) }),
             2 => each(&|c| format!("&#{};", u32::from(c))),
             3 => each(&|c| format!("&#x{:X};", u32::from(c))),
             4 => each(&|c| if c == '&' { "&amp;".into() } else { c.to_string() }),
-            _ => each(&|c| format!("\\u{:04x}", u32::from(c))),
+            5 => each(&|c| format!("\\u{:04x}", u32::from(c))),
+            // What a program must escape in JSON, and in a shell.
+            6 => serde_json::to_string(text).unwrap().trim_matches('"').into(),
+            7 => each(&|c| if c.is_ascii_punctuation() { format!("\\{c}") } else { c.to_string() }),
+            8 => each(&|c| format!("%u{:04X}", u32::from(c))),
+            // By name, and without `;` where HTML allows that.
+            9 => each(&|c| match c {
+                ' ' => "&nbsp;".into(),
+                '&' => "&amp;".into(),
+                '%' => "&percnt;".into(),
+                '#' => "&num;".into(),
+                ';' => "&semi;".into(),
+                '\\' => "&bsol;".into(),
+                _ => c.into(),
+            }),
+            10 => each(&|c| if c == '&' { "&amp".into() } else { c.into() }),
+            _ => {
+                let next = |i| text.chars().nth(i + 1).is_some_and(|c: char| c.is_ascii_digit() || c == ';');
+                let chars = text.chars().enumerate();
+                chars.map(|(i, c)| format!("&#{}{}", u32::from(c), if next(i) { ";" } else { "" })).collect()
+            }
         }
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig { cases: 200, ..ProptestConfig::default() })]
+        #![proptest_config(ProptestConfig { cases: 100, ..ProptestConfig::default() })]
 
         /// However escapes are inside each other, a name is found in every field.
         #[test]
-        fn a_name_is_found_below_any_escapes(kinds in prop::collection::vec(1..6usize, 0..12), all in 0..6usize) {
-            // A whole text of escapes grows too fast to be used more than once.
+        fn a_name_is_found_below_any_escapes(
+            kinds in prop::collection::vec((0..12usize, prop_oneof![Just(u32::MAX), any::<u32>()]), 1..12),
+        ) {
+            // A whole text of escapes grows too fast to be used often.
             let mut name = String::from("Juniper Bay 7");
-            name = escape(&name, all);
-            for (i, kind) in kinds.iter().enumerate() {
-                name = escape(&name, if i < 2 || name.len() < 200 { *kind } else { [1, 4][*kind % 2] });
+            // Another name is not hidden, or this test would prove nothing.
+            let other = kinds.iter().take(3).fold(String::from("Marigold Sea 7"), |t, (kind, _)| wrap(&t, *kind));
+            let c = talk("/w", &[&other]);
+            prop_assert_eq!(left("[[terms]]\nwords = [\"Juniper Bay\"]", &c), Left::All, "{}", other);
+            for (kind, which) in kinds {
+                name = if name.len() < 1000 { wrap_some(&name, kind, which) } else { wrap(&name, [1, 4][kind % 2]) };
+                prop_assume!(name.len() < 50_000);
             }
             let words = "[[terms]]\nwords = [\"Juniper Bay\"]";
             for rules in [words, "[[terms]]\npatterns = ['\\bjuniper bay \\d\\b']"] {
@@ -1243,6 +1408,72 @@ mod tests {
             if !name.contains('/') {
                 prop_assert_eq!(left("folders = [\"juniper bay*\"]", &talk(&format!("/w/{name}/x"), &["a"])), Left::Nothing);
             }
+        }
+    }
+
+    /// What one escape leaves must not come between the parts of the next one, and
+    /// a letter after a single backslash can belong to the name.
+    #[test]
+    fn escapes_do_not_get_into_each_others_way() {
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]";
+        let all = |kinds: &[usize]| kinds.iter().fold(String::from("Juniper Bay"), |t, kind| wrap(&t, *kind));
+        for name in [
+            all(&[2, 0, 5, 6]),
+            all(&[3, 0, 5, 5]),
+            all(&[2, 7, 6, 6]),
+            all(&[0, 5, 6, 6, 6, 6]),
+            r"%4auniper\bay".into(),
+            r"%4Auniper\\bay".into(),
+            r"%4Auniper&nbsp;\bay".into(),
+            r"Juniper\n%42ay".into(),
+            r"Juniper\\n&#66;ay".into(),
+            "&bsol;u004auniper &percnt;42ay".into(),
+            r"J\\u002526\\u002523117\\u00253Bniper\\u002520Bay".into(),
+            r"\%75004auniper Bay".into(),
+            r"\&#117;004auniper Bay".into(),
+            r"%\%34auniper Bay".into(),
+            "&#92;%75004auniper Bay".into(),
+            r"Juniper&bsol;\u0020Bay".into(),
+            "Juniper&percnt;5C%25%32%30Bay".into(),
+            "J&percnt;75niper Bay".into(),
+            "J&amp;&num;117&semi;niper Bay".into(),
+            "J&amp&num;117;niper&ensp;Bay".into(),
+            "&#74uniper&nbsp&#66ay".into(),
+            "J&uacuteniper&lowbar;Bay".into(),
+            "J&uacute;ni&shy;per&hyphen;B&ZeroWidthSpace;ay".into(),
+            "?a=1&copy=2&#38;#74;uniper+Bay".into(),
+            "a&regjuniper%20bay".into(),
+        ] {
+            assert_eq!(left(rules, &talk("/w", &[&name])), Left::Nothing, "{name}");
+            let tool = serde_json::json!({ "a": name }).to_string();
+            assert!(!list(rules).listen(&tool, Spot::Whole, &Heard::default()).is_empty(), "{tool}");
+        }
+        // A pattern sees the signs between the letters too.
+        let rules = "[[terms]]\npatterns = ['juniper/bay', '\\bnorth fern\\b']";
+        for name in [r"juniper\/bay", r"juniper\\\/bay", r"C:\\north fern", r"a\\nnorth fern", r"a\nnorth\u0020fern"] {
+            assert_eq!(left(rules, &talk("/w", &[name])), Left::Nothing, "{name}");
+        }
+    }
+
+    /// Code, patterns and paths have many backslashes.
+    #[test]
+    fn backslashes_alone_hide_nothing() {
+        let rules = "titles = [\"pay roll\"]\n[[terms]]\nwords = [\"Juniper Bay\"]\npatterns = ['jb-\\d+']";
+        let texts = [
+            r#"June\n\\id \"%4a\""#.to_string(),
+            r"C:\\new\bay\\temp\%20x \\server\share\&amp;".into(),
+            r"sed -e 's/\(a\)\/\&/\1\%d/g' {} \; \%41 \&lt;".into(),
+            r#"^(?:\\.|[^\\"])*\u{1F600}\x1b\[0m\p{L}\$%{x}"#.into(),
+            r"\frac{100\%}{\alpha} \& \begin{x} \\ \hline".into(),
+            "\\".repeat(100_000),
+            r"\%20\&amp;\\".repeat(10_000),
+        ];
+        for text in texts {
+            let mut c = talk("/w", &[&text]);
+            c.title = Some(text.clone());
+            assert_eq!(left(rules, &c), Left::All, "{}", &text[..text.len().min(100)]);
+            let tool = serde_json::json!({ "a": text }).to_string();
+            assert!(list(rules).listen(&tool, Spot::Whole, &Heard::default()).is_empty());
         }
     }
 
