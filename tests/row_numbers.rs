@@ -154,3 +154,38 @@ fn no_message_is_lost_when_the_table_has_such_a_column() {
     }
     assert!(wrong.is_empty(), "{} cases:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+/// `root` with 34 forks, so that all of them are judged together, while the
+/// program that owns the database still has it open.
+fn family(tables: &str, rows: &str) -> (Home, Connection) {
+    let (home, db) = store(34, MESSAGES);
+    db.pragma_update(None, "journal_mode", "wal").unwrap();
+    db.execute_batch(&format!(
+        "update orchestration_v2_projection_threads set payload_json = '{{\"forkedFrom\":{{\"threadId\":\"root\"}}}}'
+         where thread_id <> 'root'; {tables} {rows}"
+    ))
+    .unwrap();
+    (home, db)
+}
+
+#[test]
+fn unindexed_table_with_user_underscore_rowid_null_is_checked() {
+    let (home, _db) = family(
+        "create table extra_events(_rowid_ integer, thread_id text, note text);",
+        &format!("insert into extra_events values(1, 'other', 'ok'), (null, 'root', '{WORD}');"),
+    );
+    assert_eq!(answers(&home), (vec![], false));
+}
+
+#[test]
+fn indexed_large_table_with_user_underscore_rowid_null_stays_visible() {
+    let (home, _db) = family(
+        "create table extra_events(_rowid_ integer, thread_id text, note text);
+         create index by_thread on extra_events(thread_id);",
+        "insert into extra_events with recursive n(x) as (select 1 union all select x + 1 from n where x < 16500)
+            select x, 'other', 'ok' from n;
+         insert into extra_events values(null, 'root', 'a clean note');",
+    );
+    let (found, is_shown) = answers(&home);
+    assert!(found.contains(&"t3code:root".to_owned()) && is_shown, "{found:?}, shown {is_shown}");
+}
