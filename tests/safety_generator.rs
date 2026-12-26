@@ -1379,16 +1379,33 @@ fn report_mode() -> bool {
     std::env::var("THREADGREP_SAFETY_REPORT").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+/// The conversations that belong together with this one.
+fn family_of<'a>(nodes: &'a [NodeSpec], one: &NodeSpec) -> Vec<&'a NodeSpec> {
+    let mut keys = BTreeSet::from([one.key()]);
+    loop {
+        let before = keys.len();
+        for (key, origin) in nodes.iter().filter_map(|n| Some((n.key(), n.origin_key()?))) {
+            if keys.contains(&key) || keys.contains(&origin) {
+                keys.extend([key, origin]);
+            }
+        }
+        if keys.len() == before {
+            return nodes.iter().filter(|n| keys.contains(&n.key())).collect();
+        }
+    }
+}
+
 /// Classify a failure for multi-seed reporting without masking unknown bugs.
+/// `refused` is a visible conversation that `show` did not return.
 fn classify_failure(
-    kind: &str,
+    refused: Option<&NodeSpec>,
     nodes: &[NodeSpec],
     mode: Mode,
     got: &BTreeSet<String>,
     expected: &BTreeSet<String>,
 ) -> &'static str {
-    if kind == "show_visible_refused" {
-        if !mode.is_guarded() && nodes.iter().any(|n| n.damaged) {
+    if let Some(refused) = refused {
+        if !mode.is_guarded() && family_of(nodes, refused).iter().any(|n| n.damaged) {
             return "Finding 5 (Medium): folder-only show refuses damaged-line conversation";
         }
         return "UNKNOWN: show refused visible conversation";
@@ -1397,7 +1414,11 @@ fn classify_failure(
     let leaked: Vec<&NodeSpec> =
         nodes.iter().filter(|n| got.contains(&n.key()) && !expected.contains(&n.key())).collect();
     if !leaked.is_empty() {
-        let has_trace = |tag: &str| nodes.iter().any(|n| n.leak != LeakPlace::None && n.escape_trace.contains(&tag));
+        // Only a name in the family of each one that leaked can explain it.
+        let has_trace = |tag: &str| {
+            let is_named = |n: &&NodeSpec| n.leak != LeakPlace::None && n.escape_trace.contains(&tag);
+            mode.exclude && leaked.iter().all(|l| family_of(nodes, l).iter().any(is_named))
+        };
         if has_trace("json_bs_double") || has_trace("json_slash") {
             return "Finding 1 (High): JSON backslash-doubling / slash escape bypass";
         }
@@ -1413,14 +1434,17 @@ fn classify_failure(
     let missing: Vec<&NodeSpec> =
         nodes.iter().filter(|n| expected.contains(&n.key()) && !got.contains(&n.key())).collect();
     if !missing.is_empty() {
-        let has_nested_subagent = nodes.iter().any(|n| {
-            n.kind == NodeKind::Subagent
-                && n.origin_key().is_some_and(|o| nodes.iter().any(|p| p.key() == o && p.kind == NodeKind::Subagent))
+        let has_nested_subagent = missing.iter().all(|m| {
+            family_of(nodes, m).iter().any(|n| {
+                n.kind == NodeKind::Subagent
+                    && n.origin_key()
+                        .is_some_and(|o| nodes.iter().any(|p| p.key() == o && p.kind == NodeKind::Subagent))
+            })
         });
         if mode.no_subagents && mode.hide_parents && has_nested_subagent {
             return "Finding 3 (Medium): nested subagent under --no-subagents --hide-parents hides visible parent";
         }
-        let pi_or_qwen_absent_origin = missing.iter().any(|n| {
+        let pi_or_qwen_absent_origin = missing.iter().all(|n| {
             matches!(n.tool, Tool::Pi | Tool::Qwen)
                 && n.origin.is_some()
                 && !n.origin_exists
@@ -1557,7 +1581,7 @@ fn run_stores(is_sloppy: bool) {
 
                     let got = native_refs(&ans);
                     if got != expected {
-                        let cat = classify_failure("search", &nodes, mode, &got, &expected);
+                        let cat = classify_failure(None, &nodes, mode, &got, &expected);
                         let mut f = failures.lock().unwrap();
                         f.push(FailureInfo {
                             category: cat,
@@ -1581,7 +1605,7 @@ fn run_stores(is_sloppy: bool) {
                         let (sv, sok) = full.ask_inproc(&settings, &show_req(&key));
                         if expected.contains(&key) {
                             if !sok {
-                                let cat = classify_failure("show_visible_refused", &nodes, mode, &got, &expected);
+                                let cat = classify_failure(Some(n), &nodes, mode, &got, &expected);
                                 let mut f = failures.lock().unwrap();
                                 f.push(FailureInfo {
                                     category: cat,

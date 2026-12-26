@@ -589,6 +589,7 @@ proptest! {
                 let text = v.to_string().replace(&s.shop, "SHOP");
                 serde_json::from_str::<Value>(&text).unwrap()
             });
+            prop_assert!(answers.iter().all(|v| v["search"].is_object()), "{:#}", answers[0]);
             prop_assert!(!answers[0].to_string().to_lowercase().contains("juniper"), "{:#}", answers[0]);
             prop_assert_eq!(&answers[0], &answers[1], "{}", more);
         }

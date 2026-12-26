@@ -226,11 +226,6 @@ pub trait Adapter: Send + Sync {
         None
     }
 
-    /// The id in the name of a transcript, or `None` when only its content tells it.
-    fn state_id(&self, unit: &Unit) -> Option<String> {
-        self.id_in_name(unit)
-    }
-
     /// False when a message can be newer than the last change of its file,
     /// because it is in another file. A date filter then always reads it.
     fn dated_by_file(&self) -> bool {
@@ -435,7 +430,7 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
 
 /// The id of the conversation in a transcript, from its name or else from the file.
 fn id_of(adapter: &dyn Adapter, unit: &Unit, ctx: &Ctx) -> Option<String> {
-    adapter.state_id(unit).or_else(|| {
+    adapter.id_in_name(unit).or_else(|| {
         // Whoever reads it later reports what is wrong with it.
         let (mut ctx, mut id) = (ctx.survey(), None);
         // A damaged pack still tells whose it is.

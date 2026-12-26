@@ -70,7 +70,9 @@ fn refs_of(resp: &threadgrep::protocol::Response) -> BTreeSet<String> {
     out
 }
 
+/// Two answers that are errors would be equal too.
 fn canonical_json(resp: &threadgrep::protocol::Response, home: &Path) -> String {
+    assert!(resp.error.is_none() && resp.search.is_some(), "{resp:?}");
     let raw = serde_json::to_string(resp).unwrap();
     let home_s = home.display().to_string();
     let canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf()).display().to_string();
@@ -78,6 +80,7 @@ fn canonical_json(resp: &threadgrep::protocol::Response, home: &Path) -> String 
 }
 
 fn canonical_convs(resp: &threadgrep::protocol::Response, home: &Path) -> String {
+    assert!(resp.error.is_none() && resp.search.is_some(), "{resp:?}");
     let v = serde_json::to_value(resp).unwrap();
     let raw = serde_json::to_string(&v["search"]["conversations"]).unwrap();
     let home_s = home.display().to_string();
