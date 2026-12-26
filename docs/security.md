@@ -4,6 +4,9 @@
 
 A normal ssh key gives its owner a shell. If you want a key that can search and do nothing else, make `threadgrep serve` the forced command of that key.
 
+> [!WARNING]
+> Do not use `serve` of version 0.1.0 with an exclusion list as a protection. It does not check the files beside a transcript, or older copies in another database or archive. Update to 0.2.0 on the computer that runs `serve`.
+
 ## Set up a key that can only search
 
 1. On the computer that searches, create a key for this purpose:
@@ -137,6 +140,7 @@ Strict mode hides much. Tools delete old sessions and work in folders that are r
 
 T3 Code can make a git worktree for a thread and delete it later. With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, such a folder counts as part of its project when the records of T3 Code prove which project it was:
 
+- The worktree was in the folder `worktrees` of T3 Code, or in one that `worktrees` in the `[serve]` section names. Any other deleted folder is unknown, because something else can have been there.
 - The worktree does not exist any more.
 - Every thread that names it, also a deleted one, belongs to the same project.
 - That project has one folder, and the folder still exists.
@@ -224,6 +228,22 @@ Name the file with `--exclude-file` in the forced command, or with `exclude_file
 - With [`totals = true`](#what-the-caller-learns), the answer holds the number of conversations that were left out, wholly or in part. It counts what a title, a folder, a store or a visible message hides. It is the same for every request, so a caller cannot use it to test for a word. Subagents and copies are counted separately. A source that the caller may not ask for does not count.
 - That number does not include a conversation that is hidden only by a text that is never shown, such as tool text or an attachment. The number of conversations that were searched does include it.
 - The order of the answer and its scores are the same as if the hidden conversations did not exist.
+
+### Older copies of a conversation
+
+Tools and backups can leave more than one copy of a conversation. The rules read every copy that threadgrep knows. A hidden word in an older copy, or damage in it, hides the conversation, also when the newer copy is clean:
+
+| Tool | The older copy, below the folder of the tool |
+| --- | --- |
+| Any tool with an [archive folder](archives.md) | A file there, or a packed file, beside the one that the tool still has |
+| Codex | `archived_sessions/`, and a second file with the same id |
+| OpenCode | `storage/session/` beside `opencode.db`, and `project/*/storage/session/` beside both |
+| Goose | `sessions/*.jsonl` beside `sessions.db` |
+| Gemini CLI, Qwen Code | `tmp/*/logs.json` and `tmp/*/checkpoint*.json`. Qwen Code also has `projects/*/chats/archive/` |
+| Cline | `tasks/<id>/` beside the session that continues the task |
+| Kimi CLI | `context_<number>.jsonl` beside `context.jsonl` |
+
+threadgrep does not know a copy in a folder that is not in its config.
 
 ### When something cannot be read
 

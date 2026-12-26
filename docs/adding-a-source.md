@@ -68,6 +68,7 @@ Ship an adapter only for a format that you can confirm in the published source c
 The [exclusion list](security.md#exclusion-list) of `serve` hides conversations. It can only do that if your adapter tells it everything that is stored, and everything that could not be read.
 
 - **Let it hear every record before you leave anything out.** `records` does this for text files. `records_of_many` is for a file with several conversations. For a database, call `db::listen` first with the columns that hold the id of a conversation. For anything else, call `ctx.hear` for the whole file or `ctx.hear_about` for one conversation. Both take a `Spot`, which says to which message a record belongs. `Spot::Whole` is always safe.
+- **Let it hear shared files too.** A list of titles or a second database can say something about many conversations. For each entry or row about yours, pass on all of it, also the fields that you do not use. `Listing` does this for a list that is read once.
 - **Honour `ask.id`.** The list reads each conversation that would be returned once more, by its id. With an index this must not read the whole database.
 - **Report what was not read.** Choose the call by what can be missing:
 
