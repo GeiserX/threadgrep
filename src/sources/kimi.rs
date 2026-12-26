@@ -13,7 +13,7 @@
 //! `notifications/llm.py`, `subagents/git_context.py`, `utils/export.py` and
 //! `web/runner/process.py` (what is put into a user's message).
 
-use super::{Adapter, Ask, Unit, is_member, names_in, records, side_file, stem};
+use super::{Adapter, Ask, Unit, existing, is_member, names_in, records, side_file, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -173,7 +173,9 @@ fn older(path: &Path, ctx: &Ctx) -> Vec<PathBuf> {
 }
 
 /// A small JSON file of one session. That it does not exist is normal.
-fn own_file(path: &Path, ctx: &Ctx) -> Option<Value> {
+/// The other copy, when there is one, lies [beside](Adapter::beside) the session.
+fn own_file(path: PathBuf, ctx: &Ctx) -> Option<Value> {
+    let path = &existing(path);
     ctx.hear(&crate::json::text_of(side_file(ID, path, ctx)?), Spot::About);
     ctx.done(path);
     object(path, ctx)
@@ -195,7 +197,7 @@ fn folder_of(project: &Path, ctx: &Ctx) -> Option<String> {
     let name = name_of(project)?;
     // A folder on another computer has the name of the connection in front.
     let hash = name.rsplit('_').next()?;
-    let known = object(&sessions.parent()?.join("kimi.json"), ctx)?;
+    let known = object(&existing(sessions.parent()?.join("kimi.json")), ctx)?;
     let mut paths = known.get("work_dirs")?.as_array()?.iter().filter_map(|d| d.get("path")?.as_str());
     paths.find(|p| md5(p.as_bytes()) == hash).map(str::to_owned)
 }
@@ -312,9 +314,9 @@ impl Adapter for Kimi {
 
 /// Title, further folders and archive mark of a session.
 fn describe(c: &mut Conversation, session: &Path, own: &Path, ctx: &Ctx) {
-    let state = own_file(&session.join("state.json"), ctx).unwrap_or_default();
+    let state = own_file(session.join("state.json"), ctx).unwrap_or_default();
     // Before version 1.29 the web interface kept its marks here.
-    let old = own_file(&session.join("metadata.json"), ctx).unwrap_or_default();
+    let old = own_file(session.join("metadata.json"), ctx).unwrap_or_default();
     let text = |v: &Value| v.as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned);
     c.archived = state["archived"] == true || old["archived"] == true;
     for folder in state["additional_dirs"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -322,7 +324,7 @@ fn describe(c: &mut Conversation, session: &Path, own: &Path, ctx: &Ctx) {
     }
     c.titles = [&state["custom_title"], &old["title"]].into_iter().filter_map(text).collect();
     c.title = if c.subagent {
-        own_file(&own.join("meta.json"), ctx).and_then(|m| text(&m["description"]))
+        own_file(own.join("meta.json"), ctx).and_then(|m| text(&m["description"]))
     } else {
         text(&state["custom_title"]).or_else(|| text(&old["title"]).filter(|t| t != "Untitled"))
     };
@@ -647,6 +649,15 @@ mod tests {
         );
         assert_eq!(c.messages.len(), 4);
         assert_eq!((c.messages[0].key.as_str(), c.messages[0].time), ("2", Some(1_893_578_400_500)));
+    }
+
+    #[test]
+    fn a_compressed_list_of_folders_is_read() {
+        let packed = zstd::encode_all(KNOWN.as_bytes(), 3).unwrap();
+        let context = shop("/context.jsonl");
+        let files: [(&str, &[u8]); 2] = [(&context, CONTEXT.as_bytes()), ("kimi.json.zst", &packed)];
+        let (all, warnings) = read_files(&Kimi, &files, &Ask::default());
+        assert_eq!((all[0].folders.as_slice(), warnings.len()), (&["/work/shop".to_owned()][..], 0), "{warnings:?}");
     }
 
     #[test]

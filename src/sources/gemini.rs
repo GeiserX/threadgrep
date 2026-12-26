@@ -17,7 +17,7 @@
 //! Qwen Code began as a fork and wrote the same files, so `qwen.rs` uses the
 //! readers here too.
 
-use super::{Adapter, Ask, Place, Unit, names_in, records, stem};
+use super::{Adapter, Ask, Place, Unit, existing, names_in, records, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -855,7 +855,7 @@ fn known(family: &Family, home: &Path) -> Rc<Folders> {
         return found;
     }
     let mut whole = true;
-    let small = |path: PathBuf, whole: &mut bool| match read_capped(&path, 4 << 20, SMALL) {
+    let small = |path: PathBuf, whole: &mut bool| match read_capped(&existing(path), 4 << 20, SMALL) {
         Ok(Some(bytes)) => Some(text_of(bytes)),
         Ok(None) => {
             *whole = false;

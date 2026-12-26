@@ -613,7 +613,7 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
     c.title = given(old_title, &c.messages);
 
     // A subagent has no manifest and works in the folder of its session.
-    let manifest = folder.join(format!("{root}.json"));
+    let manifest = existing(folder.join(format!("{root}.json")));
     if manifest.is_file() {
         let text = load_own(ID, &manifest, ctx);
         if let Some(m) = text.as_deref().and_then(object::<Manifest>) {

@@ -121,7 +121,7 @@ fn continued(resume: &Resume, unpack: Option<&str>, on: &str) -> String {
     if matches!(file, ".gz" | ".zst") {
         return format!("continue{on}, unpack its {file} file first: {}", command(resume));
     }
-    let tool = if file.ends_with(".gz") { "gzip -dk" } else { "zstd -d --long=27" };
+    let tool = if file.ends_with(".gz") { "gzip -dk --" } else { "zstd -d --long=27 --" };
     format!("continue{on}, unpack it first: {tool} {} && {}", shell_quote(&clean_line(file)), command(resume))
 }
 

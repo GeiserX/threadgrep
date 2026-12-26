@@ -203,7 +203,7 @@ fn a_compressed_file_is_found_where_the_tool_keeps_it() {
             }
             // Codex opens the files that it has compressed itself.
             let is_own = tool.id.starts_with("codex") && end == "zst";
-            let unpack = if end == "gz" { "gzip -dk" } else { "zstd -d --long=27" };
+            let unpack = if end == "gz" { "gzip -dk --" } else { "zstd -d --long=27 --" };
             let says = run.out.contains(&format!("unpack it first: {unpack} "));
             if says != (tool.can_resume && !is_own) || (says || run.out.contains("continue: ")) != tool.can_resume {
                 wrong.push(format!("{} {end}: {}", tool.path, run.out));
@@ -453,6 +453,99 @@ fn a_restricted_answer_does_not_tell_where_a_compressed_file_is() {
                 assert_eq!(answer["unpack"], **unpack, "{args:?}: {answer:#}");
                 assert!(answer["resume"].is_object(), "{args:?}: {answer:#}");
                 assert_eq!(answer.to_string().contains(".claude/projects"), args.is_empty(), "{args:?}: {answer:#}");
+            }
+        }
+    }
+}
+
+/// A damaged list can hold a word about each conversation of its tool.
+#[test]
+fn a_damaged_compressed_list_hides_the_conversations_of_its_tool() {
+    let lists = [
+        ("codex:", ".codex/session_index.jsonl"),
+        ("cline:", ".cline/data/state/taskHistory.json"),
+        ("continue:", ".continue/sessions/sessions.json"),
+    ];
+    for (source, path) in lists {
+        let tool = TOOLS.iter().find(|t| t.id.starts_with(source)).unwrap();
+        for (end, pack) in PACKS {
+            let home = Home::new();
+            home.write(tool.path, (tool.text)(CLEAN));
+            home.claude("s2", "/work/shop", &[CLEAN]);
+            let whole = pack("[]\n".repeat(5000).as_bytes());
+            home.write(&format!("{path}.{end}"), &whole[..whole.len() / 2]);
+            assert_eq!(asked(&home, RULES), ["claude:s2"], "{path}.{end}");
+        }
+    }
+}
+
+/// Files that say where a conversation ran, or that it is archived, count when they are compressed.
+#[test]
+fn compressed_files_about_a_conversation_are_read() {
+    type About = (&'static str, &'static str, String);
+    let shop = |folder: &str| -> [About; 5] {
+        [
+            ("cline:", "tasks/", json!({"id": CLINE, "ts": 1, "cwdOnTaskInitialization": folder}).to_string()),
+            ("cline:", "state/", json!([{"id": CLINE, "ts": 1, "cwdOnTaskInitialization": folder}]).to_string()),
+            ("cline:", "sessions/", json!({"version": 1, "session_id": CLINE, "cwd": folder}).to_string()),
+            ("gemini:", "projects", json!({"projects": {folder: "g"}}).to_string()),
+            ("gemini:", ".project_root", folder.to_owned()),
+        ]
+    };
+    let paths = [
+        ".cline/data/tasks/1893578400000/history_item.json",
+        ".cline/data/state/taskHistory.json",
+        ".cline/data/sessions/1893578400000/1893578400000.json",
+        ".gemini/projects.json",
+        ".gemini/tmp/g/.project_root",
+    ];
+    for (end, pack) in PACKS {
+        for (i, path) in paths.iter().enumerate() {
+            let home = Home::new();
+            home.write("shop/cart.txt", "");
+            let folder = home.path("shop").canonicalize().unwrap().display().to_string();
+            let (source, part, text) = shop(&folder)[i].clone();
+            let is_session = part == "sessions/";
+            let of_tool = |t: &&Tool| t.id.starts_with(source) && t.path.contains("sessions/1893") == is_session;
+            let tool = TOOLS.iter().find(of_tool).unwrap();
+            home.write(tool.path, (tool.text)(CLEAN));
+            home.write(&format!("{path}.{end}"), pack(text.as_bytes()));
+            let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+            let v = home.serve(&["--only-under", &folder], ask.as_bytes()).0;
+            assert_eq!(refs(&v), [tool.id], "{path}.{end}: {v:#}");
+        }
+        let home = Home::new();
+        let tool = TOOLS.iter().find(|t| t.id == "kimi:s1").unwrap();
+        home.write(tool.path, (tool.text)(CLEAN));
+        let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+        for (archived, count) in [(false, 1), (true, 0)] {
+            let state = json!({"version": 1, "archived": archived}).to_string();
+            home.write(&format!(".kimi/sessions/h/s1/state.json.{end}"), pack(state.as_bytes()));
+            let v = home.serve(&["--no-archive"], ask.as_bytes()).0;
+            assert_eq!(refs(&v).len(), count, "state.json.{end}, archived {archived}: {v:#}");
+        }
+    }
+}
+
+/// A warning about a damaged compressed file does not tell a restricted caller where it is.
+#[test]
+fn a_warning_about_a_compressed_file_does_not_tell_where_it_is() {
+    for (end, pack) in PACKS {
+        let home = Home::new();
+        home.write("shop/cart.txt", "");
+        let folder = home.path("shop").canonicalize().unwrap().display().to_string();
+        let whole = pack(claude(&folder, &[CLEAN, &"more ".repeat(5000)]).as_bytes());
+        home.write(&format!(".claude/projects/p/s1.jsonl.{end}"), &whole[..whole.len() / 2]);
+        home.write(&format!(".codex/session_index.jsonl.{end}"), &whole[..whole.len() / 2]);
+        let codex = TOOLS.iter().find(|t| t.id.starts_with("codex:")).unwrap();
+        home.write(codex.path, (codex.text)(CLEAN).replace("/w/shop", &folder));
+        let list = home.write("list.toml", RULES).display().to_string();
+        for request in [json!({"search": {"queries": ["lantern"]}}), json!({"show": {"ref": "claude:s1"}})] {
+            let mut ask = request;
+            ask["version"] = json!(1);
+            for args in [&["--only-under", folder.as_str()][..], &["--no-hidden"], &["--exclude-file", &list]] {
+                let v = home.serve(args, ask.to_string().as_bytes()).0.to_string();
+                assert!(!v.contains(".claude") && !v.contains(".codex"), "{args:?}: {v}");
             }
         }
     }

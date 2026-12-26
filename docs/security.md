@@ -251,6 +251,8 @@ Tools and backups can leave more than one copy of a conversation. The rules read
 
 threadgrep does not know a copy in a folder that is not in its config. It does not read the older JSON files of OpenCode or the history of Aider when somebody compressed them in the folder of the tool. It also does not unpack a compressed file inside a `.tar.gz`.
 
+The settings of a tool are read only as plain files: `projects.json` of Crush, and `settings.json` of Pi and Qwen Code. When somebody compressed one of them, a folder that only this file names is not searched, or the folder of its conversations is not known.
+
 ### When something cannot be read
 
 What cannot be read cannot be checked. With an exclusion list, `serve` then hides every conversation that the unread part can belong to:
