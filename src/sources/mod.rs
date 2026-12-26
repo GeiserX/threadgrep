@@ -1340,4 +1340,21 @@ pub mod testing {
             assert_eq!(cells[4], if adapter.packs() { "Yes" } else { "No" }, "{name}");
         }
     }
+
+    /// A folder can hold thousands of files. After the time limit none is listed or read.
+    #[test]
+    fn files_beside_a_transcript_are_left_when_the_time_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "Juniper Bay").unwrap();
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]";
+        let env = crate::context::Env::default();
+        let list = std::sync::Arc::new(crate::exclude::Exclusions::load(None, Some(rules), &env).unwrap());
+        for (deadline, is_read) in [(None, true), (Some(std::time::Instant::now()), false)] {
+            let ctx = Ctx::new(crate::context::Env::default(), deadline).quiet(Some(list.clone()));
+            assert_eq!(files_below("t", dir.path(), &ctx).len(), usize::from(is_read), "listed");
+            hear_file("t", &file, Spot::About, &ctx);
+            assert_eq!(!ctx.heard("a").is_empty(), is_read, "read");
+        }
+    }
 }
