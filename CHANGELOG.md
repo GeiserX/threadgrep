@@ -21,6 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- With hiding rules, `serve` could miss a conversation when a rare word carried too little weight. It now checks misses against the visible messages when it runs short of hits.
 - The exclusion list also looks at git remotes and at the title of a project in T3 Code. It checks every file in the folders of a conversation, such as the long tool results of Claude Code. The name of a file never decides that it goes unchecked.
 - The `read:` line in the results keeps `--config` and `--include-hidden`, so that the command finds the same message.
 - A link from another computer is dropped unless it has the whole form of a link that this computer uses. Until now only its first part was compared.

@@ -148,6 +148,8 @@ struct Match {
 
 /// A conversation with at least one match.
 struct Talk {
+    /// Messages left by the filters, including those with no matching words.
+    messages: u64,
     head: Head,
     matches: Vec<Match>,
     undated: u64,
@@ -461,7 +463,7 @@ impl Engine<'_> {
         }
         self.ctx.note("search", UNDATED, None, whole.undated);
         let messages: u64 = whole.counts.values().map(|c| c.1).sum();
-        let mut found = score(whole.talks, &matcher, request, messages, &whole.exact, &whole.near);
+        let mut found = score(whole.talks, &matcher, request, messages, &whole.exact, &whole.near, None);
         name_apart(&mut found, &whole.marks);
         if whole.kept.load(Ordering::Relaxed) > MAX_KEPT {
             return Err(bad(TOO_MANY.into()));
@@ -675,7 +677,12 @@ impl Engine<'_> {
             return Err(Failure::new(Code::BadRequest, TOO_MANY));
         }
         self.ctx.note("search", UNDATED, None, undated);
-        let mut found = score(passed, matcher, request, USUAL_SIZE, &exact, &near);
+        // If the queue ran out before we had enough hits, we checked every
+        // candidate. With few visible matches, USUAL_SIZE can give rare words
+        // almost the same weight as common ones. Only use the messages that
+        // passed the full check to estimate the size of the sample.
+        let sample = (count < enough && scoring.min_share > 0.0).then(|| passed.iter().map(|t| t.messages).sum());
+        let mut found = score(passed, matcher, request, USUAL_SIZE, &exact, &near, sample);
         name_apart(&mut found, &marks);
         let warnings = self.warnings();
         if !self.policy.totals {
@@ -1144,7 +1151,7 @@ impl Filter<'_> {
             head.latest = latest;
             head.mark = format!("{mark:016x}");
             head.subagent = subagent;
-            part.talks.push(Talk { head, matches, undated });
+            part.talks.push(Talk { head, matches, undated, messages: count });
         }
     }
 
@@ -1335,11 +1342,19 @@ fn score(
     messages: u64,
     exact: &[u64],
     near: &[u64],
+    sample: Option<u64>,
 ) -> Vec<Found> {
     let s = &request.scoring;
+    let retry = sample.map(|n| weights(n, exact, near, s));
     let weights = weights(messages, exact, near, s);
-    let mut scored: Vec<(Talk, Scored)> =
-        talks.into_iter().filter_map(|t| score_talk(&t, matcher, &weights, s).map(|x| (t, x))).collect();
+    let mut scored: Vec<(Talk, Scored)> = talks
+        .into_iter()
+        .filter_map(|t| {
+            // Keep the original score of every hit and the requested cutoff.
+            let hit = score_talk(&t, matcher, &weights, s).or_else(|| score_talk(&t, matcher, retry.as_deref()?, s))?;
+            Some((t, hit))
+        })
+        .collect();
     scored.sort_by(|(a, x), (b, y)| {
         y.score
             .total_cmp(&x.score)

@@ -96,3 +96,8 @@ top10 = 0.95
 top1 = 0.45
 top3 = 0.45
 top10 = 0.45
+
+[classes.long_work]
+top1 = 0.875
+top3 = 0.875
+top10 = 1.0

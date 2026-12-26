@@ -60,6 +60,11 @@ impl Home {
     }
 
     pub fn serve(&self, args: &[&str], stdin: &[u8]) -> (serde_json::Value, i32) {
+        let run = self.serve_raw(args, stdin);
+        (serde_json::from_str(&run.out).unwrap(), run.code)
+    }
+
+    pub fn serve_raw(&self, args: &[&str], stdin: &[u8]) -> Run {
         let mut child = self
             .serve_command(args)
             .stdin(Stdio::piped())
@@ -71,7 +76,7 @@ impl Home {
         let _ = child.stdin.take().unwrap().write_all(stdin);
         let run: Run = child.wait_with_output().unwrap().into();
         assert_eq!(run.out.lines().count(), 1, "{run:?}");
-        (serde_json::from_str(&run.out).unwrap(), run.code)
+        run
     }
 }
 
