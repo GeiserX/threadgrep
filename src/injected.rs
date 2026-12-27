@@ -103,7 +103,10 @@ fn command(text: &str) -> Option<(String, String)> {
         let name = between("<command-name>", "</command-name>");
         match (name, between("<command-args>", "</command-args>")) {
             // One is inside the other, so they are one text.
-            (Some(n), Some(a)) if n.start < a.end && a.start < n.end => vec![n.start.min(a.start)..n.end.max(a.end)],
+            (Some(n), Some(a)) if n.start < a.end && a.start < n.end => {
+                let both = n.start.min(a.start)..n.end.max(a.end);
+                vec![both]
+            }
             (name, args) => name.into_iter().chain(args).collect(),
         }
     } else if start.starts_with("<bash-input>") {
