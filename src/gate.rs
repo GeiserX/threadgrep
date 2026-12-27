@@ -887,8 +887,17 @@ impl<'a> Gate<'a> {
                 None,
                 Some(&mut |c, left, is_shown| {
                     // Also for a thread that is not shown, such as one without messages: the
-                    // session has its title.
-                    outer_left.insert(c.key(), left);
+                    // session has its title. Two databases can have this thread. What one
+                    // withholds stays withheld.
+                    let both = match (outer_left.get(&c.key()), left) {
+                        (None | Some(Left::All), left) => left,
+                        (Some(before), Left::All) => *before,
+                        (Some(Left::Some { title: a, folder: b }), Left::Some { title, folder }) => {
+                            Left::Some { title: *a && title, folder: *b && folder }
+                        }
+                        _ => Left::Nothing,
+                    };
+                    outer_left.insert(c.key(), both);
                     keep(job, c, left, is_shown, &mut out_convs);
                 }),
                 Some(&mut fresh_links_vec),
