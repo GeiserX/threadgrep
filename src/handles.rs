@@ -128,9 +128,14 @@ impl Direct {
     pub fn open(path: &Path) -> Result<Self> {
         // Before the lock, or all threads wait for each other at every file.
         let key = key_of(&path.metadata()?);
-        let known = waiting().by_inode.get(&key).cloned();
         #[cfg(test)]
-        tests::another_program_writes();
+        tests::another_program_acts(&tests::MOVE);
+        // The file can be gone since then, and its number can belong to another file. So a hit
+        // counts only if the path still leads there. This look is under the lock.
+        let is_there = |_: &Arc<File>| path.metadata().is_ok_and(|m| key_of(&m) == key);
+        let known = waiting().by_inode.get(&key).cloned().filter(is_there);
+        #[cfg(test)]
+        tests::another_program_acts(&tests::WRITE);
         let file = known.map_or_else(|| File::open(path).map(Arc::new), Ok)?;
         Ok(Self { file: Some(file), at: 0, may_close: false, path: path.to_owned(), is_memory: false })
     }
@@ -206,14 +211,18 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    type Act = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
     thread_local! {
-        static WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::default();
+        /// Between the look at a path and the look in the list.
+        pub(super) static MOVE: Act = Act::default();
+        /// Between the look in the list and the opening of the file.
+        pub(super) static WRITE: Act = Act::default();
     }
 
-    /// Does once what a test wants between the look at a path and the opening of the file.
-    pub(super) fn another_program_writes() {
-        if let Some(write) = WRITE.take() {
-            write();
+    /// Does once what a test wants at this moment.
+    pub(super) fn another_program_acts(now: &'static std::thread::LocalKey<Act>) {
+        if let Some(act) = now.take() {
+            act();
         }
     }
 
@@ -392,6 +401,23 @@ mod tests {
         look_at(&a);
         assert!(WRITE.take().is_none());
         assert!(!other.may_write(), "the lock was lost");
+        drop(db);
+    }
+
+    #[test]
+    fn a_kept_file_is_not_read_for_a_path_that_leads_to_another_one_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let [path, other] = ["a", "b"].map(|name| dir.path().join(name));
+        make(&path, "delete");
+        std::fs::write(&other, "another file").unwrap();
+        let db = reading(&path);
+        look_at(&path);
+        let to = path.clone();
+        MOVE.set(Some(Box::new(move || std::fs::rename(other, to).unwrap())));
+        let mut text = Vec::new();
+        Direct::open(&path).unwrap().read_to_end(&mut text).unwrap();
+        assert!(MOVE.take().is_none());
+        assert_eq!(text, b"another file");
         drop(db);
     }
 
