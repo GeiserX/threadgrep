@@ -339,6 +339,8 @@ fn in_one_transaction<T>(
             return Err("was not read to the end: the time limit passed".to_owned());
         }
         let before = stamps(path);
+        #[cfg(test)]
+        tests::another_program_writes();
         let wal = uses_wal(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData => {
                 "is not a SQLite database".to_owned()
@@ -647,9 +649,16 @@ enum TablePlan {
 pub type FileStamp = (u64, u64, u64, i128, i128);
 type BoundsKey = (PathBuf, Option<FileStamp>, Option<FileStamp>);
 type TablePlans = Vec<(String, String, TablePlan)>;
-type BoundsCache = HashMap<BoundsKey, Option<TablePlans>>;
+/// Beside each plan is the `schema_version` of the tables that it was made for.
+type BoundsCache = HashMap<BoundsKey, (i64, Option<TablePlans>)>;
 
 static BOUNDS_CACHE: LazyLock<Mutex<BoundsCache>> = LazyLock::new(Mutex::default);
+
+/// SQLite changes this number with each change of a table. Inside a transaction it is
+/// that of the snapshot.
+fn schema_version(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("pragma schema_version", [], |r| r.get(0))
+}
 
 pub fn stamps(path: &Path) -> (Option<FileStamp>, Option<FileStamp>) {
     (file_stamp(path), file_stamp(&side_file(path, "-wal")))
@@ -861,13 +870,17 @@ pub fn listen_to_many(
     let cache_key = (path.to_path_buf(), m_db, m_wal);
     let cached = BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).cloned();
     let plan = match cached {
-        Some(plans) => Ok(plans),
+        Some((_, plans)) => Ok(plans),
         None => read(path, ctx.deadline, |db| {
+            let version = schema_version(db)?;
             let mut plans: TablePlans = Vec::new();
             for Table { name, columns, through, .. } in tables_about(db, owners)? {
                 if through.is_some() {
                     if stamps(path) == (cache_key.1, cache_key.2) {
-                        BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key.clone(), None);
+                        BOUNDS_CACHE
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(cache_key.clone(), (version, None));
                     }
                     return Ok(None);
                 }
@@ -877,7 +890,10 @@ pub fn listen_to_many(
                 }
             }
             if !ctx.expired() && stamps(path) == (cache_key.1, cache_key.2) {
-                BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key.clone(), Some(plans.clone()));
+                BOUNDS_CACHE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key.clone(), (version, Some(plans.clone())));
             }
             Ok(Some(plans))
         }),
@@ -1186,15 +1202,21 @@ fn listen_many_on(
 
     let cache_key = (path.to_path_buf(), before_stamp.0, before_stamp.1);
     let cached = BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).cloned();
+    // The stamps are older than the snapshot. A plan of older tables would miss a new one.
+    let version = schema_version(db)?;
+    let cached = cached.filter(|(of, _)| *of == version && stamps(path) == before_stamp);
     let plans = match cached {
-        Some(Some(plans)) => plans,
-        Some(None) => return Ok(None),
+        Some((_, Some(plans))) => plans,
+        Some((_, None)) => return Ok(None),
         None => {
             let mut plans: TablePlans = Vec::new();
             for Table { name, columns, through, .. } in tables_about(db, owners)? {
                 if through.is_some() {
                     if stamps(path) == before_stamp {
-                        BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key.clone(), None);
+                        BOUNDS_CACHE
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(cache_key.clone(), (version, None));
                     }
                     return Ok(None);
                 }
@@ -1204,7 +1226,10 @@ fn listen_many_on(
                 }
             }
             if !ctx.expired() && stamps(path) == before_stamp {
-                BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key.clone(), Some(plans.clone()));
+                BOUNDS_CACHE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key.clone(), (version, Some(plans.clone())));
             }
             plans
         }
@@ -1882,6 +1907,17 @@ mod tests {
     use crate::context::Env;
     use std::sync::Arc;
 
+    thread_local! {
+        static WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::default();
+    }
+
+    /// Does once what a test wants between the stamps of a file and its snapshot.
+    pub(super) fn another_program_writes() {
+        if let Some(write) = WRITE.take() {
+            write();
+        }
+    }
+
     fn count(path: &Path) -> Result<i64, String> {
         read(path, None, |db| db.query_row("select count(*) from t", [], |r| r.get(0)))
     }
@@ -2193,14 +2229,17 @@ mod tests {
         let stale_key = (path.clone(), file_stamp(&path), file_stamp(&side_file(&path, "-wal")));
         BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(
             stale_key,
-            Some(vec![
-                (
-                    "unidx".into(),
-                    "thread".into(),
-                    TablePlan::Scan(Some(RowNumbers { name: "_rowid_", first: Some(1), last: Some(2) })),
-                ),
-                ("idxed".into(), "thread".into(), TablePlan::Indexed),
-            ]),
+            (
+                schema_version(&db).unwrap(),
+                Some(vec![
+                    (
+                        "unidx".into(),
+                        "thread".into(),
+                        TablePlan::Scan(Some(RowNumbers { name: "_rowid_", first: Some(1), last: Some(2) })),
+                    ),
+                    ("idxed".into(), "thread".into(), TablePlan::Indexed),
+                ]),
+            ),
         );
 
         let second = ctx.one();
@@ -2768,6 +2807,53 @@ mod tests {
                     "{first}, {second}, {ids:?}"
                 );
             }
+        }
+    }
+
+    /// A plan of older tables does not name a table that came later.
+    #[test]
+    fn a_plan_from_before_the_snapshot_does_not_count() {
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        let list = Arc::new(crate::exclude::Exclusions::load(None, Some(rules), &Env::default()).unwrap());
+        let owners = Owners { main: &[("main", "id")], columns: &["thread"], messages: &[], through: &[] };
+        let more = "create table more(thread text, body text); insert into more values('c1', 'Juniper Bay');";
+        let new = |path: &Path, sql: &str| {
+            let db = Connection::open(path).unwrap();
+            db.execute_batch("create table main(id text primary key); insert into main values('c1'), ('c2');").unwrap();
+            db.execute_batch(sql).unwrap();
+        };
+        for case in ["another table", "the same stamps", "the same schema version"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, next) = (dir.path().join("live.sqlite"), dir.path().join("next.sqlite"));
+            new(&path, "create table wool(body text);");
+            new(&next, more);
+            let hidden = || {
+                let ctx = Ctx::new(Env::default(), None).quiet(Some(list.clone()));
+                listen_and_read_many("t", &path, &owners, &["c1", "c2"], &ctx, |_, _| Ok(())).unwrap();
+                ctx.surely_hidden()
+            };
+            assert!(hidden().is_empty());
+            let key = |(db, wal)| (path.clone(), db, wal);
+            let old = BOUNDS_CACHE.lock().unwrap()[&key(stamps(&path))].clone();
+            let at = path.clone();
+            match case {
+                "another table" => WRITE.set(Some(Box::new(move || {
+                    Connection::open(at).unwrap().execute_batch(more).unwrap();
+                }))),
+                // The clock of the file system did not move between two changes.
+                "the same stamps" => {
+                    Connection::open(at).unwrap().execute_batch(more).unwrap();
+                    BOUNDS_CACHE.lock().unwrap().insert(key(stamps(&path)), old);
+                }
+                // A copy is written over the file.
+                _ => WRITE.set(Some(Box::new(move || {
+                    let version = |path| schema_version(&Connection::open(path).unwrap()).unwrap();
+                    assert_eq!(version(&at), version(&next));
+                    std::fs::write(at, std::fs::read(next).unwrap()).unwrap();
+                }))),
+            }
+            assert_eq!(hidden(), ["c1"], "{case}");
+            assert!(WRITE.take().is_none());
         }
     }
 
