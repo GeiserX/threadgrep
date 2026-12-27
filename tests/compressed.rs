@@ -244,6 +244,37 @@ fn a_file_and_its_compressed_copy_are_one_conversation() {
 }
 
 /// With two compressed copies, the later one is shown.
+/// Beside a file, a link with the name of a copy can lead back to that file. It is no copy.
+#[test]
+fn a_link_to_the_same_file_hides_no_conversation() {
+    let packed = |end: &str, text: &str| match end {
+        "" => text.as_bytes().to_vec(),
+        end => PACKS.iter().find(|(e, _)| end.ends_with(e)).unwrap().1(text.as_bytes()),
+    };
+    let mut wrong = Vec::new();
+    // Cline does not find its files beside such a link yet, as in 0.1.0.
+    for tool in TOOLS.iter().filter(|tool| !tool.id.starts_with("cline")) {
+        for (end, link) in [(".gz", ""), (".zst", ""), (".gz", ".zst"), (".zst", ".gz"), ("", ".gz"), ("", ".zst")] {
+            let home = Home::new();
+            let path = format!("{}{end}", tool.path);
+            let file = home.write(&path, packed(end, &(tool.text)(CLEAN)));
+            std::os::unix::fs::symlink(file.file_name().unwrap(), home.path(&format!("{}{link}", tool.path))).unwrap();
+            let shown = home.run(&["show", tool.id]).out.matches(CLEAN).count();
+            let (plain, got) = (home.json(&["lantern"]), asked(&home, NOBODY));
+            let found = plain["conversations"].as_array().unwrap().len();
+            if (found, got.as_slice(), shown > 0) != (1, &[tool.id.to_owned()][..], true) {
+                wrong.push(format!("{path}, link {link:?}: {found} {got:?} {shown}"));
+            }
+            home.write(&path, packed(end, &(tool.text)(NAMED)));
+            let got = asked(&home, RULES);
+            if !got.is_empty() {
+                wrong.push(format!("{path}, link {link:?}, with the word: {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn the_newest_of_two_compressed_copies_is_shown() {
     for (first, second) in [("zst", "gz"), ("gz", "zst")] {
@@ -722,6 +753,25 @@ fn a_copy_beside_the_target_of_a_link_counts_only_when_it_is_read() {
             v["conversations"].as_array().unwrap().iter().map(|c| c["ref"].as_str().unwrap()).collect();
         found.sort();
         assert_eq!(found, all, "{what}: {v:#}");
+    }
+}
+
+/// A link that leads back to the compressed file itself is no newer copy of it.
+#[test]
+fn a_link_to_the_same_file_takes_nothing_from_a_custom_source() {
+    use std::os::unix::fs::symlink;
+    let said = |id: &str| json!({"id": id, "who": "me", "text": "a kettle"});
+    for (end, other) in [(".gz", ""), (".gz", ".zst"), (".zst", ""), (".zst", ".gz")] {
+        let home = Home::new();
+        home.config(
+            "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nroles = { user = [\"me\"] }\nfields = { id = \"id\", role = \"who\", text = \"text\" }\n",
+        );
+        let text = lines(&[said("a"), said("b")]);
+        let packed = if end == ".gz" { gzip(text.as_bytes()) } else { zstd::encode_all(text.as_bytes(), 3).unwrap() };
+        home.write(&format!("notes/f.jsonl{end}"), packed);
+        symlink(format!("f.jsonl{end}"), home.path(&format!("notes/f.jsonl{other}"))).unwrap();
+        let v = home.json(&["kettle"]);
+        assert_eq!(v["conversations"].as_array().unwrap().len(), 2, "{end} {other}: {v:#}");
     }
 }
 

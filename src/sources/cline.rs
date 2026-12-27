@@ -246,6 +246,8 @@ struct Item<'a> {
 struct About {
     title: Option<String>,
     folder: Option<String>,
+    /// It has a folder that cannot be read.
+    lost_folder: bool,
     parent: Option<String>,
     root: Option<String>,
 }
@@ -256,6 +258,7 @@ impl From<&Item<'_>> for About {
         Self {
             title: full(item.task),
             folder: full(item.cwd_on_task_initialization).or_else(|| full(item.workspace)),
+            lost_folder: json::is_odd(item.cwd_on_task_initialization) || json::is_odd(item.workspace),
             parent: full(item.parent_task_id),
             root: full(item.root_task_id),
         }
@@ -272,6 +275,7 @@ impl About {
         let mut found = Self::default();
         for about in all {
             about.folder.iter().for_each(|folder| c.add_folder(folder));
+            c.lost_folder |= about.lost_folder;
             about.root.iter().for_each(|root| c.relate(root));
             c.titles.extend(about.title.clone());
             found.title = found.title.or(about.title);

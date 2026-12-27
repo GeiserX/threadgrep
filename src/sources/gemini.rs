@@ -342,9 +342,11 @@ fn session(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn Fn
     c.titles = s.titles;
     c.subagent = subagent;
     c.parent = parent.map(|p| format!("{}:{p}", family.id));
-    let folders = project(unit).map(|p| folders(family, p, s.hash.as_deref(), ctx)).unwrap_or_default();
+    let project = project(unit);
+    let folders = project.map(|p| folders(family, p, s.hash.as_deref(), ctx)).unwrap_or_default();
     folders.iter().for_each(|f| c.add_folder(f));
     s.directories.iter().for_each(|d| c.add_folder(d));
+    c.lost_folder = is_unexplained(project, s.hash.as_deref(), &c.folders);
     c.messages = s.entries.into_iter().flat_map(|e| e.messages).collect();
     sink(c);
 }
@@ -630,7 +632,9 @@ pub(super) const LOGS: &str = "logs";
 /// The sessions that the plain list has, for a compressed one beside it.
 fn in_plain_list(unit: &Unit, ctx: &Ctx) -> HashSet<String> {
     let path = super::plain(&unit.path);
-    let bytes = if path == unit.path { None } else { read_capped(&path, ctx.max_line, ctx.guard()).ok().flatten() };
+    // The plain name can be a link that leads back to the compressed file.
+    let is_same = path.canonicalize().is_ok_and(|real| real == unit.path);
+    let bytes = if is_same { None } else { read_capped(&path, ctx.max_line, ctx.guard()).ok().flatten() };
     let list = bytes.and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok()).unwrap_or_default();
     list.iter().filter_map(|entry| Some(entry.get("sessionId")?.as_str()?.to_owned())).collect()
 }
@@ -682,6 +686,7 @@ fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversati
         let mut c = Conversation::new(family.id, id);
         c.gone = twice;
         folders.iter().for_each(|f| c.add_folder(f));
+        c.lost_folder = is_unexplained(Some(project), None, &folders);
         c.messages = messages;
         c.no_resume = true;
         sink(c);
@@ -713,6 +718,7 @@ fn checkpoint(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn
     // `/chat resume <name>` opens it, inside the tool.
     c.no_resume = true;
     folders.iter().for_each(|f| c.add_folder(f));
+    c.lost_folder = is_unexplained(unit.path.parent(), None, &folders);
     let mut bad = 0;
     for (i, turn) in turns.into_iter().enumerate() {
         let Ok(mut t) = serde_json::from_str::<Turn>(turn.get()) else {
@@ -803,6 +809,18 @@ fn project(unit: &Unit) -> Option<&Path> {
     unit.path.ancestors().find(|a| a.file_name().is_some_and(|n| n == "chats"))?.parent()
 }
 
+/// Whether it can be the hash of a folder. The name of a project is one or a short name.
+fn is_hash(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Nobody can turn a hash back. So the name of a project or the hash in its session names an
+/// unknown folder when it is the hash of none of these.
+fn is_unexplained(project: Option<&Path>, hash: Option<&str>, folders: &[String]) -> bool {
+    let name = project.and_then(Path::file_name).and_then(|n| n.to_str());
+    name.into_iter().chain(hash).any(|hash| is_hash(hash) && !folders.iter().any(|f| sha256(f) == hash))
+}
+
 /// The folder that holds `tmp`.
 fn home_of(project: &Path) -> Option<&Path> {
     project.parent()?.parent()
@@ -856,8 +874,7 @@ fn look_up(family: &Family, project: &Path, hash: Option<&str>, is_ruled: bool) 
     let near = &homes[0];
     let has_gap = homes.iter().any(|all| all.has_gap || is_ruled && all.is_strange);
     // The hash of a folder that is known is no doubt, whatever a damaged list says.
-    let is_hash = name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
-    let is_sure = if is_hash {
+    let is_sure = if is_hash(&name) {
         !has_gap || homes.iter().flat_map(|all| &all.all).any(|k| k.hash == name)
     } else {
         !near.damaged.contains(&None) && !(is_ruled && near.is_strange)

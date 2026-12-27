@@ -13,6 +13,11 @@ pub fn string(raw: Raw) -> Option<String> {
     cow(raw).map(Cow::into_owned)
 }
 
+/// True for a value that is there and is no text.
+pub fn is_odd(raw: Raw) -> bool {
+    raw.is_some() && cow(raw).is_none()
+}
+
 pub fn cow(raw: Raw<'_>) -> Option<Cow<'_, str>> {
     let text = raw?.get();
     // The common case has no escapes and needs no copy.

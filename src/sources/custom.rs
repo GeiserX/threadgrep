@@ -177,7 +177,9 @@ impl CustomSource {
         if !self.looks_beside() || !is_compressed(&unit.path) {
             return out;
         }
-        let is_read = |path: &Path| path.canonicalize().is_ok_and(|p| p.is_file() && unit.listed.contains(&p));
+        // A link beside the file can lead back to it.
+        let is_read =
+            |path: &Path| path.canonicalize().is_ok_and(|p| p != unit.path && p.is_file() && unit.listed.contains(&p));
         let rank = |path: &Path| (!is_compressed(path), path.metadata().and_then(|m| m.modified()).ok());
         for path in copies(&plain(&unit.path)) {
             if path != unit.path && is_read(&path) && (rank(&path), &path) > (rank(&unit.path), &unit.path) {

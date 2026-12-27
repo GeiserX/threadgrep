@@ -309,6 +309,8 @@ impl Adapter for Kimi {
         c.parent = place.parent.map(|p| format!("{ID}:{p}"));
         let folders = place.project.and_then(|p| folders_of(&p, ctx)).unwrap_or_default();
         folders.iter().for_each(|path| c.add_folder(path));
+        // The further folders of a session can hide it. They do not tell where it ran.
+        c.lost_folder = folders.is_empty();
         if let Some(session) = &place.session {
             describe(&mut c, session, folder, ctx);
         }

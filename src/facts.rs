@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Raise it when the meaning of anything in the file changes.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 /// A file that changed so short ago can change again with the same time.
 const SETTLED: i128 = 2_000_000_000;
 
@@ -51,6 +51,7 @@ struct Fact {
     aliases: Vec<String>,
     family: Vec<String>,
     gone: bool,
+    lost_folder: bool,
     /// Earliest and latest message timestamps in UTC milliseconds, for skipping
     /// out-of-range files in `survey` without storing any text.
     earliest: Option<i64>,
@@ -75,6 +76,7 @@ impl Fact {
             family,
             gone,
             no_folder: _,
+            lost_folder,
             no_resume: _,
             vars: _,
             messages: _,
@@ -90,6 +92,7 @@ impl Fact {
             aliases: aliases.clone(),
             family: family.clone(),
             gone: *gone,
+            lost_folder: *lost_folder,
             earliest,
             latest,
         }
@@ -107,6 +110,7 @@ impl Fact {
             aliases: self.aliases,
             family: self.family,
             gone: self.gone,
+            lost_folder: self.lost_folder,
             ..Conversation::new(source, self.id)
         };
         (c, earliest, latest)

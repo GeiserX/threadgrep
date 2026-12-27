@@ -1165,7 +1165,7 @@ impl Exclusions {
         if heard.parts.is_empty() {
             return true;
         }
-        let places = self.places(&c.folders);
+        let places = self.places(c.sure_folders());
         let known: Vec<&str> =
             c.title.iter().chain(&c.titles).map(String::as_str).chain(titles.iter().copied()).collect();
         // Some tools give their messages other names than the number of a line.
@@ -1214,7 +1214,7 @@ impl Exclusions {
     /// Removes what the rules hide. `titles` are titles from other records,
     /// and `files` is every path that leads to the file.
     pub fn apply(&self, c: &mut Conversation, titles: &[&str], files: &[PathBuf]) -> Left {
-        let places = self.places(&c.folders);
+        let places = self.places(c.sure_folders());
         if !self.folders.0.is_empty() && places.as_ref().is_none_or(|p| p.iter().any(|p| self.folders.may_have(p))) {
             return Left::Nothing;
         }

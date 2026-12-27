@@ -65,6 +65,8 @@ pub struct Conversation {
     /// Nobody knows in which of these folders it ran, so none is shown. The rules look at
     /// all of them.
     pub no_folder: bool,
+    /// It recorded one more folder, and nobody knows which one.
+    pub lost_folder: bool,
     pub archived: bool,
     pub subagent: bool,
     /// Another program started it, although a person can have typed in it.
@@ -114,6 +116,12 @@ impl Conversation {
     /// Gives it another title and remembers the one before.
     pub fn retitle(&mut self, title: Option<String>) {
         self.titles.extend(std::mem::replace(&mut self.title, title));
+    }
+
+    /// The folders for a rule. Empty when one of them is not known, because a rule cannot
+    /// allow that one.
+    pub fn sure_folders(&self) -> &[String] {
+        if self.lost_folder { &[] } else { &self.folders }
     }
 
     /// Records a working folder once.
