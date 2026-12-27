@@ -225,7 +225,7 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
          from sessions s {join} {all} join messages m on m.session_id = s.id \
          where (?1 or not {subagent}) and (?2 is null or s.id = ?2) \
          order by s.rowid, s.id, \
-                  case when m.created_timestamp > 10000000000 then m.created_timestamp / 1000 \
+                  case when m.created_timestamp > 10000000000 then m.created_timestamp / 1000.0 \
                        else m.created_timestamp end, m.id"
     );
     let mut stmt = db.prepare(&query)?;

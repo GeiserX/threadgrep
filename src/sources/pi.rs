@@ -13,6 +13,7 @@ use super::{Adapter, Ask, Unit, folder_in, records, settings, stem};
 use crate::context::{Ctx, Env};
 use crate::injected;
 use crate::json::{self, Raw};
+use crate::lines::{Guard, Line, Lines};
 use crate::model::{Conversation, Message, Role};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -147,7 +148,13 @@ impl Adapter for Pi {
     }
 
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
-        id_in(&stem(&unit.path)).is_none_or(|own| own == id)
+        // A copy can keep the old name with a new id inside. A pack goes by its name.
+        let inside = || {
+            let mut lines = Lines::open(&unit.path, 1 << 20, Guard { deadline: None, max_unpacked: 1 << 20 }).ok()?;
+            let Ok(Some(Line::Text { bytes, .. })) = lines.next_line() else { return None };
+            json::with_record(bytes, |text| json::string(serde_json::from_str::<Record>(text).ok()?.id))
+        };
+        id_in(&stem(&unit.path)).is_none_or(|own| own == id || unit.pack.is_none() && inside().is_some_and(|i| i == id))
     }
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {

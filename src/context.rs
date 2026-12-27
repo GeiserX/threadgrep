@@ -44,7 +44,7 @@ impl Env {
     pub fn expand(&self, path: &str) -> PathBuf {
         match path.strip_prefix('~') {
             Some("") => self.home.clone(),
-            Some(rest) if rest.starts_with('/') => self.home.join(&rest[1..]),
+            Some(rest) if rest.starts_with('/') => self.home.join(rest.trim_start_matches('/')),
             _ => PathBuf::from(path),
         }
     }

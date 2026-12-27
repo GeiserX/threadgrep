@@ -478,3 +478,121 @@ fn a_word_is_allowed_only_when_every_project_of_crush_is() {
         }
     }
 }
+
+/// A root in the config can have two slashes, start with a pattern, or be one of two
+/// links to one folder, each with a pattern of its own.
+#[test]
+fn unusual_roots_are_searched() {
+    let home = Home::new();
+    let talk = |id: &str| {
+        lines(&[
+            json!({"type": "session", "version": 3, "id": id, "cwd": "/w/shop"}),
+            json!({"type": "message", "id": "a", "timestamp": "2030-01-02T10:00:00Z", "message": {"role": "user", "content": "a lantern"}}),
+        ])
+    };
+    home.write("chat-one/foo.jsonl", talk("foo"));
+    home.write("chat-one/bar.jsonl", talk("bar"));
+    symlink(home.path("chat-one"), home.path("a")).unwrap();
+    symlink(home.path("chat-one"), home.path("b")).unwrap();
+    let mut wrong = vec![];
+    for (roots, files) in [
+        ("\"~//chat-one\"", ""),
+        ("\"~///chat-*\"", ""),
+        ("\"chat-*\"", ""),
+        ("\"./chat-*\"", ""),
+        ("\"~/a\", \"~/b\"", ""),
+        ("\"~\"", "files = [\"a/foo.jsonl\", \"b/bar.jsonl\"]"),
+    ] {
+        home.config(&format!("[sources.pi]\ndefault_roots = false\nroots = [{roots}]\n{files}\n"));
+        let run = home.run(&["--json", "lantern"]);
+        let v: Value = serde_json::from_str(&run.out).unwrap_or_else(|_| panic!("{run:?}"));
+        let mut found: Vec<&str> =
+            v["conversations"].as_array().unwrap().iter().map(|c| c["ref"].as_str().unwrap()).collect();
+        found.sort();
+        if found != ["pi:bar", "pi:foo"] {
+            wrong.push(format!("{roots} {files}: {found:?} {}", run.err));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The name of a Pi file can have another id than the session in it.
+#[test]
+fn pi_shows_a_session_by_the_id_in_its_file() {
+    let home = Home::new();
+    let talk = lines(&[
+        json!({"type": "session", "version": 3, "id": "inside", "cwd": "/w/shop"}),
+        json!({"type": "message", "id": "a", "timestamp": "2030-01-02T10:00:00Z", "message": {"role": "user", "content": "a lantern"}}),
+    ]);
+    home.write(".pi/agent/sessions/--w-shop--/2030-01-02T10-00-00-000Z_outside.jsonl", talk);
+    assert!(home.run(&["lantern"]).out.contains("pi:inside"));
+    let run = home.run(&["show", "pi:inside"]);
+    assert!(run.code == 0 && run.out.contains("a lantern"), "{run:?}");
+    assert_ne!(home.run(&["show", "pi:outside"]).code, 0);
+}
+
+/// Aider writes no JSON, so what looks like half an emoji there is what somebody typed.
+#[test]
+fn an_escape_in_the_history_of_aider_stays() {
+    let home = Home::new();
+    home.write(
+        "w/.aider.chat.history.md",
+        "\n# aider chat started at 2030-01-02 10:00:00\n\n#### a lantern \\ud83d here  \n",
+    );
+    home.config("[sources.aider]\nroots = [\"~/w\"]\n");
+    let run = home.run(&["lantern"]);
+    assert!(run.out.contains("lantern \\ud83d here"), "{run:?}");
+}
+
+/// Nobody writes into a pipe with the name of a list, so to open it would take forever.
+#[test]
+fn a_pipe_with_the_name_of_a_list_does_not_block() {
+    let home = Home::new();
+    let talk = lines(&[
+        json!({"type": "session_meta", "payload": {"id": ID, "cwd": "/w/shop"}}),
+        json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "a lantern"}]}}),
+    ]);
+    home.write(&format!(".codex/sessions/2030/01/02/rollout-2030-01-02T10-00-00-{ID}.jsonl"), talk);
+    home.claude("s1", "/w/shop", &["a lantern"]);
+    let pipe = home.path(".codex/session_index.jsonl");
+    assert!(std::process::Command::new("mkfifo").arg(pipe).status().unwrap().success());
+    let start = std::time::Instant::now();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_threadgrep"))
+        .arg("lantern")
+        .env_clear()
+        .env("HOME", home.path(""))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if start.elapsed().as_secs() > 20 {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(status.and_then(|s| s.code()), Some(0));
+}
+
+/// Goose has the time of a message in milliseconds, and its ids can be in another order.
+#[test]
+fn messages_of_goose_in_one_second_keep_their_order() {
+    let home = Home::new();
+    let sql = "create table sessions(id text primary key, name text, description text, working_dir text);
+        create table messages(id integer primary key, session_id text, role text, content_json text, created_timestamp integer);
+        insert into sessions values('s1', 'Cart', '', '/w/shop');
+        insert into messages values(1, 's1', 'user', '[{\"type\":\"text\",\"text\":\"second lantern\"}]', 1893578400900);
+        insert into messages values(2, 's1', 'user', '[{\"type\":\"text\",\"text\":\"first lantern\"}]', 1893578400100);";
+    rusqlite::Connection::open(home.write(".local/share/goose/sessions/sessions.db", ""))
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+    let run = home.run(&["show", "goose:s1"]);
+    let at = |text: &str| run.out.find(text).unwrap_or_else(|| panic!("{run:?}"));
+    assert!(at("first lantern") < at("second lantern"), "{run:?}");
+}

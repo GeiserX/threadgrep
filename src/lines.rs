@@ -87,10 +87,11 @@ pub enum Line<'a> {
 /// Opens a file, choosing the decompressor from its first bytes and not from
 /// its name, so that a renamed file still reads.
 pub fn open(path: &Path, guard: Guard) -> io::Result<Box<dyn BufRead + Send>> {
-    let mut file = File::open(path)?;
-    if !file.metadata()?.is_file() {
+    // Asked first, because to open a pipe waits until somebody writes into it.
+    if !path.metadata()?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
+    let mut file = File::open(path)?;
     let mut magic = [0u8; 4];
     let mut have = 0;
     while have < 4 {

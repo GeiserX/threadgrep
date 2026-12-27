@@ -639,7 +639,9 @@ impl Configured {
             let pattern = part.as_os_str().to_string_lossy();
             let mut next = Vec::new();
             for folder in &out {
-                let names = std::fs::read_dir(folder)
+                // A relative root counts from the folder where the command runs.
+                let from = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+                let names = std::fs::read_dir(from)
                     .and_then(|entries| entries.map(|e| Ok(e?.file_name())).collect::<std::io::Result<Vec<_>>>());
                 match names {
                     Ok(names) => next.extend(
@@ -1172,6 +1174,8 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
             return ctx.warn(source, format!("a file cannot be read: {}", lines::why(&e)), path);
         }
     };
+    // Aider writes plain text, and there an escape is what somebody typed.
+    let is_json = plain(&unit.path).extension().is_none_or(|end| end != "md");
     let (mut bad, mut long, mut half) = (0, 0, 0);
     let mut is_empty = true;
     loop {
@@ -1192,7 +1196,12 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
             Ok(Some(Line::TooLong { .. })) => long += 1,
             Ok(Some(Line::Text { number, bytes, ended })) => {
                 is_empty &= bytes.trim_ascii().is_empty();
-                match crate::json::with_record(bytes, |text| each(number, text)) {
+                let read = if is_json {
+                    crate::json::with_record(bytes, |text| each(number, text))
+                } else {
+                    each(number, &String::from_utf8_lossy(bytes))
+                };
+                match read {
                     Some(true) => {}
                     Some(false) => break,
                     None if ended => bad += 1,
