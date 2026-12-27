@@ -126,7 +126,9 @@ pub struct Direct {
 
 impl Direct {
     pub fn open(path: &Path) -> Result<Self> {
-        let known = waiting().by_inode.get(&key_of(&path.metadata()?)).cloned();
+        // Before the lock, or all threads wait for each other at every file.
+        let key = key_of(&path.metadata()?);
+        let known = waiting().by_inode.get(&key).cloned();
         #[cfg(test)]
         tests::another_program_writes();
         let file = known.map_or_else(|| File::open(path).map(Arc::new), Ok)?;
