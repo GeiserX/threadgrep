@@ -49,6 +49,7 @@ If you only search on your own computer, or let nobody else use `serve`, the lea
 - A pipe with the name of a transcript is reported. Until now it was skipped without a word.
 - A session of Cline that continues an old task shows the messages from before, also when the folder of that task is there but empty.
 - A search in a large T3 Code database reads several threads at the same time.
+- Checking a large family of conversations in a database reads upcoming rows ahead of the check, so the disk stays busy while the single check runs.
 - A root such as `~//data`, or one that starts with a pattern, such as `chat-*`, is searched.
 - `show` finds a session of Pi whose file name has another id than the session in it.
 - An escape such as `\ud83d` that somebody typed in Aider is shown as it is.
