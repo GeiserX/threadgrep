@@ -61,6 +61,11 @@ struct Matcher {
     snippet_chars: usize,
 }
 
+/// A bad wording is wrong on every computer, so it is a mistake in the command.
+pub fn check(request: &SearchRequest) -> Result<(), String> {
+    Matcher::new(request).map(|_| ())
+}
+
 impl Matcher {
     fn new(request: &SearchRequest) -> Result<Self, String> {
         let s = &request.scoring;

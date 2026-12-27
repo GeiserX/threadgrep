@@ -190,7 +190,8 @@ fn exchange(mut command: Command, body: &[u8], deadline: Instant, max: usize) ->
         }
     };
     // stdout is closed. Give ssh a moment to say how it ended.
-    let end = Instant::now() + Duration::from_secs(2);
+    let left = |most: u64| deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(most));
+    let end = Instant::now() + left(2);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -203,7 +204,7 @@ fn exchange(mut command: Command, body: &[u8], deadline: Instant, max: usize) ->
         }
     };
     let Some(line) = bytes.split(|b| *b == b'\n').rev().find(|l| l.first() == Some(&b'{')) else {
-        let errors = erx.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+        let errors = erx.recv_timeout(left(1)).unwrap_or_default();
         let errors = String::from_utf8_lossy(&errors);
         let last = errors.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(str::to_owned);
         return Err(match (last, status.and_then(|s| s.code())) {
