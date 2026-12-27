@@ -221,7 +221,7 @@ Name the file with `--exclude-file` in the forced command, or with `exclude_file
 - If one record of a conversation is hidden, its copies in other tools, its subagents and the conversation that started it are hidden too. A fork and its origin also hide each other, as far as [the tool records the origin](#forks).
 - Conversations that nobody sees any more still count: deleted threads, and threads without a message. If a rule hides one of them, the conversations that belong to it are hidden too.
 - A word is looked for in everything that the tool stored: thinking, tool text, injected text, attachments and fields that threadgrep does not know. The caller does not get these texts. `hidden_text = false` at the top of the file switches this off.
-- threadgrep searches and ranks first. Then it reads everything that is stored about the best conversations and about all that belongs to them. If a rule hides one of them, the next one takes its place. So the time follows the amount of messages, and tool text adds little. On a Mac with 12 cores, a request with a word rule took 9 seconds. The store had 37 GB, of which 0.8 GB were messages.
+- threadgrep searches and ranks first. Then it reads everything that is stored about the best conversations and about all that belongs to them. If a rule hides one of them, the next one takes its place. So the time follows the amount of messages and the size of the conversations that it checks before it answers. In a very large T3 Code database, such a request can be slow.
 - With `hide = "messages"`, a message is also hidden when an attachment, a reminder, a linked pull request or a tool result that was recorded with it contains the word. A database row that names only the conversation does not count with `hide = "messages"`. Its text is never shown, and the conversation stays visible. If such rows must count, use a rule without `hide = "messages"`.
 - A title rule counts for every title that a conversation had, as far as the tool keeps the old ones.
 - A `roots` rule counts for the path in the config, for every link on the way, and for the real place of the file.
@@ -361,7 +361,7 @@ A conversation records the folders that it ran in. threadgrep follows symlinks a
 - The caller can see everything that the rules allow, passwords in those conversations included.
 - A caller can keep the computer busy for `max_seconds` per request, and can send many requests.
 - The files that hold the conversations belong to the user who runs `serve`. Whoever can change those files can also change the folders that they record.
-- With `--no-hidden`, only the record of T3 Code tells that T3 Code or another agent wrote a turn. If the thread was deleted, or T3 Code no longer has that record, later answers can show the text of the turn from the session file of the tool.
+- With `--no-hidden`, only the record of T3 Code tells that T3 Code or another agent wrote a turn. Later answers can show the text of the turn from the session file of the tool when the thread was deleted, when T3 Code no longer has that record, or when the database with the record is missing or damaged.
 
 ## The other direction
 
