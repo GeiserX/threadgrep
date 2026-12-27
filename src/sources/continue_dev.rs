@@ -234,7 +234,8 @@ fn in_list(path: &Path, id: &str, ctx: &Ctx) -> Vec<Entry> {
             (known, whole)
         });
         let Some((known, whole)) = known.as_deref() else { continue };
-        if !whole && !known.contains_key(id) {
+        // With a rule, what cannot be read can be about any conversation.
+        if !whole && (ctx.is_ruled || !known.contains_key(id)) {
             ctx.warn(ID, "sessions.json is damaged, so messages may have no time", Some(&list));
         }
         found.extend(known.get(id).map(|all| all.hear(ctx)).unwrap_or_default());

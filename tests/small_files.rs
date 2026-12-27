@@ -774,3 +774,46 @@ fn the_last_entry_of_a_list_is_shown_and_all_count() {
     assert!(!is_shown(&home, "folders = [\"/w/shut\"]\n", &[], "cline:1893578400000"));
     assert!(!is_shown(&home, "titles = [\"*Cedar*\"]\n", &[], "continue:s1"));
 }
+
+/// Part of a shared list has a shape that no version is known to write. Nobody can tell
+/// which conversation it is about, so with a rule it hides. Without one it says nothing.
+#[test]
+fn an_unknown_shape_in_a_shared_list_hides_only_with_a_rule() {
+    let odd = json!({"key": "x", "at": "/w/shut"});
+    let cases = [
+        ("cline taskHistory.json", json!([item(GOOD), odd])),
+        ("continue sessions.json", json!([{"sessionId": "s1", "title": "Cart"}, odd])),
+        ("gemini projects.json", json!({"projects": {"/w/open": "g", "/w/shut": {"name": "g"}}})),
+        ("gemini projects.json", json!({"projects": [odd]})),
+        ("gemini projects.json", json!({"folders": {"/w/shut": "g"}})),
+        ("qwen projects.json", json!({"folders": {"/w/shut": "g"}})),
+        ("kimi kimi.json", json!({"work_dirs": [odd]})),
+        ("kimi kimi.json", json!({"work_dirs": {"/w/shut": "local"}})),
+        ("kimi kimi.json", json!({"folders": [odd]})),
+    ];
+    let mut wrong = Vec::new();
+    for (name, list) in cases {
+        let row = ROWS.iter().find(|r| r.name == name).unwrap();
+        for end in ["", ".gz"] {
+            let home = store(row, &[], GOOD);
+            home.write(&format!("{}{end}", (row.path)(GOOD)), pack(end, &list.to_string()));
+            if is_shown(&home, NOBODY, &[], row.id) {
+                wrong.push(format!("{name}{end} {list}: SHOWN"));
+            }
+            let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+            let (v, _) = home.serve(&[], ask.as_bytes());
+            assert!(v.to_string().contains(row.id), "{name}{end} {list}: {v:#}");
+            assert!(!v.to_string().contains("shape") && !v.to_string().contains("damaged"), "{name}{end}: {v:#}");
+        }
+        // A list without an entry is not one of another version.
+        for list in ["{}", "[]"] {
+            let home = store(row, &[], GOOD);
+            let is_object = !matches!(name, "cline taskHistory.json" | "continue sessions.json");
+            if is_object == (list == "{}") {
+                home.write(&(row.path)(GOOD), list);
+                assert!(is_shown(&home, NOBODY, &[], row.id), "{name} {list}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -201,9 +201,22 @@ fn folders_of(project: &Path, ctx: &Ctx) -> Option<Vec<String>> {
     let hash = name.rsplit('_').next()?;
     let known: Vec<_> =
         copies(&sessions.parent()?.join("kimi.json")).iter().filter_map(|path| object(path, ctx)).collect();
-    let paths = known.iter().filter_map(|k| k.get("work_dirs")?.as_array()).flatten();
-    let paths = paths.filter_map(|d| d.get("path")?.as_str());
-    Some(paths.filter(|p| md5(p.as_bytes()) == hash).map(str::to_owned).collect())
+    let paths: Vec<Option<&str>> = known.iter().flat_map(paths_in).collect();
+    let found: Vec<_> = paths.iter().flatten().filter(|p| md5(p.as_bytes()) == hash).map(|p| (*p).to_owned()).collect();
+    // Without a rule, a list of another version is no reason for a warning.
+    if ctx.is_ruled && found.is_empty() && paths.contains(&None) {
+        ctx.warn(ID, "the list of working folders has an unknown shape, so a folder is missing", Some(project));
+    }
+    Some(found)
+}
+
+/// The working folders in the list, and `None` for each part of another shape.
+fn paths_in(list: &Value) -> Vec<Option<&str>> {
+    match list.get("work_dirs") {
+        Some(Value::Array(all)) => all.iter().map(|d| d.get("path")?.as_str()).collect(),
+        None if list.as_object().is_some_and(|l| l.is_empty()) => vec![],
+        _ => vec![None],
+    }
 }
 
 impl Adapter for Kimi {

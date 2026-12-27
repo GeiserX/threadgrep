@@ -813,6 +813,8 @@ struct Folders {
     all: Vec<Known>,
     /// Some place for them could not be read.
     has_gap: bool,
+    /// A list is valid and has another shape. It only counts with a rule.
+    is_strange: bool,
     /// The projects for which a copy of a file could not be read. It can name another
     /// folder than the one that is known. `None` stands for every project.
     damaged: HashSet<Option<String>>,
@@ -830,7 +832,7 @@ thread_local! {
 /// A hash cannot be turned back, so it is compared with the hashes of all folders that
 /// the tool wrote down.
 fn folders(family: &Family, project: &Path, hash: Option<&str>, ctx: &Ctx) -> Vec<String> {
-    let (found, is_whole) = look_up(family, project, hash);
+    let (found, is_whole) = look_up(family, project, hash, ctx.is_ruled);
     if !is_whole {
         ctx.warn(family.id, "a list of working folders cannot be read, so a folder is missing", Some(project));
     }
@@ -838,24 +840,24 @@ fn folders(family: &Family, project: &Path, hash: Option<&str>, ctx: &Ctx) -> Ve
 }
 
 /// The folders, and false when something that could not be read can name another one.
-fn look_up(family: &Family, project: &Path, hash: Option<&str>) -> (Vec<String>, bool) {
+fn look_up(family: &Family, project: &Path, hash: Option<&str>, is_ruled: bool) -> (Vec<String>, bool) {
     let (Some(name), Some(home)) = (project.file_name(), home_of(project)) else { return (vec![], true) };
     let name = name.to_string_lossy().into_owned();
-    let near = known(family, home);
-    let is_whole = !near.damaged.contains(&None) && !near.damaged.contains(&Some(name.clone()));
+    let homes = std::iter::once(home).chain(family.homes.iter().map(PathBuf::as_path));
+    let homes: Vec<Rc<Folders>> = homes.map(|home| known(family, home)).collect();
+    let near = &homes[0];
+    let has_gap = homes.iter().any(|all| all.has_gap || is_ruled && all.is_strange);
+    let is_sure = !near.damaged.contains(&None) && !(is_ruled && near.is_strange);
+    let is_whole = is_sure && !near.damaged.contains(&Some(name.clone()));
     let of = |is: &dyn Fn(&Known) -> bool, all: &Folders| -> Vec<String> {
         all.all.iter().filter(|k| is(k)).map(|k| k.folder.clone()).collect()
     };
-    let mut found = of(&|k| k.name.as_ref() == Some(&name), &near);
-    let mut has_gap = near.has_gap;
+    let mut found = of(&|k| k.name.as_ref() == Some(&name), near);
     // A session can also have the hash of another folder than its project has now.
-    for home in std::iter::once(home).chain(family.homes.iter().map(PathBuf::as_path)) {
-        let all = known(family, home);
-        found.extend(of(&|k| k.hash == name || hash == Some(&*k.hash), &all));
-        has_gap |= all.has_gap;
-    }
-    let is_whole = is_whole && !(found.is_empty() && has_gap);
-    (found, is_whole)
+    homes.iter().for_each(|all| found.extend(of(&|k| k.hash == name || hash == Some(&*k.hash), all)));
+    let is_lost = |hash: &str| !homes.iter().flat_map(|all| &all.all).any(|k| k.hash == hash);
+    let has_doubt = found.is_empty() || is_ruled && hash.is_some_and(is_lost);
+    (found, is_whole && !(has_doubt && has_gap))
 }
 
 /// Every copy of a small file, the plain one first, and whether all could be read.
@@ -908,9 +910,15 @@ fn known(family: &Family, home: &Path) -> Rc<Folders> {
         }
         maps
     };
+    let mut is_strange = false;
     for mut map in objects("projects.json", false) {
-        if let Some(Value::Object(map)) = map.remove("projects") {
-            found.extend(map.into_iter().map(|(folder, name)| (name.as_str().map(str::to_owned), folder)));
+        match map.remove("projects") {
+            Some(Value::Object(map)) => {
+                is_strange |= map.values().any(|name| !name.is_string());
+                found.extend(map.into_iter().map(|(folder, name)| (name.as_str().map(str::to_owned), folder)));
+            }
+            None if map.is_empty() => {}
+            _ => is_strange = true,
         }
     }
     let trusted = objects("trustedFolders.json", true);
@@ -918,6 +926,7 @@ fn known(family: &Family, home: &Path) -> Rc<Folders> {
     found.extend((family.folders)(home, &mut is_whole).into_iter().map(|f| (None, f)));
     found.retain(|(_, folder)| !folder.is_empty());
     out.has_gap |= !is_whole;
+    out.is_strange = is_strange;
     out.all = found.into_iter().map(|(name, folder)| Known { name, hash: sha256(&folder), folder }).collect();
     let all = Rc::new(out);
     KNOWN.with_borrow_mut(|k| k.insert(key, all.clone()));
