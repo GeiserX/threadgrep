@@ -29,6 +29,7 @@ Run `threadgrep --source notes "cart empty"`, then `threadgrep show 'notes:first
 - A field is a path into the line. `a.b` goes into an object, and `a[].b` takes `b` from each item of a list and joins the texts.
 - `text` and `role` are required. `id`, `title`, `folder` and `time` are optional.
 - Without `id`, each file is one conversation, and its name is the path below the root without the ending.
+- With `id`, a compressed file beside the plain one adds only the conversations that the plain file does not have. When both are compressed, the newer file counts.
 - `time` can be an ISO 8601 text, or a number of seconds, milliseconds, microseconds or nanoseconds since 1970.
 - `only` reads just the lines whose field has one of the listed values.
 - `files` selects the files below each root. The default is every `.jsonl`, `.jsonl.zst` and `.jsonl.gz` file.

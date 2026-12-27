@@ -1,17 +1,18 @@
 //! A source that exists only in the config: JSON lines with field paths, or a
 //! SQLite database with one read-only query.
 
-use super::{Adapter, Ask, Unit, records_of_many, stem};
+use super::{Adapter, Ask, Unit, copies, is_compressed, plain, records_of_many, stem};
 use crate::config::{Custom, Kind};
 use crate::context::{Ctx, Env};
 use crate::db;
 use crate::exclude::Spot;
+use crate::glob;
 use crate::injected;
 use crate::json;
 use crate::model::{Conversation, Message, Role};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 pub struct CustomSource {
     id: String,
@@ -155,7 +156,36 @@ impl CustomSource {
             // A line that cannot be read does not say to which one it belongs.
             ctx.lose_source(&self.id);
         }
-        all.list.into_iter().for_each(sink);
+        let newer = self.in_newer_copies(unit, ctx);
+        for mut c in all.list {
+            c.gone = newer.contains(&c.id);
+            if !c.gone || !ctx.may_skip_copies() {
+                sink(c);
+            }
+        }
+    }
+
+    /// The conversations that a newer copy of a compressed file has: the plain file, or one
+    /// that was compressed later. A file with one conversation has no need of this.
+    fn in_newer_copies(&self, unit: &Unit, ctx: &Ctx) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let root = unit.root.canonicalize().unwrap_or_else(|_| unit.root.clone());
+        if self.config.fields.id.is_none() || !is_compressed(&unit.path) || root.is_file() {
+            return out;
+        }
+        let files = self.files();
+        let is_read = |path: &Path| {
+            let below = path.strip_prefix(&root).unwrap_or(path).to_string_lossy();
+            let is_in = |patterns: &[String]| patterns.iter().any(|p| glob::matches(p, &below));
+            path.is_file() && is_in(&files) && !is_in(&self.config.exclude_files)
+        };
+        let rank = |path: &Path| (!is_compressed(path), path.metadata().and_then(|m| m.modified()).ok());
+        for path in copies(&plain(&unit.path)) {
+            if path != unit.path && is_read(&path) && (rank(&path), &path) > (rank(&unit.path), &unit.path) {
+                self.read_jsonl(&Unit { path, ..unit.clone() }, &ctx.survey(), &mut |c| _ = out.insert(c.id));
+            }
+        }
+        out
     }
 
     fn read_sqlite(&self, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {

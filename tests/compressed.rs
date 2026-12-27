@@ -609,6 +609,63 @@ fn a_compressed_file_of_a_custom_source_can_have_other_conversations() {
     }
 }
 
+/// With an id in each record, each conversation has one state: the plain file, or else the
+/// copy that was compressed last. What only an older state says is not found, and hides.
+#[test]
+fn an_older_state_of_a_conversation_of_a_custom_source_is_not_found() {
+    let said = |id: &str, text: &str| json!({"id": id, "who": "me", "text": text});
+    let old = lines(&[said("a", "a kettle"), said("b", "a kettle"), said("c", "a kettle")]);
+    let new = lines(&[said("a", "a teapot"), said("b", "a teapot and a kettle")]);
+    let word = "[[terms]]\nwords = [\"kettle\"]\n";
+    let messages = "[[terms]]\nwords = [\"kettle\"]\nhide = \"messages\"\n";
+    for (newer, older, more) in [
+        ("", ".gz", ""),
+        ("", ".zst", ""),
+        (".gz", ".zst", ""),
+        (".zst", ".gz", ""),
+        ("", ".gz", "files = [\"*.jsonl\", \"*.gz\"]\n"),
+        // The newer file is not read, so the other one is the only state.
+        (".zst", ".gz", "exclude_files = [\"*.jsonl.zst\"]\n"),
+        ("", ".gz", "files = [\"*.jsonl.gz\"]\n"),
+    ] {
+        let home = Home::new();
+        home.config(&format!(
+            "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nroles = {{ user = [\"me\"] }}\nfields = {{ id = \"id\", role = \"who\", text = \"text\" }}\n{more}"
+        ));
+        let write = |end: &str, text: &str| {
+            let packed = match end {
+                ".gz" => gzip(text.as_bytes()),
+                ".zst" => zstd::encode_all(text.as_bytes(), 3).unwrap(),
+                _ => text.as_bytes().to_vec(),
+            };
+            home.write(&format!("notes/talk.jsonl{end}"), packed)
+        };
+        let file = std::fs::File::options().append(true).open(write(older, &old)).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+        write(newer, &new);
+        let refs = |word: &str| -> Vec<String> {
+            let v = home.json(&[word]);
+            let mut all: Vec<String> =
+                v["conversations"].as_array().unwrap().iter().map(|c| c["ref"].as_str().unwrap().to_owned()).collect();
+            all.sort();
+            all
+        };
+        let is_alone = more.contains("exclude") || more.contains("[\"*.jsonl.gz\"]");
+        let all: &[&str] = if is_alone { &["notes:a", "notes:b", "notes:c"] } else { &["notes:b", "notes:c"] };
+        assert_eq!(refs("kettle"), all, "{newer:?} {older:?} {more}");
+        if !is_alone {
+            assert_eq!(refs("teapot"), ["notes:a", "notes:b"], "{newer:?} {older:?} {more}");
+            for rules in [word, messages] {
+                home.write("list.toml", rules);
+                let list = home.path("list.toml").display().to_string();
+                let ask = json!({"version": 1, "search": {"queries": ["teapot"]}}).to_string();
+                let (v, _) = home.serve(&["--exclude-file", &list], ask.as_bytes());
+                assert_eq!(v["search"]["conversations"], json!([]), "{newer:?} {older:?} {more} {rules}: {v:#}");
+            }
+        }
+    }
+}
+
 /// The command must name the file that was found.
 #[test]
 fn two_spaces_in_a_path_stay_in_the_command() {
