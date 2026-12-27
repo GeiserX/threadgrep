@@ -354,6 +354,7 @@ mod tests {
             changed: 0,
             pack: None,
             files: [].into(),
+            listed: Default::default(),
         };
         assert!(Aider.may_hold(&unit, &format!("{}-start", project(&unit))));
         assert!(!Aider.may_hold(&unit, "shop-2030-01-02T10-00-00"));

@@ -17,7 +17,6 @@ use super::{Adapter, Ask, Unit, copies, names_in, side_file, stem};
 use crate::context::{Ctx, Env};
 use crate::db;
 use crate::exclude::Spot;
-use crate::glob;
 use crate::injected;
 use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
@@ -27,11 +26,7 @@ use serde::de::IgnoredAny;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Default)]
-pub struct OpenCode {
-    files: Vec<String>,
-    exclude: Vec<String>,
-}
+pub struct OpenCode;
 
 const ID: &str = "opencode";
 
@@ -68,8 +63,8 @@ impl Adapter for OpenCode {
         is_json(&unit.path).then(|| stem(&unit.path))
     }
 
-    fn set_files(&mut self, files: &[String], exclude: &[String]) {
-        (self.files, self.exclude) = (files.to_vec(), exclude.to_vec());
+    fn looks_beside(&self) -> bool {
+        true
     }
 
     /// Every message has a folder for its parts.
@@ -102,7 +97,7 @@ impl Adapter for OpenCode {
             database(db, ask, ctx, &mut found)?;
             unit.path
                 .parent()
-                .map_or(Ok(()), |data| leave_to_files(db, data, ask, ctx, &mut found.all, |f| self.reads(f)))
+                .map_or(Ok(()), |data| leave_to_files(db, data, ask, ctx, &mut found.all, |f| unit.listed.contains(f)))
         });
         if let Err(why) = result {
             ctx.warn(ID, format!("the database {why}"), path);
@@ -113,18 +108,6 @@ impl Adapter for OpenCode {
         ctx.note(ID, "records in the database are damaged and were skipped", path, found.bad);
         ctx.note(ID, "messages have an unknown kind and were skipped", path, found.unknown);
         found.all.into_iter().for_each(sink);
-    }
-}
-
-impl OpenCode {
-    /// False for a file that the config leaves out. The path starts at the data folder.
-    fn reads(&self, path: &Path) -> bool {
-        let is_in = |patterns: &[String], path: &Path| {
-            let names = [path, &super::plain(path)].map(|p| p.to_string_lossy().into_owned());
-            patterns.iter().any(|p| names.iter().any(|name| glob::matches(p, name)))
-        };
-        let is_out = path.ancestors().any(|p| is_in(&self.exclude, p));
-        !is_out && (self.files.is_empty() || self.files.iter().any(|p| glob::matches(p, &path.to_string_lossy())))
     }
 }
 
@@ -785,7 +768,7 @@ fn sessions_in_files(data: &Path, ask: &Ask, ctx: &Ctx, reads: impl Fn(&Path) ->
                 Some(id) => copies(&folder.join(format!("{id}.json"))).into(),
                 None => names_in(ID, &folder, ctx).iter().map(|name| folder.join(name)).collect(),
             };
-            let is_read = |f: &&PathBuf| is_json(f) && f.is_file() && f.strip_prefix(data).is_ok_and(&reads);
+            let is_read = |f: &&PathBuf| is_json(f) && f.canonicalize().is_ok_and(|f| f.is_file() && reads(&f));
             out.extend(files.iter().filter(is_read).map(|f| stem(f)));
         }
     }
@@ -959,7 +942,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = make(&dir.path().join("opencode.db"), &[FIRST]);
         fill_v1(&db);
-        let (got, warnings) = read_root(&OpenCode::default(), dir.path(), &Ask::default());
+        let (got, warnings) = read_root(&OpenCode, dir.path(), &Ask::default());
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(got.len(), 1);
         assert_eq!(visible(&got[0]), SAID);
@@ -969,15 +952,15 @@ mod tests {
         assert_eq!((got[0].messages[1].key.as_str(), got[0].messages[1].time), ("msg_2", Some(T + 1000)));
 
         db.execute_batch("update session set time_archived = 5").unwrap();
-        let (got, _) = read_root(&OpenCode::default(), dir.path(), &all());
+        let (got, _) = read_root(&OpenCode, dir.path(), &all());
         assert_eq!(hidden(&got[0]), V1_HIDDEN);
         assert!(got[0].archived && got[1].subagent);
         assert_eq!((got[1].parent.as_deref(), got[1].title.as_deref()), (Some("opencode:ses_1"), None));
 
         let late = Ask { since: Some(T + 5000), ..Ask::default() };
-        assert!(read_root(&OpenCode::default(), dir.path(), &late).0[0].messages.is_empty());
+        assert!(read_root(&OpenCode, dir.path(), &late).0[0].messages.is_empty());
         let one = Ask { id: Some("ses_2".into()), ..Ask::default() };
-        assert_eq!(visible(&read_root(&OpenCode::default(), dir.path(), &one).0[0]), ["User: Look at the carts"]);
+        assert_eq!(visible(&read_root(&OpenCode, dir.path(), &one).0[0]), ["User: Look at the carts"]);
     }
 
     /// Fills the tables of version 2. The assistant's words are in the part
@@ -1034,7 +1017,7 @@ mod tests {
             // The name of a test channel.
             let db = make(&dir.path().join("opencode-next.db"), schema);
             fill_v2(&db, sessions, parts);
-            let (got, warnings) = read_root(&OpenCode::default(), dir.path(), &all());
+            let (got, warnings) = read_root(&OpenCode, dir.path(), &all());
             assert!(warnings.is_empty(), "{warnings:?}");
             let want = ["User: Where do tomatoes go?", "Assistant: In the south bed.", "User: ls beds"];
             assert_eq!(visible(&got[0]), want);
@@ -1052,7 +1035,7 @@ mod tests {
             assert_eq!(got[0].folders, ["/work/shop", "/work/garden"]);
             assert_eq!(got[0].messages[0].time, Some(T));
             assert_eq!((got[1].subagent, got[1].parent.as_deref()), (true, Some("opencode:ses_1")));
-            let (got, _) = read_root(&OpenCode::default(), dir.path(), &Ask::default());
+            let (got, _) = read_root(&OpenCode, dir.path(), &Ask::default());
             assert_eq!((got.len(), got[0].messages.len()), (1, 3));
         }
     }
@@ -1077,7 +1060,7 @@ mod tests {
         session_row(&db, "session_v2", "a", None, "New", T);
         projected_row(&db, "a", "msg_new", "user", 0, r#"{"text":"converted"}"#);
         let said = || {
-            let (got, warnings) = read_root(&OpenCode::default(), dir.path(), &Ask::default());
+            let (got, warnings) = read_root(&OpenCode, dir.path(), &Ask::default());
             assert!(warnings.is_empty(), "{warnings:?}");
             got.iter()
                 .map(|c| format!("{} {}", c.title.as_deref().unwrap_or(""), visible(c).join(" ")))
@@ -1106,7 +1089,7 @@ mod tests {
         projected_row(&other, "ses_7", "m1", "user", 0, r#"{"text":"Which bed?"}"#);
         projected_row(&other, "ses_7", "m2", "hologram", 1, "{}");
         projected_row(&other, "ses_7", "m3", "user", 2, "nothing");
-        let (got, warnings) = read_root(&OpenCode::default(), dir.path(), &Ask::default());
+        let (got, warnings) = read_root(&OpenCode, dir.path(), &Ask::default());
         assert_eq!(visible(&got[0]), SAID);
         assert_eq!(visible(&got[1]), ["User: Which bed?"]);
         assert_eq!(
@@ -1130,7 +1113,7 @@ mod tests {
         for schema in strange {
             let dir = tempfile::tempdir().unwrap();
             make(&dir.path().join("opencode.db"), schema);
-            let (_, warnings) = read_root(&OpenCode::default(), dir.path(), &Ask::default());
+            let (_, warnings) = read_root(&OpenCode, dir.path(), &Ask::default());
             assert_eq!(warnings, ["1 the database has an unknown layout, probably from another version"], "{schema:?}");
         }
     }
@@ -1149,7 +1132,7 @@ mod tests {
 
     fn read_json(files: &[(String, String)], ask: &Ask) -> (Vec<Conversation>, Vec<String>) {
         let files: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (n.as_str(), d.as_bytes())).collect();
-        read_files(&OpenCode::default(), &files, ask)
+        read_files(&OpenCode, &files, ask)
     }
 
     #[test]
@@ -1220,10 +1203,10 @@ mod tests {
             std::fs::write(path, data).unwrap();
         }
         let db = make(&dir.path().join("opencode.db"), &[FIRST]);
-        assert_eq!(visible(&read_root(&OpenCode::default(), dir.path(), &Ask::default()).0[0]), SAID);
+        assert_eq!(visible(&read_root(&OpenCode, dir.path(), &Ask::default()).0[0]), SAID);
         fill_v1(&db);
         db.execute_batch("update session set time_archived = 5").unwrap();
-        let (got, _) = read_root(&OpenCode::default(), dir.path(), &Ask::default());
+        let (got, _) = read_root(&OpenCode, dir.path(), &Ask::default());
         assert_eq!((got.len(), got[0].archived), (1, true));
     }
 
@@ -1241,7 +1224,7 @@ mod tests {
 
     #[test]
     fn damage_is_survived() {
-        survives_damage(&OpenCode::default(), "storage/session/p1/ses_1.json", SESSION_FILE.as_bytes());
+        survives_damage(&OpenCode, "storage/session/p1/ses_1.json", SESSION_FILE.as_bytes());
         // The helper writes one file. Here the damage is in one of several.
         let good = json_files();
         for i in 1..good.len() {
@@ -1260,7 +1243,7 @@ mod tests {
             home: "/home/me".into(),
             vars: vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
         };
-        let roots = |vars: &[(&str, &str)]| OpenCode::default().default_roots(&env(vars));
+        let roots = |vars: &[(&str, &str)]| OpenCode.default_roots(&env(vars));
         assert_eq!(roots(&[]), [PathBuf::from("/home/me/.local/share/opencode")]);
         assert_eq!(roots(&[("OPENCODE_DB", ":memory:")]).len(), 1);
         let got = roots(&[("XDG_DATA_HOME", "/x"), ("OPENCODE_DB", "mine.db")]);
@@ -1281,7 +1264,7 @@ mod tests {
         db.execute("update part set data = '{\"type\":\"file\",\"filename\":\"juniper_bay.md\"}' where id = 'pb'", [])
             .unwrap();
         db.execute("update message set data = 'no json' where id = 'mc'", []).unwrap();
-        let (heard, lost) = listen_to(&OpenCode::default(), dir.path());
+        let (heard, lost) = listen_to(&OpenCode, dir.path());
         assert_eq!(heard, ["a", "b"]);
         assert!(!lost.unit && lost.names.iter().eq(["opencode:c"]), "{lost:?}");
     }

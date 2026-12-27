@@ -860,6 +860,7 @@ mod tests {
             changed: 0,
             pack: None,
             files: [].into(),
+            listed: Default::default(),
         };
         assert!(Kimi.may_hold(&unit(shop("/context.jsonl")), "s1"));
         assert!(!Kimi.may_hold(&unit(shop("/context.jsonl")), "s2"));

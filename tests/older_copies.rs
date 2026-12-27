@@ -585,6 +585,100 @@ fn a_row_of_opencode_is_shown_when_the_files_are_left_out() {
     }
 }
 
+/// The patterns count from the root in the config, which can lie above the data folder.
+#[test]
+fn the_patterns_for_opencode_count_from_the_root() {
+    const DB: &str = "\"work/opencode*.db\"";
+    const JSON: &str = "\"work/storage/session/*/*.json\", \"work/project/*/storage/session/info/*.json\"";
+    let row = |folder: &str| {
+        let sql = format!(
+            "create table session(id text primary key, parent_id text, directory text, title text,
+               time_created integer, time_updated integer, time_archived integer);
+             create table session_message(id text primary key, session_id text, type text, time_created integer, data text);
+             insert into session values('s1', null, '{folder}', 'Cart', 1, 1, null);"
+        );
+        database("opencode.db", &sql).remove(0).1
+    };
+    let mut wrong = Vec::new();
+    for is_first in [false, true] {
+        for (config, has_messages) in [
+            (format!("roots = [\"~/stores\"]\nfiles = [{DB}, {JSON}]"), true),
+            ("roots = [\"~/stores\"]\nfiles = [\"**/opencode*.db\", \"**/*1.json\"]".to_owned(), true),
+            ("roots = [\"~/stores/work\"]".to_owned(), true),
+            ("roots = [\"~/stores/*\"]".to_owned(), true),
+            (format!("roots = [\"~/stores\"]\nfiles = [{DB}]"), false),
+            // This names nothing below the root.
+            (
+                format!("roots = [\"~/stores\"]\nfiles = [{DB}, {JSON}]\nexclude_files = [\"storage\", \"project\"]"),
+                true,
+            ),
+            (
+                format!(
+                    "roots = [\"~/stores\"]\nfiles = [{DB}, {JSON}]\nexclude_files = [\"work/storage\", \"work/project\"]"
+                ),
+                false,
+            ),
+        ] {
+            for (own, other) in [("shop", "shop"), ("shop", "bank")] {
+                let home = Home::new();
+                home.config(&format!("[sources.t3code]\nenabled = false\n[sources.opencode]\n{config}\n"));
+                for name in ["shop/readme", "bank/readme"] {
+                    home.write(name, "");
+                }
+                let at = |name: &str| home.path(name).canonicalize().unwrap().display().to_string();
+                for (path, bytes) in opencode_files(&at(own), SAID, is_first) {
+                    home.write(&path.replace(OPENCODE, "stores/work"), bytes);
+                }
+                // Only the row names the second folder.
+                home.write("stores/work/opencode.db", row(&at(other)));
+                let mut judge = |what: &str, got: usize, want: usize| {
+                    if got != want {
+                        wrong.push(format!("{is_first} {other} {what}: {got}, not {want}: {config}"));
+                    }
+                };
+                let run = home.run(&["show", "opencode:s1"]);
+                judge("show fails", usize::from(run.code != 0), 0);
+                judge("show", run.out.matches(SAID).count(), usize::from(has_messages));
+                let found = &home.json(&["lantern"])["conversations"];
+                judge("search", found.as_array().unwrap().len(), usize::from(has_messages));
+                judge("name", usize::from(!has_messages || found[0]["ref"] == "opencode:s1"), 1);
+                let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+                let list = home.write("bank.toml", format!("folders = [\"{}\"]\n", at("bank"))).display().to_string();
+                let is_shown = usize::from(has_messages && other == "shop");
+                for flags in [&["--exclude-file", &list][..], &["--only-under", &at("shop")]] {
+                    for strict in [&[][..], &["--strict"]] {
+                        let v = home.serve(&[flags, strict].concat(), ask.as_bytes()).0;
+                        let got = v["search"]["conversations"].as_array().map_or(9, Vec::len);
+                        judge(&format!("{} {strict:?}", flags[0]), got, is_shown);
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A variable can name the database, which is then a root of its own beside the files.
+#[test]
+fn a_database_of_opencode_with_another_name_leaves_the_messages_to_the_files() {
+    let sql = "create table session(id text primary key, parent_id text, directory text, title text,
+                 time_created integer, time_updated integer, time_archived integer);
+               create table session_message(id text primary key, session_id text, type text, time_created integer, data text);
+               insert into session values('s1', null, '/w/shop', 'Cart', 1, 1, null);";
+    for (config, has_messages) in [("", true), ("exclude_files = [\"storage\", \"project\"]", false)] {
+        for is_first in [false, true] {
+            let home = Home::new();
+            home.config(&format!("[sources.opencode]\n{config}\n"));
+            opencode_files("/w/shop", SAID, is_first).iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+            home.write(&format!("{OPENCODE}/own.db"), &database("own.db", sql)[0].1);
+            let run = home.command(&["show", "opencode:s1"]).env("OPENCODE_DB", "own.db").output().unwrap();
+            let out = String::from_utf8_lossy(&run.stdout);
+            let got = (run.status.code(), out.matches(SAID).count());
+            assert_eq!(got, (Some(0), usize::from(has_messages)), "{is_first} {config}: {out}");
+        }
+    }
+}
+
 /// Only the row of a session tells that it is a subagent. Its messages are only in the files.
 #[test]
 fn a_subagent_that_only_the_database_knows_is_left_out() {

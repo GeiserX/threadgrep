@@ -1584,6 +1584,7 @@ mod tests {
             changed,
             pack: None,
             files: [].into(),
+            listed: Default::default(),
         };
         let since = 100 * time::DAY_MS;
         for adapter in sources::builtin() {

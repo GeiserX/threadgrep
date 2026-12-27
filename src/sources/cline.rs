@@ -1353,6 +1353,7 @@ mod tests {
             changed: 0,
             pack: None,
             files: [].into(),
+            listed: Default::default(),
         };
         let session = unit("/r/sessions/s/s.messages.json");
         assert!(Cline.may_hold(&session, "s") && !Cline.may_hold(&session, "t") && !Cline.may_hold(&session, "ts"));
