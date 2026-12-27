@@ -585,6 +585,32 @@ fn a_row_of_opencode_is_shown_when_the_files_are_left_out() {
     }
 }
 
+/// Beside a file, a link with the name of a copy can lead back to that file. It is no copy.
+#[test]
+fn a_link_to_the_same_file_of_opencode_hides_nothing() {
+    for is_first in [false, true] {
+        for (end, link) in [(".gz", ""), (".zst", ""), (".gz", ".zst"), (".zst", ".gz"), ("", ".gz"), ("", ".zst")] {
+            let home = Home::new();
+            for (path, bytes) in opencode_files("/w/shop", SAID, is_first) {
+                let packed = match end {
+                    ".gz" => gzip(&bytes),
+                    ".zst" => zstd::encode_all(&bytes[..], 3).unwrap(),
+                    _ => bytes,
+                };
+                let file = home.write(&format!("{path}{end}"), packed);
+                std::os::unix::fs::symlink(file.file_name().unwrap(), home.path(&format!("{path}{link}"))).unwrap();
+            }
+            let word = home.write("word.toml", "[[terms]]\nwords = [\"Maple Bay\"]\n").display().to_string();
+            let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+            let v = home.serve(&["--exclude-file", &word], ask.as_bytes()).0;
+            let found = home.json(&["lantern"])["conversations"].as_array().unwrap().len();
+            let shown = home.run(&["show", "opencode:s1"]).out.matches(SAID).count();
+            let served = v["search"]["conversations"].as_array().map_or(9, Vec::len);
+            assert_eq!((found, served, shown), (1, 1, 1), "{is_first} {end:?} {link:?}: {v:#}");
+        }
+    }
+}
+
 /// The config leaves out the database, so the JSON files are all there is. What the database
 /// says about the session can still hide it.
 #[test]

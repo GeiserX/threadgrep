@@ -244,6 +244,37 @@ fn a_file_and_its_compressed_copy_are_one_conversation() {
 }
 
 /// With two compressed copies, the later one is shown.
+/// Beside a file, a link with the name of a copy can lead back to that file. It is no copy.
+#[test]
+fn a_link_to_the_same_file_hides_no_conversation() {
+    let packed = |end: &str, text: &str| match end {
+        "" => text.as_bytes().to_vec(),
+        end => PACKS.iter().find(|(e, _)| end.ends_with(e)).unwrap().1(text.as_bytes()),
+    };
+    let mut wrong = Vec::new();
+    // Cline does not find its files beside such a link yet, as in 0.1.0.
+    for tool in TOOLS.iter().filter(|tool| !tool.id.starts_with("cline")) {
+        for (end, link) in [(".gz", ""), (".zst", ""), (".gz", ".zst"), (".zst", ".gz"), ("", ".gz"), ("", ".zst")] {
+            let home = Home::new();
+            let path = format!("{}{end}", tool.path);
+            let file = home.write(&path, packed(end, &(tool.text)(CLEAN)));
+            std::os::unix::fs::symlink(file.file_name().unwrap(), home.path(&format!("{}{link}", tool.path))).unwrap();
+            let shown = home.run(&["show", tool.id]).out.matches(CLEAN).count();
+            let (plain, got) = (home.json(&["lantern"]), asked(&home, NOBODY));
+            let found = plain["conversations"].as_array().unwrap().len();
+            if (found, got.as_slice(), shown > 0) != (1, &[tool.id.to_owned()][..], true) {
+                wrong.push(format!("{path}, link {link:?}: {found} {got:?} {shown}"));
+            }
+            home.write(&path, packed(end, &(tool.text)(NAMED)));
+            let got = asked(&home, RULES);
+            if !got.is_empty() {
+                wrong.push(format!("{path}, link {link:?}, with the word: {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn the_newest_of_two_compressed_copies_is_shown() {
     for (first, second) in [("zst", "gz"), ("gz", "zst")] {

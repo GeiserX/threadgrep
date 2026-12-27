@@ -635,7 +635,9 @@ pub(super) const LOGS: &str = "logs";
 /// The sessions that the plain list has, for a compressed one beside it.
 fn in_plain_list(unit: &Unit, ctx: &Ctx) -> HashSet<String> {
     let path = super::plain(&unit.path);
-    let bytes = if path == unit.path { None } else { read_capped(&path, ctx.max_line, ctx.guard()).ok().flatten() };
+    // The plain name can be a link that leads back to the compressed file.
+    let is_same = path.canonicalize().is_ok_and(|real| real == unit.path);
+    let bytes = if is_same { None } else { read_capped(&path, ctx.max_line, ctx.guard()).ok().flatten() };
     let list = bytes.and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok()).unwrap_or_default();
     list.iter().filter_map(|entry| Some(entry.get("sessionId")?.as_str()?.to_owned())).collect()
 }
