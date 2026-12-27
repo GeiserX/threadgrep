@@ -2149,6 +2149,8 @@ mod tests {
             (r"(\bqxv|zzzz\b)", "éqxvzzzz", true),
             // An empty match at the end of an empty hit.
             (r"(?-u:\b)\B", "aé", true),
+            // The hit is empty, and the match there is as long as it can be.
+            (r"(?-u:\b)(?:\B|xy\b)", " xy", true),
             (r"\b(?:qxv(?:-+)?){2}\b", "é qxvqxv", true),
             (r"\bqxv\b", "qxv qxvé", true),
             (r"\bqxv\b", "éqxv qxv", true),
