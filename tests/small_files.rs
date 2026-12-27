@@ -817,3 +817,30 @@ fn an_unknown_shape_in_a_shared_list_hides_only_with_a_rule() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The oldest layout names a folder by the hash of its path. When a list that can be read
+/// has a folder with that hash, no damaged list can name another one.
+#[test]
+fn a_folder_with_a_known_hash_is_not_in_doubt() {
+    const ID: &str = "11111111-aaaa-4bbb-8ccc-000000000001";
+    for tool in ["gemini", "qwen"] {
+        for (project, trusted, shown) in [
+            (SHA[0].1, "/w/open", true),
+            // The hash is of a folder that no list names.
+            (SHA[0].1, "/w/else", false),
+            // A short name comes from the damaged list.
+            ("g", "/w/open", false),
+        ] {
+            for harm in ["{\"projects\": {\"/w/op", "[]"] {
+                let home = Home::new();
+                let folder = format!(".{tool}");
+                home.write(&format!("{folder}/tmp/{project}/logs.json"), gemini_like(&folder).remove(0).1);
+                home.write(&format!("{folder}/trustedFolders.json"), json!({trusted: "TRUST_FOLDER"}).to_string());
+                home.write(&format!("{folder}/projects.json"), harm);
+                let id = format!("{tool}:{ID}");
+                assert_eq!(is_shown(&home, NOBODY, &[], &id), shown, "{tool} {project} {trusted} {harm}");
+                assert!(!is_shown(&home, "folders = [\"/w/open\"]\n", &[], &id), "{tool} {project} {trusted} {harm}");
+            }
+        }
+    }
+}

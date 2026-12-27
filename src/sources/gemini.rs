@@ -847,7 +847,13 @@ fn look_up(family: &Family, project: &Path, hash: Option<&str>, is_ruled: bool) 
     let homes: Vec<Rc<Folders>> = homes.map(|home| known(family, home)).collect();
     let near = &homes[0];
     let has_gap = homes.iter().any(|all| all.has_gap || is_ruled && all.is_strange);
-    let is_sure = !near.damaged.contains(&None) && !(is_ruled && near.is_strange);
+    // The hash of a folder that is known is no doubt, whatever a damaged list says.
+    let is_hash = name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
+    let is_sure = if is_hash {
+        !has_gap || homes.iter().flat_map(|all| &all.all).any(|k| k.hash == name)
+    } else {
+        !near.damaged.contains(&None) && !(is_ruled && near.is_strange)
+    };
     let is_whole = is_sure && !near.damaged.contains(&Some(name.clone()));
     let of = |is: &dyn Fn(&Known) -> bool, all: &Folders| -> Vec<String> {
         all.all.iter().filter(|k| is(k)).map(|k| k.folder.clone()).collect()
