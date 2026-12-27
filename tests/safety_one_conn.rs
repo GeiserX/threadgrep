@@ -667,7 +667,7 @@ fn replaced_database_inode_is_never_reused_from_last() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "helper writer for the test of one transaction"]
 fn external_writer_process() {
     let mode = std::env::var("TG_SINGLE_MODE").unwrap();
     let source = std::env::var("TG_SINGLE_SOURCE").unwrap();
