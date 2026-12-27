@@ -269,6 +269,8 @@ When it is not known which conversations a folder or a file holds, the answer wa
 
 Some parts of a database, such as its tool calls, are read only for conversations that match the request. If such a part cannot be read, these conversations are left out without a warning. A warning would tell the caller that something hidden matches. Run `threadgrep sources` on the serving computer to see which file it is. Repair the file, or skip it with `exclude_files`.
 
+The same happens when the program runs out of open files while it checks a conversation. The conversation is then left out without a warning, and `threadgrep sources` can show nothing wrong. `show` answers that there is no such conversation, or that it may not be shown. This does not happen with the default settings and a limit of 256 open files or more. `ulimit -n` shows the limit of the shell that starts `serve`, and `ulimit -n 1024` raises it. A very high `search.threads` needs a higher limit.
+
 `serve` refuses every request, without a search, in these cases:
 
 - The list is missing, cannot be read, has a mistake or has no rule.
