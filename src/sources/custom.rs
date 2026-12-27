@@ -6,7 +6,6 @@ use crate::config::{Custom, Kind};
 use crate::context::{Ctx, Env};
 use crate::db;
 use crate::exclude::Spot;
-use crate::glob;
 use crate::injected;
 use crate::json;
 use crate::model::{Conversation, Message, Role};
@@ -171,19 +170,14 @@ impl CustomSource {
     }
 
     /// The conversations that a newer copy of a compressed file has: the plain file, or one
-    /// that was compressed later. It counts only when the same folder reads it too. A file with
-    /// one conversation has no need of this.
+    /// that was compressed later. It counts only when the source reads it too. A file with one
+    /// conversation has no need of this.
     fn in_newer_copies(&self, unit: &Unit, ctx: &Ctx) -> HashSet<String> {
         let mut out = HashSet::new();
-        let root = unit.root.canonicalize().unwrap_or_else(|_| unit.root.clone());
-        if self.config.fields.id.is_none() || !is_compressed(&unit.path) || root.is_file() {
+        if !self.looks_beside() || !is_compressed(&unit.path) {
             return out;
         }
-        let is_read = |path: &Path| {
-            let below = path.strip_prefix(&root).unwrap_or(path).to_string_lossy();
-            let is_in = |patterns: &[String]| patterns.iter().any(|p| glob::matches(p, &below));
-            path.is_file() && is_in(&unit.files) && !is_in(&self.config.exclude_files)
-        };
+        let is_read = |path: &Path| path.canonicalize().is_ok_and(|p| p.is_file() && unit.listed.contains(&p));
         let rank = |path: &Path| (!is_compressed(path), path.metadata().and_then(|m| m.modified()).ok());
         for path in copies(&plain(&unit.path)) {
             if path != unit.path && is_read(&path) && (rank(&path), &path) > (rank(&unit.path), &unit.path) {
@@ -308,6 +302,11 @@ impl Adapter for CustomSource {
             Kind::Jsonl => ["**/*.jsonl", "**/*.jsonl.zst", "**/*.jsonl.gz"].map(String::from).to_vec(),
             Kind::Sqlite => ["**/*.sqlite", "**/*.sqlite3", "**/*.db"].map(String::from).to_vec(),
         }
+    }
+
+    /// A newer copy of a file with several conversations.
+    fn looks_beside(&self) -> bool {
+        self.config.kind == Kind::Jsonl && self.config.fields.id.is_some()
     }
 
     /// With an id in each record, one file can hold several conversations.

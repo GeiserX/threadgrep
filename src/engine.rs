@@ -1583,7 +1583,6 @@ mod tests {
             size: 1,
             changed,
             pack: None,
-            files: [].into(),
             listed: Default::default(),
         };
         let since = 100 * time::DAY_MS;

@@ -62,8 +62,6 @@ pub struct Unit {
     pub changed: i64,
     /// Set when it lies in a `.tar.gz`. `path` then goes on inside of it.
     pub pack: Option<Packed>,
-    /// The patterns that found it. What they do not match is not read beside it.
-    pub files: Arc<[String]>,
     /// The real path of each file that was found together with it, for an adapter that
     /// [looks beside](Adapter::looks_beside) the file. What is not here is not read.
     pub listed: Arc<HashSet<PathBuf>>,
@@ -694,7 +692,6 @@ impl Configured {
             size: meta.len(),
             changed,
             pack: None,
-            files: [].into(),
             listed: Default::default(),
         };
         if !meta.is_file() && !meta.is_dir() {
@@ -713,7 +710,6 @@ impl Configured {
             size: 0,
             changed: 0,
             pack: None,
-            files: [].into(),
             listed: Default::default(),
         };
         self.lost(&unit, path, what, ctx);
@@ -808,7 +804,6 @@ impl Configured {
             Some(path.join(format!("{name}.jsonl")))
         };
         let id = self.adapter.id();
-        let files: Arc<[String]> = files.into();
         let looks_beside = self.adapter.looks_beside();
         let top = match root.canonicalize() {
             Ok(top) => top,
@@ -887,7 +882,6 @@ impl Configured {
                         out.listed.extend(looks_beside.then(|| path.clone()));
                         if seen.insert(path.clone()) {
                             let unit = self.unit(&path, root, place, ctx);
-                            let unit = unit.map(|unit| Unit { files: files.clone(), ..unit });
                             out.units.extend(unit.map(|unit| match in_pack(&path, &rel) {
                                 Some(inner) => {
                                     Unit { path: inner, pack: Some(Packed { file: path, open: None }), ..unit }
@@ -1306,7 +1300,6 @@ pub mod testing {
             size,
             changed: 0,
             pack: None,
-            files: [].into(),
             listed: Default::default(),
         }
     }

@@ -353,7 +353,6 @@ mod tests {
             size: 0,
             changed: 0,
             pack: None,
-            files: [].into(),
             listed: Default::default(),
         };
         assert!(Aider.may_hold(&unit, &format!("{}-start", project(&unit))));

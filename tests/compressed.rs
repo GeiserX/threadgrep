@@ -694,6 +694,37 @@ fn a_copy_that_an_archive_does_not_read_takes_nothing_from_it() {
     }
 }
 
+/// A link leads to a compressed file in another folder. The newer copy there counts only when
+/// the source reads it too.
+#[test]
+fn a_copy_beside_the_target_of_a_link_counts_only_when_it_is_read() {
+    use std::os::unix::fs::symlink;
+    let said = |id: &str, text: &str| json!({"id": id, "who": "me", "text": text});
+    for (what, links, all) in [
+        ("only the compressed file", &["f.jsonl.gz"][..], &["notes:a", "notes:b"][..]),
+        ("both files", &["f.jsonl.gz", "f.jsonl"], &["notes:b"]),
+        ("the folder", &["."], &["notes:b"]),
+    ] {
+        let home = Home::new();
+        home.config(
+            "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nroles = { user = [\"me\"] }\nfields = { id = \"id\", role = \"who\", text = \"text\" }\n",
+        );
+        home.write("notes/other.txt", "");
+        home.write("place/f.jsonl.gz", gzip(lines(&[said("a", "a kettle"), said("b", "a kettle")]).as_bytes()));
+        // The newer state of the first one has another text.
+        home.write("place/f.jsonl", lines(&[said("a", "a teapot")]));
+        for name in links {
+            let link = if *name == "." { "notes/all" } else { &format!("notes/{name}") };
+            symlink(home.path("place").join(name), home.path(link)).unwrap();
+        }
+        let v = home.json(&["kettle"]);
+        let mut found: Vec<&str> =
+            v["conversations"].as_array().unwrap().iter().map(|c| c["ref"].as_str().unwrap()).collect();
+        found.sort();
+        assert_eq!(found, all, "{what}: {v:#}");
+    }
+}
+
 /// The command must name the file that was found.
 #[test]
 fn two_spaces_in_a_path_stay_in_the_command() {
