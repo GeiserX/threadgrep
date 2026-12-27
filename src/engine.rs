@@ -840,7 +840,9 @@ impl Engine<'_> {
         } else {
             let ask = Ask { hidden, subagents: true, id: Some(id.to_owned()), ..Ask::default() };
             let jobs = self.jobs(all, &[source.to_owned()], Archived::Include, &request.archives);
-            for job in jobs.iter().filter(|(i, u)| all[*i].adapter.may_hold(u, id)) {
+            // Some adapters look into the file for it.
+            let in_time = jobs.iter().take_while(|_| !self.ctx.expired());
+            for job in in_time.filter(|(i, u)| all[*i].adapter.may_hold(u, id)) {
                 sources::read(&*all[job.0].adapter, &job.1, &ask, self.ctx, &mut |c| {
                     // Half a conversation does not name all of its folders.
                     if !restricted || !self.ctx.expired() {

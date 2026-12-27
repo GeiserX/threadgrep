@@ -567,6 +567,32 @@ fn pi_shows_a_session_by_the_id_in_its_file() {
     assert_ne!(home.run(&["show", "pi:outside"]).code, 0);
 }
 
+/// `show` looks into the files of Pi whose names have another id. That is a short look, and
+/// it ends with the time limit.
+#[test]
+fn a_look_into_the_files_of_pi_has_an_end() {
+    const FOLDER: &str = ".pi/agent/sessions/--w-shop--";
+    let home = Home::new();
+    let show = |id: &str| home.run(&["--set", "search.timeout_seconds=1", "show", id]);
+    // Nobody can know from the start of this file which session it has.
+    let talk = lines(&[
+        json!({"type": "session", "version": 3, "id": "inside", "cwd": "/w/shop"}),
+        json!({"type": "message", "id": "a", "timestamp": "2030-01-02T10:00:00Z", "message": {"role": "user", "content": "a lantern"}}),
+    ]);
+    home.write(&format!("{FOLDER}/2030-01-02T10-00-00-000Z_blank.jsonl"), "\n".repeat(3 << 20) + &talk);
+    let run = home.run(&["show", "pi:inside"]);
+    assert!(run.code == 0 && run.out.contains("a lantern"), "{run:?}");
+    // One line without an end. The files take no room on the disk.
+    for n in 0..3 {
+        let path = home.write(&format!("{FOLDER}/2030-01-02T10-00-0{n}-000Z_long{n}.jsonl"), "");
+        std::fs::File::options().write(true).open(path).unwrap().set_len(1 << 36).unwrap();
+    }
+    let start = std::time::Instant::now();
+    let run = show("pi:nobody");
+    assert!(run.err.contains("the time limit passed"), "{run:?}");
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
 /// Aider writes no JSON, so what looks like half an emoji there is what somebody typed.
 #[test]
 fn an_escape_in_the_history_of_aider_stays() {
