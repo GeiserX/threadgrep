@@ -452,3 +452,29 @@ fn a_slash_at_the_end_makes_no_second_project_of_crush() {
         assert_eq!(answer(&home, &["--exclude-file", &file]).0.len(), count, "{rules}");
     }
 }
+
+/// A word is allowed in some folders. That holds only when every project of the data folder
+/// is one of them.
+#[test]
+fn a_word_is_allowed_only_when_every_project_of_crush_is() {
+    for (place, is_own) in [("data", false), ("shop/.crush", true)] {
+        let home = Home::new();
+        let db = home.path(place).join("crush.db");
+        crush(&home, place);
+        rusqlite::Connection::open(db).unwrap().execute("update sessions set title = 'Juniper Bay'", []).unwrap();
+        let data = home.path(place).display().to_string();
+        let shop = home.path("shop").display().to_string();
+        // The folder above `.crush` is a project as well, and the list gives it to another one.
+        let (first, all) = if is_own { (shop.as_str(), vec!["/w/b"]) } else { ("/w/a", vec!["/w/a", "/w/b"]) };
+        let all: Vec<Value> = all.iter().map(|p| json!({"path": p, "data_dir": data})).collect();
+        home.write(".local/share/crush/projects.json", json!({ "projects": all }).to_string());
+        for (except, is_shown) in
+            [(vec![], false), (vec![first], false), (vec!["/w/b"], false), (vec![first, "/w/b"], true)]
+        {
+            let rules = format!("[[terms]]\nwords = [\"Juniper Bay\"]\nexcept_folders = {except:?}\n");
+            let file = home.write("list.toml", rules).display().to_string();
+            let found = answer(&home, &["--exclude-file", &file]).0;
+            assert_eq!(found.contains("crush:s1"), is_shown, "{place} {except:?}");
+        }
+    }
+}
