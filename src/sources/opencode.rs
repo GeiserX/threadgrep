@@ -746,7 +746,7 @@ fn in_databases(data: &Path, id: &str, unit: &Unit, ctx: &Ctx) -> Vec<Row> {
         }
         Some(row)
     };
-    names.filter_map(|name| read(data.join(name))).collect()
+    names.filter_map(|name| read(data.join(&name))).collect()
 }
 
 /// A session whose messages are only in the files comes from there. The rules still hear its row.
