@@ -282,6 +282,41 @@ fn every_project_of_a_data_folder_of_crush_counts() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The config names a data folder by its real place, and the list of projects by a link, or
+/// the other way round.
+#[test]
+fn a_data_folder_of_crush_with_two_paths_is_one_folder() {
+    for (config, listed) in [("real", "link"), ("link", "real"), ("real", "real")] {
+        let home = Home::new();
+        let db = home.write("real/talks/crush.db", "");
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute_batch(
+                "create table sessions(id text, parent_session_id text, title text, summary_message_id text);
+                 create table messages(id text, session_id text, role text, parts text, created_at integer);
+                 insert into sessions values('s1', null, 'Cart', null);
+                 insert into messages values('m1', 's1', 'user',
+                   '[{\"type\": \"text\", \"data\": {\"text\": \"a lantern\"}}]', 1893578400);",
+            )
+            .unwrap();
+        symlink(home.path("real"), home.path("link")).unwrap();
+        let at = |way: &str| home.path(way).join("talks").display().to_string();
+        home.config(&format!("[sources.crush]\ndefault_roots = false\nroots = [\"{}\"]\n", at(config)));
+        let list = json!({"projects": [{"path": "/w/Juniper Bay", "data_dir": at(listed)}]});
+        home.write(".local/share/crush/projects.json", list.to_string());
+        for (rules, is_shown) in [
+            ("[[terms]]\nwords = [\"Juniper Bay\"]\n", false),
+            ("folders = [\"/w/Juniper Bay\"]\n", false),
+            ("[[terms]]\nwords = [\"Maple Bay\"]\n", true),
+            ("folders = [\"/w/other\"]\n", true),
+        ] {
+            let file = home.write("list.toml", rules).display().to_string();
+            let found = answer(&home, &["--exclude-file", &file]).0;
+            assert_eq!(found.contains("crush:s1"), is_shown, "{config}, {listed}, {rules}: {found:?}");
+        }
+    }
+}
+
 /// Gemini CLI gives a project a short name, and a session also has the hash of the folder
 /// it ran in. When they lead to two folders, both count.
 #[test]

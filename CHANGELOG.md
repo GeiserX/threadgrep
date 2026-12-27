@@ -63,6 +63,7 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - When the settings file of Pi or Qwen Code was damaged or could not be read, a store that it names was not checked, and nothing said so. A word that was only in the copy there was not seen.
 - When the list of projects of Crush gave the same data folder to two projects, neither of them was checked. A word in the folder of one of them was not seen.
 - The list of projects of Crush can give the `.crush` folder of one project to another project. That other project was not checked, so a rule about its folder, or a word in it, did not hide the conversation.
+- When the config and the list of projects of Crush gave the same data folder by two different paths, the project was not known. A word in its folder was not seen.
 - A session of Gemini CLI or Qwen Code can have the hash of another folder than its project. That folder was not checked, so a rule about it, or a word in it, did not hide the conversation.
 - When a link and the usual path both led to a folder, it was sometimes read in only one of the two ways. A word in a conversation that only the other way finds was not seen, so a copy of that conversation stayed visible.
 - An older copy of a conversation of OpenCode 2 stayed visible after the conversation was archived or moved to another folder, although `--no-archive` or `--only-under` hides the newer copy.
