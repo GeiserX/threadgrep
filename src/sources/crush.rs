@@ -75,7 +75,8 @@ fn projects(file: &Path) -> Option<Vec<Project>> {
         let path = path.map(|p| Path::new(p).components().collect::<PathBuf>().display().to_string());
         // An old entry can be relative to the project.
         let data = p.get("data_dir").and_then(|d| d.as_str());
-        let data = data.map(|d| Path::new(path.as_deref().unwrap_or_default()).join(d)).filter(|d| d.is_absolute());
+        let data =
+            data.map(|data| Path::new(path.as_deref().unwrap_or_default()).join(data)).filter(|d| d.is_absolute());
         Project { path, data }
     };
     Some(list.as_array()?.iter().map(project).collect())

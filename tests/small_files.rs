@@ -405,7 +405,7 @@ const TALKS: &str = ".aider.chat.history.md projects/**/*.jsonl **/*.messages.js
     tmp/*/logs.json data/sessions/*.jsonl sessions/*.jsonl sessions/*/*.jsonl {session}/{file}.jsonl {name}.jsonl
     project/*/storage/session/info/*.json storage/session/*/*.json *.jsonl --*--/*.jsonl sessions/**/*.jsonl
     projects/*/chats/*.jsonl projects/*/chats/archive/*.jsonl projects/*/subagents/*/agent-*.jsonl {id}.jsonl
-    {id}{SESSION} {name}.{end} {}.{end} {name}{end} .json .jsonl {}.json";
+    {id}{SESSION} {name}.{end} {}.{end} {name}{end} .json .jsonl {}.json {id}.json";
 
 /// Databases. No tool compresses them, and `tests/two_databases.rs` has their copies.
 const DATABASES: &str = "crush.db **/*.db **/*.sqlite **/*.sqlite3 data/sessions/sessions.db sessions.db
@@ -418,7 +418,7 @@ const OTHERS: &str = "settings.json environment-id .zed.json";
 
 const FOLDERS: &str = ".claude .cline/data .vscode-mock/global-storage User/globalStorage data sessions tasks .codex
     .continue .cache/.gemini .gemini chats .config/goose .local/share goose .kimi .kimi-code message part
-    storage/message .pi/agent .qwen archive projects resources subagents .t3 worktrees
+    storage/message storage/session project .pi/agent .qwen archive projects resources subagents .t3 worktrees
     .config/zed/conversations conversations zed";
 
 /// Where a name is no text in the code: the adapter, what stands there, and why no small
@@ -435,7 +435,7 @@ const VARIABLES: &[(&str, &str, &str)] = &[
     ("kimi", "name n", "transcripts of one session"),
     (
         "opencode",
-        "f name &name key id &id stem(Path::new(name",
+        "f n below name &name key id &id stem(Path::new(name",
         "a record of its own, or the folder of one conversation",
     ),
     (
