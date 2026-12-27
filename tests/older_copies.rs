@@ -3,7 +3,7 @@
 //! for the rules. All names are invented.
 
 mod common;
-use common::{Home, claude, pack};
+use common::{Home, claude, gzip, pack};
 use serde_json::{Value, json};
 
 /// What the older copy says, and the same without the word. The word is written as
@@ -577,4 +577,141 @@ fn an_older_copy_of_opencode_does_not_come_back() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The plain file of a session names an open folder, and only a compressed one beside it
+/// has the word, the title, the folder or the other session.
+#[test]
+fn a_compressed_session_file_of_opencode_beside_the_plain_one_counts() {
+    let session = |more: Value| {
+        let mut v = json!({"id": "ses_1", "projectID": "p1", "directory": "/w/open", "title": "Cart",
+            "version": "1.1.30", "time": {"created": 1893456000000i64, "updated": 1893456000000i64}});
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        v.to_string()
+    };
+    let word = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+    let cases = [
+        (json!({"note": "at Juniper Bay"}), word),
+        (json!({"title": "At Juniper Bay"}), word),
+        (json!({"directory": "/w/Juniper Bay"}), word),
+        (json!({"directory": "/w/shut"}), "folders = [\"/w/shut\"]\n"),
+        (json!({"title": "Cedar plan"}), "titles = [\"*Cedar*\"]\n"),
+        (json!({"parentID": "ses_2"}), "folders = [\"/w/other\"]\n"),
+    ];
+    let first = (
+        "project/w/storage/session/info",
+        "project/w/storage/session/message/ses_1",
+        "project/w/storage/session/part/ses_1/msg_1",
+    );
+    let later = ("storage/session/p1", "storage/message/ses_1", "storage/part/msg_1");
+    for (own, messages, parts) in [first, later] {
+        for (says, rules) in &cases {
+            for (end, is_bad) in [(".zst", true), (".gz", true), (".zst", false), (".gz", false)] {
+                let home = Home::new();
+                let data = ".local/share/opencode";
+                let message =
+                    json!({"id": "msg_1", "sessionID": "ses_1", "role": "user", "time": {"created": 1893456000000i64}});
+                let part = json!({"id": "prt_1", "messageID": "msg_1", "sessionID": "ses_1", "type": "text", "text": "a lantern"});
+                home.write(&format!("{data}/{messages}/msg_1.json"), message.to_string());
+                home.write(&format!("{data}/{parts}/prt_1.json"), part.to_string());
+                home.write(&format!("{data}/{own}/ses_1.json"), session(json!({})));
+                let other = session(json!({"id": "ses_2", "directory": "/w/other"}));
+                home.write(&format!("{data}/{own}/ses_2.json"), other);
+                let copy = session(if is_bad { says.clone() } else { json!({}) });
+                let packed =
+                    if end == ".gz" { gzip(copy.as_bytes()) } else { zstd::encode_all(copy.as_bytes(), 3).unwrap() };
+                home.write(&format!("{data}/{own}/ses_1.json{end}"), packed);
+                let list = home.write("list.toml", rules).display().to_string();
+                let args = ["--exclude-file", &list];
+                for ask in [
+                    json!({"version": 1, "search": {"queries": ["lantern"]}}),
+                    json!({"version": 1, "show": {"ref": "opencode:ses_1"}}),
+                ] {
+                    let (v, _) = home.serve(&args, ask.to_string().as_bytes());
+                    assert_ne!(v.to_string().contains("a lantern"), is_bad, "{own} {says} {end} {ask}: {v:#}");
+                }
+            }
+        }
+    }
+}
+
+/// Somebody compressed the session file, or all files, and removed the plain ones or not.
+/// A row in the database without messages neither hides the conversation nor stands beside it.
+#[test]
+fn compressed_files_of_opencode_are_read_like_plain_ones() {
+    let mut wrong = vec![];
+    for is_first in [false, true] {
+        for end in [".zst", ".gz"] {
+            for what in ["session", "message", "part", "all"] {
+                for (has_plain, has_row) in [(false, false), (false, true), (true, false), (true, true)] {
+                    for text in [SAID, "a lantern for Juniper Bay"] {
+                        let home = Home::new();
+                        // The word is in the compressed files only.
+                        for ((path, bytes), (_, clean)) in opencode_files("/w/shop", text, is_first)
+                            .into_iter()
+                            .zip(opencode_files("/w/shop", SAID, is_first))
+                        {
+                            let kind = if path.contains("/part/") {
+                                "part"
+                            } else if path.contains("/message/") {
+                                "message"
+                            } else {
+                                "session"
+                            };
+                            let is_packed = what == "all" || what == kind;
+                            if is_packed {
+                                home.write(
+                                    &format!("{path}{end}"),
+                                    if end == ".gz" { gzip(&bytes) } else { zstd::encode_all(&bytes[..], 3).unwrap() },
+                                );
+                            }
+                            if !is_packed || has_plain {
+                                home.write(&path, clean);
+                            }
+                        }
+                        if has_row {
+                            let sql =
+                                "create table session(id text primary key, parent_id text, directory text, title text,
+                                         time_created integer, time_updated integer, time_archived integer);
+                                       create table message(id text, session_id text, time_created integer, data text);
+                                       create table part(id text, message_id text, session_id text, data text);
+                                       insert into session values('s1', null, '/w/shop', 'Cart', 1, 1, null);";
+                            let (path, bytes) = &database(&format!("{OPENCODE}/opencode.db"), sql)[0];
+                            home.write(path, bytes);
+                        }
+                        let word =
+                            home.write("word.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+                        let has_word = text != SAID && matches!(what, "part" | "all");
+                        for (flags, is_shown) in [(&[][..], true), (&["--exclude-file", &word], !has_word)] {
+                            for query in ["lantern", "cart"] {
+                                let ask = json!({"version": 1, "search": {"queries": [query]}}).to_string();
+                                let v = home.serve(flags, ask.as_bytes()).0;
+                                let all = v["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{v:#}"));
+                                // The title is no text, so not every tool finds it.
+                                let is_right = if query == "lantern" {
+                                    all.len() == usize::from(is_shown)
+                                } else {
+                                    all.len() <= 1
+                                };
+                                if !is_right {
+                                    wrong.push(format!(
+                                        "{is_first} {end} {what} plain {has_plain} row {has_row} {text}, {flags:?}: {}",
+                                        all.len()
+                                    ));
+                                }
+                            }
+                            let show = json!({"version": 1, "show": {"ref": "opencode:s1"}}).to_string();
+                            let v = home.serve(flags, show.as_bytes()).0.to_string();
+                            if v.matches("a lantern").count() != usize::from(is_shown)
+                                || has_plain && v.contains("Juniper")
+                            {
+                                wrong.push(format!("show {is_first} {end} {what} plain {has_plain} row {has_row} {text}, {flags:?}: {v}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join("\n"));
 }

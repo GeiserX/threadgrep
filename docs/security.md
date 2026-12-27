@@ -240,7 +240,7 @@ Tools and backups can leave more than one copy of a conversation. The rules read
 | Tool | The older copy, below the folder of the tool |
 | --- | --- |
 | Any tool with an [archive folder](archives.md) | A file there, or a packed file, beside the one that the tool still has |
-| Every tool that keeps `.jsonl` or `.json` files, except OpenCode | The same file with `.zst` or `.gz` at the end of its name, beside the plain one |
+| Every tool that keeps `.jsonl` or `.json` files | The same file with `.zst` or `.gz` at the end of its name, beside the plain one |
 | Codex | `archived_sessions/`, and a second file with the same id |
 | OpenCode | `storage/session/` beside `opencode.db`, and `project/*/storage/session/` beside both |
 | Codex, Cline, Continue | A compressed copy of the list with the names or folders of all conversations |
@@ -249,7 +249,7 @@ Tools and backups can leave more than one copy of a conversation. The rules read
 | Cline | `tasks/<id>/` beside the session that continues the task |
 | Kimi CLI | `context_<number>.jsonl` beside `context.jsonl` |
 
-threadgrep does not know a copy in a folder that is not in its config. It does not read the older JSON files of OpenCode or the history of Aider when somebody compressed them in the folder of the tool. It also does not unpack a compressed file inside a `.tar.gz`.
+threadgrep does not know a copy in a folder that is not in its config. It does not read the history of Aider when somebody compressed it in the folder of the tool. It also does not unpack a compressed file inside a `.tar.gz`.
 
 Some tools can name another folder for conversations in a file: Crush in `projects.json`, Pi and Qwen Code in `settings.json`. threadgrep reads the plain file and its compressed copies, and searches each folder that one of them names. It cannot find a folder that is written as a relative path or with a variable, such as `$HOME/talks`. Add that folder to the config.
 

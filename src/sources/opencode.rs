@@ -13,7 +13,7 @@
 //! and `packages/opencode/src/session/message.ts` at the tags v0.1.40 to v1.1.30, and
 //! `packages/opencode/src/storage/json-migration.ts` at v1.2.24.
 
-use super::{Adapter, Ask, Unit, names_in, side_file, stem};
+use super::{Adapter, Ask, Unit, copies, names_in, side_file, stem};
 use crate::context::{Ctx, Env};
 use crate::db;
 use crate::exclude::Spot;
@@ -47,11 +47,6 @@ impl Adapter for OpenCode {
     /// Test channels of OpenCode put their name into the database's name.
     fn files(&self) -> Vec<String> {
         ["opencode*.db", "storage/session/*/*.json", "project/*/storage/session/info/*.json"].map(String::from).to_vec()
-    }
-
-    /// A conversation is in many small files, and they are looked up by their names.
-    fn reads_compressed(&self) -> bool {
-        false
     }
 
     fn archive_files(&self) -> Option<Vec<String>> {
@@ -108,8 +103,9 @@ impl Adapter for OpenCode {
     }
 }
 
+/// Somebody can have compressed the file.
 fn is_json(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "json")
+    super::plain(path).extension().is_some_and(|e| e == "json")
 }
 
 /// The title that a session has until it gets a real one.
@@ -683,6 +679,8 @@ fn listing(folder: &Path, ctx: &Ctx) -> Vec<PathBuf> {
     let names = names_in(ID, folder, ctx).into_iter().map(|name| folder.join(name));
     let mut out: Vec<PathBuf> = names.filter(|p| is_json(p)).collect();
     out.sort();
+    // The rules hear a compressed copy, and the plain file comes first and is shown.
+    out.dedup_by(|copy, first| stem(copy) == stem(first) && file(copy, ctx).is_some());
     out
 }
 
@@ -706,7 +704,9 @@ fn leave_to_files(db: &Connection, data: &Path, ctx: &Ctx, all: &mut Vec<Convers
     let has_file = |id: &str| {
         let is_in = |folder: PathBuf, below: &str| {
             let names = names_in(ID, &folder, ctx).into_iter();
-            names.map(|n| folder.join(n).join(below)).any(|f| f.join(format!("{id}.json")).is_file())
+            names
+                .map(|n| folder.join(n).join(below))
+                .any(|f| copies(&f.join(format!("{id}.json"))).iter().any(|f| f.is_file()))
         };
         is_in(data.join("storage/session"), "") || is_in(data.join("project"), "storage/session/info")
     };
