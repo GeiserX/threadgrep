@@ -17,7 +17,7 @@
 //! Qwen Code began as a fork and wrote the same files, so `qwen.rs` uses the
 //! readers here too.
 
-use super::{Adapter, Ask, Place, Unit, names_in, records, stem};
+use super::{Adapter, Ask, Place, Unit, copies, is_compressed, names_in, records, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -28,7 +28,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -46,7 +46,7 @@ pub(super) struct Family {
     pub folders: fn(&Path, &mut bool) -> Vec<String>,
     /// True when the session has a file elsewhere, so that the bare list of
     /// typed messages is not needed.
-    pub recorded: fn(home: &Path, folder: Option<&str>, id: &str) -> bool,
+    pub recorded: fn(home: &Path, folder: &str, id: &str) -> bool,
 }
 
 /// A line of a session file, a whole session, a message or a change to one of
@@ -193,6 +193,10 @@ impl Adapter for Gemini {
         beside(unit, id, ctx)
     }
 
+    fn is_one_state(&self, unit: &Unit) -> bool {
+        stem(&unit.path) != LOGS
+    }
+
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
         may_hold(unit, id)
     }
@@ -226,7 +230,7 @@ fn has_session(folder: &Path, ctx: &Ctx) -> bool {
 /// messages and the saved states have no folder.
 pub(super) fn beside(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<PathBuf> {
     let name = stem(&unit.path);
-    if name == "logs" || name.starts_with("checkpoint") {
+    if name == LOGS || name.starts_with("checkpoint") {
         return vec![];
     }
     let mut out = vec![unit.path.with_file_name(&name), unit.path.with_file_name(file_part(id))];
@@ -239,7 +243,7 @@ pub(super) fn beside(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<PathBuf> {
 /// The name of a session file ends with the first eight characters of the id.
 pub(super) fn may_hold(unit: &Unit, id: &str) -> bool {
     let name = stem(&unit.path);
-    if unit.place == Place::Archive || name == "logs" {
+    if unit.place == Place::Archive || name == LOGS {
         return true;
     }
     if name.starts_with("checkpoint") {
@@ -260,7 +264,7 @@ fn short_ending(safe: &str) -> String {
 
 pub(super) fn read(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
     let name = stem(&unit.path);
-    if name == "logs" {
+    if name == LOGS {
         logs(family, unit, ctx, sink);
     } else if name.starts_with("checkpoint") {
         checkpoint(family, unit, ask, ctx, sink);
@@ -338,9 +342,8 @@ fn session(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn Fn
     c.titles = s.titles;
     c.subagent = subagent;
     c.parent = parent.map(|p| format!("{}:{p}", family.id));
-    if let Some(folder) = project(unit).and_then(|p| folder(family, p, s.hash.as_deref(), ctx)) {
-        c.add_folder(&folder);
-    }
+    let folders = project(unit).map(|p| folders(family, p, s.hash.as_deref(), ctx)).unwrap_or_default();
+    folders.iter().for_each(|f| c.add_folder(f));
     s.directories.iter().for_each(|d| c.add_folder(d));
     c.messages = s.entries.into_iter().flat_map(|e| e.messages).collect();
     sink(c);
@@ -613,6 +616,17 @@ fn typed(text: &str) -> Option<String> {
     injected::typed(&text).map(|t| t.trim().to_owned())
 }
 
+/// The name of the list that `logs` reads.
+pub(super) const LOGS: &str = "logs";
+
+/// The sessions that the plain list has, for a compressed one beside it.
+fn in_plain_list(unit: &Unit, ctx: &Ctx) -> HashSet<String> {
+    let path = super::plain(&unit.path);
+    let bytes = if path == unit.path { None } else { read_capped(&path, ctx.max_line, ctx.guard()).ok().flatten() };
+    let list = bytes.and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok()).unwrap_or_default();
+    list.iter().filter_map(|entry| Some(entry.get("sessionId")?.as_str()?.to_owned())).collect()
+}
+
 /// The list of everything typed in a project. Old versions kept nothing else,
 /// and it outlives sessions that were deleted for their age.
 fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
@@ -646,18 +660,20 @@ fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversati
     }
     let Some(project) = unit.path.parent() else { return };
     let files: Vec<String> = names_in(family.id, &project.join("chats"), ctx);
-    let folder = folder(family, project, None, ctx);
+    let folders = folders(family, project, None, ctx);
+    let newer = in_plain_list(unit, ctx);
     for (id, messages) in sessions {
         let ending = format!("{}.json", short_ending(&file_part(&id)));
         let home = home_of(project);
-        let twice = files.iter().any(|f| f.starts_with("session-") && f.contains(&ending))
-            || home.is_some_and(|h| (family.recorded)(h, folder.as_deref(), &id));
+        let twice = newer.contains(&id)
+            || files.iter().any(|f| f.starts_with("session-") && f.contains(&ending))
+            || home.is_some_and(|h| folders.iter().any(|f| (family.recorded)(h, f, &id)));
         if twice && ctx.may_skip_copies() {
             continue;
         }
         let mut c = Conversation::new(family.id, id);
         c.gone = twice;
-        folder.iter().for_each(|f| c.add_folder(f));
+        folders.iter().for_each(|f| c.add_folder(f));
         c.messages = messages;
         c.no_resume = true;
         sink(c);
@@ -679,16 +695,16 @@ fn checkpoint(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn
         Err(_) => return ctx.warn(family.id, "a file is not valid JSON and was skipped", Some(&unit.path)),
     };
     let name = stem(&unit.path);
-    let folder = unit.path.parent().and_then(|p| folder(family, p, None, ctx));
+    let folders = unit.path.parent().map(|p| folders(family, p, None, ctx)).unwrap_or_default();
     // The same name can be used in every project. A project that got a short
     // name keeps a copy below its hash, so both get the hash.
     let project = unit.path.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
-    let project = folder.as_deref().map(sha256).or(project).unwrap_or_default().replace('@', "_");
+    let project = folders.first().map(|f| sha256(f)).or(project).unwrap_or_default().replace('@', "_");
     let mut c = Conversation::new(family.id, format!("{}-{project}", name.replace('@', "_")));
     c.title = name.strip_prefix("checkpoint-").map(str::to_owned);
     // `/chat resume <name>` opens it, inside the tool.
     c.no_resume = true;
-    folder.iter().for_each(|f| c.add_folder(f));
+    folders.iter().for_each(|f| c.add_folder(f));
     let mut bad = 0;
     for (i, turn) in turns.into_iter().enumerate() {
         let Ok(mut t) = serde_json::from_str::<Turn>(turn.get()) else {
@@ -792,8 +808,15 @@ struct Known {
     folder: String,
 }
 
-/// All of them, and whether every place for them could be read.
-type Folders = (Vec<Known>, bool);
+#[derive(Default)]
+struct Folders {
+    all: Vec<Known>,
+    /// Some place for them could not be read.
+    has_gap: bool,
+    /// The projects for which a copy of a file could not be read. It can name another
+    /// folder than the one that is known. `None` stands for every project.
+    damaged: HashSet<Option<String>>,
+}
 
 /// The tool and its folder.
 type Home = (&'static str, PathBuf);
@@ -803,33 +826,53 @@ thread_local! {
     static KNOWN: RefCell<HashMap<Home, Rc<Folders>>> = RefCell::default();
 }
 
-/// The working folder behind `tmp/<name>`. A hash cannot be turned back, so it
-/// is compared with the hashes of all folders that the tool wrote down.
-fn folder(family: &Family, project: &Path, hash: Option<&str>, ctx: &Ctx) -> Option<String> {
-    let found = look_up(family, project, hash);
-    if found.is_err() {
+/// The working folders behind `tmp/<name>`: one, unless a copy of a list names another.
+/// A hash cannot be turned back, so it is compared with the hashes of all folders that
+/// the tool wrote down.
+fn folders(family: &Family, project: &Path, hash: Option<&str>, ctx: &Ctx) -> Vec<String> {
+    let (found, is_whole) = look_up(family, project, hash);
+    if !is_whole {
         ctx.warn(family.id, "a list of working folders cannot be read, so a folder is missing", Some(project));
     }
-    found.unwrap_or_default()
+    found
 }
 
-/// An error when it is not found and something could not be read.
-fn look_up(family: &Family, project: &Path, hash: Option<&str>) -> Result<Option<String>, ()> {
-    let (Some(name), Some(home)) = (project.file_name(), home_of(project)) else { return Ok(None) };
-    let name = name.to_string_lossy();
+/// The folders, and false when something that could not be read can name another one.
+fn look_up(family: &Family, project: &Path, hash: Option<&str>) -> (Vec<String>, bool) {
+    let (Some(name), Some(home)) = (project.file_name(), home_of(project)) else { return (vec![], true) };
+    let name = name.to_string_lossy().into_owned();
     let near = known(family, home);
-    if let Some(k) = near.0.iter().find(|k| k.name.as_deref() == Some(&*name)) {
-        return Ok(Some(k.folder.clone()));
+    let is_whole = !near.damaged.contains(&None) && !near.damaged.contains(&Some(name.clone()));
+    let of = |is: &dyn Fn(&Known) -> bool, all: &Folders| -> Vec<String> {
+        all.all.iter().filter(|k| is(k)).map(|k| k.folder.clone()).collect()
+    };
+    let named = of(&|k| k.name.as_ref() == Some(&name), &near);
+    if !named.is_empty() {
+        return (named, is_whole);
     }
-    let mut whole = near.1;
+    let mut has_gap = near.has_gap;
     for home in std::iter::once(home).chain(family.homes.iter().map(PathBuf::as_path)) {
         let all = known(family, home);
-        if let Some(k) = all.0.iter().find(|k| k.hash == name || hash == Some(&*k.hash)) {
-            return Ok(Some(k.folder.clone()));
+        let same = of(&|k| k.hash == name || hash == Some(&*k.hash), &all);
+        if !same.is_empty() {
+            return (same, is_whole);
         }
-        whole &= all.1;
+        has_gap |= all.has_gap;
     }
-    if whole { Ok(None) } else { Err(()) }
+    (vec![], !has_gap)
+}
+
+/// Every copy of a small file, the plain one first, and whether all could be read.
+fn texts(path: &Path) -> (Vec<(PathBuf, String)>, bool) {
+    let (mut out, mut is_whole) = (Vec::new(), true);
+    for path in copies(path) {
+        match read_capped(&path, 4 << 20, SMALL) {
+            Ok(Some(bytes)) => out.push((path, text_of(bytes))),
+            Ok(None) => is_whole = false,
+            Err(e) => is_whole &= is_missing(&e),
+        }
+    }
+    (out, is_whole)
 }
 
 fn known(family: &Family, home: &Path) -> Rc<Folders> {
@@ -837,44 +880,50 @@ fn known(family: &Family, home: &Path) -> Rc<Folders> {
     if let Some(found) = KNOWN.with_borrow(|k| k.get(&key).cloned()) {
         return found;
     }
-    let mut whole = true;
-    let small = |path: PathBuf, whole: &mut bool| match read_capped(&path, 4 << 20, SMALL) {
-        Ok(Some(bytes)) => Some(text_of(bytes)),
-        Ok(None) => {
-            *whole = false;
-            None
-        }
-        Err(e) => {
-            *whole &= is_missing(&e);
-            None
-        }
-    };
-    let object = |path: PathBuf, whole: &mut bool| match serde_json::from_str(&small(path, whole)?) {
-        Ok(Value::Object(map)) => Some(map),
-        _ => {
-            *whole = false;
-            None
-        }
-    };
+    let mut out = Folders::default();
     let mut found: Vec<(Option<String>, String)> = Vec::new();
+    let mut is_whole = true;
     for place in ["tmp", "history"] {
-        for name in names(&home.join(place), &mut whole) {
-            if let Some(folder) = small(home.join(place).join(&name).join(".project_root"), &mut whole) {
-                found.push((Some(name), folder.trim().to_owned()));
+        for name in names(&home.join(place), &mut is_whole) {
+            let (all, is_read) = texts(&home.join(place).join(&name).join(".project_root"));
+            found.extend(all.into_iter().map(|(_, folder)| (Some(name.clone()), folder.trim().to_owned())));
+            if !is_read {
+                out.has_gap = true;
+                out.damaged.insert(Some(name));
             }
         }
     }
-    if let Some(Value::Object(map)) =
-        object(home.join("projects.json"), &mut whole).and_then(|mut o| o.remove("projects"))
-    {
-        found.extend(map.into_iter().map(|(folder, name)| (name.as_str().map(str::to_owned), folder)));
+    let mut objects = |file: &str, may_have_comments: bool| {
+        let (all, mut is_whole) = texts(&home.join(file));
+        let mut maps = Vec::new();
+        for (path, text) in all {
+            match serde_json::from_str(&text) {
+                Ok(Value::Object(map)) => maps.push(map),
+                _ => {
+                    out.has_gap = true;
+                    // The tool allows comments in it, and a person can write some.
+                    is_whole &= may_have_comments && !is_compressed(&path);
+                }
+            }
+        }
+        if !is_whole {
+            out.has_gap = true;
+            out.damaged.insert(None);
+        }
+        maps
+    };
+    for mut map in objects("projects.json", false) {
+        if let Some(Value::Object(map)) = map.remove("projects") {
+            found.extend(map.into_iter().map(|(folder, name)| (name.as_str().map(str::to_owned), folder)));
+        }
     }
-    let trusted = object(home.join("trustedFolders.json"), &mut whole).unwrap_or_default();
-    found.extend(trusted.into_iter().map(|(folder, _)| (None, folder)));
-    found.extend((family.folders)(home, &mut whole).into_iter().map(|f| (None, f)));
+    let trusted = objects("trustedFolders.json", true);
+    found.extend(trusted.into_iter().flatten().map(|(folder, _)| (None, folder)));
+    found.extend((family.folders)(home, &mut is_whole).into_iter().map(|f| (None, f)));
     found.retain(|(_, folder)| !folder.is_empty());
-    let all = found.into_iter().map(|(name, folder)| Known { name, hash: sha256(&folder), folder });
-    let all = Rc::new((all.collect::<Vec<_>>(), whole));
+    out.has_gap |= !is_whole;
+    out.all = found.into_iter().map(|(name, folder)| Known { name, hash: sha256(&folder), folder }).collect();
+    let all = Rc::new(out);
     KNOWN.with_borrow_mut(|k| k.insert(key, all.clone()));
     all
 }

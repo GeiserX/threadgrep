@@ -98,7 +98,7 @@ impl Adapter for Goose {
 }
 
 fn is_text(unit: &Unit) -> bool {
-    unit.path.extension().is_some_and(|e| e == "jsonl")
+    super::plain(&unit.path).extension().is_some_and(|e| e == "jsonl")
 }
 
 /// The database holds this session, with everything that was said since.

@@ -2,7 +2,7 @@
 //! Format: `codex-rs/protocol/src/protocol.rs` and `codex-rs/rollout` in
 //! <https://github.com/openai/codex>.
 
-use super::{Adapter, Ask, Unit, records_while, side_file, stem};
+use super::{Adapter, Ask, Unit, copies, records_while, side_file, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -165,10 +165,12 @@ impl Adapter for Codex {
     }
 
     fn files(&self) -> Vec<String> {
-        ["sessions", "archived_sessions"]
-            .iter()
-            .flat_map(|d| [format!("{d}/**/rollout-*.jsonl"), format!("{d}/**/rollout-*.jsonl.zst")])
-            .collect()
+        ["sessions", "archived_sessions"].map(|d| format!("{d}/**/rollout-*.jsonl")).to_vec()
+    }
+
+    /// Codex compresses old files itself.
+    fn opens_compressed(&self, path: &Path) -> bool {
+        path.extension().is_some_and(|end| end == "zst")
     }
 
     fn packs(&self) -> bool {
@@ -341,6 +343,8 @@ struct SessionIndex {
     /// For each session id: `(thread_names, raw_lines)` so `ctx.hear` sees every line.
     entries: HashMap<String, (Vec<String>, Vec<String>)>,
     bad_lines: Vec<String>,
+    /// The length of the text, which a compressed file does not tell.
+    size: usize,
 }
 
 fn index_stamp(path: &Path) -> Option<IndexStamp> {
@@ -353,22 +357,28 @@ type IndexCache = HashMap<PathBuf, (IndexStamp, Arc<SessionIndex>)>;
 
 static INDEX_CACHE: LazyLock<Mutex<IndexCache>> = LazyLock::new(Mutex::default);
 
-/// The user's names for a session are in an index file at the root. The last
-/// entry for an id counts. Cached in memory per `(path, stamp)` so reading
-/// thousands of sessions in one root parses `session_index.jsonl` once.
+/// The user's names for a session, from the index file at the root and its
+/// compressed copies. The last name counts, so the plain file comes last.
 fn names_of(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<String> {
-    let index = unit.root.join("session_index.jsonl");
-    if let Some(stamp) = index_stamp(&index) {
+    let files = copies(&unit.root.join("session_index.jsonl"));
+    files.iter().rev().flat_map(|index| names_in_index(index, id, ctx)).collect()
+}
+
+/// Cached in memory per `(path, stamp)` so reading
+/// thousands of sessions in one root parses `session_index.jsonl` once.
+fn names_in_index(index: &Path, id: &str, ctx: &Ctx) -> Vec<String> {
+    if let Some(stamp) = index_stamp(index) {
         let cached = INDEX_CACHE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&index)
-            .filter(|(s, _)| *s == stamp)
+            .get(index)
+            // With a smaller limit, the file is refused as if it was never read.
+            .filter(|(s, idx)| *s == stamp && idx.size <= ctx.max_line)
             .map(|(_, idx)| idx.clone());
         let parsed = match cached {
             Some(idx) => idx,
             None => {
-                let Some(text) = side_file(ID, &index, ctx).map(json::text_of) else { return vec![] };
+                let Some(text) = side_file(ID, index, ctx).map(json::text_of) else { return vec![] };
                 let mut entries: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
                 let mut bad_lines = Vec::new();
                 for line in text.lines() {
@@ -385,15 +395,18 @@ fn names_of(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<String> {
                         Err(_) => bad_lines.push(line.to_owned()),
                     }
                 }
-                let idx = Arc::new(SessionIndex { entries, bad_lines });
-                if index_stamp(&index) == Some(stamp) {
-                    INDEX_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(index.clone(), (stamp, idx.clone()));
+                let idx = Arc::new(SessionIndex { entries, bad_lines, size: text.len() });
+                if index_stamp(index) == Some(stamp) {
+                    INDEX_CACHE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(index.to_owned(), (stamp, idx.clone()));
                 }
                 idx
             }
         };
         for _ in parsed.bad_lines.iter().filter(|l| l.contains(id)) {
-            ctx.warn(ID, "names of sessions are not valid records and were skipped", Some(&index));
+            ctx.warn(ID, "names of sessions are not valid records and were skipped", Some(index));
         }
         if let Some((names, lines)) = parsed.entries.get(id) {
             for line in lines {
@@ -403,7 +416,7 @@ fn names_of(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<String> {
         }
         return vec![];
     }
-    let Some(text) = side_file(ID, &index, ctx).map(json::text_of) else { return vec![] };
+    let Some(text) = side_file(ID, index, ctx).map(json::text_of) else { return vec![] };
     let mut names = Vec::new();
     for line in text.lines().filter(|l| l.contains(id)) {
         match serde_json::from_str::<Value>(line) {
@@ -412,7 +425,7 @@ fn names_of(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<String> {
                 names.extend(entry["thread_name"].as_str().map(str::to_owned));
             }
             Ok(_) => {}
-            Err(_) => ctx.warn(ID, "names of sessions are not valid records and were skipped", Some(&index)),
+            Err(_) => ctx.warn(ID, "names of sessions are not valid records and were skipped", Some(index)),
         }
     }
     names
@@ -504,7 +517,7 @@ fn event(p: &Payload) -> Option<(Role, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::*;
+    use super::super::{Place, testing::*};
     use super::*;
 
     const UUID: &str = "00000000-0000-4000-8000-000000000001";
@@ -641,5 +654,31 @@ mod tests {
     #[test]
     fn damage_is_survived() {
         survives_damage(&Codex, NAME, SESSION.as_bytes());
+    }
+
+    /// The text counts and not the file, which can be much smaller.
+    #[test]
+    fn a_smaller_limit_counts_for_an_index_that_was_read_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let line = format!("{{\"id\":\"{UUID}\",\"thread_name\":\"Cart\"}}{}\n", " ".repeat(5000));
+        for (end, bytes) in [("", line.clone().into_bytes()), (".zst", zstd::encode_all(line.as_bytes(), 3).unwrap())] {
+            let index = root.join(format!("session_index.jsonl{end}"));
+            std::fs::write(&index, bytes).unwrap();
+            let unit = Unit {
+                path: root.join(NAME),
+                root: root.clone(),
+                place: Place::Default,
+                size: 0,
+                changed: 0,
+                pack: None,
+            };
+            let mut ctx = Ctx::new(Env::default(), None);
+            assert_eq!(names_of(&unit, UUID, &ctx), ["Cart"]);
+            ctx.max_line = line.len() - 1;
+            assert!(names_of(&unit, UUID, &ctx).is_empty(), "{end:?}");
+            assert_eq!(ctx.warnings().len(), 1);
+            std::fs::remove_file(index).unwrap();
+        }
     }
 }

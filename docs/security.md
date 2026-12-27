@@ -94,6 +94,8 @@ A rule about folders or sources alone looks at each conversation by itself. The 
 - A store that holds only hidden conversations gives the same answer as an empty one.
 - `serve` ignores the time limit in a request, and uses its own. If the time passes before everything is checked, it answers with an error and returns nothing. That error can come from hidden conversations that take long to read. If you see it, raise `max_seconds`.
 
+With any restriction, `unpack` does not give the path of a compressed transcript, only its ending. `resume.env` still names the folder of the tool when that is not the usual one, as the config or the tool sets it.
+
 **The time of an answer can still show something.** A conversation can be hidden only by its tool text, its attachments or an older state. It is a candidate until these are read. A search for words in its visible messages, or `show` with its id, then takes longer than it would without the conversation. With many megabytes beside a transcript, that can be a large part of a second or more. Rules about folders, titles and visible messages decide earlier, and their difference is much smaller. The total time also grows with everything that is stored, hidden or not. threadgrep does not hide these differences.
 
 ## What belongs together
@@ -238,14 +240,18 @@ Tools and backups can leave more than one copy of a conversation. The rules read
 | Tool | The older copy, below the folder of the tool |
 | --- | --- |
 | Any tool with an [archive folder](archives.md) | A file there, or a packed file, beside the one that the tool still has |
+| Every tool that keeps `.jsonl` or `.json` files, except OpenCode | The same file with `.zst` or `.gz` at the end of its name, beside the plain one |
 | Codex | `archived_sessions/`, and a second file with the same id |
 | OpenCode | `storage/session/` beside `opencode.db`, and `project/*/storage/session/` beside both |
+| Codex, Cline, Continue | A compressed copy of the list with the names or folders of all conversations |
 | Goose | `sessions/*.jsonl` beside `sessions.db` |
 | Gemini CLI, Qwen Code | `tmp/*/logs.json` and `tmp/*/checkpoint*.json`. Qwen Code also has `projects/*/chats/archive/` |
 | Cline | `tasks/<id>/` beside the session that continues the task |
 | Kimi CLI | `context_<number>.jsonl` beside `context.jsonl` |
 
-threadgrep does not know a copy in a folder that is not in its config.
+threadgrep does not know a copy in a folder that is not in its config. It does not read the older JSON files of OpenCode or the history of Aider when somebody compressed them in the folder of the tool. It also does not unpack a compressed file inside a `.tar.gz`.
+
+The settings of a tool are read only as plain files: `projects.json` of Crush, and `settings.json` of Pi and Qwen Code. When somebody compressed one of them, a folder that only this file names is not searched, or the folder of its conversations is not known.
 
 ### When something cannot be read
 

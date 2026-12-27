@@ -207,6 +207,10 @@ pub struct Found {
     pub score: f64,
     pub link: Option<String>,
     pub resume: Option<Resume>,
+    /// The compressed file that must be unpacked before `resume` works.
+    /// Only its ending, such as `.zst`, when that computer has restrictions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpack: Option<String>,
     /// Marks the first message. Some tools give the same id to different
     /// conversations, and this tells them apart.
     #[serde(default)]
@@ -239,6 +243,10 @@ pub struct ShowAnswer {
     pub subagent: bool,
     pub link: Option<String>,
     pub resume: Option<Resume>,
+    /// The compressed file that must be unpacked before `resume` works.
+    /// Only its ending, such as `.zst`, when that computer has restrictions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpack: Option<String>,
     pub messages: Vec<Shown>,
     /// Messages before and after the ones listed.
     pub earlier: u64,

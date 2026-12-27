@@ -1,0 +1,609 @@
+//! Somebody can compress a file in the folder where a tool keeps it. It is found there,
+//! and the rules look into it. All names are invented.
+
+mod common;
+use common::{Home, claude, gzip, whole_t3};
+use serde_json::{Value, json};
+use std::io::Write;
+
+const RULES: &str = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+const NOBODY: &str = "[[terms]]\nwords = [\"Maple Bay\"]\n";
+const CLEAN: &str = "a lantern for nobody";
+const NAMED: &str = "a lantern for Juniper Bay";
+const ID: &str = "11111111-aaaa-4bbb-8ccc-000000000001";
+
+fn zstd(text: impl AsRef<[u8]>) -> Vec<u8> {
+    zstd::encode_all(text.as_ref(), 3).unwrap()
+}
+
+type Pack = fn(&[u8]) -> Vec<u8>;
+const PACKS: [(&str, Pack); 2] = [("zst", |b| zstd(b)), ("gz", gzip)];
+
+fn lines(all: &[Value]) -> String {
+    all.iter().map(|v| format!("{v}\n")).collect()
+}
+
+struct Tool {
+    id: &'static str,
+    path: &'static str,
+    text: fn(&str) -> String,
+    /// The start of its line about how to continue, when a tool has such a command.
+    can_resume: bool,
+}
+
+const CLINE: &str = "1893578400000";
+
+fn gemini_lines(text: &str) -> String {
+    lines(&[
+        json!({"sessionId": ID, "projectHash": "x", "startTime": "2030-01-02T10:00:00Z", "kind": "main"}),
+        json!({"id": "u1", "timestamp": "2030-01-02T10:00:01Z", "type": "user", "content": [{"text": text}]}),
+    ])
+}
+
+fn gemini_whole(text: &str) -> String {
+    let said = json!({"id": "m1", "type": "user", "timestamp": "2030-01-02T10:00:00Z", "content": text});
+    json!({"sessionId": ID, "projectHash": "x", "messages": [said]}).to_string()
+}
+
+fn typed(text: &str) -> String {
+    json!([{"sessionId": ID, "messageId": 0, "type": "user", "message": text, "timestamp": "2030-01-02T10:00:01Z"}])
+        .to_string()
+}
+
+fn kimi(text: &str) -> String {
+    lines(&[json!({"role": "user", "content": text})])
+}
+
+const TOOLS: &[Tool] = &[
+    Tool { id: "claude:s1", path: ".claude/projects/p/s1.jsonl", text: |t| claude("/w/shop", &[t]), can_resume: true },
+    Tool {
+        id: "codex:11111111-aaaa-4bbb-8ccc-000000000001",
+        path: ".codex/sessions/2030/01/02/rollout-2030-01-02T10-00-00-11111111-aaaa-4bbb-8ccc-000000000001.jsonl",
+        text: |t| {
+            let content = json!([{"type": "input_text", "text": t}]);
+            lines(&[
+                json!({"type": "session_meta", "payload": {"id": ID, "cwd": "/w/shop"}}),
+                json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": content}}),
+            ])
+        },
+        can_resume: true,
+    },
+    Tool {
+        id: "gemini:11111111-aaaa-4bbb-8ccc-000000000001",
+        path: ".gemini/tmp/g/chats/session-2030-01-02T10-00-11111111.jsonl",
+        text: gemini_lines,
+        can_resume: true,
+    },
+    Tool {
+        id: "gemini:11111111-aaaa-4bbb-8ccc-000000000001",
+        path: ".gemini/tmp/g/chats/session-2030-01-02T10-00-11111111.json",
+        text: gemini_whole,
+        can_resume: true,
+    },
+    Tool {
+        id: "gemini:11111111-aaaa-4bbb-8ccc-000000000001",
+        path: ".gemini/tmp/g/logs.json",
+        text: typed,
+        can_resume: false,
+    },
+    Tool {
+        id: "gemini:checkpoint-a-g",
+        path: ".gemini/tmp/g/checkpoint-a.json",
+        text: |t| json!([{"role": "user", "parts": [{"text": t}]}]).to_string(),
+        can_resume: false,
+    },
+    Tool {
+        id: "qwen:11111111-aaaa-4bbb-8ccc-000000000001",
+        path: ".qwen/projects/w/chats/11111111-aaaa-4bbb-8ccc-000000000001.jsonl",
+        text: |t| {
+            let message = json!({"role": "user", "parts": [{"text": t}]});
+            lines(&[
+                json!({"uuid": "a", "sessionId": ID, "timestamp": "2030-01-02T10:00:00Z", "type": "user", "cwd": "/w", "message": message}),
+            ])
+        },
+        can_resume: true,
+    },
+    Tool {
+        id: "qwen:11111111-aaaa-4bbb-8ccc-000000000001",
+        path: ".qwen/tmp/g/logs.json",
+        text: typed,
+        can_resume: false,
+    },
+    Tool {
+        id: "goose:s1",
+        path: ".local/share/goose/sessions/s1.jsonl",
+        text: |t| {
+            lines(&[
+                json!({"working_dir": "/w/shop", "description": "Cart", "message_count": 1}),
+                json!({"role": "user", "created": 1893456000, "content": [{"type": "text", "text": t}]}),
+            ])
+        },
+        can_resume: true,
+    },
+    Tool { id: "kimi:s1", path: ".kimi/sessions/h/s1/context.jsonl", text: kimi, can_resume: true },
+    Tool {
+        id: "kimi:s1",
+        path: ".kimi/sessions/h/s1/wire.jsonl",
+        text: |t| {
+            let message = json!({"type": "TurnBegin", "payload": {"user_input": t}});
+            lines(&[json!({"timestamp": 1893578400.0, "message": message})])
+        },
+        can_resume: true,
+    },
+    Tool {
+        id: "pi:s1",
+        path: ".pi/agent/sessions/--w--/2030-01-02T10-00-00-000Z_s1.jsonl",
+        text: |t| {
+            lines(&[
+                json!({"type": "session", "version": 3, "id": "s1", "timestamp": "2030-01-02T10:00:00.000Z", "cwd": "/w/shop"}),
+                json!({"type": "message", "id": "a1", "timestamp": "2030-01-02T10:00:02.000Z", "message": {"role": "user", "content": t}}),
+            ])
+        },
+        can_resume: true,
+    },
+    Tool {
+        id: "cline:1893578400000",
+        path: ".cline/data/tasks/1893578400000/ui_messages.json",
+        text: |t| json!([{"ts": 1893578400000i64, "type": "say", "say": "text", "text": t}]).to_string(),
+        can_resume: false,
+    },
+    Tool {
+        id: "cline:1893578400000",
+        path: ".cline/data/tasks/1893578400000/api_conversation_history.json",
+        text: |t| {
+            let text = format!("<task>\n{t}\n</task>");
+            json!([{"role": "user", "content": [{"type": "text", "text": text}]}]).to_string()
+        },
+        can_resume: false,
+    },
+    Tool {
+        id: "cline:1893578400000",
+        path: ".cline/data/sessions/1893578400000/1893578400000.messages.json",
+        text: |t| {
+            let said =
+                json!([{"id": "m1", "role": "user", "ts": 1893578400000i64, "content": [{"type": "text", "text": t}]}]);
+            json!({"version": 1, "sessionId": CLINE, "messages": said}).to_string()
+        },
+        can_resume: true,
+    },
+    Tool {
+        id: "continue:s1",
+        path: ".continue/sessions/s1.json",
+        text: |t| {
+            let said = json!({"message": {"role": "user", "content": t}, "contextItems": []});
+            json!({"sessionId": "s1", "title": "Cart", "workspaceDirectory": "/w/shop", "history": [said]}).to_string()
+        },
+        can_resume: false,
+    },
+];
+
+fn refs(v: &Value) -> Vec<String> {
+    let all = v["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{v:#}"));
+    all.iter().map(|c| c["ref"].as_str().unwrap().to_owned()).collect()
+}
+
+fn asked(home: &Home, rules: &str) -> Vec<String> {
+    let list = home.write("list.toml", rules).display().to_string();
+    let ask = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 50, "subagents": true}});
+    refs(&home.serve(&["--exclude-file", &list], ask.to_string().as_bytes()).0)
+}
+
+#[test]
+fn a_compressed_file_is_found_where_the_tool_keeps_it() {
+    let mut wrong = Vec::new();
+    for tool in TOOLS {
+        for (end, pack) in PACKS {
+            let home = Home::new();
+            let file = home.write(&format!("{}.{end}", tool.path), pack((tool.text)(CLEAN).as_bytes()));
+            let run = home.run(&["lantern"]);
+            let got = asked(&home, NOBODY);
+            if got != [tool.id] {
+                wrong.push(format!("{} {end}: {got:?}\n{}{}", tool.path, run.out, run.err));
+                continue;
+            }
+            // Codex opens the files that it has compressed itself.
+            let is_own = tool.id.starts_with("codex") && end == "zst";
+            let unpack = if end == "gz" { "gzip -dk --" } else { "zstd -d --long=27 --" };
+            let says = run.out.contains(&format!("unpack it first: {unpack} "));
+            if says != (tool.can_resume && !is_own) || (says || run.out.contains("continue: ")) != tool.can_resume {
+                wrong.push(format!("{} {end}: {}", tool.path, run.out));
+            }
+            assert!(!says || run.out.contains(file.file_name().unwrap().to_str().unwrap()), "{}", run.out);
+            home.write(&format!("{}.{end}", tool.path), pack((tool.text)(NAMED).as_bytes()));
+            let got = asked(&home, RULES);
+            if !got.is_empty() {
+                wrong.push(format!("{} {end}, with the word: {got:?}", tool.path));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The plain file and its compressed copy are one conversation, and both count for the rules.
+#[test]
+fn a_file_and_its_compressed_copy_are_one_conversation() {
+    let mut wrong = Vec::new();
+    for tool in TOOLS {
+        for (end, pack) in PACKS {
+            for (now, before, count) in [(CLEAN, CLEAN, 1), (CLEAN, NAMED, 0), (NAMED, CLEAN, 0)] {
+                let home = Home::new();
+                home.write(tool.path, (tool.text)(now));
+                home.write(&format!("{}.{end}", tool.path), pack((tool.text)(before).as_bytes()));
+                let run = home.run(&["lantern"]);
+                let (open, got) = (asked(&home, NOBODY), asked(&home, RULES));
+                if open != [tool.id] || got.len() != count || run.out.contains("unpack it first") {
+                    wrong.push(format!("{} {end} {now:?} {before:?}: {open:?} {got:?} {}", tool.path, run.out));
+                }
+                if before == NAMED && run.out.contains("Juniper") {
+                    wrong.push(format!("{} {end}: the older text is shown", tool.path));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// With two compressed copies, the later one is shown.
+#[test]
+fn the_newest_of_two_compressed_copies_is_shown() {
+    for (first, second) in [("zst", "gz"), ("gz", "zst")] {
+        let home = Home::new();
+        for (end, text, age) in [(first, "an old lantern", 100), (second, "a new lantern", 10)] {
+            let pack = PACKS.iter().find(|(e, _)| *e == end).unwrap().1;
+            let path =
+                home.write(&format!(".claude/projects/p/s1.jsonl.{end}"), pack(claude("/w", &[text]).as_bytes()));
+            let time = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        }
+        let v = home.json(&["lantern"])["conversations"].clone();
+        assert_eq!(v.as_array().unwrap().len(), 1, "{v:#}");
+        assert!(v[0]["hits"][0]["text"].as_str().unwrap().contains("new"), "{first} {second}: {v:#}");
+    }
+}
+
+/// Another list of typed messages can have other sessions, and they stay.
+#[test]
+fn a_compressed_list_can_have_other_sessions() {
+    let home = Home::new();
+    let entry = |id: &str, text: &str| json!({"sessionId": id, "messageId": 0, "type": "user", "message": text, "timestamp": "2030-01-02T10:00:01Z"});
+    home.write(".gemini/tmp/g/logs.json", json!([entry("a", CLEAN), entry("b", CLEAN)]).to_string());
+    let older = json!([entry("b", CLEAN), entry("c", CLEAN)]).to_string();
+    home.write(".gemini/tmp/g/logs.json.gz", gzip(older.as_bytes()));
+    let mut got = asked(&home, NOBODY);
+    got.sort();
+    assert_eq!(got, ["gemini:a", "gemini:b", "gemini:c"]);
+}
+
+/// A session, its subagent and the thread that ran it: the word in one of them, in a
+/// compressed file, hides them all.
+#[test]
+fn a_word_in_a_compressed_file_hides_the_whole_family() {
+    const MAIN: &str = ".claude/projects/p/s1.jsonl";
+    const AGENT: &str = ".claude/projects/p/s1/subagents/agent-x.jsonl";
+    let agent = |text: &str| {
+        claude("/work/shop", &[text]).replacen('{', "{\"isSidechain\":true,\"sessionId\":\"s1\",\"agentId\":\"x\",", 1)
+    };
+    for (end, pack) in PACKS {
+        for with_plain in [false, true] {
+            for (main, sub) in [(CLEAN, CLEAN), (NAMED, CLEAN), (CLEAN, NAMED)] {
+                let home = Home::new();
+                whole_t3(&home, "human")
+                    .execute(
+                        "update orchestration_v2_projection_messages set payload_json = '{\"text\":\"a lantern\"}'",
+                        [],
+                    )
+                    .unwrap();
+                home.write(&format!("{MAIN}.{end}"), pack(claude("/work/shop", &[main]).as_bytes()));
+                home.write(&format!("{AGENT}.{end}"), pack(agent(sub).as_bytes()));
+                if with_plain {
+                    home.write(MAIN, claude("/work/shop", &[CLEAN]));
+                    home.write(AGENT, agent(CLEAN));
+                }
+                let open = asked(&home, NOBODY);
+                assert!(open.contains(&"t3code:t1".into()) && open.contains(&"claude:agent-x".into()), "{open:?}");
+                let got = asked(&home, RULES);
+                let is_clean = (main, sub) == (CLEAN, CLEAN);
+                assert_eq!(
+                    got.len(),
+                    if is_clean { open.len() } else { 0 },
+                    "{end} {with_plain} {main} {sub}: {got:?}"
+                );
+                let list = home.path("list.toml").display().to_string();
+                for id in ["t3code:t1", "claude:s1", "claude:agent-x"] {
+                    let ask = json!({"version": 1, "show": {"ref": id}}).to_string();
+                    let code = home.serve(&["--exclude-file", &list], ask.as_bytes()).1;
+                    assert_eq!(code == 0, is_clean, "{end} {with_plain} {main} {sub}: {id}");
+                }
+            }
+        }
+    }
+}
+
+/// `zstd --long=27` needs a window of 128 MB to unpack.
+#[test]
+fn a_file_with_a_long_window_is_read() {
+    let home = Home::new();
+    let mut packer = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+    packer.long_distance_matching(true).unwrap();
+    packer.window_log(27).unwrap();
+    packer.write_all(claude("/w/shop", &[CLEAN]).as_bytes()).unwrap();
+    let bytes = packer.finish().unwrap();
+    // The byte after the head says how large the window is: 2 to the power of 10 + 17.
+    assert_eq!((bytes[4] & 0x20, bytes[5] >> 3), (0, 17), "the window is written down");
+    home.write(".claude/projects/p/s1.jsonl.zst", bytes);
+    assert_eq!(asked(&home, RULES), ["claude:s1"]);
+}
+
+/// A damaged file can hold the word, so it hides what belongs to it. So does a plain one.
+#[test]
+fn a_damaged_compressed_file_hides_its_family() {
+    let text = claude("/work/shop", &[CLEAN, &"more ".repeat(5000)]);
+    for (end, pack) in PACKS {
+        let whole = pack(text.as_bytes());
+        let mut broken = whole.clone();
+        let middle = broken.len() / 2;
+        broken[middle..].iter_mut().for_each(|b| *b = !*b);
+        for (bytes, is_open) in [(whole.clone(), true), (whole[..whole.len() / 2].to_vec(), false), (broken, false)] {
+            for with_plain in [false, true] {
+                let home = Home::new();
+                whole_t3(&home, "human");
+                if with_plain {
+                    home.claude("s1", "/work/shop", &[CLEAN]);
+                }
+                home.claude("s2", "/work/shop", &[CLEAN]);
+                home.write(&format!(".claude/projects/p/s1.jsonl.{end}"), &bytes);
+                asked(&home, RULES);
+                let list = home.path("list.toml").display().to_string();
+                for (id, is_open) in [("t3code:t1", is_open), ("claude:s1", is_open), ("claude:s2", true)] {
+                    let ask = json!({"version": 1, "show": {"ref": id}}).to_string();
+                    let code = home.serve(&["--exclude-file", &list], ask.as_bytes()).1;
+                    assert_eq!(code == 0, is_open, "{end} {with_plain} {} bytes: {id}", bytes.len());
+                }
+            }
+        }
+    }
+}
+
+/// A pattern that leaves out a file also leaves out its compressed form.
+#[test]
+fn an_excluded_file_stays_excluded_when_it_is_compressed() {
+    let home = Home::new();
+    home.config("[sources.claude]\nexclude_files = [\"projects/p/s1.jsonl\"]\n");
+    home.write(".claude/projects/p/s1.jsonl.zst", zstd(claude("/w", &[CLEAN])));
+    home.write(".claude/projects/p/s2.jsonl.zst", zstd(claude("/w", &[CLEAN])));
+    assert_eq!(asked(&home, NOBODY), ["claude:s2"]);
+}
+
+/// Some tools keep the names or folders of all conversations in one list. A word in a
+/// compressed copy of it hides the conversation, with and without the plain list.
+#[test]
+fn a_word_in_a_compressed_list_hides_the_conversation() {
+    type List = fn(&str, &str) -> String;
+    let codex: List = |id, t| lines(&[json!({"id": id, "thread_name": t})]);
+    let cline: List = |id, t| json!([{"id": id, "ts": 1893578400000i64, "task": t}]).to_string();
+    let list_of_continue: List = |id, t| json!([{"sessionId": id, "title": t}]).to_string();
+    let lists = [
+        ("codex:", ID, ".codex/session_index.jsonl", codex),
+        ("cline:", CLINE, ".cline/data/state/taskHistory.json", cline),
+        ("continue:", "s1", ".continue/sessions/sessions.json", list_of_continue),
+    ];
+    let mut wrong = Vec::new();
+    for (source, id, path, list) in lists {
+        let tool = TOOLS.iter().find(|t| t.id.starts_with(source) && !t.path.contains("sessions/1893")).unwrap();
+        for (end, pack) in PACKS {
+            for plain in [None, Some(id), Some("another")] {
+                for (title, count) in [("Cart", 1), ("Cart for Juniper Bay", 0)] {
+                    let home = Home::new();
+                    home.write(tool.path, (tool.text)(CLEAN));
+                    if let Some(id) = plain {
+                        home.write(path, list(id, "Basket"));
+                    }
+                    home.write(&format!("{path}.{end}"), pack(list(id, title).as_bytes()));
+                    let (open, got) = (asked(&home, NOBODY), asked(&home, RULES));
+                    if open != [tool.id] || got.len() != count {
+                        wrong.push(format!("{path}.{end}, plain {plain:?}, {title}: {open:?} {got:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The plain list is the current one, and a compressed copy gives a name that it lacks.
+#[test]
+fn the_name_in_the_plain_list_counts() {
+    let tool = TOOLS.iter().find(|t| t.id.starts_with("codex:")).unwrap();
+    let list = |id: &str, name: &str| lines(&[json!({"id": id, "thread_name": name})]);
+    for (id, title) in [(ID, "New name"), ("another", "Old name")] {
+        let home = Home::new();
+        home.write(tool.path, (tool.text)(CLEAN));
+        home.write(".codex/session_index.jsonl", list(id, "New name"));
+        home.write(".codex/session_index.jsonl.gz", gzip(list(ID, "Old name").as_bytes()));
+        assert_eq!(home.json(&["lantern"])["conversations"][0]["title"], title);
+    }
+}
+
+/// A caller with restrictions learns that the file is compressed, and not where it is.
+#[test]
+fn a_restricted_answer_does_not_tell_where_a_compressed_file_is() {
+    for (end, pack) in PACKS {
+        let home = Home::new();
+        home.write("shop/cart.txt", "");
+        let shop = home.path("shop").canonicalize().unwrap().display().to_string();
+        let text = claude(&shop, &[CLEAN]);
+        let file = home.write(&format!(".claude/projects/p/s1.jsonl.{end}"), pack(text.as_bytes()));
+        let list = home.write("list.toml", NOBODY).display().to_string();
+        let whole = file.canonicalize().unwrap().display().to_string();
+        let ending = format!(".{end}");
+        let restricted: [&[&str]; 5] = [
+            &["--only-under", &shop],
+            &["--only-source", "claude"],
+            &["--no-hidden"],
+            &["--exclude-file", &list],
+            &["--no-subagents"],
+        ];
+        let all = restricted.iter().map(|args| (*args, &ending)).chain([(&[][..], &whole)]);
+        for (args, unpack) in all {
+            let search = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+            let found = home.serve(args, search.as_bytes()).0["search"]["conversations"][0].clone();
+            let show = json!({"version": 1, "show": {"ref": "claude:s1"}}).to_string();
+            let shown = home.serve(args, show.as_bytes()).0["show"].clone();
+            for answer in [found, shown] {
+                assert_eq!(answer["unpack"], **unpack, "{args:?}: {answer:#}");
+                assert!(answer["resume"].is_object(), "{args:?}: {answer:#}");
+                assert_eq!(answer.to_string().contains(".claude/projects"), args.is_empty(), "{args:?}: {answer:#}");
+            }
+        }
+    }
+}
+
+/// A damaged list can hold a word about each conversation of its tool.
+#[test]
+fn a_damaged_compressed_list_hides_the_conversations_of_its_tool() {
+    let lists = [
+        ("codex:", ".codex/session_index.jsonl"),
+        ("cline:", ".cline/data/state/taskHistory.json"),
+        ("continue:", ".continue/sessions/sessions.json"),
+    ];
+    for (source, path) in lists {
+        let tool = TOOLS.iter().find(|t| t.id.starts_with(source)).unwrap();
+        for (end, pack) in PACKS {
+            let home = Home::new();
+            home.write(tool.path, (tool.text)(CLEAN));
+            home.claude("s2", "/work/shop", &[CLEAN]);
+            let whole = pack("[]\n".repeat(5000).as_bytes());
+            home.write(&format!("{path}.{end}"), &whole[..whole.len() / 2]);
+            assert_eq!(asked(&home, RULES), ["claude:s2"], "{path}.{end}");
+        }
+    }
+}
+
+/// Files that say where a conversation ran, or that it is archived, count when they are compressed.
+#[test]
+fn compressed_files_about_a_conversation_are_read() {
+    type About = (&'static str, &'static str, String);
+    let shop = |folder: &str| -> [About; 5] {
+        [
+            ("cline:", "tasks/", json!({"id": CLINE, "ts": 1, "cwdOnTaskInitialization": folder}).to_string()),
+            ("cline:", "state/", json!([{"id": CLINE, "ts": 1, "cwdOnTaskInitialization": folder}]).to_string()),
+            ("cline:", "sessions/", json!({"version": 1, "session_id": CLINE, "cwd": folder}).to_string()),
+            ("gemini:", "projects", json!({"projects": {folder: "g"}}).to_string()),
+            ("gemini:", ".project_root", folder.to_owned()),
+        ]
+    };
+    let paths = [
+        ".cline/data/tasks/1893578400000/history_item.json",
+        ".cline/data/state/taskHistory.json",
+        ".cline/data/sessions/1893578400000/1893578400000.json",
+        ".gemini/projects.json",
+        ".gemini/tmp/g/.project_root",
+    ];
+    for (end, pack) in PACKS {
+        for (i, path) in paths.iter().enumerate() {
+            let home = Home::new();
+            home.write("shop/cart.txt", "");
+            let folder = home.path("shop").canonicalize().unwrap().display().to_string();
+            let (source, part, text) = shop(&folder)[i].clone();
+            let is_session = part == "sessions/";
+            let of_tool = |t: &&Tool| t.id.starts_with(source) && t.path.contains("sessions/1893") == is_session;
+            let tool = TOOLS.iter().find(of_tool).unwrap();
+            home.write(tool.path, (tool.text)(CLEAN));
+            home.write(&format!("{path}.{end}"), pack(text.as_bytes()));
+            let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+            let v = home.serve(&["--only-under", &folder], ask.as_bytes()).0;
+            assert_eq!(refs(&v), [tool.id], "{path}.{end}: {v:#}");
+        }
+        let home = Home::new();
+        let tool = TOOLS.iter().find(|t| t.id == "kimi:s1").unwrap();
+        home.write(tool.path, (tool.text)(CLEAN));
+        let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+        for (archived, count) in [(false, 1), (true, 0)] {
+            let state = json!({"version": 1, "archived": archived}).to_string();
+            home.write(&format!(".kimi/sessions/h/s1/state.json.{end}"), pack(state.as_bytes()));
+            let v = home.serve(&["--no-archive"], ask.as_bytes()).0;
+            assert_eq!(refs(&v).len(), count, "state.json.{end}, archived {archived}: {v:#}");
+        }
+    }
+}
+
+/// A warning about a damaged compressed file does not tell a restricted caller where it is.
+#[test]
+fn a_warning_about_a_compressed_file_does_not_tell_where_it_is() {
+    for (end, pack) in PACKS {
+        let home = Home::new();
+        home.write("shop/cart.txt", "");
+        let folder = home.path("shop").canonicalize().unwrap().display().to_string();
+        let whole = pack(claude(&folder, &[CLEAN, &"more ".repeat(5000)]).as_bytes());
+        home.write(&format!(".claude/projects/p/s1.jsonl.{end}"), &whole[..whole.len() / 2]);
+        home.write(&format!(".codex/session_index.jsonl.{end}"), &whole[..whole.len() / 2]);
+        let codex = TOOLS.iter().find(|t| t.id.starts_with("codex:")).unwrap();
+        home.write(codex.path, (codex.text)(CLEAN).replace("/w/shop", &folder));
+        let list = home.write("list.toml", RULES).display().to_string();
+        for request in [json!({"search": {"queries": ["lantern"]}}), json!({"show": {"ref": "claude:s1"}})] {
+            let mut ask = request;
+            ask["version"] = json!(1);
+            for args in [&["--only-under", folder.as_str()][..], &["--no-hidden"], &["--exclude-file", &list]] {
+                let v = home.serve(args, ask.to_string().as_bytes()).0.to_string();
+                assert!(!v.contains(".claude") && !v.contains(".codex"), "{args:?}: {v}");
+            }
+        }
+    }
+}
+
+/// The file of a task says what is shown. When it is compressed, the common list still counts.
+#[test]
+fn the_list_of_cline_counts_beside_a_compressed_file_of_the_task() {
+    let tool = TOOLS.iter().find(|t| t.id.starts_with("cline:")).unwrap();
+    let item =
+        |folder: &str, title: &str| json!({"id": CLINE, "ts": 1, "cwdOnTaskInitialization": folder, "task": title});
+    let rules = "titles = [\"*Cedar*\"]\nfolders = [\"/w/shut\"]\n[[terms]]\nwords = [\"Juniper Bay\"]\n";
+    for end in ["", ".zst", ".gz"] {
+        let bytes = item("/w/shop", "Cart").to_string().into_bytes();
+        let own = PACKS.iter().find(|(e, _)| end.ends_with(e)).map_or(bytes.clone(), |(_, pack)| pack(&bytes));
+        for (listed, count) in [
+            (item("/w/shop", "Cart"), 1),
+            (item("/w/shop", "Cart for Juniper Bay"), 0),
+            (item("/w/shop", "Cedar plan"), 0),
+            (item("/w/shut", "Cart"), 0),
+        ] {
+            let home = Home::new();
+            home.write(tool.path, (tool.text)(CLEAN));
+            home.write(&format!(".cline/data/tasks/{CLINE}/history_item.json{end}"), &own);
+            home.write(".cline/data/state/taskHistory.json", json!([listed]).to_string());
+            assert_eq!(asked(&home, rules).len(), count, "{end:?} {listed}");
+        }
+    }
+}
+
+/// A file of a source from the config can hold several conversations, so a compressed file
+/// beside it can have others.
+#[test]
+fn a_compressed_file_of_a_custom_source_can_have_other_conversations() {
+    let said = |id: &str| json!({"id": id, "who": "me", "text": CLEAN});
+    for (fields, all) in [(", id = \"id\"", vec!["notes:a", "notes:b", "notes:c"]), ("", vec!["notes:talk"])] {
+        let home = Home::new();
+        home.config(&format!(
+            "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nroles = {{ user = [\"me\"], assistant = [] }}\nfields = {{ role = \"who\", text = \"text\"{fields} }}\n"
+        ));
+        home.write("notes/talk.jsonl", lines(&[said("a"), said("b")]));
+        home.write("notes/talk.jsonl.gz", gzip(lines(&[said("b"), said("c")]).as_bytes()));
+        let mut got = asked(&home, NOBODY);
+        got.sort();
+        assert_eq!(got, all);
+    }
+}
+
+/// The command must name the file that was found.
+#[test]
+fn two_spaces_in_a_path_stay_in_the_command() {
+    let home = Home::new();
+    let text = claude("/w/my  shop", &[CLEAN]);
+    let file = home.write("chat  store/projects/p/s1.jsonl.gz", gzip(text.as_bytes()));
+    home.config(&format!("[sources.claude]\nroots = [\"{}\"]\n", home.path("chat  store").display()));
+    for args in [&["lantern"][..], &["show", "claude:s1"]] {
+        let run = home.run(args);
+        let command = format!("gzip -dk -- '{}' && cd '/w/my  shop'", file.canonicalize().unwrap().display());
+        assert!(run.out.contains(&command), "{args:?}: {}", run.out);
+    }
+}

@@ -55,7 +55,7 @@ On a narrow terminal, shorten titles and excerpts with `--set output.title_chars
 | --- | --- | --- | --- |
 | [T3 Code](https://github.com/pingdotgg/t3code) | `t3code` | `statev2.sqlite` | Real data |
 | Claude Code | `claude` | Session JSONL | Real data |
-| [Codex](https://github.com/openai/codex) | `codex` | Rollout JSONL, plain or compressed | Real data |
+| [Codex](https://github.com/openai/codex) | `codex` | Rollout JSONL | Real data |
 | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `gemini` | Session JSON and JSONL, saved chats | Synthetic |
 | [Qwen Code](https://github.com/QwenLM/qwen-code) | `qwen` | Session JSONL, older JSON | Synthetic |
 | [OpenCode](https://github.com/anomalyco/opencode) | `opencode` | `opencode.db`, older JSON files | Synthetic |
@@ -67,6 +67,10 @@ On a narrow terminal, shorten titles and excerpts with `--set output.title_chars
 | [Pi](https://github.com/earendil-works/pi) | `pi` | Session JSONL | Synthetic |
 | [Kimi CLI](https://github.com/MoonshotAI/kimi-cli) | `kimi` | Session JSONL | Synthetic |
 | [Aider](https://github.com/Aider-AI/aider) | `aider` | `.aider.chat.history.md` | Synthetic |
+
+The `.jsonl` and `.json` files of these tools can also be compressed one at a time with zstd (`.zst`) or gzip (`.gz`), in the folder where the tool keeps them. The older JSON files of OpenCode are the exception. When the plain file is beside the compressed one, the two are one conversation, and the plain one is shown.
+
+A tool cannot continue a conversation from a compressed file, except Codex with `.zst`. The `continue:` line then starts with the command that unpacks the file, such as `zstd -d --long=27 -- FILE`. A computer with [restrictions](security.md#restrictions) does not tell where the file is, so the line then only says that it must be unpacked.
 
 Some tools record less than others:
 

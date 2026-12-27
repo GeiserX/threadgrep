@@ -2261,7 +2261,8 @@ fn hostile_reading_limit_dos_and_cut_apart_escapes() {
     let resp = serve::answer(&search_req(), &settings, &opts, env);
     let elapsed = start.elapsed();
     assert!(resp.error.is_none(), "{:?}", resp.error);
-    assert!(elapsed.as_secs_f64() < 5.0, "512 KB hostile ambiguous text took too long: {elapsed:?}");
+    // A slow computer needs 6 seconds. Without the limit, a fast one needs more than 18.
+    assert!(elapsed.as_secs_f64() < 15.0, "512 KB hostile ambiguous text took too long: {elapsed:?}");
     let found = native_refs(&serde_json::to_value(&resp).unwrap());
     assert_eq!(
         found,

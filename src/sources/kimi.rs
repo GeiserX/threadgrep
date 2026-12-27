@@ -13,7 +13,7 @@
 //! `notifications/llm.py`, `subagents/git_context.py`, `utils/export.py` and
 //! `web/runner/process.py` (what is put into a user's message).
 
-use super::{Adapter, Ask, Unit, is_member, names_in, records, side_file, stem};
+use super::{Adapter, Ask, Unit, copies, is_member, names_in, records, side_file, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -172,11 +172,15 @@ fn older(path: &Path, ctx: &Ctx) -> Vec<PathBuf> {
     out.into_iter().map(|(_, path)| path).collect()
 }
 
-/// A small JSON file of one session. That it does not exist is normal.
-fn own_file(path: &Path, ctx: &Ctx) -> Option<Value> {
-    ctx.hear(&crate::json::text_of(side_file(ID, path, ctx)?), Spot::About);
-    ctx.done(path);
-    object(path, ctx)
+/// Every copy of a small JSON file of one session, the plain one first. That it does not
+/// exist is normal.
+fn own_files(path: &Path, ctx: &Ctx) -> Vec<Value> {
+    let read = |path: &PathBuf| {
+        ctx.hear(&crate::json::text_of(side_file(ID, path, ctx)?), Spot::About);
+        ctx.done(path);
+        object(path, ctx)
+    };
+    copies(path).iter().filter_map(read).collect()
 }
 
 fn object(path: &Path, ctx: &Ctx) -> Option<Value> {
@@ -189,15 +193,17 @@ fn object(path: &Path, ctx: &Ctx) -> Option<Value> {
     value
 }
 
-/// The working folder, found by its hash in the list that Kimi keeps.
-fn folder_of(project: &Path, ctx: &Ctx) -> Option<String> {
+/// The working folder, found by its hash in the list that Kimi keeps and in its copies.
+fn folders_of(project: &Path, ctx: &Ctx) -> Option<Vec<String>> {
     let sessions = project.parent().filter(|p| name_of(p).as_deref() == Some("sessions"))?;
     let name = name_of(project)?;
     // A folder on another computer has the name of the connection in front.
     let hash = name.rsplit('_').next()?;
-    let known = object(&sessions.parent()?.join("kimi.json"), ctx)?;
-    let mut paths = known.get("work_dirs")?.as_array()?.iter().filter_map(|d| d.get("path")?.as_str());
-    paths.find(|p| md5(p.as_bytes()) == hash).map(str::to_owned)
+    let known: Vec<_> =
+        copies(&sessions.parent()?.join("kimi.json")).iter().filter_map(|path| object(path, ctx)).collect();
+    let paths = known.iter().filter_map(|k| k.get("work_dirs")?.as_array()).flatten();
+    let paths = paths.filter_map(|d| d.get("path")?.as_str());
+    Some(paths.filter(|p| md5(p.as_bytes()) == hash).map(str::to_owned).collect())
 }
 
 impl Adapter for Kimi {
@@ -288,9 +294,8 @@ impl Adapter for Kimi {
         let mut c = Conversation::new(ID, place.id);
         c.subagent = place.parent.is_some();
         c.parent = place.parent.map(|p| format!("{ID}:{p}"));
-        if let Some(path) = place.project.and_then(|p| folder_of(&p, ctx)) {
-            c.add_folder(&path);
-        }
+        let folders = place.project.and_then(|p| folders_of(&p, ctx)).unwrap_or_default();
+        folders.iter().for_each(|path| c.add_folder(path));
         if let Some(session) = &place.session {
             describe(&mut c, session, folder, ctx);
         }
@@ -310,22 +315,28 @@ impl Adapter for Kimi {
     }
 }
 
-/// Title, further folders and archive mark of a session.
+/// Title, further folders and archive mark of a session. The title in the first copy of
+/// each file is shown. The folders, titles and archive marks of all copies count.
 fn describe(c: &mut Conversation, session: &Path, own: &Path, ctx: &Ctx) {
-    let state = own_file(&session.join("state.json"), ctx).unwrap_or_default();
+    let state = own_files(&session.join("state.json"), ctx);
     // Before version 1.29 the web interface kept its marks here.
-    let old = own_file(&session.join("metadata.json"), ctx).unwrap_or_default();
-    let text = |v: &Value| v.as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned);
-    c.archived = state["archived"] == true || old["archived"] == true;
-    for folder in state["additional_dirs"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-        c.add_folder(folder);
-    }
-    c.titles = [&state["custom_title"], &old["title"]].into_iter().filter_map(text).collect();
-    c.title = if c.subagent {
-        own_file(&own.join("meta.json"), ctx).and_then(|m| text(&m["description"]))
-    } else {
-        text(&state["custom_title"]).or_else(|| text(&old["title"]).filter(|t| t != "Untitled"))
+    let old = own_files(&session.join("metadata.json"), ctx);
+    let texts = |all: &[Value], key: &str| -> Vec<String> {
+        let texts = all.iter().filter_map(|v| v[key].as_str());
+        texts.filter(|t| !t.trim().is_empty()).map(str::to_owned).collect()
     };
+    c.archived = state.iter().chain(&old).any(|v| v["archived"] == true);
+    let folders = state.iter().filter_map(|v| v["additional_dirs"].as_array()).flatten();
+    folders.filter_map(Value::as_str).for_each(|folder| c.add_folder(folder));
+    let (new, before) = (texts(&state, "custom_title"), texts(&old, "title"));
+    c.title = if c.subagent {
+        let said = texts(&own_files(&own.join("meta.json"), ctx), "description");
+        c.titles.extend(said.iter().cloned());
+        said.into_iter().next()
+    } else {
+        new.first().cloned().or_else(|| before.first().filter(|t| *t != "Untitled").cloned())
+    };
+    c.titles.extend(new.into_iter().chain(before));
 }
 
 /// Adds a newer context. It repeats the start or the last messages of the one
@@ -647,6 +658,15 @@ mod tests {
         );
         assert_eq!(c.messages.len(), 4);
         assert_eq!((c.messages[0].key.as_str(), c.messages[0].time), ("2", Some(1_893_578_400_500)));
+    }
+
+    #[test]
+    fn a_compressed_list_of_folders_is_read() {
+        let packed = zstd::encode_all(KNOWN.as_bytes(), 3).unwrap();
+        let context = shop("/context.jsonl");
+        let files: [(&str, &[u8]); 2] = [(&context, CONTEXT.as_bytes()), ("kimi.json.zst", &packed)];
+        let (all, warnings) = read_files(&Kimi, &files, &Ask::default());
+        assert_eq!((all[0].folders.as_slice(), warnings.len()), (&["/work/shop".to_owned()][..], 0), "{warnings:?}");
     }
 
     #[test]

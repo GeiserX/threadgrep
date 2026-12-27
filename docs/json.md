@@ -95,6 +95,7 @@ raise SystemExit(run.returncode)
 | `score` | Higher is better. Compare scores only within one search |
 | `link` | Opens the conversation in its tool |
 | `resume` | A command that continues the conversation. `argv` is a list of words, `folder` is where to run it, and `env`, when present, holds variables to set. Quote the words before you give them to a shell |
+| `unpack` | Present when `resume` works only after somebody unpacks the transcript. It is the path of the compressed file on the computer that has it. When that computer has [restrictions](security.md#restrictions), it is only the ending of the file, `.zst` or `.gz` |
 | `mark` | A checksum of the first message and its time. It helps distinguish conversations with the same reference |
 | `also` | Other records of the same conversation |
 | `role` | `user`, `assistant`, `system` or `tool`. The last two appear only with `--include-hidden` |
@@ -113,7 +114,7 @@ For each successful host, check `coverage.incomplete` and `coverage.warnings`. W
 
 Check the exit code before parsing. If `show` fails, it writes the reason to standard error and leaves standard output empty. Exit 1 means it could not find the conversation or message.
 
-The object has `version`, `host`, `ref`, `source`, `title`, `folder`, `archived`, `subagent`, `link`, `resume` and `warnings` as above, and these fields:
+The object has `version`, `host`, `ref`, `source`, `title`, `folder`, `archived`, `subagent`, `link`, `resume`, `unpack` and `warnings` as above, and these fields:
 
 | Field | Meaning |
 | --- | --- |

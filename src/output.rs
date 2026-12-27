@@ -115,21 +115,35 @@ fn title(title: &str, link: Option<&str>, paint: &Paint) -> String {
     }
 }
 
+/// How to continue a conversation on `host`. A tool does not find a compressed file.
+fn continued(resume: &Resume, unpack: Option<&str>, on: &str) -> String {
+    let Some(file) = unpack else { return format!("continue{on}: {}", command(resume)) };
+    if matches!(file, ".gz" | ".zst") {
+        return format!("continue{on}, unpack its {file} file first: {}", command(resume));
+    }
+    let tool = if file.ends_with(".gz") { "gzip -dk --" } else { "zstd -d --long=27 --" };
+    format!("continue{on}, unpack it first: {tool} {} && {}", argument(file), command(resume))
+}
+
+/// One word of a command. Its spaces stay, because a path can have two in a row.
+fn argument(word: &str) -> String {
+    shell_quote(&clean(word).replace(['\n', '\t'], " "))
+}
+
 /// The command as one line for a POSIX shell.
 pub fn command(resume: &Resume) -> String {
-    let quote = |s: &str| shell_quote(&clean_line(s));
     let mut out = String::new();
     if let Some(folder) = &resume.folder {
-        let _ = write!(out, "cd {} && ", quote(folder));
+        let _ = write!(out, "cd {} && ", argument(folder));
     }
     for (name, value) in &resume.env {
         // A name from another computer is not trusted to be only a name.
         let may_start = |c: char| c.is_ascii_alphabetic() || c == '_';
         if name.starts_with(may_start) && name.chars().all(|c| may_start(c) || c.is_ascii_digit()) {
-            let _ = write!(out, "{name}={} ", quote(value));
+            let _ = write!(out, "{name}={} ", argument(value));
         }
     }
-    out + &resume.argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ")
+    out + &resume.argv.iter().map(|a| argument(a)).collect::<Vec<_>>().join(" ")
 }
 
 pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String {
@@ -139,7 +153,6 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
     let paint = Paint::new(settings);
     let mut out = String::new();
     // Consecutive spaces can be part of a file name or reference.
-    let argument = |s: &str| shell_quote(&clean(s).replace(['\n', '\t'], " "));
     let mut read = String::from("read: threadgrep show");
     if let Some(path) = config {
         let _ = write!(read, " --config {}", argument(path));
@@ -167,7 +180,7 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
         }
         if let Some(resume) = &found.resume {
             let on = if *remote { format!(" on {host}") } else { String::new() };
-            let _ = writeln!(out, "      {}", paint.dim(&format!("continue{on}: {}", command(resume))));
+            let _ = writeln!(out, "      {}", paint.dim(&continued(resume, found.unpack.as_deref(), &on)));
         }
         if let Some(h) = found.hits.first() {
             let on = if *remote { format!("--host {} ", shell_quote(host)) } else { String::new() };
@@ -257,7 +270,7 @@ pub fn shown(host: &str, remote: bool, s: &ShowAnswer, settings: &Settings) -> S
     let _ = writeln!(out, "{}", paint.dim(&format!("{}{folder}", clean_line(&s.reference))));
     if let Some(resume) = &s.resume {
         let on = if remote { format!(" on {host}") } else { String::new() };
-        let _ = writeln!(out, "{}", paint.dim(&format!("continue{on}: {}", command(resume))));
+        let _ = writeln!(out, "{}", paint.dim(&continued(resume, s.unpack.as_deref(), &on)));
     }
     if s.earlier > 0 {
         let _ = writeln!(out, "\n… {} earlier messages", s.earlier);

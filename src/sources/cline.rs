@@ -25,7 +25,7 @@
 //! `packages/types/src/history.ts`, `packages/types/src/message.ts`,
 //! `packages/vscode-shim/src/utils/paths.ts`.
 
-use super::{Adapter, Ask, Listing, Place, Unit};
+use super::{Adapter, Ask, Listing, Place, Unit, copies, existing, plain};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -262,8 +262,34 @@ impl From<&Item<'_>> for About {
     }
 }
 
+type Tasks = HashMap<String, Listing<Vec<About>>>;
+
+impl About {
+    /// Every copy counts for the rules, so the conversation gets the folders and titles of
+    /// all. What the first of them says is returned.
+    fn join(all: Vec<Self>, task: &Path, c: &mut Conversation, ctx: &Ctx) -> Self {
+        let has_folder = all.iter().any(|a| a.folder.is_some());
+        let mut found = Self::default();
+        for about in all {
+            about.folder.iter().for_each(|folder| c.add_folder(folder));
+            about.root.iter().for_each(|root| c.relate(root));
+            c.titles.extend(about.title.clone());
+            found.title = found.title.or(about.title);
+            match found.parent {
+                Some(_) => about.parent.iter().for_each(|other| c.relate(other)),
+                None => found.parent = about.parent,
+            }
+        }
+        if !has_folder {
+            let copies = copies(&task.join(API));
+            copies.iter().filter_map(|path| first_folder(path, ctx)).for_each(|folder| c.add_folder(&folder));
+        }
+        found
+    }
+}
+
 /// What the tool's list says about each task, and whether all of it was valid.
-static LISTS: Memo<(HashMap<String, Listing<About>>, bool)> = Memo::new();
+static LISTS: Memo<(Tasks, bool)> = Memo::new();
 
 impl Adapter for Cline {
     fn id(&self) -> &str {
@@ -329,6 +355,11 @@ impl Adapter for Cline {
         Some("CLINE_DATA_DIR")
     }
 
+    /// Everything in the folder of a task counts, also a second copy of a file.
+    fn is_one_state(&self, _unit: &Unit) -> bool {
+        false
+    }
+
     /// The folder of the task or the session, and the one of the task that it continues.
     fn beside(&self, unit: &Unit, id: &str, ctx: &Ctx) -> Vec<PathBuf> {
         unit.path.parent().map(Path::to_owned).into_iter().chain(before(unit, id, ctx)).collect()
@@ -342,6 +373,10 @@ impl Adapter for Cline {
     }
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+        if session_stem(&unit.path).is_some() && existing(plain(&unit.path)) != unit.path {
+            ctx.leave_out("it is in the folder of a session, which is checked with its plain file");
+            return;
+        }
         let c = match session_stem(&unit.path) {
             Some(stem) => session(unit, stem, ask, ctx),
             None => task(unit, ask, ctx),
@@ -362,7 +397,8 @@ fn data_folder(env: &Env) -> PathBuf {
 }
 
 fn session_stem(path: &Path) -> Option<&str> {
-    path.file_name()?.to_str()?.strip_suffix(SESSION)
+    let name = path.file_name()?.to_str()?;
+    name.strip_suffix(".zst").or_else(|| name.strip_suffix(".gz")).unwrap_or(name).strip_suffix(SESSION)
 }
 
 fn folder_name(path: &Path) -> Option<&str> {
@@ -382,7 +418,7 @@ fn continued(unit: &Unit, id: &str, ctx: &Ctx) -> bool {
         let own = set(&ctx.env, "CLINE_SESSION_DATA_DIR");
         folders.push(own.unwrap_or_else(|| data_folder(&ctx.env).join("sessions")));
     }
-    folders.iter().any(|f| f.join(id).join(format!("{id}{SESSION}")).is_file())
+    folders.iter().any(|f| existing(f.join(id).join(format!("{id}{SESSION}"))).is_file())
 }
 
 /// The folder of the old task that a session continues.
@@ -398,8 +434,8 @@ fn task(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     let folder = unit.path.parent()?;
     let id = folder.file_name()?.to_str()?;
     // A task has several files. The first of them stands for all.
-    let first = [UI, OLD, API].into_iter().find(|n| folder.join(n).is_file())?;
-    if unit.path.file_name()?.to_str()? != first {
+    let first = [UI, OLD, API].into_iter().map(|n| existing(folder.join(n))).find(|p| p.is_file())?;
+    if unit.path.file_name() != first.file_name() {
         ctx.leave_out("it is in the folder of a task, which is checked with its first file");
         return None;
     }
@@ -409,62 +445,64 @@ fn task(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     }
     let mut c = Conversation::new(ID, id);
     c.gone = is_older;
-    let about = about(folder, id, ctx);
+    let about = About::join(abouts(folder, id, ctx), folder, &mut c, ctx);
     c.subagent = about.parent.is_some();
     c.parent = about.parent.map(|p| format!("{ID}:{p}"));
-    about.root.iter().for_each(|root| c.relate(root));
     if c.subagent && !ask.subagents {
         return None;
     }
     c.messages = task_messages(folder, ask, ctx);
-    c.titles.extend(about.title.clone());
     c.title = given(about.title, &c.messages);
-    if let Some(folder) = about.folder.or_else(|| first_folder(&folder.join(API), ctx)) {
-        c.add_folder(&folder);
-    }
     Some(c)
 }
 
-fn about(folder: &Path, id: &str, ctx: &Ctx) -> About {
-    let own = folder.join("history_item.json");
-    if own.is_file() {
-        let text = load_own(ID, &own, ctx);
+/// What each copy of the task's own file says about it, and then each entry in the tool's
+/// lists. The plain file comes first, and in a list the last entry.
+fn abouts(folder: &Path, id: &str, ctx: &Ctx) -> Vec<About> {
+    let own: Vec<_> = copies(&folder.join("history_item.json")).into_iter().filter(|p| p.is_file()).collect();
+    let read = |own: &PathBuf| {
+        let own = own.as_path();
+        let text = load_own(ID, own, ctx);
         let item = text.as_deref().and_then(object::<Item>);
         if item.is_none() {
             // It also tells which task started this one.
             ctx.lose_source(ID);
         }
         if text.is_some() && item.is_none() {
-            ctx.warn(ID, "a task's history_item.json is damaged, so its folder may be missing", Some(&own));
+            ctx.warn(ID, "a task's history_item.json is damaged, so its folder may be missing", Some(own));
         }
-        return item.as_ref().map(About::from).unwrap_or_default();
-    }
-    let Some(list) = folder.ancestors().nth(2).map(|h| h.join("state/taskHistory.json")) else {
-        return About::default();
+        item.as_ref().map(About::from)
     };
-    let known = LISTS.get(ID, &list, ctx, || {
-        let mut known = HashMap::new();
-        let text = load(ID, &list, ctx);
-        let items = text.as_deref().and_then(|t| serde_json::from_str::<Vec<&RawValue>>(t).ok());
-        let mut whole = items.is_some();
-        for raw in items.unwrap_or_default() {
-            let item = object::<Item>(raw.get());
-            match item.and_then(|i| Some((json::string(i.id)?, About::from(&i)))) {
-                Some((id, about)) => {
-                    let all = known.entry(id).or_insert_with(Listing::default);
-                    all.about = about;
-                    all.raw.push(raw.get().to_owned());
+    let mut found: Vec<About> = own.iter().filter_map(read).collect();
+    let Some(list) = folder.ancestors().nth(2).map(|h| h.join("state/taskHistory.json")) else {
+        return found;
+    };
+    for list in copies(&list) {
+        let known = LISTS.get(ID, &list, ctx, || {
+            let mut known = Tasks::new();
+            let text = load(ID, &list, ctx);
+            let items = text.as_deref().and_then(|t| serde_json::from_str::<Vec<&RawValue>>(t).ok());
+            let mut whole = items.is_some();
+            for raw in items.unwrap_or_default() {
+                let item = object::<Item>(raw.get());
+                match item.and_then(|i| Some((json::string(i.id)?, About::from(&i)))) {
+                    Some((id, about)) => {
+                        let all = known.entry(id).or_default();
+                        all.about.insert(0, about);
+                        all.raw.push(raw.get().to_owned());
+                    }
+                    None => whole = false,
                 }
-                None => whole = false,
             }
+            (known, whole)
+        });
+        let Some((known, whole)) = known.as_deref() else { continue };
+        if !whole && !known.contains_key(id) {
+            ctx.warn(ID, "taskHistory.json is damaged, so the folders of tasks may be missing", Some(&list));
         }
-        (known, whole)
-    });
-    let Some((known, whole)) = known.as_deref() else { return About::default() };
-    if !whole && !known.contains_key(id) {
-        ctx.warn(ID, "taskHistory.json is damaged, so the folders of tasks may be missing", Some(&list));
+        found.extend(known.get(id).map(|all| all.hear(ctx)).unwrap_or_default());
     }
-    known.get(id).map(|all| all.hear(ctx)).unwrap_or_default()
+    found
 }
 
 /// The folder as the first request told it to the model. Versions that kept the
@@ -492,7 +530,7 @@ fn task_messages(folder: &Path, ask: &Ask, ctx: &Ctx) -> Vec<Message> {
     let mut talk = Talk { ask, messages: Vec::new() };
     let mut from = "";
     for name in [UI, OLD, API] {
-        let path = folder.join(name);
+        let path = existing(folder.join(name));
         if !path.is_file() {
             continue;
         }
@@ -507,7 +545,7 @@ fn task_messages(folder: &Path, ask: &Ask, ctx: &Ctx) -> Vec<Message> {
             break;
         }
     }
-    let api = folder.join(API);
+    let api = existing(folder.join(API));
     if ask.hidden && from != API && api.is_file() {
         // The first file leaves out most of what the tools returned.
         if let Some(text) = load_own(ID, &api, ctx)
@@ -558,13 +596,9 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
     let task = before(unit, &c.id, ctx).filter(|_| !c.subagent);
     let mut old_title = None;
     if let Some(task) = &task {
-        let about = about(task, &c.id, ctx);
-        if let Some(folder) = about.folder.or_else(|| first_folder(&task.join(API), ctx)) {
-            c.add_folder(&folder);
-        }
-        c.titles.extend(about.title.clone());
+        let about = About::join(abouts(task, &c.id, ctx), task, &mut c, ctx);
         old_title = about.title;
-        for other in [c.parent.take(), about.root].into_iter().flatten() {
+        if let Some(other) = c.parent.take() {
             c.relate(&other);
         }
         c.subagent = about.parent.is_some();
@@ -597,9 +631,9 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
     c.title = given(old_title, &c.messages);
 
     // A subagent has no manifest and works in the folder of its session.
-    let manifest = folder.join(format!("{root}.json"));
-    if manifest.is_file() {
-        let text = load_own(ID, &manifest, ctx);
+    let mut title = None;
+    for manifest in copies(&folder.join(format!("{root}.json"))).iter().filter(|p| p.is_file()) {
+        let text = load_own(ID, manifest, ctx);
         if let Some(m) = text.as_deref().and_then(object::<Manifest>) {
             for folder in [m.cwd, m.workspace_root].into_iter().filter_map(json::cow) {
                 c.add_folder(&folder);
@@ -612,12 +646,13 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
                 }
                 let named = more.and_then(|m| json::string(m.title));
                 c.titles.extend(named.clone());
-                c.title = given(named, &c.messages).or(c.title);
+                title = title.or(named);
             }
         } else if text.is_some() {
-            ctx.warn(ID, "a session's manifest is damaged, so its title and folder are missing", Some(&manifest));
+            ctx.warn(ID, "a session's manifest is damaged, so its title and folder are missing", Some(manifest));
         }
     }
+    c.title = given(title, &c.messages).or(c.title);
     if !c.subagent && folder.parent().and_then(Path::file_name).is_some_and(|n| n == "sessions") {
         c.vars.insert("session", c.id.clone());
     }

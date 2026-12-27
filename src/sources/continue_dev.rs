@@ -8,7 +8,7 @@
 //! older versions the first three at tags v0.8.20-vscode and v0.9.200-vscode.
 
 use super::cline::{Memo, load, load_own};
-use super::{Adapter, Ask, Listing, Unit, stem};
+use super::{Adapter, Ask, Listing, Unit, copies, stem};
 use crate::context::{Ctx, Env};
 use crate::injected;
 use crate::json::{self, Raw};
@@ -114,8 +114,10 @@ struct Reasoning<'a> {
 /// When a session was created, and its title in the list.
 type Entry = (Option<i64>, Option<String>);
 
+type Sessions = HashMap<String, Listing<Vec<Entry>>>;
+
 /// The list of all sessions, and whether all of it was valid.
-static LISTS: Memo<(HashMap<String, Listing<Entry>>, bool)> = Memo::new();
+static LISTS: Memo<(Sessions, bool)> = Memo::new();
 
 impl Adapter for Continue {
     fn id(&self) -> &str {
@@ -180,8 +182,9 @@ impl Adapter for Continue {
         }
         // Messages have no time of their own. The best known time is that of
         // the last reasoning before them, or else the start of the session.
-        let (mut when, listed) = in_list(&unit.path, &c.id, ctx);
-        c.titles.extend(listed);
+        let listed = in_list(&unit.path, &c.id, ctx);
+        let mut when = listed.iter().find_map(|entry| entry.0);
+        c.titles.extend(listed.into_iter().filter_map(|entry| entry.1));
         c.titles.extend(json::string(session.title));
         let mut bad = 0;
         for (i, raw) in history.iter().enumerate() {
@@ -201,12 +204,14 @@ impl Adapter for Continue {
     }
 }
 
-fn in_list(path: &Path, id: &str, ctx: &Ctx) -> Entry {
+/// The entries of all copies of the list. Those of the plain one come first, and in a
+/// list the last one.
+fn in_list(path: &Path, id: &str, ctx: &Ctx) -> Vec<Entry> {
     let folder = path.parent().unwrap_or(Path::new(""));
-    let lists = ["", ".zst", ".gz"].map(|end| folder.join(format!("sessions.json{end}")));
-    for list in lists {
+    let mut found = Vec::new();
+    for list in copies(&folder.join("sessions.json")) {
         let known = LISTS.get(ID, &list, ctx, || {
-            let mut known = HashMap::new();
+            let mut known = Sessions::new();
             let text = load(ID, &list, ctx);
             if text.as_ref().is_some_and(|t| t.trim().is_empty()) {
                 return (known, true);
@@ -217,8 +222,8 @@ fn in_list(path: &Path, id: &str, ctx: &Ctx) -> Entry {
                 let entry = object::<Listed>(raw.get());
                 match entry.and_then(|e| Some((json::string(e.session_id)?, e))) {
                     Some((id, e)) => {
-                        let all = known.entry(id).or_insert_with(Listing::default);
-                        all.about = (date(e.date_created), json::string(e.title));
+                        let all = known.entry(id).or_default();
+                        all.about.insert(0, (date(e.date_created), json::string(e.title)));
                         all.raw.push(raw.get().to_owned());
                     }
                     None => whole = false,
@@ -230,9 +235,9 @@ fn in_list(path: &Path, id: &str, ctx: &Ctx) -> Entry {
         if !whole && !known.contains_key(id) {
             ctx.warn(ID, "sessions.json is damaged, so messages may have no time", Some(&list));
         }
-        return known.get(id).map(|all| all.hear(ctx)).unwrap_or_default();
+        found.extend(known.get(id).map(|all| all.hear(ctx)).unwrap_or_default());
     }
-    Entry::default()
+    found
 }
 
 /// Milliseconds since 1970, written as a string.
