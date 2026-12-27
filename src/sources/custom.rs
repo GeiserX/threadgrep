@@ -171,18 +171,18 @@ impl CustomSource {
     }
 
     /// The conversations that a newer copy of a compressed file has: the plain file, or one
-    /// that was compressed later. A file with one conversation has no need of this.
+    /// that was compressed later. It counts only when the same folder reads it too. A file with
+    /// one conversation has no need of this.
     fn in_newer_copies(&self, unit: &Unit, ctx: &Ctx) -> HashSet<String> {
         let mut out = HashSet::new();
         let root = unit.root.canonicalize().unwrap_or_else(|_| unit.root.clone());
         if self.config.fields.id.is_none() || !is_compressed(&unit.path) || root.is_file() {
             return out;
         }
-        let files = self.files();
         let is_read = |path: &Path| {
             let below = path.strip_prefix(&root).unwrap_or(path).to_string_lossy();
             let is_in = |patterns: &[String]| patterns.iter().any(|p| glob::matches(p, &below));
-            path.is_file() && is_in(&files) && !is_in(&self.config.exclude_files)
+            path.is_file() && is_in(&unit.files) && !is_in(&self.config.exclude_files)
         };
         let rank = |path: &Path| (!is_compressed(path), path.metadata().and_then(|m| m.modified()).ok());
         for path in copies(&plain(&unit.path)) {

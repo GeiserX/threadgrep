@@ -1263,8 +1263,15 @@ mod tests {
 
     #[test]
     fn may_hold_goes_by_the_name() {
-        let unit =
-            |path: &str, place| Unit { path: path.into(), root: "/r".into(), place, size: 1, changed: 0, pack: None };
+        let unit = |path: &str, place| Unit {
+            path: path.into(),
+            root: "/r".into(),
+            place,
+            size: 1,
+            changed: 0,
+            pack: None,
+            files: [].into(),
+        };
         let name = format!("/r/{FILE}");
         assert!(may_hold(&unit(&name, Place::Default), ID1));
         assert!(!may_hold(&unit(&name, Place::Default), "22222222-aaaa"));

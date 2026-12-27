@@ -722,6 +722,66 @@ fn a_compressed_session_file_of_opencode_beside_the_plain_one_counts() {
     }
 }
 
+/// Each message of OpenCode names the folder that it ran in, and so does a compressed copy
+/// beside it.
+#[test]
+fn a_folder_in_a_compressed_copy_of_a_message_counts() {
+    let mut wrong = vec![];
+    for is_first in [false, true] {
+        for end in [".zst", ".gz"] {
+            for has_metadata in [false, true] {
+                let home = Home::new();
+                let folder = |name: &str| {
+                    home.write(&format!("{name}/a"), "");
+                    home.path(name).canonicalize().unwrap().display().to_string()
+                };
+                let (open, shut) = (folder("open"), folder("shut"));
+                home.config("[sources.t3code]\nenabled = false\n");
+                let files = opencode_files(&open, SAID, is_first);
+                files.iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+                let (path, bytes) = files.iter().find(|(path, _)| path.contains("/message/")).unwrap();
+                let copy = |folder: &str| {
+                    let mut v: Value = serde_json::from_slice(bytes).unwrap();
+                    if has_metadata {
+                        v["metadata"] = json!({"assistant": {"path": {"cwd": folder}}});
+                    } else {
+                        v["path"] = json!({"cwd": folder});
+                    }
+                    let text = v.to_string();
+                    let packed = if end == ".gz" {
+                        gzip(text.as_bytes())
+                    } else {
+                        zstd::encode_all(text.as_bytes(), 3).unwrap()
+                    };
+                    home.write(&format!("{path}{end}"), packed);
+                };
+                let list = home.write("list.toml", format!("folders = [\"{shut}\"]\n")).display().to_string();
+                let word = home.write("word.toml", "[[terms]]\nwords = [\"Maple Bay\"]\n").display().to_string();
+                for (named, is_shown) in [(&open, true), (&shut, false)] {
+                    copy(named);
+                    for args in [
+                        &["--exclude-file", &list][..],
+                        &["--only-under", &open, "--exclude-file", &word],
+                        &["--only-under", &open, "--strict"],
+                        &["--only-under", &open, "--hide-parents"],
+                    ] {
+                        for ask in [
+                            json!({"version": 1, "search": {"queries": ["lantern"]}}),
+                            json!({"version": 1, "show": {"ref": "opencode:s1"}}),
+                        ] {
+                            let (v, _) = home.serve(args, ask.to_string().as_bytes());
+                            if v.to_string().contains(SAID) != is_shown {
+                                wrong.push(format!("{is_first} {end} {has_metadata} {is_shown} {args:?} {ask}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join("\n"));
+}
+
 /// Somebody compressed the session file, or all files, and removed the plain ones or not.
 /// A row in the database without messages neither hides the conversation nor stands beside it.
 #[test]
@@ -778,7 +838,7 @@ fn compressed_files_of_opencode_are_read_like_plain_ones() {
                                 let is_right = if query == "lantern" {
                                     all.len() == usize::from(is_shown)
                                 } else {
-                                    all.len() <= 1
+                                    all.len() <= usize::from(is_shown)
                                 };
                                 if !is_right {
                                     wrong.push(format!(

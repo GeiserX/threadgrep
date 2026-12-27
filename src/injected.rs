@@ -91,29 +91,40 @@ pub fn is_injected(text: &str) -> bool {
         })
 }
 
-fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
-    let start = text.find(open)? + open.len();
-    let end = text[start..].find(close)? + start;
-    Some(text[start..end].trim())
+/// A command that the person typed, and the text around it.
+fn command(text: &str) -> Option<(String, String)> {
+    let start = text.trim_start();
+    let between = |open: &str, close: &str| {
+        let from = start.find(open)? + open.len();
+        Some(from..from + start[from..].find(close)?)
+    };
+    let is_slash = start.starts_with("<command-name>") || start.starts_with("<command-message>");
+    let mut own: Vec<_> = if is_slash && start.contains("</command-name>") {
+        let name = between("<command-name>", "</command-name>");
+        name.into_iter().chain(between("<command-args>", "</command-args>")).collect()
+    } else if start.starts_with("<bash-input>") {
+        vec![between("<bash-input>", "</bash-input>")?]
+    } else {
+        return None;
+    };
+    let line: Vec<&str> = own.iter().map(|at| start[at.clone()].trim()).collect();
+    let line = line.join(" ").trim().to_owned();
+    own.sort_by_key(|at| at.start);
+    let (mut rest, mut after) = (String::new(), 0);
+    for at in own {
+        rest.push_str(start.get(after..at.start).unwrap_or(""));
+        after = after.max(at.end);
+    }
+    rest.push_str(&start[after..]);
+    Some((line, rest))
 }
 
 /// What the person typed in a user message, or `None` when a tool wrote it all.
 /// Reminder blocks inside a typed message are cut out, and a slash command is
 /// reduced to its name and arguments.
 pub fn typed(text: &str) -> Option<Cow<'_, str>> {
-    let start = text.trim_start();
-    if (start.starts_with("<command-name>") || start.starts_with("<command-message>"))
-        && start.contains("</command-name>")
-    {
-        let name = between(start, "<command-name>", "</command-name>").unwrap_or("");
-        let args = between(start, "<command-args>", "</command-args>").unwrap_or("");
-        let line = format!("{name} {args}").trim().to_owned();
+    if let Some((line, _)) = command(text) {
         return (!line.is_empty()).then_some(Cow::Owned(line));
-    }
-    if let Some(command) = between(start, "<bash-input>", "</bash-input>")
-        && start.starts_with("<bash-input>")
-    {
-        return Some(Cow::Owned(command.to_owned()));
     }
     let text = if text.contains(OPEN) { Cow::Owned(reminders(text).0) } else { Cow::Borrowed(text) };
     (!text.trim().is_empty() && !is_injected(&text)).then_some(text)
@@ -122,7 +133,10 @@ pub fn typed(text: &str) -> Option<Cow<'_, str>> {
 /// The reminder blocks that [`typed`] cuts out of what a person typed. Empty when there
 /// are none.
 pub fn added(text: &str) -> String {
-    if text.contains(OPEN) { reminders(text).1 } else { String::new() }
+    if !text.contains(OPEN) {
+        return String::new();
+    }
+    reminders(&command(text).map_or_else(|| text.to_owned(), |(_, rest)| rest)).1
 }
 
 const OPEN: &str = "<system-reminder>";
@@ -192,10 +206,47 @@ mod tests {
         assert_eq!(typed("<bash-input>ls -l</bash-input>").as_deref(), Some("ls -l"));
     }
 
+    #[test]
+    fn a_reminder_that_stays_in_a_command_is_not_added_to_it() {
+        const NOTE: &str = "<system-reminder>x</system-reminder>";
+        for (text, line, more) in [
+            (format!("<bash-input>echo '{NOTE}'</bash-input>"), format!("echo '{NOTE}'"), ""),
+            (format!("<bash-input>ls</bash-input>{NOTE}"), "ls".into(), NOTE),
+            (format!("<bash-input>echo {NOTE}</bash-input>{NOTE}"), format!("echo {NOTE}"), NOTE),
+            (
+                format!("<command-name>/go</command-name>\n<command-args>why {NOTE}</command-args>"),
+                format!("/go why {NOTE}"),
+                "",
+            ),
+            (
+                format!(
+                    "<command-message>{NOTE}</command-message><command-name>/go</command-name><command-args>a</command-args>"
+                ),
+                "/go a".into(),
+                NOTE,
+            ),
+            (format!("<command-name>/go</command-name>{NOTE}"), "/go".into(), NOTE),
+            // The arguments can come first.
+            (
+                format!(
+                    "<command-message>go</command-message><command-args>{NOTE}</command-args>{NOTE}<command-name>/go</command-name>"
+                ),
+                format!("/go {NOTE}"),
+                NOTE,
+            ),
+        ] {
+            assert_eq!((typed(&text).as_deref(), added(&text).as_str()), (Some(line.as_str()), more), "{text}");
+        }
+    }
+
     proptest! {
         #[test]
-        fn never_panics(s in "(<|>|/|system-reminder|command-name|command-args|[a-zé \\]\\[]|\\[T3 Code: ){0,30}") {
+        fn never_panics(s in "(<|>|/|system-reminder|<system-reminder>|</system-reminder>|<bash-input>|</bash-input>|<command-name>|</command-name>|<command-args>|</command-args>|command-name|command-args|[a-zé \\]\\[]|\\[T3 Code: ){0,30}") {
             let _ = typed(&s);
+            // Nothing comes out twice.
+            if let Some(typed) = typed(&s) {
+                prop_assert!(typed.matches(CLOSE).count() + added(&s).matches(CLOSE).count() <= s.matches(CLOSE).count());
+            }
         }
     }
 }

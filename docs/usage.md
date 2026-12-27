@@ -70,7 +70,7 @@ On a narrow terminal, shorten titles and excerpts with `--set output.title_chars
 
 The `.jsonl` and `.json` files of these tools can also be compressed one at a time with zstd (`.zst`) or gzip (`.gz`), in the folder where the tool keeps them. When the plain file is beside the compressed one, the two are one conversation, and the plain one is shown.
 
-A tool cannot continue a conversation from a compressed file, except Codex with `.zst`. The `continue:` line then starts with the command that unpacks the file, such as `zstd -d --long=27 -- FILE`. A computer with [restrictions](security.md#restrictions) does not tell where the file is, so the line then only says that it must be unpacked.
+A tool cannot continue a conversation from a compressed file, except Codex with `.zst`. The `continue:` line then starts with the command that unpacks the file, such as `zstd -d --long=27 -- FILE`. For OpenCode this is so when the session file is compressed. When only a file with a message or a part is compressed, the line does not say it. A computer with [restrictions](security.md#restrictions) does not tell where the file is, so the line then only says that it must be unpacked.
 
 Some tools record less than others:
 

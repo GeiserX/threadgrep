@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 mod aider;
 mod claude;
@@ -61,6 +62,8 @@ pub struct Unit {
     pub changed: i64,
     /// Set when it lies in a `.tar.gz`. `path` then goes on inside of it.
     pub pack: Option<Packed>,
+    /// The patterns that found it. What they do not match is not read beside it.
+    pub files: Arc<[String]>,
 }
 
 impl Unit {
@@ -107,7 +110,7 @@ pub struct Link {
     pub login: String,
     /// Marks of the user turns that no person typed. The inner tool cannot
     /// know this: to it, they came from the user.
-    pub not_typed: std::sync::Arc<HashSet<u64>>,
+    pub not_typed: Arc<HashSet<u64>>,
 }
 
 /// A mark for comparing one message in two records, which can differ in
@@ -682,7 +685,15 @@ impl Configured {
         // Not the time of modification: a copy or a restored file can have an
         // old one, and any program can set it. Nobody can set this one.
         let changed = meta.ctime().saturating_mul(1000);
-        let unit = Unit { path: path.to_owned(), root: root.to_owned(), place, size: meta.len(), changed, pack: None };
+        let unit = Unit {
+            path: path.to_owned(),
+            root: root.to_owned(),
+            place,
+            size: meta.len(),
+            changed,
+            pack: None,
+            files: [].into(),
+        };
         if !meta.is_file() && !meta.is_dir() {
             self.missed(path, root, place, "a file cannot be read: it is not a regular file", ctx);
         }
@@ -692,7 +703,15 @@ impl Configured {
     /// Reports a file that cannot be opened at all. Its name can still tell to
     /// which conversations it belongs.
     fn missed(&self, path: &Path, root: &Path, place: Place, what: &str, ctx: &Ctx) {
-        let unit = Unit { path: path.to_owned(), root: root.to_owned(), place, size: 0, changed: 0, pack: None };
+        let unit = Unit {
+            path: path.to_owned(),
+            root: root.to_owned(),
+            place,
+            size: 0,
+            changed: 0,
+            pack: None,
+            files: [].into(),
+        };
         self.lost(&unit, path, what, ctx);
     }
 
@@ -785,6 +804,7 @@ impl Configured {
             Some(path.join(format!("{name}.jsonl")))
         };
         let id = self.adapter.id();
+        let files: Arc<[String]> = files.into();
         let top = match root.canonicalize() {
             Ok(top) => top,
             // Most people do not have most tools. A root from the config is
@@ -860,6 +880,7 @@ impl Configured {
                     Ok(_) => {
                         if seen.insert(path.clone()) {
                             let unit = self.unit(&path, root, place, ctx);
+                            let unit = unit.map(|unit| Unit { files: files.clone(), ..unit });
                             out.extend(unit.map(|unit| match in_pack(&path, &rel) {
                                 Some(inner) => {
                                     Unit { path: inner, pack: Some(Packed { file: path, open: None }), ..unit }
@@ -1256,7 +1277,15 @@ pub mod testing {
 
     pub fn unit_at(path: &Path, root: &Path) -> Unit {
         let size = path.metadata().unwrap().len();
-        Unit { path: path.to_owned(), root: root.to_owned(), place: Place::Extra, size, changed: 0, pack: None }
+        Unit {
+            path: path.to_owned(),
+            root: root.to_owned(),
+            place: Place::Extra,
+            size,
+            changed: 0,
+            pack: None,
+            files: [].into(),
+        }
     }
 
     /// Reads one root with one adapter. The conversations are sorted by id.

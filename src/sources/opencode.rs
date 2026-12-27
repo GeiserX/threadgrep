@@ -283,6 +283,10 @@ impl Info<'_> {
         let time = inner(self.time, "/created").or_else(|| inner(self.metadata, "/time/created"));
         json::value_time(time.as_ref())
     }
+
+    fn folder(&self) -> Option<String> {
+        inner_text(self.path, "/cwd").or_else(|| inner_text(self.metadata, "/assistant/path/cwd"))
+    }
 }
 
 /// Adds what a message of version 1 says about the conversation, and returns
@@ -293,8 +297,7 @@ fn info(talk: &mut Talk, key: &str, when: Option<i64>, m: &Info) -> Option<Reade
         "assistant" => false,
         _ => return None,
     };
-    let cwd = inner_text(m.path, "/cwd").or_else(|| inner_text(m.metadata, "/assistant/path/cwd"));
-    if let Some(cwd) = cwd {
+    if let Some(cwd) = m.folder() {
         talk.c.add_folder(&cwd);
     }
     if talk.hidden {
@@ -653,7 +656,12 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
         return None;
     }
     let mut all: Vec<(Option<i64>, String, PathBuf, String)> = Vec::new();
-    for path in listing(&messages, ctx) {
+    // A copy that is not shown can name another folder.
+    let mut hear = |copy: &str| {
+        let folder = serde_json::from_str::<Info>(copy).ok().and_then(|m| m.folder());
+        folder.iter().for_each(|f| c.add_folder(f));
+    };
+    for path in listing(&messages, ctx, &mut hear) {
         if ctx.expired() {
             break;
         }
@@ -679,7 +687,7 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
                 not_json(path, ctx);
             }
         }
-        for path in listing(&parts.join(key), ctx) {
+        for path in listing(&parts.join(key), ctx, &mut |_| ()) {
             if ctx.expired() {
                 break;
             }
@@ -703,8 +711,9 @@ fn file(path: &Path, ctx: &Ctx) -> Option<String> {
     Some(text)
 }
 
-/// The JSON files in a folder, oldest first: the names begin with the time.
-fn listing(folder: &Path, ctx: &Ctx) -> Vec<PathBuf> {
+/// The JSON files in a folder, oldest first: the names begin with the time. `older` gets the
+/// text of each compressed copy beside a file that is shown.
+fn listing(folder: &Path, ctx: &Ctx, older: &mut dyn FnMut(&str)) -> Vec<PathBuf> {
     // A message without parts has no folder for them.
     let names = names_in(ID, folder, ctx).into_iter().map(|name| folder.join(name));
     let mut out: Vec<PathBuf> = names.filter(|p| is_json(p)).collect();
@@ -715,6 +724,7 @@ fn listing(folder: &Path, ctx: &Ctx) -> Vec<PathBuf> {
         if text.as_ref().is_some_and(|t| serde_json::from_str::<HashMap<String, IgnoredAny>>(t).is_err()) {
             not_json(copy, ctx);
         }
+        text.iter().for_each(|t| older(t));
         text.is_some()
     });
     out

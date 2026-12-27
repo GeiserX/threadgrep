@@ -13,9 +13,10 @@ use super::{Adapter, Ask, Unit, folder_in, records, settings, stem};
 use crate::context::{Ctx, Env};
 use crate::injected;
 use crate::json::{self, Raw};
-use crate::lines::{Guard, Line, Lines};
+use crate::lines::{self, Guard, Line, Lines};
 use crate::model::{Conversation, Message, Role};
 use serde::Deserialize;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub struct Pi;
@@ -148,13 +149,17 @@ impl Adapter for Pi {
     }
 
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
-        // A copy can keep the old name with a new id inside. A pack goes by its name.
-        let inside = || {
-            let mut lines = Lines::open(&unit.path, 1 << 20, Guard { deadline: None, max_unpacked: 1 << 20 }).ok()?;
-            let Ok(Some(Line::Text { bytes, .. })) = lines.next_line() else { return None };
+        // A copy can keep the old name with a new id inside. A pack goes by its name. The
+        // first line has the id. When a short look does not find it, nobody knows.
+        const HEAD: u64 = 1 << 20;
+        let may_be_inside = || {
+            let Ok(file) = lines::open(&unit.path, Guard { deadline: None, max_unpacked: HEAD }) else { return false };
+            let mut lines = Lines::new(Box::new(file.take(HEAD)), HEAD as usize);
+            let Ok(Some(Line::Text { bytes, .. })) = lines.next_line() else { return true };
             json::with_record(bytes, |text| json::string(serde_json::from_str::<Record>(text).ok()?.id))
+                .is_none_or(|inside| inside == id)
         };
-        id_in(&stem(&unit.path)).is_none_or(|own| own == id || unit.pack.is_none() && inside().is_some_and(|i| i == id))
+        id_in(&stem(&unit.path)).is_none_or(|own| own == id || unit.pack.is_none() && may_be_inside())
     }
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
@@ -473,6 +478,7 @@ mod tests {
             size: 0,
             changed: 0,
             pack: None,
+            files: [].into(),
         };
         assert!(Pi.may_hold(&unit("/r/mine.jsonl"), "own-id"));
         assert!(Pi.may_hold(&unit(NAME), "s1") && !Pi.may_hold(&unit(NAME), "s2"));

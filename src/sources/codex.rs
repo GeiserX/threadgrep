@@ -670,6 +670,7 @@ mod tests {
                 size: 0,
                 changed: 0,
                 pack: None,
+                files: [].into(),
             };
             let mut ctx = Ctx::new(Env::default(), None);
             assert_eq!(names_of(&unit, UUID, &ctx), ["Cart"]);
