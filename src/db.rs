@@ -522,7 +522,7 @@ pub fn listen_and_read_many<T>(
         if check && ids.len() > 1 { ids.iter().map(|s| (*s).to_owned()).collect() } else { HashSet::new() };
     let mut heard = ctx.one();
     let res = in_one_transaction(path, ctx.deadline, |db, before_stamp, _| {
-        let part = ctx.one();
+        let part = ctx.attempt();
         let check_res: rusqlite::Result<()> = if !check {
             Ok(())
         } else if ids.len() == 1 {
@@ -543,7 +543,7 @@ pub fn listen_and_read_many<T>(
         heard = part;
         out
     });
-    ctx.absorb(&heard, None);
+    ctx.accept(&heard);
     res
 }
 
@@ -2829,6 +2829,44 @@ mod tests {
         })
         .unwrap();
         assert_eq!(val, 2, "must retry after inode replacement and return the new file's value");
+    }
+
+    /// The file is replaced while it is read, so only the second read counts.
+    #[test]
+    fn only_the_accepted_read_can_cancel_the_check() {
+        let list =
+            crate::exclude::Exclusions::load(None, Some("[[terms]]\nwords = [\"Juniper Bay\"]\n"), &Env::default());
+        let list = Arc::new(list.unwrap());
+        let owners = Owners { main: &[("main", "id")], columns: &[], messages: &[], through: &[] };
+        for ids in [&["c1"][..], &["c1", "c2"]] {
+            for [first, second] in [["at Juniper Bay", "wool"], ["wool", "at Juniper Bay"], ["wool", "wool"]] {
+                let dir = tempfile::tempdir().unwrap();
+                let (path, next) = (dir.path().join("live.sqlite"), dir.path().join("next.sqlite"));
+                for (path, title) in [(&path, first), (&next, second)] {
+                    let db = Connection::open(path).unwrap();
+                    db.execute_batch("create table main(id text primary key, title)").unwrap();
+                    db.execute("insert into main values('c1', ?1), ('c2', 'cart')", [title]).unwrap();
+                }
+                let mut ctx = Ctx::new(Env::default(), None).quiet(Some(list.clone()));
+                ctx.cancel = Some(Arc::default());
+                let mut reads = 0;
+                let read = listen_and_read_many("t", &path, &owners, ids, &ctx, |_, _| {
+                    reads += 1;
+                    if reads == 1 {
+                        std::fs::rename(&next, &path).unwrap();
+                    }
+                    Ok(())
+                });
+                assert_eq!((read, reads), (Ok(()), 2));
+                let is_hidden = second != "wool";
+                let told = ctx.surely_hidden() == ["c1"];
+                assert_eq!(
+                    (told, ctx.is_cancelled()),
+                    (is_hidden, is_hidden && ids.len() == 1),
+                    "{first}, {second}, {ids:?}"
+                );
+            }
+        }
     }
 
     #[test]

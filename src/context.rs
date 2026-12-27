@@ -169,6 +169,8 @@ pub struct Ctx {
     pub checked: Arc<HashSet<PathBuf>>,
     /// Set once the family being checked is already known to be hidden.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// The same flag outside of an [`Ctx::attempt`], which only reads it.
+    outer: Option<Arc<AtomicBool>>,
     /// Per-request cache for database unindexed table scans.
     pub db_cache: Option<Arc<crate::db::RequestCache>>,
     notes: Mutex<Notes>,
@@ -190,6 +192,7 @@ impl Ctx {
             is_told: false,
             checked: Arc::default(),
             cancel: None,
+            outer: None,
             db_cache: None,
             notes: Mutex::default(),
         }
@@ -211,8 +214,23 @@ impl Ctx {
             is_told: false,
             checked: self.checked.clone(),
             cancel: self.cancel.clone(),
+            outer: self.outer.clone(),
             db_cache: self.db_cache.clone(),
             notes: Mutex::default(),
+        }
+    }
+
+    /// For one attempt to read a database, which can be thrown away. What it hears does not
+    /// cancel the check of the family before [`Ctx::accept`].
+    pub fn attempt(&self) -> Self {
+        Self { cancel: self.cancel.as_ref().map(|_| Arc::default()), outer: self.cancel.clone(), ..self.one() }
+    }
+
+    /// Takes over everything that the last attempt heard.
+    pub fn accept(&self, attempt: &Ctx) {
+        self.absorb(attempt, None);
+        if let Some(cancel) = self.cancel.as_ref().filter(|_| attempt.is_cancelled()) {
+            cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -308,7 +326,7 @@ impl Ctx {
 
     /// True when the family being checked is already known to be hidden.
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+        self.cancel.iter().chain(&self.outer).any(|c| c.load(Ordering::Relaxed))
     }
 
     /// Takes a record as it was stored, before anything is left out of it. It
