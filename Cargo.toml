@@ -29,6 +29,7 @@ unicode-normalization = "0.1.26"
 zstd = "0.14.6"
 
 [dev-dependencies]
+nix = { version = "0.29.0", default-features = false, features = ["resource"] }
 proptest = "1.12.0"
 tempfile = "3.27.0"
 

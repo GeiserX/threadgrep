@@ -1,46 +1,25 @@
-//! How much memory one answer of `serve` needs. The only test in this file, because it
-//! counts what the whole program holds.
+//! How much memory one answer of `serve` needs. The only test in this file, because the
+//! system tells only the largest peak of all programs that a test program has started.
 //!
 //! All names and conversations are invented.
 
 mod common;
 
 use common::Home;
+use nix::sys::resource::{UsageWho, getrusage};
 use serde_json::json;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use threadgrep::config::Settings;
-use threadgrep::context::Env;
-use threadgrep::serve::{self, Options};
 
-/// The usual allocator, which also counts the bytes that are in use.
-struct Counting;
+const SIZE: usize = 1 << 20;
 
-static USED: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let used = USED.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
-        PEAK.fetch_max(used, Ordering::Relaxed);
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-        USED.fetch_sub(layout.size(), Ordering::Relaxed);
-        unsafe { System.dealloc(at, layout) }
-    }
+/// The most memory that a program needed which this one has started and waited for.
+fn peak() -> usize {
+    let most = getrusage(UsageWho::RUSAGE_CHILDREN).unwrap().max_rss() as usize;
+    // macOS counts in bytes, Linux in KiB.
+    if cfg!(target_os = "macos") { most } else { most * 1024 }
 }
 
-#[global_allocator]
-static COUNTING: Counting = Counting;
-
-/// The last check reads each conversation again. It must not keep the whole text of one
-/// while it reads the others.
-#[test]
-fn the_last_check_does_not_hold_all_conversations_at_once() {
-    const SESSIONS: usize = 40;
-    const SIZE: usize = 1 << 20;
+/// The peak of `serve` when it answers with this many conversations of 1 MiB each.
+fn peak_with(sessions: usize) -> usize {
     let home = Home::new();
     let path = home.path(".t3/userdata/statev2.sqlite");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -59,7 +38,7 @@ fn the_last_check_does_not_hold_all_conversations_at_once() {
     let filler = "wool ".repeat(200);
     let mut said = vec!["a lantern"];
     said.resize(SIZE / filler.len(), &filler);
-    for i in 0..SESSIONS {
+    for i in 0..sessions {
         let id = format!("00000000-aaaa-4bbb-8ccc-{i:012}");
         home.claude(&id, "/w/open", &said);
         let sql = "insert into orchestration_v2_projection_threads values(?1, 'p', 'cart', null, null, '{}')";
@@ -70,20 +49,23 @@ fn the_last_check_does_not_hold_all_conversations_at_once() {
     }
     drop(db);
 
-    let mut settings = Settings::default();
-    settings.search.threads = 2;
     let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n");
-    settings.serve.exclude_file = list.display().to_string();
     let ask = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 100}}).to_string();
-    let env = Env { home: home.path(""), ..Env::default() };
-    let options = Options { allow_caller_roots: false, allow_caller_rules: false };
+    let args = ["--set", "search.threads=2", "--exclude-file", list.to_str().unwrap()];
+    let (answer, code) = home.serve(&args, ask.as_bytes());
+    assert_eq!(code, 0, "{answer}");
+    assert_eq!(answer["search"]["conversations"].as_array().unwrap().len(), sessions);
+    peak()
+}
 
-    let before = USED.load(Ordering::Relaxed);
-    PEAK.store(before, Ordering::Relaxed);
-    let answer = serve::answer(ask.as_bytes(), &settings, &options, env);
-    let peak = PEAK.load(Ordering::Relaxed) - before;
-
-    assert_eq!(answer.search.unwrap().conversations.len(), SESSIONS);
-    eprintln!("peak: {} MiB", peak >> 20);
-    assert!(peak < SESSIONS * SIZE / 2, "{} MiB for {SESSIONS} conversations of 1 MiB", peak >> 20);
+/// The last check reads each conversation again. It must not keep the whole text of one
+/// while it reads the others.
+#[test]
+fn the_last_check_does_not_hold_all_conversations_at_once() {
+    const SESSIONS: usize = 40;
+    // The smaller one first, because the peak never goes down.
+    let few = peak_with(4);
+    let many = peak_with(SESSIONS);
+    eprintln!("peak: {} MiB, then {} MiB", few >> 20, many >> 20);
+    assert!(many - few < SESSIONS * SIZE / 2, "{} MiB more for {SESSIONS} conversations", (many - few) >> 20);
 }
