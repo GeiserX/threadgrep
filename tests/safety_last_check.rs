@@ -8,7 +8,6 @@ mod common;
 use common::Home;
 use rusqlite::Connection;
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const WORD: &str = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
@@ -93,12 +92,13 @@ fn a_new_parent_with_the_word_hides_the_subagent() {
     let home = Home::new();
     let all = [["t-0", "with", "x Juniper Bay"], ["t-1", "without", "x"], ["t-2", "title TWO", "a lantern"]];
     let db = store(&home, T3, &all);
-    let is_done = AtomicBool::new(false);
     let mut wrong = 0;
+    // The writer looks at the clock itself. If a request panics, nothing else would stop it.
+    let start = Instant::now();
+    let is_time = move || start.elapsed() < Duration::from_secs(8);
     std::thread::scope(|s| {
-        let is_done = &is_done;
         s.spawn(move || {
-            for i in (0..2).cycle().take_while(|_| !is_done.load(Ordering::Relaxed)) {
+            for i in (0..2).cycle().take_while(|_| is_time()) {
                 let origin =
                     json!({"lineage": {"parentThreadId": format!("t-{i}"), "relationshipToParent": "subagent"}});
                 let title = ["title ONE", "title TWO"][i];
@@ -108,11 +108,9 @@ fn a_new_parent_with_the_word_hides_the_subagent() {
                 std::thread::sleep(Duration::from_millis(7));
             }
         });
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(8) {
+        while is_time() {
             wrong += usize::from(titles(&home, WORD, &["--hide-parents"]).contains(&"title ONE".to_owned()));
         }
-        is_done.store(true, Ordering::Relaxed);
     });
     assert_eq!(wrong, 0);
 }
