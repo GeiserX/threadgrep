@@ -22,6 +22,12 @@ const HASHES: [(&str, &str); 3] = [
     ("/w/Juniper Bay", "5551bf912a39fce4cd4ae571ecd21f25"),
 ];
 
+const SHA: [(&str, &str); 3] = [
+    ("/w/open", "23088cac9b4b480a4abade4e4f0747fdd46315cf834352902ad08c1afade4a67"),
+    ("/w/shut", "438605c040090f27bfd9a07dbe1ec7030cb2bc37a8cfab6b09e0ad571d608b55"),
+    ("/w/Juniper Bay", "f5f4f6291ee80c90d631d89fdf4e86ffc7e48b8929add3f2d1d1ce32aaee7274"),
+];
+
 fn zst(b: &[u8]) -> Vec<u8> {
     zstd::encode_all(b, 3).unwrap()
 }
@@ -38,9 +44,6 @@ struct Says {
     note: &'static str,
     archived: bool,
 }
-
-/// The file of the task says what is shown, and the list counts for the rules.
-const TWO_LISTS: &str = "cline taskHistory.json beside history_item.json";
 
 const GOOD: Says = Says { folder: "/w/open", title: "Cart", note: "nothing", archived: false };
 
@@ -83,6 +86,12 @@ fn codex(_: Says) -> Vec<(String, String)> {
 fn gemini_like(home: &str) -> Vec<(String, String)> {
     let said = json!([{"sessionId": ID, "messageId": 0, "type": "user", "message": SAID, "timestamp": "2030-01-02T10:00:01Z"}]);
     vec![(format!("{home}/tmp/g/logs.json"), said.to_string())]
+}
+
+/// The oldest layout names the folder of a project by the SHA-256 of its path.
+fn hashed(home: &str, s: Says) -> Vec<(String, String)> {
+    let (_, sha) = SHA.iter().find(|(f, _)| *f == s.folder).unwrap();
+    vec![(format!("{home}/tmp/{sha}/logs.json"), gemini_like(home).remove(0).1)]
 }
 
 fn hash(folder: &str) -> &'static str {
@@ -141,7 +150,7 @@ const ROWS: &[Row] = &[
         has: "nft",
     },
     Row {
-        name: TWO_LISTS,
+        name: "cline taskHistory.json beside history_item.json",
         id: "cline:1893578400000",
         files: |s| {
             [cline_task(s), vec![(format!(".cline/data/tasks/{TASK}/history_item.json"), item(GOOD).to_string())]]
@@ -149,7 +158,18 @@ const ROWS: &[Row] = &[
         },
         path: |_| ".cline/data/state/taskHistory.json".into(),
         text: |s| json!([item(s)]).to_string(),
-        has: "n",
+        has: "nft",
+    },
+    Row {
+        name: "cline taskHistory.json beside a compressed history_item.json",
+        id: "cline:1893578400000",
+        files: |s| {
+            let own = (format!(".cline/data/tasks/{TASK}/history_item.json.gz"), item(GOOD).to_string());
+            [cline_task(s), vec![own]].concat()
+        },
+        path: |_| ".cline/data/state/taskHistory.json".into(),
+        text: |s| json!([item(s)]).to_string(),
+        has: "nft",
     },
     Row {
         name: "cline manifest",
@@ -229,6 +249,22 @@ const ROWS: &[Row] = &[
         has: "f",
     },
     Row {
+        name: "gemini trustedFolders.json",
+        id: "gemini:11111111-aaaa-4bbb-8ccc-000000000001",
+        files: |s| hashed(".gemini", s),
+        path: |_| ".gemini/trustedFolders.json".into(),
+        text: |s| json!({s.folder: "TRUST_FOLDER"}).to_string(),
+        has: "f",
+    },
+    Row {
+        name: "qwen trustedFolders.json",
+        id: "qwen:11111111-aaaa-4bbb-8ccc-000000000001",
+        files: |s| hashed(".qwen", s),
+        path: |_| ".qwen/trustedFolders.json".into(),
+        text: |s| json!({s.folder: "TRUST_FOLDER"}).to_string(),
+        has: "f",
+    },
+    Row {
         name: "kimi state.json",
         id: "kimi:s1",
         files: kimi_session,
@@ -298,7 +334,8 @@ fn found(home: &Home, args: &[&str]) -> BTreeSet<String> {
 fn store(row: &Row, layout: Layout, bad: Says) -> Home {
     let home = Home::new();
     for (path, text) in (row.files)(bad) {
-        home.write(&path, text);
+        let end = if path.ends_with(".gz") { ".gz" } else { "" };
+        home.write(&path, pack(end, &text));
     }
     for (end, is_bad) in layout {
         let says = if *is_bad { bad } else { GOOD };
@@ -317,25 +354,17 @@ fn is_shown(home: &Home, rules: &str, more: &[&str], id: &str) -> bool {
     shown
 }
 
-fn judge(kind: char, bad: Says, rules: &str, more: &[&str], is_expected: fn(Layout) -> bool) -> Vec<String> {
-    judge_rows(|r| r.name != TWO_LISTS && r.has.contains(kind), bad, rules, more, is_expected)
-}
-
-fn judge_rows(
-    which: impl Fn(&Row) -> bool,
-    bad: Says,
-    rules: &str,
-    more: &[&str],
-    is_expected: fn(Layout) -> bool,
-) -> Vec<String> {
+/// What each layout gets wrong: a conversation that is shown although a copy says `bad`,
+/// or hidden although none does.
+fn judge(kind: char, bad: Says, rules: &str, more: &[&str]) -> Vec<String> {
     let mut wrong = Vec::new();
-    for row in ROWS.iter().filter(|r| which(r)) {
+    for row in ROWS.iter().filter(|r| r.has.contains(kind)) {
         for layout in LAYOUTS {
             let home = store(row, layout, bad);
             if !is_shown(&home, NOBODY, &[], row.id) {
                 wrong.push(format!("{}, {layout:?}: hidden without a reason", row.name));
             }
-            if is_expected(layout) && is_shown(&home, rules, more, row.id) {
+            if is_shown(&home, rules, more, row.id) {
                 wrong.push(format!("{}, {layout:?}: SHOWN", row.name));
             }
         }
@@ -349,40 +378,97 @@ fn judge_rows(
     wrong
 }
 
-/// The copy that the tool itself would use, or the only one there is.
-fn counts(layout: Layout) -> bool {
-    layout[0].1
-}
-
 #[test]
 fn a_word_in_any_copy_of_a_small_file_hides_its_conversation() {
-    let wrong = judge('n', Says { note: "at Juniper Bay", ..GOOD }, WORD, &[], |_| true);
-    let named = judge('t', Says { title: "At Juniper Bay", ..GOOD }, WORD, &[], |_| true);
-    assert!(wrong.is_empty() && named.is_empty(), "{}\n--- titles\n{}", wrong.join("\n"), named.join("\n"));
-}
-
-#[test]
-fn a_word_in_the_list_of_cline_counts_beside_the_file_of_the_task() {
-    let bad = Says { note: "at Juniper Bay", ..GOOD };
-    let wrong = judge_rows(|r| r.name == TWO_LISTS, bad, WORD, &[], |_| true);
+    let mut wrong = judge('n', Says { note: "at Juniper Bay", ..GOOD }, WORD, &[]);
+    wrong.extend(judge('t', Says { title: "At Juniper Bay", ..GOOD }, WORD, &[]));
+    wrong.extend(judge('f', Says { folder: "/w/Juniper Bay", ..GOOD }, WORD, &[]));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
-fn a_folder_a_title_or_an_archive_mark_in_the_copy_that_counts_decides() {
-    let mut wrong = judge('f', Says { folder: "/w/shut", ..GOOD }, "folders = [\"/w/shut\"]\n", &[], counts);
-    wrong.extend(judge('f', Says { folder: "/w/Juniper Bay", ..GOOD }, WORD, &[], counts));
-    wrong.extend(judge('t', Says { title: "Cedar plan", ..GOOD }, "titles = [\"*Cedar*\"]\n", &[], counts));
-    wrong.extend(judge('a', Says { archived: true, ..GOOD }, NOBODY, &["--no-archive"], counts));
+fn a_folder_a_title_or_an_archive_mark_in_any_copy_decides() {
+    let mut wrong = judge('f', Says { folder: "/w/shut", ..GOOD }, "folders = [\"/w/shut\"]\n", &[]);
+    wrong.extend(judge('t', Says { title: "Cedar plan", ..GOOD }, "titles = [\"*Cedar*\"]\n", &[]));
+    wrong.extend(judge('a', Says { archived: true, ..GOOD }, NOBODY, &["--no-archive"]));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Files that hold the messages. `tests/compressed.rs` and the tests of the adapters have them.
+const TALKS: &str = ".aider.chat.history.md projects/**/*.jsonl **/*.messages.json **/api_conversation_history.json
+    **/claude_messages.json **/ui_messages.json */*.messages.json .messages.json api_conversation_history.json
+    claude_messages.json sessions/*/*.messages.json tasks/*/api_conversation_history.json
+    tasks/*/claude_messages.json tasks/*/ui_messages.json ui_messages.json {d}/**/rollout-*.jsonl
+    **/*-*-*-*-*.json **/sessions/*.json sessions/*.json **/*.jsonl **/*.jsonl.gz **/*.jsonl.zst
+    **/chats/*/*.json{end} **/checkpoint*.json **/logs.json **/session-*.json tmp/*/chats/*/*.json
+    tmp/*/chats/*/*.jsonl tmp/*/chats/session-*.json tmp/*/chats/session-*.jsonl tmp/*/checkpoint*.json
+    tmp/*/logs.json data/sessions/*.jsonl sessions/*.jsonl sessions/*/*.jsonl {session}/{file}.jsonl {name}.jsonl
+    project/*/storage/session/info/*.json storage/session/*/*.json *.jsonl --*--/*.jsonl sessions/**/*.jsonl
+    projects/*/chats/*.jsonl projects/*/chats/archive/*.jsonl projects/*/subagents/*/agent-*.jsonl {id}.jsonl
+    {id}{SESSION} {name}.{end} .json .jsonl {}.json";
+
+/// Databases. No tool compresses them, and `tests/two_databases.rs` has their copies.
+const DATABASES: &str = "crush.db **/*.db **/*.sqlite **/*.sqlite3 data/sessions/sessions.db sessions.db
+    sessions/sessions.db .db opencode*.db statev2.sqlite userdata/state.sqlite userdata/statev2.sqlite
+    db/0-{channel}/db.sqlite threads/threads-db.1.mdb threads/threads.db";
+
+/// Files that say nothing about a conversation: a store in another place, the name of this
+/// installation for a link, and the text threads of Zed, which are only reported.
+const OTHERS: &str = "settings.json environment-id .zed.json";
+
+const FOLDERS: &str = ".claude .cline/data .vscode-mock/global-storage User/globalStorage data sessions tasks .codex
+    .continue .cache/.gemini .gemini chats .config/goose .local/share goose .kimi .kimi-code message part
+    storage/message .pi/agent .qwen archive projects resources subagents .t3 worktrees
+    .config/zed/conversations conversations zed";
+
+/// The file names in the code of an adapter: each text with the ending of a file, and each
+/// text that is joined to a path.
+fn names(code: &str) -> BTreeSet<String> {
+    let code = code.split("\n#[cfg(test)]").next().unwrap();
+    let code: Vec<&str> = code.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+    let ends = regex::Regex::new(
+        r#""([^"\s]*(?:\.(?:jsonl?|toml|ya?ml|db|sqlite3?|mdb|txt|md|log|lock|ini)\b|\.\w+_root)[^"\s]*)""#,
+    );
+    let joined = regex::Regex::new(r#"\.join\((?:&?format!\()?"([^"\s\\]+)""#);
+    let code = code.join("\n");
+    [ends.unwrap(), joined.unwrap()]
+        .iter()
+        .flat_map(|r| r.captures_iter(&code).map(|c| c[1].to_owned()).collect::<Vec<_>>())
+        .collect()
+}
+
+/// Whoever adds a file to an adapter also adds it to `ROWS`, or says here what it is.
 #[test]
-fn a_folder_or_a_title_in_a_further_copy_counts_too() {
-    let mut wrong = judge('f', Says { folder: "/w/shut", ..GOOD }, "folders = [\"/w/shut\"]\n", &[], |_| true);
-    wrong.extend(judge('f', Says { folder: "/w/Juniper Bay", ..GOOD }, WORD, &[], |_| true));
-    wrong.extend(judge('t', Says { title: "Cedar plan", ..GOOD }, "titles = [\"*Cedar*\"]\n", &[], |_| true));
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+fn every_file_that_an_adapter_opens_is_known_here() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sources");
+    let known: BTreeSet<&str> = [TALKS, DATABASES, OTHERS, FOLDERS].iter().flat_map(|l| l.split_whitespace()).collect();
+    let mut wrong = Vec::new();
+    let mut seen = BTreeSet::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let adapter = path.file_stem().unwrap().to_string_lossy().into_owned();
+        for name in names(&std::fs::read_to_string(&path).unwrap()) {
+            let file = name.rsplit('/').next().unwrap().replace("{root}", TASK);
+            let of_adapter = |r: &&Row| {
+                r.name.split(' ').next()
+                    == Some(match adapter.as_str() {
+                        "continue_dev" => "continue",
+                        other => other,
+                    })
+            };
+            let has_row = ROWS.iter().filter(of_adapter).any(|r| (r.path)(GOOD).ends_with(&format!("/{file}")));
+            // Crush keeps the places of its stores in a file that has the name of a list of Gemini CLI.
+            let is_known =
+                known.contains(name.as_str()) || (adapter.as_str(), name.as_str()) == ("crush", "projects.json");
+            if !has_row && !is_known {
+                wrong.push(format!("{adapter}: {name}"));
+            }
+            seen.insert(name);
+        }
+    }
+    let gone: Vec<_> = known.iter().filter(|n| !seen.contains(**n)).collect();
+    assert!(wrong.is_empty() && gone.is_empty(), "not in ROWS: {wrong:#?}\nno longer in the code: {gone:?}");
+    assert_eq!(names("a.join(\"new-list\");\nlet n = \"notes.json\";").len(), 2);
 }
 
 #[test]
@@ -390,7 +476,7 @@ fn a_copy_that_cannot_be_read_hides_and_a_link_to_nowhere_does_not_leak() {
     let bad = Says { note: "at Juniper Bay", folder: "/w/shut", ..GOOD };
     let rules = "folders = [\"/w/shut\"]\n[[terms]]\nwords = [\"Juniper Bay\"]\n";
     let mut wrong = Vec::new();
-    for row in ROWS.iter().filter(|r| r.name != TWO_LISTS) {
+    for row in ROWS {
         for end in [".zst", ".gz"] {
             for with_plain in [false, true] {
                 for harm in ["cut", "text", "mode", "nowhere", "folder"] {
@@ -429,7 +515,6 @@ fn a_copy_that_cannot_be_read_hides_and_a_link_to_nowhere_does_not_leak() {
 /// older conversation. The word is in that folder.
 #[test]
 fn a_word_in_a_folder_that_only_the_compressed_list_names_hides_with_a_fresh_plain_list() {
-    const SHA: &str = "f5f4f6291ee80c90d631d89fdf4e86ffc7e48b8929add3f2d1d1ce32aaee7274";
     let word = "/w/Juniper Bay";
     let lists: [(&str, &str, String, String, String, String); 5] = [
         (
@@ -442,7 +527,7 @@ fn a_word_in_a_folder_that_only_the_compressed_list_names_hides_with_a_fresh_pla
         ),
         (
             "gemini projects.json",
-            ROWS[8].id,
+            "gemini:11111111-aaaa-4bbb-8ccc-000000000001",
             ".gemini/tmp/g/logs.json".into(),
             ".gemini/projects.json".into(),
             json!({"projects": {"/w/open": "other"}}).to_string(),
@@ -450,15 +535,15 @@ fn a_word_in_a_folder_that_only_the_compressed_list_names_hides_with_a_fresh_pla
         ),
         (
             "gemini trustedFolders.json",
-            ROWS[8].id,
-            format!(".gemini/tmp/{SHA}/logs.json"),
+            "gemini:11111111-aaaa-4bbb-8ccc-000000000001",
+            format!(".gemini/tmp/{}/logs.json", SHA[2].1),
             ".gemini/trustedFolders.json".into(),
             json!({"/w/open": "TRUST_FOLDER"}).to_string(),
             json!({word: "TRUST_FOLDER"}).to_string(),
         ),
         (
             "qwen projects.json",
-            ROWS[11].id,
+            "qwen:11111111-aaaa-4bbb-8ccc-000000000001",
             ".qwen/tmp/g/logs.json".into(),
             ".qwen/projects.json".into(),
             json!({"projects": {"/w/open": "other"}}).to_string(),
@@ -466,8 +551,8 @@ fn a_word_in_a_folder_that_only_the_compressed_list_names_hides_with_a_fresh_pla
         ),
         (
             "qwen trustedFolders.json",
-            ROWS[11].id,
-            format!(".qwen/tmp/{SHA}/logs.json"),
+            "qwen:11111111-aaaa-4bbb-8ccc-000000000001",
+            format!(".qwen/tmp/{}/logs.json", SHA[2].1),
             ".qwen/trustedFolders.json".into(),
             json!({"/w/open": "TRUST_FOLDER"}).to_string(),
             json!({word: "TRUST_FOLDER"}).to_string(),

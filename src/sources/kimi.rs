@@ -315,8 +315,8 @@ impl Adapter for Kimi {
     }
 }
 
-/// Title, further folders and archive mark of a session. The first copy of each file
-/// decides what is shown, and the folders and titles of all count for the rules.
+/// Title, further folders and archive mark of a session. The title in the first copy of
+/// each file is shown. The folders, titles and archive marks of all copies count.
 fn describe(c: &mut Conversation, session: &Path, own: &Path, ctx: &Ctx) {
     let state = own_files(&session.join("state.json"), ctx);
     // Before version 1.29 the web interface kept its marks here.
@@ -325,7 +325,7 @@ fn describe(c: &mut Conversation, session: &Path, own: &Path, ctx: &Ctx) {
         let texts = all.iter().filter_map(|v| v[key].as_str());
         texts.filter(|t| !t.trim().is_empty()).map(str::to_owned).collect()
     };
-    c.archived = [&state, &old].iter().any(|all| all.first().is_some_and(|v| v["archived"] == true));
+    c.archived = state.iter().chain(&old).any(|v| v["archived"] == true);
     let folders = state.iter().filter_map(|v| v["additional_dirs"].as_array()).flatten();
     folders.filter_map(Value::as_str).for_each(|folder| c.add_folder(folder));
     let (new, before) = (texts(&state, "custom_title"), texts(&old, "title"));
