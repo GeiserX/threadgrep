@@ -878,7 +878,7 @@ impl Configured {
 }
 
 /// True for the error of a link whose target does not exist, or that leads to itself.
-fn is_nowhere(e: &std::io::Error) -> bool {
+pub(super) fn is_nowhere(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     matches!(e.kind(), NotFound | NotADirectory) || e.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32)
 }

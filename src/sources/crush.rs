@@ -5,7 +5,7 @@
 //! `internal/projects/projects.go` and `internal/config/load.go` in
 //! <https://github.com/charmbracelet/crush>.
 
-use super::{Adapter, Ask, Unit, copies, plain};
+use super::{Adapter, Ask, Unit, copies, is_nowhere, plain};
 use crate::context::{Ctx, Env};
 use crate::db;
 use crate::injected;
@@ -46,15 +46,16 @@ fn registries(env: &Env) -> Vec<PathBuf> {
     out
 }
 
-/// The projects in every copy of the registry.
-fn registered(env: &Env) -> impl Iterator<Item = Project> {
-    let files = registries(env).into_iter().flat_map(|r| copies(&r.join(REGISTRY))).filter(|file| file.is_file());
-    files.filter_map(|file| projects(&file)).flatten()
+/// Every copy of the registry that is there: its projects, or `None` when it cannot be read.
+fn registered(env: &Env) -> impl Iterator<Item = Option<Vec<Project>>> {
+    let files = registries(env).into_iter().flat_map(|r| copies(&r.join(REGISTRY)));
+    files.filter(|file| !file.metadata().is_err_and(|e| is_nowhere(&e))).map(|file| projects(&file))
 }
 
 struct Project {
-    path: String,
-    data: PathBuf,
+    // `None` when the entry does not say it.
+    path: Option<String>,
+    data: Option<PathBuf>,
 }
 
 /// The registered projects. `None` when the file is not a registry.
@@ -69,26 +70,46 @@ fn projects(file: &Path) -> Option<Vec<Project>> {
         return Some(vec![]);
     }
     let project = |p: &serde_json::Value| {
-        let path = p.get("path")?.as_str()?.to_owned();
-        let data = PathBuf::from(p.get("data_dir")?.as_str()?);
+        let path = p.get("path").and_then(|p| p.as_str()).filter(|p| !p.is_empty());
+        // Without a slash at the end, so that one project has one spelling.
+        let path = path.map(|p| Path::new(p).components().collect::<PathBuf>().display().to_string());
         // An old entry can be relative to the project.
-        Some(Project { data: Path::new(&path).join(data), path })
+        let data = p.get("data_dir").and_then(|d| d.as_str());
+        let data = data.map(|d| Path::new(path.as_deref().unwrap_or_default()).join(d)).filter(|d| d.is_absolute());
+        Project { path, data }
     };
-    Some(list.as_array()?.iter().filter_map(project).filter(|p| p.data.is_absolute()).collect())
+    Some(list.as_array()?.iter().map(project).collect())
 }
 
-/// The projects that a data folder belongs to, and whether the first of them is the one
-/// to show. The database does not say it. The rules look at all of them.
-fn projects_of(data: &Path, env: &Env) -> (Vec<String>, bool) {
+/// The projects that a data folder belongs to. The database does not say it, and the rules
+/// look at all of them.
+struct Owned {
+    paths: Vec<String>,
+    /// The first path is the one to show.
+    is_sure: bool,
+    /// The registry can name no further project.
+    is_whole: bool,
+}
+
+fn projects_of(data: &Path, env: &Env) -> Owned {
     let own = data.parent().filter(|_| data.file_name().is_some_and(|n| n == ".crush"));
     let real = resolve(data);
-    let is_same = |p: &Project| p.data == data || real.is_some() && resolve(&p.data) == real;
-    let mut paths: Vec<String> = registered(env).filter(is_same).map(|p| p.path).collect();
+    let is_same = |d: &PathBuf| d == data || real.is_some() && resolve(d) == real;
+    let mut is_whole = true;
+    let mut paths = Vec::new();
+    for list in registered(env) {
+        is_whole &= list.is_some();
+        for project in list.into_iter().flatten().filter(|p| p.data.as_ref().is_none_or(is_same)) {
+            is_whole &= project.path.is_some() && project.data.is_some();
+            paths.extend(project.path.filter(|_| project.data.is_some()));
+        }
+    }
     paths.sort();
     paths.dedup();
     // Projects that share one folder cannot be told apart, except by the folder itself.
     let is_sure = own.is_some() || paths.len() == 1;
-    (own.map(|p| p.display().to_string()).into_iter().chain(paths).collect(), is_sure)
+    let paths = own.map(|p| p.display().to_string()).into_iter().chain(paths).collect();
+    Owned { paths, is_sure, is_whole }
 }
 
 impl Adapter for Crush {
@@ -102,7 +123,7 @@ impl Adapter for Crush {
 
     fn default_roots(&self, env: &Env) -> Vec<PathBuf> {
         let mut roots = registries(env);
-        roots.extend(registered(env).map(|p| p.data));
+        roots.extend(registered(env).flatten().flatten().filter_map(|p| p.data));
         // A relative value counts from the folder where Crush is started.
         roots.extend(env.var("CRUSH_DATA_DIR").map(|p| env.expand(p)).filter(|p| p.is_absolute()));
         let mut seen = std::collections::HashSet::new();
@@ -153,10 +174,13 @@ impl Adapter for Crush {
         let real = unit.path.parent().unwrap_or(&unit.path);
         // The root is how the user writes the folder, without resolved links.
         let as_written = unit.root.canonicalize().is_ok_and(|r| r == real);
-        let (folders, is_sure) = projects_of(if as_written { &unit.root } else { real }, &ctx.env);
+        let owned = projects_of(if as_written { &unit.root } else { real }, &ctx.env);
+        if !owned.is_whole {
+            ctx.warn(ID, "the list of projects cannot tell whose this database is, so a folder is missing", path);
+        }
         for mut c in found.all {
-            folders.iter().for_each(|f| c.add_folder(f));
-            c.no_folder = !is_sure;
+            owned.paths.iter().for_each(|f| c.add_folder(f));
+            c.no_folder = !owned.is_sure;
             sink(c);
         }
     }
@@ -518,17 +542,21 @@ mod tests {
             {"path":"/work/garden","data_dir":"/work/garden/.crush","last_accessed":"2030-01-01T00:00:00Z"},
             {"path":"/work/garden/web","data_dir":"/work/garden/.crush","last_accessed":"2030-01-01T00:00:00Z"},
             {"path":"/work/shop","data_dir":"/data/shop","last_accessed":"2030-01-01T00:00:00Z"},
-            {"path":7}]}"#;
+            {"path":7,"data_dir":"/data/odd"}]}"#;
         std::fs::write(folder.join(REGISTRY), list).unwrap();
-        let want = [folder.clone(), "/work/garden/.crush".into(), "/data/shop".into()];
+        let want = [folder.clone(), "/work/garden/.crush".into(), "/data/shop".into(), "/data/odd".into()];
         assert_eq!(Crush.default_roots(&env), want);
-        let of = |data: &str| projects_of(Path::new(data), &env);
+        let of = |data: &str| {
+            let owned = projects_of(Path::new(data), &env);
+            (owned.paths, owned.is_sure, owned.is_whole)
+        };
         assert_eq!(
             of("/work/garden/.crush"),
-            (vec!["/work/garden".into(), "/work/garden".into(), "/work/garden/web".into()], true)
+            (vec!["/work/garden".into(), "/work/garden".into(), "/work/garden/web".into()], true, true)
         );
-        assert_eq!(of("/data/shop"), (vec!["/work/shop".into()], true));
-        assert_eq!(of("/data/other"), (vec![], false));
+        assert_eq!(of("/data/shop"), (vec!["/work/shop".into()], true, true));
+        assert_eq!(of("/data/other"), (vec![], false, true));
+        assert_eq!(of("/data/odd"), (vec![], false, false));
         assert!(read_root(&Crush, &folder, &Ask::default()).1.is_empty());
         std::fs::write(folder.join(REGISTRY), &list[..40]).unwrap();
         let (_, warnings) = read_root(&Crush, &folder, &Ask::default());

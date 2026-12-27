@@ -385,3 +385,70 @@ fn a_folder_of_qwen_that_two_projects_share_names_both() {
     }
     assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join(""));
 }
+
+fn crush(home: &Home, place: &str) {
+    rusqlite::Connection::open(home.write(&format!("{place}/crush.db"), ""))
+        .unwrap()
+        .execute_batch(
+            "create table sessions(id text, parent_session_id text, title text, summary_message_id text);
+             create table messages(id text, session_id text, role text, parts text, created_at integer);
+             insert into sessions values('s1', null, 'Cart', null);
+             insert into messages values('m1', 's1', 'user',
+               '[{\"type\": \"text\", \"data\": {\"text\": \"a lantern\"}}]', 1893578400);",
+        )
+        .unwrap();
+}
+
+/// The store comes from the config, and the list of projects cannot tell whose it is. Then a
+/// rule cannot know its folder, and the conversation is hidden.
+#[test]
+fn a_list_of_crush_that_cannot_tell_the_project_hides() {
+    let good = |data: &str| json!({"path": "/w/other", "data_dir": data});
+    for place in ["data", "shop/.crush"] {
+        for end in ["", ".gz"] {
+            for harm in ["cut", "mode", "no path", "odd path", "no folder", "none", "elsewhere"] {
+                let home = Home::new();
+                crush(&home, place);
+                let data = home.path(place).display().to_string();
+                home.config(&format!("[sources.crush]\ndefault_roots = false\nroots = [\"{data}\"]\n"));
+                let other = match harm {
+                    "no path" => json!({"data_dir": data}),
+                    "odd path" => json!({"path": 7, "data_dir": data}),
+                    "no folder" => json!({"path": "/w/other"}),
+                    // It has nothing to do with this folder.
+                    "elsewhere" => json!({"path": 7, "data_dir": "/elsewhere"}),
+                    _ => good("/elsewhere"),
+                };
+                let list = pack(end, &json!({"projects": [good(&data), other]}).to_string());
+                let at = format!(".local/share/crush/projects.json{end}");
+                let file = home.write(&at, if harm == "cut" { &list[..list.len() / 2] } else { &list });
+                if harm == "mode" {
+                    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000)).unwrap();
+                }
+                let rules = home.write("list.toml", RULES).display().to_string();
+                let found = answer(&home, &["--exclude-file", &rules]).0;
+                let is_shown = matches!(harm, "none" | "elsewhere");
+                assert_eq!(found.len(), usize::from(is_shown), "{place} {end:?} {harm}: {found:?}");
+                assert!(answer(&home, &[]).0.contains("crush:s1"), "{place} {end:?} {harm}");
+            }
+        }
+    }
+}
+
+/// One project, written with and without a slash at the end, is one project.
+#[test]
+fn a_slash_at_the_end_makes_no_second_project_of_crush() {
+    let home = Home::new();
+    crush(&home, "data");
+    let data = home.path("data").display().to_string();
+    let list = |path: &str, data: &str| json!({"projects": [{"path": path, "data_dir": data}]}).to_string();
+    home.write(".local/share/crush/projects.json", list("/w/shop/", &data));
+    home.write(".local/share/crush/projects.json.gz", gzip(list("/w/shop", &format!("{data}/")).as_bytes()));
+    let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+    let (v, _) = home.serve(&[], ask.as_bytes());
+    assert_eq!(v["search"]["conversations"][0]["folder"], "/w/shop", "{v:#}");
+    for (rules, count) in [("folders = [\"/w/shop\"]\n", 0), ("folders = [\"/w/other\"]\n", 1)] {
+        let file = home.write("list.toml", rules).display().to_string();
+        assert_eq!(answer(&home, &["--exclude-file", &file]).0.len(), count, "{rules}");
+    }
+}
