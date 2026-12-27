@@ -342,9 +342,14 @@ fn session(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn Fn
     c.titles = s.titles;
     c.subagent = subagent;
     c.parent = parent.map(|p| format!("{}:{p}", family.id));
-    let folders = project(unit).map(|p| folders(family, p, s.hash.as_deref(), ctx)).unwrap_or_default();
+    let project = project(unit);
+    let folders = project.map(|p| folders(family, p, s.hash.as_deref(), ctx)).unwrap_or_default();
     folders.iter().for_each(|f| c.add_folder(f));
     s.directories.iter().for_each(|d| c.add_folder(d));
+    // Nobody can turn a hash back, so it names an unknown folder when it is of none of these.
+    let name = project.and_then(Path::file_name).and_then(|n| n.to_str());
+    let is_lost = |hash: &str| is_hash(hash) && !c.folders.iter().any(|f| sha256(f) == hash);
+    c.lost_folder = name.into_iter().chain(s.hash.as_deref()).any(is_lost);
     c.messages = s.entries.into_iter().flat_map(|e| e.messages).collect();
     sink(c);
 }
@@ -803,6 +808,11 @@ fn project(unit: &Unit) -> Option<&Path> {
     unit.path.ancestors().find(|a| a.file_name().is_some_and(|n| n == "chats"))?.parent()
 }
 
+/// Whether it can be the hash of a folder. The name of a project is one or a short name.
+fn is_hash(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// The folder that holds `tmp`.
 fn home_of(project: &Path) -> Option<&Path> {
     project.parent()?.parent()
@@ -856,8 +866,7 @@ fn look_up(family: &Family, project: &Path, hash: Option<&str>, is_ruled: bool) 
     let near = &homes[0];
     let has_gap = homes.iter().any(|all| all.has_gap || is_ruled && all.is_strange);
     // The hash of a folder that is known is no doubt, whatever a damaged list says.
-    let is_hash = name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
-    let is_sure = if is_hash {
+    let is_sure = if is_hash(&name) {
         !has_gap || homes.iter().flat_map(|all| &all.all).any(|k| k.hash == name)
     } else {
         !near.damaged.contains(&None) && !(is_ruled && near.is_strange)

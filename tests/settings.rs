@@ -344,10 +344,13 @@ fn the_folder_of_a_session_counts_beside_that_of_its_project() {
     home.write(".gemini/tmp/g/chats/session-2030-01-02T10-00-11111111.jsonl", text);
     let file = home.write("list.toml", "folders = [\"/w/shut\"]\n").display().to_string();
     let args = ["--exclude-file", file.as_str()];
-    assert_eq!(answer(&home, &args).0.len(), 1, "no list has the other folder");
+    assert!(answer(&home, &args).0.is_empty(), "no list has the other folder");
     home.write(".gemini/trustedFolders.json", json!({"/w/shut": "TRUST_FOLDER"}).to_string());
     assert!(answer(&home, &args).0.is_empty());
-    // Something that could tell the folder of the hash cannot be read.
+    // Something that could tell the folder of the hash cannot be read. That hides with every
+    // rule, and a hash that nothing explains only with one about folders.
+    let file = home.write("list.toml", RULES).display().to_string();
+    let args = ["--exclude-file", file.as_str()];
     let list = home.path(".gemini/trustedFolders.json");
     std::fs::write(&list, "{\"/w/shut\": ").unwrap();
     assert!(answer(&home, &args).0.is_empty());
@@ -357,6 +360,80 @@ fn the_folder_of_a_session_counts_beside_that_of_its_project() {
         assert!(answer(&home, &args).0.is_empty(), "{place}");
         std::fs::remove_file(root).unwrap();
         assert_eq!(answer(&home, &args).0.len(), 1, "control: {place}");
+    }
+}
+
+/// Nobody can turn a hash back. So a session with a hash that no list explains ran in an
+/// unknown folder, although its project has a known one.
+#[test]
+fn a_hash_that_nothing_explains_is_an_unknown_folder() {
+    // SHA-256 of `/w/open`, `/w/shut` and `/w/shut/inner`.
+    const OPEN: &str = "23088cac9b4b480a4abade4e4f0747fdd46315cf834352902ad08c1afade4a67";
+    const SHUT: &str = "438605c040090f27bfd9a07dbe1ec7030cb2bc37a8cfab6b09e0ad571d608b55";
+    const INNER: &str = "b8b159fd58a247a3b14069833745c65056dab1e73010dd48812b9a84401e9c21";
+    let list = |tool: &str| (format!(".{tool}/projects.json"), json!({"projects": {"/w/open": "g"}}).to_string());
+    let root = |tool: &str, place: &str| (format!(".{tool}/{place}/g/.project_root"), "/w/open".to_owned());
+    let mut wrong = Vec::new();
+    for tool in ["gemini", "qwen"] {
+        for (project, hash, folders, files, is_known) in [
+            ("g", SHUT, json!(null), vec![list(tool)], false),
+            ("g", INNER, json!(null), vec![list(tool)], false),
+            (OPEN, SHUT, json!(null), vec![list(tool)], false),
+            (SHUT, OPEN, json!(null), vec![list(tool)], false),
+            ("g", SHUT, json!(["/w/open"]), vec![list(tool)], false),
+            // What the tool writes. It has the folder of a project in more than one place.
+            ("g", OPEN, json!(null), vec![list(tool)], true),
+            ("g", OPEN, json!(null), vec![root(tool, "tmp")], true),
+            ("g", OPEN, json!(null), vec![root(tool, "history")], true),
+            (OPEN, OPEN, json!(null), vec![list(tool)], true),
+            // Only the session tells its folder.
+            (OPEN, OPEN, json!(["/w/open"]), vec![], true),
+        ] {
+            // The JSONL files of Qwen Code have another format and no hash.
+            let ends = if tool == "gemini" { &["json", "jsonl"][..] } else { &["json"] };
+            for end in ends {
+                let home = Home::new();
+                let said = json!({"id": "u1", "type": "user", "content": "a lantern"});
+                let mut head = json!({"sessionId": ID, "projectHash": hash, "directories": folders, "note": "cedar"});
+                let text = if *end == "json" {
+                    head["messages"] = json!([said]);
+                    head.to_string()
+                } else {
+                    lines(&[head, said])
+                };
+                home.write(&format!(".{tool}/tmp/{project}/chats/session-2030-01-02T10-00-11111111.{end}"), text);
+                files.iter().for_each(|(path, text)| drop(home.write(path, text.as_str())));
+                let is_shown = |rules: &str, more: &[&str]| {
+                    let file = home.write("list.toml", rules).display().to_string();
+                    let (found, warnings) = answer(&home, &[&["--exclude-file", file.as_str()], more].concat());
+                    assert_eq!(warnings, "[]");
+                    found.len() == 1
+                };
+                for (rules, more, want) in [
+                    ("folders = [\"/w/shut\"]\n", &[][..], is_known),
+                    (RULES, &["--only-under", "/"], is_known),
+                    ("[[terms]]\nwords = [\"lantern\"]\nexcept_folders = [\"/w/open\"]\n", &[], is_known),
+                    ("[[terms]]\nwords = [\"lantern\"]\nfolders = [\"/w/shut\"]\n", &[], is_known),
+                    ("[[terms]]\nwords = [\"cedar\"]\nexcept_folders = [\"/w/open\"]\n", &[], is_known),
+                    (RULES, &[], true),
+                ] {
+                    if is_shown(rules, more) != want {
+                        wrong.push(format!("{tool} {project} {hash} {folders} {end}, {more:?} {rules}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join(""));
+
+    // Strict mode wants each folder to be there. The first hash is SHA-256 of `/`.
+    for (hash, want) in [("8a5edab282632443219e051e4ade2d1d5bbc671c781051bf1437897cbdfea0f1", 1), (SHUT, 0)] {
+        let home = Home::new();
+        home.config("[sources.t3code]\nenabled = false\n");
+        let head = json!({"sessionId": ID, "projectHash": hash, "directories": ["/"]});
+        let said = json!({"id": "u1", "type": "user", "content": "a lantern"});
+        home.write(".gemini/tmp/g/chats/session-2030-01-02T10-00-11111111.jsonl", lines(&[head, said]));
+        assert_eq!(answer(&home, &["--strict"]).0.len(), want, "{hash}");
     }
 }
 

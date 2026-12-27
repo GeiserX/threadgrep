@@ -75,6 +75,9 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - When the config and the list of projects of Crush gave the same data folder by two different paths, the project was not known. A word in its folder was not seen.
 - When the list of projects of Crush was damaged, or had an entry for a data folder without its project, the folder was not known. A word in it was not seen.
 - A session of Gemini CLI or Qwen Code can have the hash of another folder than its project. That folder was not checked, so a rule about it, or a word in it, did not hide the conversation.
+- When nothing tells which folder such a hash is of, a rule about folders did not hide the session. Now its folder counts as not known.
+- The list of sessions of Continue can still have the folder that a session had before. A rule about that folder did not hide the session.
+- An entry of Cline or Continue can have a folder that is no text. It was read as an entry without a folder, so a rule about folders did not hide the conversation. Now the folder counts as not known.
 - Two projects of Qwen Code can share one folder in its store. The folder of an old session was then not always known, and a word in it was not seen.
 - When a link and the usual path both led to a folder, it was sometimes read in only one of the two ways. A word in a conversation that only the other way finds was not seen, so a copy of that conversation stayed visible.
 - An older copy of a conversation of OpenCode 2 stayed visible after the conversation was archived or moved to another folder, although `--no-archive` or `--only-under` hides the newer copy.

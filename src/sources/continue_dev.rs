@@ -46,6 +46,8 @@ struct Listed<'a> {
     date_created: Raw<'a>,
     #[serde(borrow)]
     title: Raw<'a>,
+    #[serde(borrow)]
+    workspace_directory: Raw<'a>,
 }
 
 #[derive(Deserialize)]
@@ -111,8 +113,15 @@ struct Reasoning<'a> {
     end_at: Raw<'a>,
 }
 
-/// When a session was created, and its title in the list.
-type Entry = (Option<i64>, Option<String>);
+/// What the list says about a session.
+#[derive(Clone)]
+struct Entry {
+    created: Option<i64>,
+    title: Option<String>,
+    folder: Option<String>,
+    /// It has a folder that cannot be read.
+    lost_folder: bool,
+}
 
 type Sessions = HashMap<String, Listing<Vec<Entry>>>;
 
@@ -183,8 +192,12 @@ impl Adapter for Continue {
         // Messages have no time of their own. The best known time is that of
         // the last reasoning before them, or else the start of the session.
         let listed = in_list(&unit.path, &c.id, ctx);
-        let mut when = listed.iter().find_map(|entry| entry.0);
-        c.titles.extend(listed.into_iter().filter_map(|entry| entry.1));
+        let mut when = listed.iter().find_map(|entry| entry.created);
+        // The tool writes the list after the session and without a lock, so the list can
+        // still have the folder that the session had before.
+        listed.iter().filter_map(|entry| entry.folder.as_deref()).for_each(|f| c.add_folder(&local(f)));
+        c.lost_folder = json::is_odd(session.workspace_directory) || listed.iter().any(|entry| entry.lost_folder);
+        c.titles.extend(listed.into_iter().filter_map(|entry| entry.title));
         c.titles.extend(json::string(session.title));
         let mut bad = 0;
         for (i, raw) in history.iter().enumerate() {
@@ -223,7 +236,12 @@ fn in_list(path: &Path, id: &str, ctx: &Ctx) -> Vec<Entry> {
                 match entry.and_then(|e| Some((json::string(e.session_id)?, e))) {
                     Some((id, e)) => {
                         let all = known.entry(id).or_default();
-                        all.about.push((date(e.date_created), json::string(e.title)));
+                        all.about.push(Entry {
+                            created: date(e.date_created),
+                            title: json::string(e.title),
+                            folder: json::string(e.workspace_directory),
+                            lost_folder: json::is_odd(e.workspace_directory),
+                        });
                         all.raw.push(raw.get().to_owned());
                     }
                     None => whole = false,

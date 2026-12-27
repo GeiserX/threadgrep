@@ -206,7 +206,7 @@ const ROWS: &[Row] = &[
         text: |s| {
             json!([{"sessionId": "s1", "title": s.title, "workspaceDirectory": s.folder, "note": s.note}]).to_string()
         },
-        has: "nt",
+        has: "nft",
     },
     Row {
         name: "gemini projects.json",
@@ -754,7 +754,7 @@ fn an_old_file_of_qwen_knows_a_compressed_session() {
 fn the_last_entry_of_a_list_is_shown_and_all_count() {
     let entry = |folder: &str, title: &str, day: &str| {
         let day = format!("{day}T10:00:00.000Z");
-        json!({"id": TASK, "ts": 1, "cwdOnTaskInitialization": folder, "sessionId": "s1", "title": title, "dateCreated": day})
+        json!({"id": TASK, "ts": 1, "cwdOnTaskInitialization": folder, "workspaceDirectory": folder, "sessionId": "s1", "title": title, "dateCreated": day})
     };
     let all = json!([
         entry("/w/first", "First", "2030-01-02"),
@@ -773,6 +773,53 @@ fn the_last_entry_of_a_list_is_shown_and_all_count() {
     assert_eq!(of("continue:s1")["hits"][0]["time"], "2030-01-04T10:00:00.000Z");
     assert!(!is_shown(&home, "folders = [\"/w/shut\"]\n", &[], "cline:1893578400000"));
     assert!(!is_shown(&home, "titles = [\"*Cedar*\"]\n", &[], "continue:s1"));
+    let open = home.write("open/a", "").parent().unwrap().display().to_string();
+    // The list can keep a folder that the session had before, also when its own file has one.
+    let said = json!({"sessionId": "s1", "title": "", "workspaceDirectory": format!("file://{open}"),
+        "history": [{"message": {"role": "user", "content": SAID}}]});
+    home.write(".continue/sessions/s1.json", said.to_string());
+    assert!(!is_shown(&home, "folders = [\"/w/shut\"]\n", &[], "continue:s1"));
+    assert!(!is_shown(&home, NOBODY, &["--only-under", &open], "continue:s1"));
+    home.write(".continue/sessions/sessions.json", json!([entry(&open, "Cart", "2030-01-02")]).to_string());
+    assert!(is_shown(&home, "folders = [\"/w/shut\"]\n", &["--only-under", &open], "continue:s1"));
+    let odd = said.to_string().replace(&format!("\"file://{open}\""), "{\"path\": \"/w/shut\"}");
+    home.write(".continue/sessions/s1.json", odd);
+    assert!(!is_shown(&home, "folders = [\"/w/shut\"]\n", &[], "continue:s1"));
+    assert!(is_shown(&home, NOBODY, &[], "continue:s1"));
+}
+
+/// A folder that is no text is a folder that nobody knows. The plain entry beside it names
+/// another one.
+#[test]
+fn a_folder_that_is_no_text_is_an_unknown_folder() {
+    let mut wrong = Vec::new();
+    for name in ["cline taskHistory.json", "cline history_item.json", "continue sessions.json"] {
+        let row = ROWS.iter().find(|r| r.name == name).unwrap();
+        let good: Value = serde_json::from_str(&(row.text)(GOOD)).unwrap();
+        for (folder, is_known) in
+            [(json!({"path": "/w/shut"}), false), (json!(["/w/shut"]), false), (json!(null), true)]
+        {
+            let mut odd = if good.is_array() { good[0].clone() } else { good.clone() };
+            let field = if name.starts_with("cline") { "cwdOnTaskInitialization" } else { "workspaceDirectory" };
+            assert_eq!(odd[field], "/w/open", "{name}");
+            odd[field] = folder.clone();
+            let home = store(row, &[("", false)], GOOD);
+            // A list has both entries. A file of one task has a compressed copy.
+            let list = if good.is_array() { json!([good[0], odd]).to_string() } else { odd.to_string() };
+            let end = if good.is_array() { "" } else { ".gz" };
+            home.write(&format!("{}{end}", (row.path)(GOOD)), pack(end, &list));
+            for (rules, more, want) in [
+                ("folders = [\"/w/shut\"]\n", &[][..], is_known),
+                (NOBODY, &["--only-under", "/"], is_known),
+                (NOBODY, &[], true),
+            ] {
+                if is_shown(&home, rules, more, row.id) != want {
+                    wrong.push(format!("{name} {folder} {rules} {more:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Part of a shared list has a shape that no version is known to write. Nobody can tell

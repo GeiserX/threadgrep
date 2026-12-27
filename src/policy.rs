@@ -126,7 +126,7 @@ impl Policy {
         if self.under.is_empty() {
             return Ok(());
         }
-        if conversation.folders.is_empty() {
+        if conversation.sure_folders().is_empty() {
             return Err(Refusal::UnknownFolder);
         }
         for folder in &conversation.folders {

@@ -555,6 +555,7 @@ impl<'a> Gate<'a> {
     fn in_projects(&self, c: &Conversation) -> Conversation {
         let mut out = Conversation::new(&*c.source, &*c.id);
         out.archived = c.archived;
+        out.lost_folder = c.lost_folder;
         c.folders.iter().for_each(|f| out.add_folder(self.project(f).unwrap_or(f)));
         out
     }
@@ -565,7 +566,7 @@ impl<'a> Gate<'a> {
         let told: Vec<&str> = links.iter().map(|l| l.login.as_str()).collect();
         let allowed = self.policy.logins.as_ref().map(|l| l.allows(c, files, &told));
         let is_lost = self.policy.strict
-            && (c.folders.is_empty() || !c.folders.iter().all(|f| is_known(f) || self.project(f).is_some()));
+            && (c.sure_folders().is_empty() || !c.folders.iter().all(|f| is_known(f) || self.project(f).is_some()));
         (is_lost || allowed == Some(Some(false)), allowed == Some(None))
     }
 
@@ -954,7 +955,7 @@ impl<'a> Gate<'a> {
                 // A word in an older state or in a subagent that only the pack has
                 // counts for the whole conversation, whatever the rule hides.
                 let (is_aside, before) = (visit.is_none() || is_agent, c.messages.len());
-                if list.hides(&c.folders, &heard)
+                if list.hides(c.sure_folders(), &heard)
                     || !list.mute(&mut c, &titles, &heard)
                     || is_aside && c.messages.len() != before
                 {
