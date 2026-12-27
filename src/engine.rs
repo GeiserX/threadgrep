@@ -4,7 +4,7 @@
 use crate::config::{Archived, Scoring, Settings};
 use crate::context::{Ctx, Warning};
 use crate::exclude::Left;
-use crate::gate::Gate;
+use crate::gate::{FreshFamily, Gate};
 use crate::model::{Conversation, Message, Resume, Role};
 use crate::policy::{Policy, Refusal};
 use crate::protocol::{
@@ -689,14 +689,79 @@ impl Engine<'_> {
         // passed the full check to estimate the size of the sample.
         let sample = (count < enough && scoring.min_share > 0.0).then(|| passed.iter().map(|t| t.messages).sum());
         let mut found = score(passed, matcher, request, USUAL_SIZE, &exact, &near, sample);
-        let families = |f: &Found| -> HashSet<usize> {
-            std::iter::once(&f.reference).chain(&f.also).filter_map(|name| gate.family(name)).collect()
+        // Collect unique families that need a final single-transaction check and run
+        // different families in parallel, each with its own connection and transaction,
+        // then rebuild entries in the original ranked order.
+        let mut to_refresh: Vec<usize> = Vec::new();
+        for f in &found {
+            if let Some(family) = gate.family(&f.reference)
+                && gate.family_needs_fresh(family)
+                && !to_refresh.contains(&family)
+            {
+                to_refresh.push(family);
+            }
+        }
+        let mut fresh_results: HashMap<usize, Option<FreshFamily>> = if to_refresh.len() <= 1 || self.threads() <= 1 {
+            to_refresh.into_iter().map(|fam| (fam, gate.check_family_fresh(fam))).collect()
+        } else {
+            let next = AtomicUsize::new(0);
+            let out = Mutex::new(HashMap::with_capacity(to_refresh.len()));
+            std::thread::scope(|scope| {
+                for _ in 0..self.threads().min(to_refresh.len()) {
+                    scope.spawn(|| {
+                        while !self.ctx.expired() && !gate.was_stopped() {
+                            let Some(&fam) = to_refresh.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                            let res = gate.check_family_fresh(fam);
+                            out.lock().unwrap_or_else(|e| e.into_inner()).insert(fam, res);
+                        }
+                    });
+                }
+            });
+            out.into_inner().unwrap_or_else(|e| e.into_inner())
         };
-        let closed = gate.closed_since(&found.iter().flat_map(families).collect());
-        if gate.was_stopped() {
+        let mut fresh_cache: HashMap<usize, Option<Vec<Found>>> = HashMap::new();
+        let mut verified = Vec::with_capacity(found.len());
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for f in found {
+            let Some(family) = gate.family(&f.reference) else {
+                if seen.insert((f.reference.clone(), f.mark.clone())) {
+                    verified.push(f);
+                }
+                continue;
+            };
+            if !gate.family_needs_fresh(family) {
+                if seen.insert((f.reference.clone(), f.mark.clone())) {
+                    verified.push(f);
+                }
+                continue;
+            }
+            let rebuilt = fresh_cache.entry(family).or_insert_with(|| {
+                let (convs, raw_links) = fresh_results.remove(&family).flatten()?;
+                let fresh_links = self.allowed(raw_links);
+                let fresh_filter = self.filter(request, &fresh_links, &all, false);
+                let mut part = Part::new(matcher, kept());
+                for ((source, unit), c, left) in convs {
+                    fresh_filter.take(source, &unit, c, left, matcher, &mut part);
+                }
+                Some(score(part.talks, matcher, request, USUAL_SIZE, &exact, &near, sample))
+            });
+            if let Some(entries) = rebuilt {
+                let picked = entries.iter().find(|r| r.reference == f.reference && r.mark == f.mark).or_else(|| {
+                    entries.iter().find(|r| {
+                        r.reference == f.reference || r.also.contains(&f.reference) || f.also.contains(&r.reference)
+                    })
+                });
+                if let Some(g) = picked
+                    && seen.insert((g.reference.clone(), g.mark.clone()))
+                {
+                    verified.push(g.clone());
+                }
+            }
+        }
+        if gate.was_stopped() || self.ctx.expired() {
             return Err(Failure::new(Code::Broken, LATE));
         }
-        found.retain(|f| families(f).is_disjoint(&closed));
+        found = verified;
         name_apart(&mut found, &marks);
         let warnings = self.warnings();
         if !self.policy.totals {
@@ -824,6 +889,7 @@ impl Engine<'_> {
                 None => found.push((c, job.clone(), left, own)),
             }
         };
+        let mut fresh_links: Option<HashMap<String, Link>> = None;
         if let Some(gate) = checked {
             let family = gate.family(name).ok_or_else(missing)?;
             let own = gate.check(&[family], Vec::new, |job, c, left, own| {
@@ -831,10 +897,18 @@ impl Engine<'_> {
                     own.push((c, job.clone(), left));
                 }
             });
-            if !gate.closed_since(&HashSet::from([family])).is_empty() {
-                return Err(missing());
-            }
             let mut own: Vec<_> = own.into_iter().flatten().flatten().flatten().collect();
+            if !own.is_empty() && gate.family_needs_fresh(family) {
+                let Some((convs, raw_links)) = gate.check_family_fresh(family) else {
+                    return Err(missing());
+                };
+                fresh_links = Some(self.allowed(raw_links));
+                own = convs
+                    .into_iter()
+                    .filter(|(_, c, _)| c.key() == name && self.policy.source(source))
+                    .map(|(job, c, left)| (c, job, left))
+                    .collect();
+            }
             own.sort_by(|a, b| (a.1.0, &a.1.1.path).cmp(&(b.1.0, &b.1.1.path)));
             own.into_iter().for_each(|(c, job, left)| take(c, &job, left));
         } else {
@@ -871,7 +945,8 @@ impl Engine<'_> {
                 missing()
             });
         };
-        let link = links.get(&c.key());
+        let link = fresh_links.as_ref().unwrap_or(&links).get(&c.key());
+        c.archived |= unit.place == Place::Archive || link.is_some_and(|l| l.archived);
         hide_not_typed(&mut c, link);
         c.messages.retain(|m| (hidden || !m.hidden) && !(m.sidechain && self.policy.no_subagents));
         let mut head = head(i, &all[i], &unit, &c, link, 200, left);

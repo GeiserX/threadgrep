@@ -96,6 +96,9 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - A word in a T3 Code table with both a `thread_id` and a `stream_id` column was not seen when only `stream_id` named the conversation.
 - A word in a field that threadgrep does not know, in a part of an OpenCode message, was not seen when only the message, and not the part itself, named the conversation.
 - A word in a database table was not seen when SQLite generates the id column of that table, or when the name of the column has other capitals.
+- While a program wrote to its database, one check could read two states of it. A word that moved from one table to another at that moment was not seen, and the conversation could be shown.
+- While a program wrote to its database, a session that T3 Code runs could be shown with the old title of a thread that was hidden at that moment.
+- While a program wrote to its database, a subagent could be shown although the conversation that started it was hidden at that moment.
 - With `hide = "messages"`, a message stayed visible when the word was only in an attachment, a reminder, a linked pull request or a tool result that belongs to the message.
 - A damaged record of a tool call in T3 Code was skipped, so a word in it did not hide the conversation.
 - With `hide = "messages"`, the number of excluded conversations changed when a caller also asked for hidden text. So the caller could learn that a hidden text has the word.

@@ -192,72 +192,81 @@ impl CustomSource {
     fn read_sqlite(&self, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         use rusqlite::types::ValueRef;
         let Some(query) = &self.config.query else { return };
-        let mut all = Gathered::new(&self.id);
-        let (mut nameless, mut skipped, mut number) = (0, 0, 0u64);
-        let mut missing: Option<&str> = None;
-        let result = db::read_guarded(&unit.path, query, ctx.deadline, |row| {
-            let stmt = row.as_ref();
-            let column = |name: &str| stmt.column_index(name).ok();
-            let string = |name: &str| -> Option<String> {
-                match row.get_ref(column(name)?).ok()? {
-                    ValueRef::Text(t) | ValueRef::Blob(t) => Some(String::from_utf8_lossy(t).into_owned()),
-                    ValueRef::Integer(i) => Some(i.to_string()),
-                    ValueRef::Real(r) => Some(r.to_string()),
-                    ValueRef::Null => None,
+        let result = db::read_guarded(&unit.path, query, ctx.deadline, |mut rows| {
+            let mut all = Gathered::new(&self.id);
+            let (mut nameless, mut skipped, mut number) = (0u64, 0u64, 0u64);
+            let mut missing: Option<&str> = None;
+            let part = ctx.one();
+            while let Some(row) = rows.next()? {
+                let stmt = row.as_ref();
+                let column = |name: &str| stmt.column_index(name).ok();
+                let string = |name: &str| -> Option<String> {
+                    match row.get_ref(column(name)?).ok()? {
+                        ValueRef::Text(t) | ValueRef::Blob(t) => Some(String::from_utf8_lossy(t).into_owned()),
+                        ValueRef::Integer(i) => Some(i.to_string()),
+                        ValueRef::Real(r) => Some(r.to_string()),
+                        ValueRef::Null => None,
+                    }
+                };
+                if let Some(name) = ["id", "role", "text"].into_iter().find(|n| column(n).is_none()) {
+                    missing = Some(name);
+                    break;
                 }
-            };
-            if let Some(name) = ["id", "role", "text"].into_iter().find(|n| column(n).is_none()) {
-                missing = Some(name);
-                return Ok(false);
-            }
-            number += 1;
-            let Some(id) = string("id") else {
-                nameless += 1;
-                return Ok(true);
-            };
-            let key = string("key").unwrap_or_else(|| number.to_string());
-            let (title, folder) = (column("title"), column("folder"));
-            for i in (0..stmt.column_count()).filter(|_| ctx.checks()) {
-                if let ValueRef::Text(t) | ValueRef::Blob(t) = row.get_ref(i)? {
-                    let spot = match Some(i) {
-                        at if at == title => Spot::About,
-                        at if at == folder => Spot::Folder,
-                        _ => Spot::Message(&key),
-                    };
-                    ctx.hear_about(&id, &String::from_utf8_lossy(t), spot);
+                number += 1;
+                let Some(id) = string("id") else {
+                    nameless += 1;
+                    continue;
+                };
+                let key = string("key").unwrap_or_else(|| number.to_string());
+                let (title, folder) = (column("title"), column("folder"));
+                for i in (0..stmt.column_count()).filter(|_| part.checks()) {
+                    if let ValueRef::Text(t) | ValueRef::Blob(t) = row.get_ref(i)? {
+                        let spot = match Some(i) {
+                            at if at == title => Spot::About,
+                            at if at == folder => Spot::Folder,
+                            _ => Spot::Message(&key),
+                        };
+                        part.hear_about(&id, &String::from_utf8_lossy(t), spot);
+                    }
+                }
+                let (Some(role), Some(text)) = (string("role"), string("text")) else {
+                    part.lose(format!("{}:{id}", self.id));
+                    skipped += 1;
+                    continue;
+                };
+                let c = all.get(id);
+                if let Some(title) = string("title").filter(|t| c.title.as_ref() != Some(t)) {
+                    c.retitle(Some(title));
+                }
+                if let Some(folder) = string("folder") {
+                    c.add_folder(&folder);
+                }
+                let when = string("time").and_then(|t| match t.parse::<f64>() {
+                    Ok(n) => crate::time::from_epoch(n),
+                    Err(_) => crate::time::parse(&t),
+                });
+                if !text.trim().is_empty() {
+                    c.messages.extend(self.messages(key, when, &role, text));
+                }
+                if ctx.expired() {
+                    break;
                 }
             }
-            let (Some(role), Some(text)) = (string("role"), string("text")) else {
-                ctx.lose(format!("{}:{id}", self.id));
-                skipped += 1;
-                return Ok(true);
-            };
-            let c = all.get(id);
-            if let Some(title) = string("title").filter(|t| c.title.as_ref() != Some(t)) {
-                c.retitle(Some(title));
-            }
-            if let Some(folder) = string("folder") {
-                c.add_folder(&folder);
-            }
-            let when = string("time").and_then(|t| match t.parse::<f64>() {
-                Ok(n) => crate::time::from_epoch(n),
-                Err(_) => crate::time::parse(&t),
-            });
-            if !text.trim().is_empty() {
-                c.messages.extend(self.messages(key, when, &role, text));
-            }
-            Ok(!ctx.expired())
+            Ok((all, nameless, skipped, missing, part))
         });
         let path = Some(unit.path.as_path());
-        if let Err(why) = result {
-            ctx.warn(&self.id, format!("the database {why}"), path);
+        match result {
+            Ok((all, nameless, skipped, missing, part)) => {
+                ctx.absorb(&part, None);
+                if let Some(name) = missing {
+                    ctx.warn(&self.id, format!("the query has no column named {name}"), path);
+                }
+                ctx.warn_many(&self.id, "rows have no id and were skipped", path, nameless);
+                ctx.note(&self.id, "rows have no role or text and were skipped", path, skipped);
+                all.list.into_iter().for_each(sink);
+            }
+            Err(why) => ctx.warn(&self.id, format!("the database {why}"), path),
         }
-        if let Some(name) = missing {
-            ctx.warn(&self.id, format!("the query has no column named {name}"), path);
-        }
-        ctx.warn_many(&self.id, "rows have no id and were skipped", path, nameless);
-        ctx.note(&self.id, "rows have no role or text and were skipped", path, skipped);
-        all.list.into_iter().for_each(sink);
     }
 }
 
@@ -339,6 +348,26 @@ impl Adapter for CustomSource {
             Kind::Jsonl => self.read_jsonl(unit, ctx, sink),
             Kind::Sqlite => self.read_sqlite(unit, ctx, sink),
         }
+    }
+
+    fn read_family(
+        &self,
+        unit: &Unit,
+        _ids: &[&str],
+        ask: &Ask,
+        ctx: &Ctx,
+        sink: &mut dyn FnMut(Conversation),
+        _fresh_links: &mut Vec<super::Link>,
+    ) -> bool {
+        if self.config.kind != Kind::Sqlite {
+            return false;
+        }
+        let sink = &mut |mut c: Conversation| {
+            c.messages.retain(|m| ask.hidden || !m.hidden);
+            sink(c);
+        };
+        self.read_sqlite(unit, ctx, sink);
+        true
     }
 }
 

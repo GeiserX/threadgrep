@@ -149,6 +149,26 @@ impl Adapter for Crush {
     }
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+        let ids: Vec<&str> = ask.id.as_deref().into_iter().collect();
+        self.read_ids(unit, &ids, ask, ctx, sink);
+    }
+
+    fn read_family(
+        &self,
+        unit: &Unit,
+        ids: &[&str],
+        ask: &Ask,
+        ctx: &Ctx,
+        sink: &mut dyn FnMut(Conversation),
+        _fresh_links: &mut Vec<super::Link>,
+    ) -> bool {
+        self.read_ids(unit, ids, ask, ctx, sink);
+        true
+    }
+}
+
+impl Crush {
+    fn read_ids(&self, unit: &Unit, ids: &[&str], ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let path = Some(unit.path.as_path());
         if plain(&unit.path).file_name().is_some_and(|n| n == REGISTRY) {
             if projects(&unit.path).is_none() {
@@ -156,19 +176,30 @@ impl Adapter for Crush {
             }
             return;
         }
-        let mut found = Found::default();
-        db::listen(ID, &unit.path, &OWNERS, ask.id.as_deref(), ctx);
-        let result = db::read(&unit.path, ctx.deadline, |db| {
-            found = Found::default();
-            rows(db, ask, ctx, &mut found)
-        });
-        match result {
-            Ok(true) => {}
-            Ok(false) => {
-                ctx.warn(ID, "the database has an unknown layout, probably from another version", path);
+        let result = db::listen_and_read_many(ID, &unit.path, &OWNERS, ids, ctx, |db, part| {
+            let mut found = Found::default();
+            let mut known = true;
+            if ids.is_empty() {
+                known = rows(db, ask, part, &mut found)?;
+            } else {
+                for &id in ids {
+                    let one = Ask { id: Some(id.to_owned()), ..ask.clone() };
+                    known &= rows(db, &one, part, &mut found)?;
+                }
             }
-            Err(why) => ctx.warn(ID, format!("the database {why}"), path),
-        }
+            Ok((known, found))
+        });
+        let found = match result {
+            Ok((true, found)) => found,
+            Ok((false, found)) => {
+                ctx.warn(ID, "the database has an unknown layout, probably from another version", path);
+                found
+            }
+            Err(why) => {
+                ctx.warn(ID, format!("the database {why}"), path);
+                Found::default()
+            }
+        };
         ctx.warn_many(ID, "sessions have damaged records and were skipped", path, found.nameless);
         ctx.note(ID, "messages have damaged records and were skipped", path, found.bad);
         ctx.note(ID, "message parts have an unknown kind and were skipped", path, found.unknown);
