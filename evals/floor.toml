@@ -1,5 +1,7 @@
-# The lowest results that are still accepted, about 0.05 below what the default
-# settings reach. Raise them when the search gets better:
+# The lowest results that are still accepted. One seed is too much chance to set them
+# by. So each floor of a class is the mean of the seeds 1 to 6, minus 0.05, rounded down
+# to two digits, and never above the lowest of the six. All were set together with the
+# default settings. --check uses the seed below:
 #
 #   cargo run --release -p threadgrep-evals -- --check evals/floor.toml
 size = 1000
@@ -43,39 +45,39 @@ top3 = 0.0
 top10 = 0.0
 
 [classes.typo]
-top1 = 0.73
+top1 = 0.68
 top3 = 0.79
 top10 = 0.79
 
 [classes.order]
-top1 = 0.73
-top3 = 0.76
-top10 = 0.79
+top1 = 0.85
+top3 = 0.85
+top10 = 0.85
 
 [classes.sibling]
-top1 = 0.83
+top1 = 0.95
 top3 = 0.95
 top10 = 0.95
 
 [classes.reword]
-top1 = 0.76
-top3 = 0.76
-top10 = 0.76
+top1 = 0.85
+top3 = 0.85
+top10 = 0.85
 
 [classes.bilingual]
-top1 = 0.70
-top3 = 0.70
-top10 = 0.70
+top1 = 0.77
+top3 = 0.77
+top10 = 0.77
 
 [classes.rare]
-top1 = 0.45
-top3 = 0.57
-top10 = 0.57
+top1 = 0.57
+top3 = 0.60
+top10 = 0.60
 
 [classes.split]
-top1 = 0.70
-top3 = 0.73
-top10 = 0.73
+top1 = 0.83
+top3 = 0.83
+top10 = 0.83
 
 [classes.context]
 top1 = 0.95
@@ -83,7 +85,7 @@ top3 = 0.95
 top10 = 0.95
 
 [classes.near_dup]
-top1 = 0.95
+top1 = 0.91
 top3 = 0.95
 top10 = 0.95
 
@@ -98,6 +100,6 @@ top3 = 0.45
 top10 = 0.45
 
 [classes.long_work]
-top1 = 0.875
-top3 = 0.875
-top10 = 1.0
+top1 = 0.95
+top3 = 0.95
+top10 = 0.95
