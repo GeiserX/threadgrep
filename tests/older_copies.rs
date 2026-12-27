@@ -439,37 +439,85 @@ fn check(cases: &[Case]) {
     assert_eq!(all, Vec::<String>::new());
 }
 
-/// The row of a session is enough: it can lack its messages, or their table.
+/// The row of a session is in the database, with or without its messages. It decides whether
+/// the session is archived and what the rules hear. Messages that only the files have are found.
 #[test]
-fn a_session_without_messages_in_the_database_does_not_come_back() {
+fn a_row_without_messages_counts_and_the_files_have_the_messages() {
+    let said = r#"{"text":"a lantern"}"#;
     let mut wrong = vec![];
     for table in ["session", "session_v2"] {
         for store in ["", "session_message", "message"] {
-            for is_archived in [false, true] {
-                let home = Home::new();
-                let mark = if is_archived { "1" } else { "null" };
-                let mut sql = format!(
-                    "create table {table}(id text primary key, parent_id text, fork_session_id text, directory text,
-                       title text, time_created integer, time_updated integer, time_archived integer);
-                     insert into {table} values('s1', null, null, '/w/shop', 'Cart', 1, 1, {mark});"
-                );
-                if !store.is_empty() {
-                    sql += &format!(
-                        "create table {store}(id text primary key, session_id text, type text, time_created integer, data text);
-                         create table part(id text primary key, message_id text, session_id text, data text);"
-                    );
+            for has_messages in [false, true] {
+                // Version 2 has no messages in this table.
+                if store.is_empty() && has_messages || table == "session_v2" && store == "message" {
+                    continue;
                 }
-                let count = |flags: &[&str]| {
-                    let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
-                    let v = home.serve(flags, ask.as_bytes()).0;
-                    v["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{v:#}")).len()
-                };
-                opencode_files("/w/shop", SAID, false).iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
-                assert_eq!(count(&["--no-archive"]), 1, "control: only the files");
-                let (path, bytes) = &database(&format!("{OPENCODE}/opencode.db"), &sql)[0];
-                home.write(path, bytes);
-                if count(&["--no-archive"]) != 0 {
-                    wrong.push(format!("{table} {store:?} archived {is_archived}"));
+                for (row, folder, title, mark) in [
+                    ("plain", "shop", "Cart", "null"),
+                    ("archived", "shop", "Cart", "1"),
+                    ("title", "shop", "Juniper Bay", "null"),
+                    ("folder", "Juniper Bay", "Cart", "null"),
+                ] {
+                    let home = Home::new();
+                    let at = |name: &str| {
+                        home.write(&format!("{name}/readme"), "");
+                        home.path(name).canonicalize().unwrap().display().to_string()
+                    };
+                    let (shop, folder, bay) = (at("shop"), at(folder), at("Juniper Bay"));
+                    let mut sql = format!(
+                        "create table {table}(id text primary key, parent_id text, fork_session_id text, directory text,
+                           title text, time_created integer, time_updated integer, time_archived integer);
+                         insert into {table} values('s1', null, null, '{folder}', '{title}', 1, 1, {mark});"
+                    );
+                    if !store.is_empty() {
+                        sql += &format!(
+                            "create table {store}(id text primary key, session_id text, type text, time_created integer, data text);
+                             create table part(id text primary key, message_id text, session_id text, data text);"
+                        );
+                    }
+                    if has_messages {
+                        let data = if store == "message" { r#"{"role":"user"}"# } else { said };
+                        sql += &format!(
+                            r#"insert into {store} values('m1', 's1', 'user', 1, '{data}');
+                               insert into part values('p1', 'm1', 's1', '{{"type":"text","text":"a lantern"}}');"#
+                        );
+                    }
+                    opencode_files(&shop, SAID, false).iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+                    let word = home.write("word.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+                    let place = home.write("place.toml", format!("folders = [{bay:?}]\n")).display().to_string();
+                    let answers = |flags: &[&str]| {
+                        let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+                        let v = home.serve(flags, ask.as_bytes()).0;
+                        let count = v["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{v:#}")).len();
+                        let show = json!({"version": 1, "show": {"ref": "opencode:s1"}}).to_string();
+                        let v = home.serve(flags, show.as_bytes()).0;
+                        // The title is in the row and in the file.
+                        let ask = json!({"version": 1, "search": {"queries": ["cart"]}}).to_string();
+                        let titled = home.serve(flags, ask.as_bytes()).0;
+                        assert!(titled["search"]["conversations"].as_array().unwrap().len() <= 1, "{titled:#}");
+                        (count, v.to_string().matches("a lantern").count())
+                    };
+                    let word = ["--exclude-file", &word];
+                    let place = ["--exclude-file", &place];
+                    assert_eq!(answers(&word), (1, 1), "control: only the files");
+                    let (path, bytes) = &database(&format!("{OPENCODE}/opencode.db"), &sql)[0];
+                    home.write(path, bytes);
+                    for (flags, is_shown) in [
+                        (&[][..], true),
+                        (&["--no-archive"], row != "archived"),
+                        (&word, !matches!(row, "title" | "folder")),
+                        (&place, row != "folder"),
+                        (&["--only-under", &shop], row != "folder"),
+                    ] {
+                        // Without a table of messages the layout is unknown, and then a rule hides.
+                        let is_known = !store.is_empty() || flags.first() != Some(&"--exclude-file");
+                        let (got, want) = (answers(flags), if is_shown && is_known { (1, 1) } else { (0, 0) });
+                        if got != want {
+                            wrong.push(format!(
+                                "{table} {store:?} messages {has_messages}, {row}, {flags:?}: {got:?}, not {want:?}"
+                            ));
+                        }
+                    }
                 }
             }
         }
