@@ -412,7 +412,7 @@ const DATABASES: &str = "crush.db **/*.db **/*.sqlite **/*.sqlite3 data/sessions
     sessions/sessions.db .db opencode*.db statev2.sqlite userdata/state.sqlite userdata/statev2.sqlite
     db/0-{channel}/db.sqlite threads/threads-db.1.mdb threads/threads.db";
 
-/// Files that say nothing about a conversation: a store in another place, the name of this
+/// Files that say nothing about a conversation: a store in another place (`tests/settings.rs`), the name of this
 /// installation for a link, and the text threads of Zed, which are only reported.
 const OTHERS: &str = "settings.json environment-id .zed.json";
 
@@ -437,7 +437,9 @@ fn names(code: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Whoever adds a file to an adapter also adds it to `ROWS`, or says here what it is.
+/// Whoever adds a file to an adapter also adds it to `ROWS`, or says here what it is. This
+/// sees a name with a known ending, and one that is written in a `join`. It cannot see a
+/// name that the code puts together in another way.
 #[test]
 fn every_file_that_an_adapter_opens_is_known_here() {
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sources");

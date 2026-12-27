@@ -992,15 +992,16 @@ fn other_forms<'a>(names: impl Iterator<Item = &'a String>) -> Vec<[String; 2]> 
 fn ways_to(file: &Path, led: &HashMap<PathBuf, Vec<PathBuf>>) -> Vec<PathBuf> {
     let mut out = vec![file.to_owned()];
     let mut at = 0;
-    // A loop of links ends, because each path is taken once. The limit is for
-    // links that contain each other.
+    // A loop of links ends, because each path is taken once. The limits are for
+    // links that contain each other. No system opens a longer path.
+    const LONGEST: usize = 4096;
     while at < out.len() && out.len() < 1000 {
         let path = out[at].clone();
         for to in path.ancestors() {
             for from in led.get(to).into_iter().flatten() {
                 let way = path.strip_prefix(to).ok().filter(|r| !r.as_os_str().is_empty());
                 let way = way.map_or_else(|| from.clone(), |rest| from.join(rest));
-                if !out.contains(&way) {
+                if way.as_os_str().len() <= LONGEST && !out.contains(&way) {
                     out.push(way);
                 }
             }

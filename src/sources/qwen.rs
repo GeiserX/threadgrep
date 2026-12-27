@@ -15,7 +15,7 @@
 //! Until December 2025 it wrote the files of Gemini CLI, below `tmp/`.
 
 use super::gemini::{self, Family, Said};
-use super::{Adapter, Ask, Unit, copies, is_member, names_in, plain, records, stem};
+use super::{Adapter, Ask, Unit, copies, folder_in, is_member, names_in, plain, records, settings, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::json::{self, Raw};
@@ -138,13 +138,14 @@ impl Adapter for Qwen {
     }
 
     fn default_roots(&self, env: &Env) -> Vec<PathBuf> {
-        let homes = [Some(env.home.join(".qwen")), env.var("QWEN_HOME").map(|v| env.expand(v))];
-        let mut roots: Vec<PathBuf> = homes.into_iter().flatten().collect();
-        roots.extend(env.var("QWEN_RUNTIME_DIR").map(|v| env.expand(v)));
+        let mut roots = homes(env);
         // The settings can also name the folder for sessions.
-        let named: Vec<PathBuf> = roots.iter().filter_map(|r| runtime_folder(r, env)).collect();
-        roots.extend(named);
+        roots.extend(runtime_folders(env).into_iter().filter_map(|(_, folder)| folder.ok()?));
         roots
+    }
+
+    fn lost_settings(&self, env: &Env) -> Vec<(PathBuf, String)> {
+        runtime_folders(env).into_iter().filter_map(|(path, folder)| Some((path, folder.err()?))).collect()
     }
 
     fn files(&self) -> Vec<String> {
@@ -444,13 +445,21 @@ fn body(folder: &Path, reference: &Reference, ctx: &Ctx) -> Option<String> {
     Some(gemini::text_of(bytes))
 }
 
-/// `advanced.runtimeOutputDir` in the settings. A relative folder depends on
+/// `advanced.runtimeOutputDir` in each copy of the settings. A relative folder depends on
 /// where the tool was started, so it cannot be found.
-fn runtime_folder(home: &Path, env: &Env) -> Option<PathBuf> {
-    let text = gemini::text_of(gemini::read_capped(&home.join("settings.json"), 4 << 20, gemini::SMALL).ok()??);
-    let value: Value = serde_json::from_str(&text).ok()?;
-    let folder = env.expand(value.get("advanced")?.get("runtimeOutputDir")?.as_str()?);
-    folder.is_absolute().then_some(folder)
+fn runtime_folders(env: &Env) -> Vec<(PathBuf, Result<Option<PathBuf>, String>)> {
+    let all = homes(env).into_iter().flat_map(|home| settings(&home.join("settings.json")));
+    all.map(|(path, value)| {
+        let folder = value.and_then(|v| folder_in(&v, &["advanced", "runtimeOutputDir"]));
+        (path, folder.map(|f| f.map(|f| env.expand(&f)).filter(|p| p.is_absolute())))
+    })
+    .collect()
+}
+
+/// The folders that can have a settings file.
+fn homes(env: &Env) -> Vec<PathBuf> {
+    let homes = [Some(env.home.join(".qwen")), env.var("QWEN_HOME").map(|v| env.expand(v))];
+    homes.into_iter().flatten().chain(env.var("QWEN_RUNTIME_DIR").map(|v| env.expand(v))).collect()
 }
 
 /// The working folder in one session of each project.

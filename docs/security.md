@@ -251,7 +251,7 @@ Tools and backups can leave more than one copy of a conversation. The rules read
 
 threadgrep does not know a copy in a folder that is not in its config. It does not read the older JSON files of OpenCode or the history of Aider when somebody compressed them in the folder of the tool. It also does not unpack a compressed file inside a `.tar.gz`.
 
-The settings of a tool are read only as plain files: `projects.json` of Crush, and `settings.json` of Pi and Qwen Code. When somebody compressed one of them, a folder that only this file names is not searched, or the folder of its conversations is not known.
+Some tools can name another folder for conversations in a file: Crush in `projects.json`, Pi and Qwen Code in `settings.json`. threadgrep reads the plain file and its compressed copies, and searches each folder that one of them names. It cannot find a folder that is written as a relative path or with a variable, such as `$HOME/talks`. Add that folder to the config.
 
 ### When something cannot be read
 
@@ -262,6 +262,7 @@ What cannot be read cannot be checked. With an exclusion list, `serve` then hide
 - A link that leads nowhere hides the conversation whose file or folder it should be. When it has the place of no conversation, it hides nothing.
 - When a folder of Claude Code belongs to one session and cannot be read, that session is hidden. When it is the folder of a project, nobody knows which sessions are in it. The sessions in other folders stay visible. A thread of T3 Code is hidden when its session is not found anywhere, because it can be in that folder.
 - For the other tools, a folder that cannot be read hides all conversations of the tool. So does a file whose name does not tell the conversation.
+- When a file that names another folder for conversations cannot be read, nobody knows what is in that folder. That hides all conversations of the tool. It can happen with the settings of Pi and Qwen Code and with the list of projects of Crush.
 - A damaged record in a database hides the conversation that it belongs to. That includes a record of a tool call that is not complete JSON.
 
 When it is not known which conversations a folder or a file holds, the answer warns that some data could not be read. It names no tool and no path. The caller is not told about damage in a single conversation. With `totals = true`, the answer warns about that too, unless the damage is in a text that is never shown.

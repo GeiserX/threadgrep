@@ -5,10 +5,11 @@ use crate::config::Settings;
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::glob;
-use crate::lines::{self, Line, Lines};
+use crate::lines::{self, Guard, Line, Lines};
 use crate::model::Conversation;
 use crate::pack::{self, Pack};
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -266,6 +267,12 @@ pub trait Adapter: Send + Sync {
     /// The variable that tells the tool to use another root.
     fn root_variable(&self) -> Option<&str> {
         None
+    }
+
+    /// The files that name further folders for conversations and cannot be read. Nobody
+    /// knows what is missing then, so each is reported like a folder that cannot be read.
+    fn lost_settings(&self, _env: &Env) -> Vec<(PathBuf, String)> {
+        vec![]
     }
 
     /// Something found on this computer that cannot be read, for `sources`.
@@ -729,6 +736,11 @@ impl Configured {
     /// The files of all roots, each once, however many roots lead to it.
     pub fn units(&self, ctx: &Ctx, seen: &mut HashSet<PathBuf>) -> Vec<Unit> {
         let mut out = Vec::new();
+        if self.roots.iter().any(|(_, place)| *place == Place::Default) {
+            for (path, why) in self.adapter.lost_settings(&ctx.env) {
+                ctx.warn(self.adapter.id(), why, Some(&path));
+            }
+        }
         for (root, place) in self.roots(ctx) {
             self.walk(&root, place, &self.files, ctx, seen, &mut out);
         }
@@ -780,7 +792,12 @@ impl Configured {
             let unit = self.unit(&top, root, place, ctx);
             return out.extend(unit.filter(|_| seen.insert(top)));
         }
-        let mut folders = HashSet::from([top.clone()]);
+        // A link can lead to a folder that is also reached in another way, and each way can
+        // find other files there. What is left of the patterns also ends a circle of links.
+        let left = |rel: &str| -> Vec<Vec<usize>> {
+            globs.iter().chain(&self.exclude).map(|pattern| glob::left(pattern, rel)).collect()
+        };
+        let mut folders = HashSet::from([(top.clone(), left(""))]);
         let mut todo = vec![(top, String::new())];
         while let Some((folder, below)) = todo.pop() {
             if ctx.expired() {
@@ -827,7 +844,7 @@ impl Configured {
                 });
                 match kind {
                     Ok(kind) if kind.is_dir() => {
-                        if may_contain && folders.insert(path.clone()) {
+                        if may_contain && folders.insert((path.clone(), left(&rel))) {
                             todo.push((path, rel));
                         }
                     }
@@ -938,6 +955,78 @@ pub fn existing(path: PathBuf) -> PathBuf {
 pub fn copies(path: &Path) -> [PathBuf; 3] {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     ["", ".zst", ".gz"].map(|end| path.with_file_name(format!("{name}{end}")))
+}
+
+/// What the settings of a tool say in every copy of their file, the plain one first, and
+/// the copies that cannot be read. `None` for a file that says nothing.
+pub fn settings(path: &Path) -> Vec<(PathBuf, Result<serde_json::Value, String>)> {
+    const MOST: u64 = 4 << 20;
+    let read = |path: &Path| -> Result<Option<serde_json::Value>, String> {
+        match path.metadata() {
+            Ok(meta) if !meta.is_file() => return Ok(None),
+            Err(e) if is_nowhere(&e) => return Ok(None),
+            _ => {}
+        }
+        let mut bytes = Vec::new();
+        let guard = Guard { deadline: None, max_unpacked: 1 << 30 };
+        lines::open(path, guard)
+            .and_then(|file| file.take(MOST + 1).read_to_end(&mut bytes))
+            .map_err(|e| format!("the settings cannot be read: {}", lines::why(&e)))?;
+        if bytes.len() as u64 > MOST {
+            return Err("the settings are too large to be read".into());
+        }
+        let text = without_comments(&crate::json::text_of(bytes));
+        let text = text.trim_start_matches('\u{feff}').trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let value = serde_json::from_str(text).ok().filter(serde_json::Value::is_object);
+        value.map(Some).ok_or_else(|| "the settings are damaged".into())
+    };
+    copies(path).into_iter().filter_map(|path| read(&path).transpose().map(|value| (path, value))).collect()
+}
+
+/// The folder that the settings name with these keys, one below the other.
+pub fn folder_in(settings: &serde_json::Value, keys: &[&str]) -> Result<Option<String>, String> {
+    let mut value = settings;
+    for key in keys {
+        value = match value.get(key) {
+            Some(value) => value,
+            None if value.is_object() => return Ok(None),
+            None => break,
+        };
+        if value.is_null() {
+            return Ok(None);
+        }
+    }
+    value.as_str().map(|text| Some(text.to_owned())).ok_or_else(|| "the settings name no valid folder".into())
+}
+
+/// JSON without `//` and `/* */`, which some tools allow in their settings.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['"', '/']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if rest.starts_with("//") {
+            rest = &rest[rest.find('\n').unwrap_or(rest.len())..];
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").map_or("", |(_, after)| after);
+        } else {
+            let mut is_escaped = false;
+            let is_end = |c: char| {
+                let ends = c == '"' && !is_escaped;
+                is_escaped = c == '\\' && !is_escaped;
+                ends
+            };
+            let text = rest.strip_prefix('"');
+            let end = text.map_or(1, |text| text.find(is_end).map_or(rest.len(), |end| end + 2));
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        }
+    }
+    out + rest
 }
 
 /// The file name without its folder and its known endings.

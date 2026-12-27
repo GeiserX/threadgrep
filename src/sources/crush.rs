@@ -5,15 +5,17 @@
 //! `internal/projects/projects.go` and `internal/config/load.go` in
 //! <https://github.com/charmbracelet/crush>.
 
-use super::{Adapter, Ask, Unit};
+use super::{Adapter, Ask, Unit, copies, plain};
 use crate::context::{Ctx, Env};
 use crate::db;
 use crate::injected;
 use crate::json::{self, Raw};
+use crate::lines::{self, Guard};
 use crate::model::{Conversation, Message, Role};
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 pub struct Crush;
@@ -43,6 +45,12 @@ fn registries(env: &Env) -> Vec<PathBuf> {
     out
 }
 
+/// The projects in every copy of the registry.
+fn registered(env: &Env) -> impl Iterator<Item = Project> {
+    let files = registries(env).into_iter().flat_map(|r| copies(&r.join(REGISTRY))).filter(|file| file.is_file());
+    files.filter_map(|file| projects(&file)).flatten()
+}
+
 struct Project {
     path: String,
     data: PathBuf,
@@ -51,7 +59,10 @@ struct Project {
 /// The registered projects. `None` when the file is not a registry.
 fn projects(file: &Path) -> Option<Vec<Project>> {
     // `read` opens the same file as a unit, and there every problem is named.
-    let list: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let guard = Guard { deadline: None, max_unpacked: 1 << 30 };
+    let mut bytes = Vec::new();
+    lines::open(file, guard).ok()?.read_to_end(&mut bytes).ok()?;
+    let list: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let list = list.get("projects")?;
     if list.is_null() {
         return Some(vec![]);
@@ -70,8 +81,7 @@ fn project_of(data: &Path, env: &Env) -> Option<String> {
     if data.file_name().is_some_and(|n| n == ".crush") {
         return data.parent().map(|p| p.display().to_string());
     }
-    let all = registries(env).into_iter().filter_map(|r| projects(&r.join(REGISTRY))).flatten();
-    let mut paths: Vec<String> = all.filter(|p| p.data == data).map(|p| p.path).collect();
+    let mut paths: Vec<String> = registered(env).filter(|p| p.data == data).map(|p| p.path).collect();
     paths.sort();
     paths.dedup();
     // Projects that share one folder cannot be told apart.
@@ -89,9 +99,7 @@ impl Adapter for Crush {
 
     fn default_roots(&self, env: &Env) -> Vec<PathBuf> {
         let mut roots = registries(env);
-        let known: Vec<PathBuf> =
-            roots.iter().filter_map(|r| projects(&r.join(REGISTRY))).flatten().map(|p| p.data).collect();
-        roots.extend(known);
+        roots.extend(registered(env).map(|p| p.data));
         // A relative value counts from the folder where Crush is started.
         roots.extend(env.var("CRUSH_DATA_DIR").map(|p| env.expand(p)).filter(|p| p.is_absolute()));
         let mut seen = std::collections::HashSet::new();
@@ -117,7 +125,7 @@ impl Adapter for Crush {
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let path = Some(unit.path.as_path());
-        if unit.path.file_name().is_some_and(|n| n == REGISTRY) {
+        if plain(&unit.path).file_name().is_some_and(|n| n == REGISTRY) {
             if projects(&unit.path).is_none() {
                 ctx.warn(ID, "the list of projects cannot be read, so their conversations are missing", path);
             }

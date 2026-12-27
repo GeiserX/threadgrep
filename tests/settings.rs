@@ -1,0 +1,218 @@
+//! Files that name a further folder for the conversations of a tool. When one of them
+//! cannot be read, a conversation in that folder is not checked.
+//!
+//! All names and conversations are invented.
+
+mod common;
+
+use common::{Home, gzip};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+const RULES: &str = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+const ID: &str = "11111111-aaaa-4bbb-8ccc-000000000001";
+
+fn lines(all: &[Value]) -> String {
+    all.iter().map(|v| format!("{v}\n")).collect()
+}
+
+fn pi(text: &str) -> String {
+    lines(&[
+        json!({"type": "session", "version": 3, "id": "s1", "timestamp": "2030-01-02T10:00:00.000Z", "cwd": "/w/shop"}),
+        json!({"type": "message", "id": "a1", "timestamp": "2030-01-02T10:00:02.000Z", "message": {"role": "user", "content": text}}),
+    ])
+}
+
+fn qwen(text: &str) -> String {
+    let message = json!({"role": "user", "parts": [{"text": text}]});
+    lines(&[
+        json!({"uuid": "a", "sessionId": ID, "timestamp": "2030-01-02T10:00:00Z", "type": "user", "cwd": "/w", "message": message}),
+    ])
+}
+
+struct Tool {
+    id: &'static str,
+    settings: &'static str,
+    /// The same conversation in the usual folder and in the one that the settings name.
+    usual: &'static str,
+    other: &'static str,
+    talk: fn(&str) -> String,
+    says: fn(&str) -> Value,
+}
+
+const TOOLS: [Tool; 2] = [
+    Tool {
+        id: "pi:s1",
+        settings: ".pi/agent/settings.json",
+        usual: ".pi/agent/sessions/--w--/2030-01-02T10-00-00-000Z_s1.jsonl",
+        other: "other/2030-01-02T10-00-00-000Z_s1.jsonl",
+        talk: pi,
+        says: |folder| json!({"theme": "dark // not a comment", "sessionDir": folder}),
+    },
+    Tool {
+        id: "qwen:11111111-aaaa-4bbb-8ccc-000000000001",
+        settings: ".qwen/settings.json",
+        usual: ".qwen/projects/w/chats/11111111-aaaa-4bbb-8ccc-000000000001.jsonl",
+        other: "other/projects/w/chats/11111111-aaaa-4bbb-8ccc-000000000001.jsonl",
+        talk: qwen,
+        says: |folder| json!({"advanced": {"runtimeOutputDir": folder}}),
+    },
+];
+
+fn pack(end: &str, text: &str) -> Vec<u8> {
+    match end {
+        ".zst" => zstd::encode_all(text.as_bytes(), 3).unwrap(),
+        ".gz" => gzip(text.as_bytes()),
+        _ => text.into(),
+    }
+}
+
+/// The conversations that were found, and all warnings.
+fn answer(home: &Home, args: &[&str]) -> (BTreeSet<String>, String) {
+    let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+    let (v, _) = home.serve(args, ask.as_bytes());
+    let all = v["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{v:#}"));
+    (
+        all.iter().map(|c| c["ref"].as_str().unwrap().to_owned()).collect(),
+        v["search"]["searched"]["warnings"].to_string(),
+    )
+}
+
+/// The usual folder has a clean copy, and the other one has the copy with the word.
+fn store(tool: &Tool) -> (Home, String) {
+    let home = Home::new();
+    home.write(tool.usual, (tool.talk)("a lantern"));
+    home.write(tool.other, (tool.talk)("a lantern for Juniper Bay"));
+    home.write("list.toml", RULES);
+    let says = (tool.says)(&home.path("other").display().to_string()).to_string();
+    (home, says)
+}
+
+#[test]
+fn every_copy_of_the_settings_leads_to_a_store() {
+    for tool in &TOOLS {
+        for end in ["", ".zst", ".gz"] {
+            for plain in [false, true] {
+                let (home, says) = store(tool);
+                let list = home.path("list.toml").display().to_string();
+                assert_eq!(answer(&home, &["--exclude-file", &list]).0.len(), 1, "{}: control", tool.id);
+                if plain {
+                    home.write(tool.settings, "// nothing here\n{\"other\": /* no */ 1}");
+                }
+                home.write(&format!("{}{end}", tool.settings), pack(end, &format!("// for me\n{says}")));
+                let (found, warnings) = answer(&home, &["--exclude-file", &list]);
+                assert!(found.is_empty(), "{} {end:?}, plain {plain}", tool.id);
+                assert_eq!(warnings, "[]");
+            }
+        }
+    }
+}
+
+#[test]
+fn settings_that_cannot_be_read_hide_the_conversations_of_their_tool() {
+    let mut wrong = Vec::new();
+    for tool in &TOOLS {
+        for end in ["", ".zst", ".gz"] {
+            for harm in ["cut", "text", "mode", "kind", "nowhere", "folder", "empty"] {
+                let (home, says) = store(tool);
+                home.claude("s2", "/w/shop", &["a lantern"]);
+                let list = home.path("list.toml").display().to_string();
+                let path = format!("{}{end}", tool.settings);
+                let long = pack(end, &format!("{says}{}", " ".repeat(200_000)));
+                match harm {
+                    "cut" if end.is_empty() => _ = home.write(&path, &says[..says.len() / 2]),
+                    "cut" => _ = home.write(&path, &long[..long.len() / 2]),
+                    "text" => _ = home.write(&path, "no settings"),
+                    "mode" => {
+                        let file = home.write(&path, &long);
+                        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000)).unwrap();
+                    }
+                    "kind" => {
+                        _ = home.write(&path, pack(end, &says.replace(&format!("{:?}", home.path("other")), "[7]")))
+                    }
+                    "nowhere" => symlink(home.path("gone"), home.path(&path)).unwrap(),
+                    "folder" => std::fs::create_dir_all(home.path(&path)).unwrap(),
+                    _ => _ = home.write(&path, pack(end, " \n")),
+                }
+                // These say no more than settings that somebody deleted.
+                let is_harmless = matches!(harm, "nowhere" | "folder" | "empty");
+                let (found, warnings) = answer(&home, &["--exclude-file", &list]);
+                if found.contains(tool.id) != is_harmless || !found.contains("claude:s2") {
+                    wrong.push(format!("{}{end}, {harm}: {found:?}", tool.settings));
+                }
+                let (found, open) = answer(&home, &[]);
+                let is_told = open.contains("the settings");
+                if found.len() != 2 || is_told == is_harmless {
+                    wrong.push(format!("{}{end}, {harm}, without a list: {found:?} {open}", tool.settings));
+                }
+                assert!(!warnings.contains(tool.settings), "{warnings}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Crush keeps the folders of all projects in one list.
+#[test]
+fn every_copy_of_the_registry_of_crush_leads_to_a_store() {
+    let list = ".local/share/crush/projects.json";
+    for end in ["", ".zst", ".gz"] {
+        for plain in [false, true] {
+            let home = Home::new();
+            home.write("list.toml", RULES);
+            for (place, text) in [(".local/share/crush", "a lantern"), ("shop/.crush", "a lantern for Juniper Bay")] {
+                let db = home.write(&format!("{place}/crush.db"), "");
+                let db = rusqlite::Connection::open(db).unwrap();
+                db.execute_batch(
+                    "create table sessions(id text, parent_session_id text, title text, summary_message_id text);
+                     create table messages(id text, session_id text, role text, parts text, created_at integer);
+                     insert into sessions values('s1', null, 'Cart', null);",
+                )
+                .unwrap();
+                let parts = json!([{"type": "text", "data": {"text": text}}]).to_string();
+                db.execute("insert into messages values('m1', 's1', 'user', ?1, 1893578400)", [parts]).unwrap();
+            }
+            let file = home.path("list.toml").display().to_string();
+            let args = ["--exclude-file", file.as_str()];
+            assert_eq!(answer(&home, &args).0.len(), 1, "control");
+            if plain {
+                home.write(list, r#"{"projects": []}"#);
+                assert_eq!(answer(&home, &args).0.len(), 1, "an empty list");
+            }
+            let shop = home.path("shop").display().to_string();
+            let says = json!({"projects": [{"path": shop, "data_dir": format!("{shop}/.crush")}]}).to_string();
+            home.write(&format!("{list}{end}"), pack(end, &says));
+            let (found, warnings) = answer(&home, &args);
+            assert!(found.is_empty(), "{end:?}, plain {plain}: {found:?}");
+            assert_eq!(warnings, "[]");
+            home.write(&format!("{list}{end}"), &pack(end, &says)[..20]);
+            assert!(answer(&home, &args).0.is_empty(), "{end:?}, plain {plain}, damaged");
+        }
+    }
+}
+
+/// A link leads to a session as if it were a subagent, where only some of its files count.
+/// The same folder is also reached in the usual way, where all of them do.
+#[test]
+fn a_folder_that_two_ways_lead_to_is_read_for_both() {
+    let kimi = |text: &str| lines(&[json!({"role": "user", "content": text})]);
+    for (link, usual) in [("a0", "z2"), ("z0", "a2")] {
+        let home = Home::new();
+        home.write("list.toml", RULES);
+        home.write(".kimi/sessions/h1/x1/context.jsonl", kimi("a lantern"));
+        home.write("store/h2/s2/context.jsonl", kimi("a cart"));
+        home.write("store/h2/s2/subagents/x1/context.jsonl", kimi("a lantern for Juniper Bay"));
+        home.write(&format!(".kimi/sessions/{link}/s9/context.jsonl"), kimi("a pond"));
+        std::fs::create_dir_all(home.path(&format!(".kimi/sessions/{link}/s9/subagents"))).unwrap();
+        let list = home.path("list.toml").display().to_string();
+        assert!(answer(&home, &["--exclude-file", &list]).0.contains("kimi:x1"), "control");
+        symlink(home.path("store/h2/s2"), home.path(&format!(".kimi/sessions/{link}/s9/subagents/q"))).unwrap();
+        symlink(home.path("store/h2"), home.path(&format!(".kimi/sessions/{usual}"))).unwrap();
+        let (found, _) = answer(&home, &["--exclude-file", &list]);
+        assert!(!found.contains("kimi:x1"), "{link}, {usual}: {found:?}");
+        // A circle of links still ends.
+        symlink(home.path(".kimi/sessions"), home.path(".kimi/sessions/h1/x1/subagents")).unwrap();
+        assert!(!answer(&home, &["--exclude-file", &list]).0.contains("kimi:x1"));
+    }
+}
