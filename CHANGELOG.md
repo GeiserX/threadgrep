@@ -79,6 +79,7 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - A session of Gemini CLI or Qwen Code can have the hash of another folder than its project. That folder was not checked, so a rule about it, or a word in it, did not hide the conversation.
 - When nothing tells which folder such a hash is of, a rule about folders did not hide the session. The same goes for the typed messages in `logs.json` and for a saved chat (`checkpoint-*.json`), when the folder of their project has such a hash as its name. Now the folder counts as not known.
 - Kimi CLI names the folder of a project by a hash. When its list of projects did not have that folder, a rule about folders judged only the further folders of the session. Now the folder counts as not known.
+- A git worktree is a part of its repository. When the `.git` file of the worktree was empty, had no `gitdir:` line, was larger than 8 KB or not readable, a `roots` rule about the folder of the repository did not hide a store in the worktree. Now the store is hidden.
 - The list of sessions of Continue can still have the folder that a session had before. A rule about that folder did not hide the session.
 - A session of Continue, its entry in the list, or a task record of Cline can have a folder that is no text. It was read as an entry without a folder, so a rule about folders did not hide the conversation. Now the folder counts as not known.
 - Two projects of Qwen Code can share one folder in its store. The folder of an old session was then not always known, and a word in it was not seen.

@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use unicode_normalization::UnicodeNormalization;
 
-const MAX_GIT_CONFIG: u64 = 1 << 20;
+const MAX_GIT_FILE: u64 = 1 << 20;
 /// In how many ways a text can be read. A link that went through several tools has a
 /// few levels of escapes. A text with more than this counts as hidden.
 const MAX_READINGS: usize = 64;
@@ -629,18 +629,51 @@ fn unescaped_forms(path: &str) -> Option<Vec<String>> {
     .then(|| out.split_off(1))
 }
 
-/// The repository that a git worktree belongs to.
-fn main_of_worktree(folder: &Path) -> Option<PathBuf> {
-    let git = folder.ancestors().map(|a| a.join(".git")).find(|g| g.exists())?;
-    let meta = std::fs::metadata(&git).ok()?;
-    if !meta.is_file() || meta.len() > 8192 {
-        return None;
+fn is_absent(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// The `.git` of the repository around a folder. An error when it cannot be known.
+fn git_above(folder: &Path) -> std::io::Result<Option<(PathBuf, std::fs::Metadata)>> {
+    for git in folder.ancestors().map(|a| a.join(".git")) {
+        match std::fs::metadata(&git) {
+            Ok(meta) => return Ok(Some((git, meta))),
+            Err(e) if is_absent(&e) => {}
+            Err(e) => return Err(e),
+        }
     }
-    let text = std::fs::read_to_string(&git).ok()?;
+    Ok(None)
+}
+
+/// A small file of git. Anything else in its place is an error, and a pipe does not block.
+fn read_git(path: &Path) -> std::io::Result<Vec<u8>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut text = Vec::new();
+    std::fs::File::open(path)?.take(MAX_GIT_FILE + 1).read_to_end(&mut text)?;
+    if text.len() as u64 > MAX_GIT_FILE {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    Ok(text)
+}
+
+/// The repository that a git worktree belongs to, `Some(None)` when the folder is in none.
+/// `None` when there is a `.git` file that does not tell it.
+fn main_of_worktree(folder: &Path) -> Option<Option<PathBuf>> {
+    let Some((git, meta)) = git_above(folder).ok()? else { return Some(None) };
+    if meta.is_dir() {
+        return Some(None);
+    }
+    let text = String::from_utf8(read_git(&git).ok()?).ok()?;
     let target = git.parent()?.join(text.strip_prefix("gitdir:")?.trim());
-    let common = target.ancestors().find(|a| a.file_name().is_some_and(|n| n == "worktrees"))?.parent()?;
+    // A submodule, for example, has its own folder elsewhere.
+    let Some(all) = target.ancestors().find(|a| a.file_name().is_some_and(|n| n == "worktrees")) else {
+        return Some(None);
+    };
+    let common = all.parent()?;
     let main = if common.file_name().is_some_and(|n| n == ".git") { common.parent()? } else { common };
-    resolve(main)
+    resolve(main).map(Some)
 }
 
 struct TermRule {
@@ -685,30 +718,8 @@ fn pattern(text: &str) -> Result<Regex, String> {
 /// the names of the remotes. Empty without a repository. `None` when there is one
 /// that cannot be read.
 fn remotes_of(folder: &Path) -> Option<Vec<String>> {
-    let is_absent = |e: &std::io::Error| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
-    let mut found = None;
-    for git in folder.ancestors().map(|a| a.join(".git")) {
-        match std::fs::metadata(&git) {
-            Ok(meta) => {
-                found = Some((git, meta));
-                break;
-            }
-            Err(e) if is_absent(&e) => {}
-            Err(_) => return None,
-        }
-    }
-    let Some((git, meta)) = found else { return Some(vec![]) };
-    let read = |path: &Path| {
-        if !std::fs::metadata(path)?.is_file() {
-            return Err(std::io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
-        }
-        let mut text = Vec::new();
-        std::fs::File::open(path)?.take(MAX_GIT_CONFIG + 1).read_to_end(&mut text)?;
-        if text.len() as u64 > MAX_GIT_CONFIG {
-            return Err(ErrorKind::FileTooLarge.into());
-        }
-        Ok(String::from_utf8_lossy(&text).into_owned())
-    };
+    let Some((git, meta)) = git_above(folder).ok()? else { return Some(vec![]) };
+    let read = |path: &Path| read_git(path).map(|text| String::from_utf8_lossy(&text).into_owned());
     let (own, common) = if meta.is_dir() {
         (git.clone(), git)
     } else {
@@ -1007,7 +1018,7 @@ impl Exclusions {
             return known.clone();
         }
         let place = resolve(Path::new(folder)).and_then(|real| {
-            let main = main_of_worktree(&real);
+            let main = main_of_worktree(&real)?;
             let mut out = Forms::default();
             for path in [Some(Path::new(folder)), Some(&*real), main.as_deref()].into_iter().flatten() {
                 out.own.push(comparable(path, squeeze));

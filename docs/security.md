@@ -295,6 +295,7 @@ Where the answer is no, a fork is judged by its own text, title and folder. The 
 ### What the list cannot do
 
 - It does not follow `include` in the configuration of a repository. A folder that was deleted has no remotes any more. Strict mode hides its conversations, except in a [deleted worktree](#deleted-worktrees) of a known project, whose remotes count.
+- When the `.git` file of a git worktree has a wrong path, threadgrep does not know its repository, so a rule about that repository does not hide the worktree.
 - It compares letters. A nickname, a translation, a misspelling, or a letter from another alphabet that looks the same is not found. Neither is a word inside an image.
 - It can miss a name below two or more levels of escapes, when a program did not escape the `\`, `%` or `&` that was already in the text. One example is `&&#3574;uniper`: HTML reads the number as another letter, so the `J` is lost. In a test with such programs, 33 of 24,000 random sets of conversations showed a name that way.
 - Programs that escape their own signs are tested too. With two levels, a test tries each pair of common escapes on a letter and on a space, with each choice of nearby characters, and finds every name. More levels are tested by chance only. No name got through in 2,000,000 texts with three levels, in 300,000 with four and in 60,000 with five. A rare gap is still possible there.
