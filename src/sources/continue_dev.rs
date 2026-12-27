@@ -194,8 +194,10 @@ impl Adapter for Continue {
         let listed = in_list(&unit.path, &c.id, ctx);
         let mut when = listed.iter().find_map(|entry| entry.created);
         // The tool writes the list after the session and without a lock, so the list can
-        // still have the folder that the session had before.
-        listed.iter().filter_map(|entry| entry.folder.as_deref()).for_each(|f| c.add_folder(&local(f)));
+        // still have the folder that the session had before. It does not make a folder known.
+        if !c.folders.is_empty() {
+            listed.iter().filter_map(|entry| entry.folder.as_deref()).for_each(|f| c.add_folder(&local(f)));
+        }
         c.lost_folder = json::is_odd(session.workspace_directory) || listed.iter().any(|entry| entry.lost_folder);
         c.titles.extend(listed.into_iter().filter_map(|entry| entry.title));
         c.titles.extend(json::string(session.title));

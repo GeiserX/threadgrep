@@ -71,7 +71,8 @@ fn cline_both(s: Says) -> Vec<(String, String)> {
 }
 
 fn continued(_: Says) -> Vec<(String, String)> {
-    let said = json!({"sessionId": "s1", "title": "", "history": [{"message": {"role": "user", "content": SAID}}]});
+    let said = json!({"sessionId": "s1", "title": "", "workspaceDirectory": "file:///w/open",
+        "history": [{"message": {"role": "user", "content": SAID}}]});
     vec![(".continue/sessions/s1.json".into(), said.to_string())]
 }
 
@@ -782,6 +783,18 @@ fn the_last_entry_of_a_list_is_shown_and_all_count() {
     assert!(!is_shown(&home, NOBODY, &["--only-under", &open], "continue:s1"));
     home.write(".continue/sessions/sessions.json", json!([entry(&open, "Cart", "2030-01-02")]).to_string());
     assert!(is_shown(&home, "folders = [\"/w/shut\"]\n", &["--only-under", &open], "continue:s1"));
+    // The list can be old, so it does not make a folder known.
+    let own = json!({"sessionId": "s1", "title": "", "history": said["history"]});
+    let none = json!({"sessionId": "s1", "title": "", "history": said["history"], "workspaceDirectory": ""});
+    for text in [own, none] {
+        home.write(".continue/sessions/s1.json", text.to_string());
+        assert!(!is_shown(&home, NOBODY, &["--only-under", &open], "continue:s1"));
+        assert!(!is_shown(&home, "folders = [\"/w/shut\"]\n", &[], "continue:s1"));
+        assert!(is_shown(&home, NOBODY, &[], "continue:s1"));
+        let found = home.json(&["lantern"]);
+        let own = found["conversations"].as_array().unwrap().iter().find(|c| c["ref"] == "continue:s1").unwrap();
+        assert_eq!(own["folder"], Value::Null);
+    }
     let odd = said.to_string().replace(&format!("\"file://{open}\""), "{\"path\": \"/w/shut\"}");
     home.write(".continue/sessions/s1.json", odd);
     assert!(!is_shown(&home, "folders = [\"/w/shut\"]\n", &[], "continue:s1"));
