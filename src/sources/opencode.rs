@@ -656,11 +656,8 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
         return None;
     }
     let mut all: Vec<(Option<i64>, String, PathBuf, String)> = Vec::new();
-    // A copy that is not shown can name another folder.
-    let mut hear = |copy: &str| {
-        let folder = serde_json::from_str::<Info>(copy).ok().and_then(|m| m.folder());
-        folder.iter().for_each(|f| c.add_folder(f));
-    };
+    let mut older: Vec<String> = Vec::new();
+    let mut hear = |copy: &str| older.extend(serde_json::from_str::<Info>(copy).ok().and_then(|m| m.folder()));
     for path in listing(&messages, ctx, &mut hear) {
         if ctx.expired() {
             break;
@@ -696,6 +693,10 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
                 not_json(&path, ctx);
             }
         }
+    }
+    // A copy that is not shown can name one more folder. It does not make a folder known.
+    if !c.folders.is_empty() {
+        older.iter().for_each(|f| c.add_folder(f));
     }
     Some(c)
 }
