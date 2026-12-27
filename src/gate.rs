@@ -972,6 +972,25 @@ impl<'a> Gate<'a> {
         Some((out_convs, live))
     }
 
+    /// The families with a link that leads out of them or into them only since the survey.
+    /// Nobody checked the conversation at its other end with them. It is asked after the last
+    /// text was read, so a word came after the text if its link is not there yet. `None` when
+    /// the links cannot be read, so each family can have a new one.
+    pub fn newly_linked(&self) -> Option<HashSet<usize>> {
+        #[cfg(test)]
+        crate::engine::another_program_writes();
+        let mut new = HashSet::new();
+        for (source, unit) in self.jobs.iter().filter(|(source, _)| self.all[*source].adapter.drives_others()) {
+            for [inner, outer] in self.all[*source].adapter.linked(unit, &self.quiet)? {
+                let ends = [self.families.of(&inner), self.families.of(&outer)];
+                if [&inner, &outer].iter().all(names_one) && ends[0] != ends[1] {
+                    new.extend(ends.into_iter().flatten());
+                }
+            }
+        }
+        Some(new)
+    }
+
     /// What this job says about these conversations, by id. It decides nothing, so it does
     /// not look for the words of the list.
     fn early(
@@ -1177,8 +1196,7 @@ impl<'a> Gate<'a> {
             let (is_barred, is_nobody) = self.is_barred(&c, known, &ways);
             // A conversation whose parent or family changed after the survey may now
             // belong to a hidden conversation that was not checked with this family.
-            let is_real = |name: &&String| name.split_once(':').is_some_and(|(_, id)| !id.trim().is_empty());
-            if !c.parent.iter().chain(&c.family).filter(is_real).all(is_ours) {
+            if !c.parent.iter().chain(&c.family).filter(names_one).all(is_ours) {
                 return false;
             }
             // What such an older state can hide is hidden already, except above a subagent.
@@ -1226,6 +1244,11 @@ impl<'a> Gate<'a> {
         }
         true
     }
+}
+
+/// A name without an id names no conversation, so it joins nothing.
+fn names_one(name: &&String) -> bool {
+    name.split_once(':').is_some_and(|(_, id)| !id.trim().is_empty())
 }
 
 fn shown_hash(hasher: &RandomState, m: &Message) -> u64 {
@@ -1311,12 +1334,11 @@ impl Families {
         }
         let mut of: HashMap<String, usize> = HashMap::new();
         let mut up: Vec<usize> = Vec::new();
-        let is_real = |name: &&String| name.split_once(':').is_some_and(|(_, id)| !id.trim().is_empty());
         // The own name of a record always counts: `is_open` is asked for it.
         let names = records.iter().map(|r| r.names.split_at(1));
         for (own, others) in names.chain(pairs.iter().map(|pair| (&[][..], &pair[..]))) {
             let mut first = None;
-            for name in own.iter().chain(others.iter().filter(is_real)) {
+            for name in own.iter().chain(others.iter().filter(names_one)) {
                 let i = *of.entry(name.clone()).or_insert_with(|| {
                     up.push(up.len());
                     up.len() - 1

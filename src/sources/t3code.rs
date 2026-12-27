@@ -181,6 +181,32 @@ impl Adapter for T3Code {
         })
     }
 
+    fn linked(&self, unit: &Unit, ctx: &Ctx) -> Option<Vec<[String; 2]>> {
+        // The same join as in `links`, or an old link would look like a new one.
+        let query = format!(
+            "select n.driver, json_extract(n.payload_json,'$.nativeThreadRef.nativeId') native, \
+                    coalesce(t.thread_id, n.thread_id) \
+             from {NATIVE} n left join {THREADS} t on t.thread_id = n.thread_id \
+             where n.thread_id is not null and json_valid(n.payload_json) and typeof(native) = 'text'"
+        );
+        let read = db::read(&unit.path, ctx.deadline, |db| {
+            if !db::has_columns(db, &[(NATIVE, &["thread_id", "driver", "payload_json"]), (THREADS, &["thread_id"])])? {
+                return Ok(vec![]);
+            }
+            let mut out = Vec::new();
+            let mut stmt = db.prepare_cached(&query)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                if let Some(source) = row.get::<_, Option<String>>(0)?.as_deref().and_then(ours) {
+                    let (native, thread): (String, String) = (row.get(1)?, row.get(2)?);
+                    out.push([format!("{source}:{native}"), format!("{ID}:{thread}")]);
+                }
+            }
+            Ok(out)
+        });
+        read.ok()
+    }
+
     fn worktrees(&self, unit: &Unit, ctx: &Ctx) -> Vec<(String, Option<String>)> {
         // A project id with two folders proves nothing.
         let root = "case when (select count(distinct p.workspace_root) from projection_projects p \
