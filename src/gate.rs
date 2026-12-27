@@ -889,7 +889,8 @@ impl<'a> Gate<'a> {
                 Some(&mut |c, left, is_shown| {
                     // Also for a thread that is not shown, such as one without messages: the
                     // session has its title. Two databases can have this thread. What one
-                    // withholds stays withheld.
+                    // withholds stays withheld. No answer shows this folder today, so for the
+                    // folder this is only a precaution.
                     let both = match (outer_left.get(&c.key()), left) {
                         (None | Some(Left::All), left) => left,
                         (Some(before), Left::All) => *before,
