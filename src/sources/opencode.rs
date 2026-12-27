@@ -679,29 +679,17 @@ fn listing(folder: &Path, ctx: &Ctx) -> Vec<PathBuf> {
     out
 }
 
-/// True when a database beside the files has this session with its messages. A
-/// database that cannot be read is reported when it is read as a unit.
+/// True when a database beside the files has this session. Its row is enough, because it
+/// tells that the session was archived or moved. A database that cannot be read is
+/// reported when it is read as a unit.
 fn in_database(data: &Path, id: &str, ctx: &Ctx) -> bool {
     names_in(ID, data, ctx).into_iter().any(|name| {
         name.starts_with("opencode")
             && name.ends_with(".db")
             && db::read(&data.join(&name), ctx.deadline, |db| {
-                let parts: (&str, &[&str]) = ("part", &["message_id", "data"]);
-                let said: (&str, &[&str]) = ("message", &["session_id", "data"]);
-                // The same pairs of tables as in `database`.
-                for (table, messages, more) in [
-                    ("session_v2", ("session_message", PROJECTED), None),
-                    ("session", said, Some(parts)),
-                    ("session", ("session_message", PROJECTED), None),
-                    ("session", (PARKED, PROJECTED), None),
-                ] {
-                    let wanted: Vec<_> = [(table, SESSION), messages].into_iter().chain(more).collect();
-                    let sql = format!(
-                        "select exists(select 1 from {table} where id = ?1) \
-                         and exists(select 1 from {} where session_id = ?1)",
-                        messages.0
-                    );
-                    if db::has_columns(db, &wanted)? && db.query_row(&sql, [id], |r| r.get(0))? {
+                for table in ["session_v2", "session"] {
+                    let sql = format!("select exists(select 1 from {table} where id = ?1)");
+                    if db::has_columns(db, &[(table, &["id"])])? && db.query_row(&sql, [id], |r| r.get(0))? {
                         return Ok(true);
                     }
                 }
