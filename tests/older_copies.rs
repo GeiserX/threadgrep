@@ -585,6 +585,79 @@ fn a_row_of_opencode_is_shown_when_the_files_are_left_out() {
     }
 }
 
+/// The config leaves out the database, so the JSON files are all there is. What the database
+/// says about the session can still hide it.
+#[test]
+fn a_session_of_opencode_is_shown_when_the_database_is_left_out() {
+    let mut wrong = Vec::new();
+    for is_first in [false, true] {
+        for config in [
+            "files = [\"storage/session/*/*.json\", \"project/*/storage/session/info/*.json\"]",
+            "exclude_files = [\"opencode*.db\"]",
+        ] {
+            for (row, folder, title, text, is_archived) in [
+                ("plain", "shop", "Cart", "a lantern", false),
+                ("title", "shop", "Juniper Bay", "a lantern", false),
+                ("text", "shop", "Cart", "Juniper Bay", false),
+                ("folder", "bank", "Cart", "a lantern", false),
+                ("archived", "shop", "Cart", "a lantern", true),
+            ] {
+                let home = Home::new();
+                home.config(&format!("[sources.t3code]\nenabled = false\n[sources.opencode]\n{config}\n"));
+                let at = |name: &str| {
+                    home.write(&format!("{name}/readme"), "");
+                    home.path(name).canonicalize().unwrap().display().to_string()
+                };
+                let (shop, bank) = (at("shop"), at("bank"));
+                opencode_files(&shop, SAID, is_first).iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+                let sql = format!(
+                    r#"create table session(id text primary key, parent_id text, directory text, title text,
+                         time_created integer, time_updated integer, time_archived integer);
+                       create table message(id text primary key, session_id text, time_created integer, data text);
+                       create table part(id text primary key, message_id text, session_id text, data text);
+                       insert into session values('s1', null, '{}', '{title}', 1, 1, {});
+                       insert into message values('m1', 's1', 1, '{{"role":"user"}}');
+                       insert into part values('p1', 'm1', 's1', '{{"type":"text","text":"{text}"}}');"#,
+                    at(folder),
+                    if is_archived { "1" } else { "null" }
+                );
+                let (path, bytes) = &database(&format!("{OPENCODE}/opencode.db"), &sql)[0];
+                home.write(path, bytes);
+                let mut judge = |what: &str, got: usize, want: usize| {
+                    if got != want {
+                        wrong.push(format!("{is_first} {row} {what}: {got}, not {want}: {config}"));
+                    }
+                };
+                judge("search", home.json(&["lantern"])["conversations"].as_array().unwrap().len(), 1);
+                let run = home.run(&["show", "opencode:s1"]);
+                judge("show", run.out.matches(SAID).count(), 1);
+                let word = home.write("word.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+                let place = home.write("place.toml", format!("folders = [{bank:?}]\n")).display().to_string();
+                let name = home.write("name.toml", "titles = [\"juniper*\"]\n").display().to_string();
+                for (flags, is_shown) in [
+                    (&["--exclude-file", &name][..], row != "title"),
+                    (&["--exclude-file", &word], !matches!(row, "title" | "text")),
+                    (&["--exclude-file", &place], row != "folder"),
+                    (&["--only-under", &shop], row != "folder"),
+                    (&["--no-archive"], row != "archived"),
+                ] {
+                    for strict in [&[][..], &["--strict"]] {
+                        let flags = [flags, strict].concat();
+                        let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+                        let v = home.serve(&flags, ask.as_bytes()).0;
+                        let got = v["search"]["conversations"].as_array().map_or(9, Vec::len);
+                        judge(&format!("{} {strict:?}", flags[0]), got, usize::from(is_shown));
+                        let show = json!({"version": 1, "show": {"ref": "opencode:s1"}}).to_string();
+                        let got = home.serve(&flags, show.as_bytes()).0.to_string().matches(SAID).count();
+                        judge(&format!("show {} {strict:?}", flags[0]), got, usize::from(is_shown));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The patterns count from the root in the config, which can lie above the data folder.
 #[test]
 fn the_patterns_for_opencode_count_from_the_root() {

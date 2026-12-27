@@ -51,6 +51,7 @@ If you only search on your own computer, or let nobody else use `serve`, the lea
 - A search in a large T3 Code database reads several threads at the same time.
 - A root such as `~//data`, or one that starts with a pattern, such as `chat-*`, is searched.
 - `show` finds a session of Pi whose file name has another id than the session in it.
+- A session of OpenCode is found in its JSON files when the config leaves out the database that has its messages too.
 - An escape such as `\ud83d` that somebody typed in Aider is shown as it is.
 - Messages of Goose from the same second are shown in the right order.
 - A pipe with the name of a list, such as `session_index.jsonl` of Codex, no longer blocks a search.

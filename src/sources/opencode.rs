@@ -84,7 +84,7 @@ impl Adapter for OpenCode {
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         if is_json(&unit.path) {
-            if let Some(c) = session_file(&unit.path, ask, ctx) {
+            if let Some(c) = session_file(unit, ask, ctx) {
                 sink(c);
             }
             return;
@@ -617,7 +617,8 @@ fn folders<'a>(path: &'a Path, id: &str) -> Option<(PathBuf, PathBuf, &'a Path, 
 
 /// Reads one session of the JSON layouts from its own file and from the
 /// folders with its messages and their parts.
-fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
+fn session_file(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
+    let path = unit.path.as_path();
     let id = stem(path);
     if ask.id.as_ref().is_some_and(|wanted| *wanted != id) {
         return None;
@@ -625,7 +626,7 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     let (messages, parts, data, first) = folders(path, &id)?;
     // The newest copy counts. An older one does not know that the session was
     // archived or went on since.
-    let rows = in_databases(data, &id, ctx);
+    let rows = in_databases(data, &id, unit, ctx);
     let is_older = first && data.join("storage/message").join(&id).is_dir() || rows.iter().any(|row| row.has_messages);
     if is_older && ctx.may_skip_copies() {
         return None;
@@ -645,6 +646,7 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
         json::string(s.parent).filter(|p| !p.is_empty()).or_else(|| rows.iter().find_map(|row| row.parent.clone()));
     let mut c = session(id, parent, &folder, json::string(s.title), archived);
     c.gone = is_older;
+    c.titles.extend(rows.iter().filter_map(|row| row.title.clone()));
     rows.iter().filter_map(|row| row.folder.as_ref()).for_each(|f| c.add_folder(f));
     if c.subagent && !ask.subagents && ask.id.is_none() {
         return None;
@@ -725,17 +727,26 @@ fn listing(folder: &Path, ctx: &Ctx, older: &mut dyn FnMut(&str)) -> Vec<PathBuf
 /// The row of a session in a database beside the files.
 struct Row {
     folder: Option<String>,
+    title: Option<String>,
     parent: Option<String>,
     is_archived: bool,
-    /// Otherwise only the files have them.
+    /// Otherwise only the files have them, or the config leaves the database out.
     has_messages: bool,
 }
 
 /// The row of this session in each database beside the files. A database that cannot be
-/// read is reported when it is read as a unit.
-fn in_databases(data: &Path, id: &str, ctx: &Ctx) -> Vec<Row> {
+/// read is reported when it is read as a unit. The rules hear one here that the config leaves out.
+fn in_databases(data: &Path, id: &str, unit: &Unit, ctx: &Ctx) -> Vec<Row> {
     let names = names_in(ID, data, ctx).into_iter().filter(|n| n.starts_with("opencode") && n.ends_with(".db"));
-    names.filter_map(|name| db::read(&data.join(&name), ctx.deadline, |db| row(db, id, ctx)).ok().flatten()).collect()
+    let read = |path: PathBuf| {
+        let mut row = db::read(&path, ctx.deadline, |db| row(db, id, ctx)).ok().flatten()?;
+        if !path.canonicalize().is_ok_and(|path| unit.listed.contains(&path)) {
+            db::listen(ID, &path, &OWNERS, Some(id), ctx);
+            row.has_messages = false;
+        }
+        Some(row)
+    };
+    names.filter_map(|name| read(data.join(name))).collect()
 }
 
 /// A session whose messages are only in the files comes from there. The rules still hear its row.
@@ -781,10 +792,10 @@ fn row(db: &Connection, id: &str, ctx: &Ctx) -> rusqlite::Result<Option<Row>> {
     // Version 2 keeps the old row, which does not know what happened since. The messages
     // are looked for in the same tables as in `database`.
     for (table, stores) in [("session_v2", &[new][..]), ("session", &[new, &[(PARKED, PROJECTED)], first])] {
-        let sql = format!("select directory, time_archived is not null, parent_id from {table} where id = ?1");
+        let sql = format!("select directory, time_archived is not null, parent_id, title from {table} where id = ?1");
         let read = |r: &rusqlite::Row| {
             let parent = db::origin(r, 2, &format!("{ID}:{id}"), ctx);
-            Ok(Row { folder: r.get(0).ok(), parent, is_archived: r.get(1)?, has_messages: false })
+            Ok(Row { folder: r.get(0).ok(), title: r.get(3).ok(), parent, is_archived: r.get(1)?, has_messages: false })
         };
         if !db::has_columns(db, &[(table, SESSION)])? {
             continue;
