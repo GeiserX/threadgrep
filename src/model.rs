@@ -62,6 +62,9 @@ pub struct Conversation {
     pub titles: Vec<String>,
     /// Every working folder the conversation recorded, the first one first.
     pub folders: Vec<String>,
+    /// Nobody knows in which of these folders it ran, so none is shown. The rules look at
+    /// all of them.
+    pub no_folder: bool,
     pub archived: bool,
     pub subagent: bool,
     /// Another program started it, although a person can have typed in it.

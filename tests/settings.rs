@@ -216,3 +216,68 @@ fn a_folder_that_two_ways_lead_to_is_read_for_both() {
         assert!(!answer(&home, &["--exclude-file", &list]).0.contains("kimi:x1"));
     }
 }
+
+/// Projects can share one data folder, and then nobody knows in which of them a
+/// conversation ran. The rules look at all of them, and no folder is shown.
+#[test]
+fn every_project_of_a_data_folder_of_crush_counts() {
+    let (bay, other) = ("/w/Juniper Bay", "/w/other");
+    let list = |paths: &[&str], data: &str| {
+        let all: Vec<Value> = paths.iter().map(|p| json!({"path": p, "data_dir": data})).collect();
+        json!({ "projects": all }).to_string()
+    };
+    let word = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+    let folder = "folders = [\"/w/Juniper Bay\"]\n";
+    // The plain list, the compressed one, whether one of them has the name, and what is shown.
+    let cases: [(&[&str], &[&str], bool, Value); 8] = [
+        (&[bay], &[other], true, Value::Null),
+        (&[other], &[bay], true, Value::Null),
+        (&[other, bay], &[], true, Value::Null),
+        (&[], &[bay, other], true, Value::Null),
+        (&[bay], &[], true, bay.into()),
+        (&[other], &["/w/third"], false, Value::Null),
+        (&[other, "/w/third"], &[], false, Value::Null),
+        (&[other], &[other], false, other.into()),
+    ];
+    let mut wrong = Vec::new();
+    for (plain, packed, is_bad, shown) in cases {
+        for (place, is_own) in [("data", false), ("shop/.crush", true)] {
+            for end in [".zst", ".gz"] {
+                let home = Home::new();
+                let db = home.write(&format!("{place}/crush.db"), "");
+                rusqlite::Connection::open(db)
+                    .unwrap()
+                    .execute_batch(
+                        "create table sessions(id text, parent_session_id text, title text, summary_message_id text);
+                         create table messages(id text, session_id text, role text, parts text, created_at integer);
+                         insert into sessions values('s1', null, 'Cart', null);
+                         insert into messages values('m1', 's1', 'user',
+                           '[{\"type\": \"text\", \"data\": {\"text\": \"a lantern\"}}]', 1893578400);",
+                    )
+                    .unwrap();
+                let data = home.path(place).display().to_string();
+                let at = ".local/share/crush/projects.json";
+                if !plain.is_empty() {
+                    home.write(at, list(plain, &data));
+                }
+                if !packed.is_empty() {
+                    home.write(&format!("{at}{end}"), pack(end, &list(packed, &data)));
+                }
+                let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+                let (v, _) = home.serve(&[], ask.as_bytes());
+                let c = &v["search"]["conversations"][0];
+                let shown = if is_own { json!(home.path("shop").display().to_string()) } else { shown.clone() };
+                assert_eq!(c["folder"], shown, "{plain:?} {packed:?} {place}: {v:#}");
+                assert_eq!(c["resume"].is_null(), shown.is_null(), "{plain:?} {packed:?} {place}: {v:#}");
+                for rules in [word, folder] {
+                    let file = home.write("list.toml", rules).display().to_string();
+                    let is_shown = answer(&home, &["--exclude-file", &file]).0.contains("crush:s1");
+                    if is_shown == is_bad {
+                        wrong.push(format!("{plain:?} {packed:?} {place} {end} {rules:?}: shown {is_shown}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

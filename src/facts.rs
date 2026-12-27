@@ -74,6 +74,7 @@ impl Fact {
             aliases,
             family,
             gone,
+            no_folder: _,
             no_resume: _,
             vars: _,
             messages: _,

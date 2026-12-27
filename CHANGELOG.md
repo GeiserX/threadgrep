@@ -61,6 +61,7 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - A word, title or folder that was only in the common task list of Cline was not seen, when the task also had its own file `history_item.json`.
 - A word that is only in an older copy of a conversation was not seen, when the tool keeps that copy beside a newer one. This was so for Goose, OpenCode, Gemini CLI and Qwen Code.
 - When the settings file of Pi or Qwen Code was damaged or could not be read, a store that it names was not checked, and nothing said so. A word that was only in the copy there was not seen.
+- When the list of projects of Crush gave the same data folder to two projects, neither of them was checked. A word in the folder of one of them was not seen.
 - When a link and the usual path both led to a folder, it was sometimes read in only one of the two ways. A word in a conversation that only the other way finds was not seen, so a copy of that conversation stayed visible.
 - An older copy of a conversation of OpenCode 2 stayed visible after the conversation was archived or moved to another folder, although `--no-archive` or `--only-under` hides the newer copy.
 - What a list or a database says that many conversations share was not checked, except for a few fields. This was so for the lists of Cline, Codex and Continue, and for the sidebar of Zed. A title there was not checked either in Zed.

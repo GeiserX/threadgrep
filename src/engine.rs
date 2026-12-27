@@ -1232,13 +1232,14 @@ fn head(
         c.messages.iter().find(typed).or_else(|| c.messages.iter().find(|m| !m.hidden)).map(|m| m.text.clone())
     };
     let title = given.or_else(first).map_or_else(|| "(no title)".into(), |t| text::shorten(&t, title_chars));
-    let folder = c.folders.first().map(|f| text::clean_line(f));
+    let own = c.folders.first().filter(|_| !c.no_folder);
+    let folder = own.map(|f| text::clean_line(f));
     let mut vars: BTreeMap<&str, String> = c.vars.iter().map(|(k, v)| (*k, v.clone())).collect();
     vars.insert("id", c.id.clone());
     vars.insert("source", c.source.clone());
     vars.insert("title", title.clone());
     vars.insert("root", unit.root.display().to_string());
-    if let Some(f) = c.folders.first() {
+    if let Some(f) = own {
         vars.insert("folder", f.clone());
     }
     // An archived file is not where its tool looks for it.

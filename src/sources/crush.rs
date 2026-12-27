@@ -12,6 +12,7 @@ use crate::injected;
 use crate::json::{self, Raw};
 use crate::lines::{self, Guard};
 use crate::model::{Conversation, Message, Role};
+use crate::policy::resolve;
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -76,16 +77,18 @@ fn projects(file: &Path) -> Option<Vec<Project>> {
     Some(list.as_array()?.iter().filter_map(project).filter(|p| p.data.is_absolute()).collect())
 }
 
-/// The project that a data folder belongs to. The database does not say it.
-fn project_of(data: &Path, env: &Env) -> Option<String> {
-    if data.file_name().is_some_and(|n| n == ".crush") {
-        return data.parent().map(|p| p.display().to_string());
-    }
-    let mut paths: Vec<String> = registered(env).filter(|p| p.data == data).map(|p| p.path).collect();
+/// The projects that a data folder belongs to, and whether the first of them is the one
+/// to show. The database does not say it. The rules look at all of them.
+fn projects_of(data: &Path, env: &Env) -> (Vec<String>, bool) {
+    let own = data.parent().filter(|_| data.file_name().is_some_and(|n| n == ".crush"));
+    let real = resolve(data);
+    let is_same = |p: &Project| p.data == data || real.is_some() && resolve(&p.data) == real;
+    let mut paths: Vec<String> = registered(env).filter(is_same).map(|p| p.path).collect();
     paths.sort();
     paths.dedup();
-    // Projects that share one folder cannot be told apart.
-    if paths.len() == 1 { paths.pop() } else { None }
+    // Projects that share one folder cannot be told apart, except by the folder itself.
+    let is_sure = own.is_some() || paths.len() == 1;
+    (own.map(|p| p.display().to_string()).into_iter().chain(paths).collect(), is_sure)
 }
 
 impl Adapter for Crush {
@@ -150,11 +153,10 @@ impl Adapter for Crush {
         let real = unit.path.parent().unwrap_or(&unit.path);
         // The root is how the user writes the folder, without resolved links.
         let as_written = unit.root.canonicalize().is_ok_and(|r| r == real);
-        let folder = project_of(if as_written { &unit.root } else { real }, &ctx.env);
+        let (folders, is_sure) = projects_of(if as_written { &unit.root } else { real }, &ctx.env);
         for mut c in found.all {
-            if let Some(folder) = &folder {
-                c.add_folder(folder);
-            }
+            folders.iter().for_each(|f| c.add_folder(f));
+            c.no_folder = !is_sure;
             sink(c);
         }
     }
@@ -520,9 +522,13 @@ mod tests {
         std::fs::write(folder.join(REGISTRY), list).unwrap();
         let want = [folder.clone(), "/work/garden/.crush".into(), "/data/shop".into()];
         assert_eq!(Crush.default_roots(&env), want);
-        assert_eq!(project_of(Path::new("/work/garden/.crush"), &env).as_deref(), Some("/work/garden"));
-        assert_eq!(project_of(Path::new("/data/shop"), &env).as_deref(), Some("/work/shop"));
-        assert_eq!(project_of(Path::new("/data/other"), &env), None);
+        let of = |data: &str| projects_of(Path::new(data), &env);
+        assert_eq!(
+            of("/work/garden/.crush"),
+            (vec!["/work/garden".into(), "/work/garden".into(), "/work/garden/web".into()], true)
+        );
+        assert_eq!(of("/data/shop"), (vec!["/work/shop".into()], true));
+        assert_eq!(of("/data/other"), (vec![], false));
         assert!(read_root(&Crush, &folder, &Ask::default()).1.is_empty());
         std::fs::write(folder.join(REGISTRY), &list[..40]).unwrap();
         let (_, warnings) = read_root(&Crush, &folder, &Ask::default());
