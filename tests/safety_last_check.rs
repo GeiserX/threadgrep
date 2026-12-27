@@ -97,20 +97,24 @@ fn a_new_parent_with_the_word_hides_the_subagent() {
     let start = Instant::now();
     let is_time = move || start.elapsed() < Duration::from_secs(8);
     std::thread::scope(|s| {
-        s.spawn(move || {
+        let writer = s.spawn(move || {
+            let mut commits = 0;
             for i in (0..2).cycle().take_while(|_| is_time()) {
                 let origin =
                     json!({"lineage": {"parentThreadId": format!("t-{i}"), "relationshipToParent": "subagent"}});
                 let title = ["title ONE", "title TWO"][i];
                 let sql = "update orchestration_v2_projection_threads set title = ?1, payload_json = ?2
                      where thread_id = 't-2'";
-                db.execute(sql, [title, &origin.to_string()]).unwrap();
+                commits += db.execute(sql, [title, &origin.to_string()]).unwrap();
                 std::thread::sleep(Duration::from_millis(7));
             }
+            commits
         });
         while is_time() {
             wrong += usize::from(titles(&home, WORD, &["--hide-parents"]).contains(&"title ONE".to_owned()));
         }
+        let commits = writer.join().unwrap();
+        assert!(commits >= 10, "only {commits} commits prove nothing");
     });
     assert_eq!(wrong, 0);
 }

@@ -84,14 +84,16 @@ fn wrong(with_word: &str, shown: &str, asks: &[Value]) -> (usize, usize, usize) 
     let (end, stop) = (Instant::now() + Duration::from_secs(seconds), AtomicBool::new(false));
     let [wrong, clean, all] = [(); 3].map(|()| AtomicUsize::new(0));
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let db = db;
+        let writer = scope.spawn(|| {
+            let (db, mut commits) = (db, 0);
             while !stop.load(Ordering::Relaxed) {
                 for (is_hidden, pause) in [(true, 70), (false, 110)] {
                     set(&db, with_word, shown, is_hidden);
+                    commits += db.changes();
                     std::thread::sleep(Duration::from_millis(pause));
                 }
             }
+            commits
         });
         let askers: Vec<_> = (0..4)
             .map(|i| {
@@ -112,6 +114,8 @@ fn wrong(with_word: &str, shown: &str, asks: &[Value]) -> (usize, usize, usize) 
         let done: Vec<_> = askers.into_iter().map(|a| a.join()).collect();
         stop.store(true, Ordering::Relaxed);
         done.into_iter().for_each(|d| d.unwrap());
+        let commits = writer.join().unwrap();
+        assert!(commits >= 10, "only {commits} commits prove nothing");
     });
     let got = (wrong.into_inner(), clean.into_inner(), all.into_inner());
     eprintln!("word at {with_word}: wrong in {} of {}, {} with the clean text", got.0, got.2, got.1);

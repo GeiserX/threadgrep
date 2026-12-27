@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{BufReader, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -19,14 +19,83 @@ use threadgrep::serve::{self, Options};
 
 const WORD: &str = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
 
-/// Kills and reaps an external writer child even if the test panics.
-struct ChildGuard(Child);
+/// A test proves nothing if the other program commits less than this during its requests.
+const LEAST_COMMITS: usize = 10;
 
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+/// Another program that writes. It is killed and reaped even if the test panics.
+struct Writer {
+    child: Child,
+    commits: Arc<AtomicUsize>,
+    has_ended: Arc<AtomicBool>,
+}
+
+impl Writer {
+    /// Starts a helper test of this file and waits for its first commit.
+    fn start(command: &mut Command) -> Self {
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let writer = Self { child, commits: Arc::default(), has_ended: Arc::default() };
+        let (commits, has_ended) = (writer.commits.clone(), writer.has_ended.clone());
+        std::thread::spawn(move || {
+            for byte in out.bytes().map_while(Result::ok) {
+                commits.fetch_add(usize::from(byte == COMMIT), Ordering::Relaxed);
+            }
+            has_ended.store(true, Ordering::Relaxed);
+        });
+        let end = Instant::now() + Duration::from_secs(60);
+        while writer.commits() == 0 {
+            writer.must_run();
+            assert!(Instant::now() < end, "the writer committed nothing");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        writer
     }
+
+    fn commits(&self) -> usize {
+        self.commits.load(Ordering::Relaxed)
+    }
+
+    fn must_run(&self) {
+        assert!(!self.has_ended.load(Ordering::Relaxed), "the writer has stopped after {} commits", self.commits());
+    }
+
+    /// Counts to `least`, and further until the writer has committed often enough meanwhile.
+    fn rounds(&self, least: usize) -> impl Iterator<Item = usize> {
+        let (before, end) = (self.commits(), Instant::now() + Duration::from_secs(60));
+        (0..).take_while(move |round| {
+            self.must_run();
+            let commits = self.commits() - before;
+            let is_enough = commits >= LEAST_COMMITS;
+            assert!(is_enough || Instant::now() < end, "only {commits} commits during {round} rounds");
+            *round < least || !is_enough
+        })
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// What a writer prints for each commit. The test runner prints no such byte.
+const COMMIT: u8 = b'+';
+
+/// Tells the test about a commit that changed a row. After an error, the next transaction
+/// can start again.
+fn report<T>(db: &Connection, result: rusqlite::Result<T>) {
+    if result.is_ok() && db.changes() > 0 {
+        report_commit();
+    } else if !db.is_autocommit() {
+        let _ = db.execute_batch("rollback;");
+    }
+}
+
+fn report_commit() {
+    // `print!` would be captured by the test runner.
+    let mut out = std::io::stdout();
+    let _ = out.write_all(&[COMMIT]).and_then(|()| out.flush());
 }
 
 /// Stops an external writer automatically when its parent exits (stdin EOF) or
@@ -208,6 +277,7 @@ fn writer_in_another_program() {
              update orchestration_v2_projection_provider_threads set driver = 'claudeAgent'; commit;"
         ))
         .unwrap();
+        report_commit();
         std::thread::sleep(Duration::from_millis(3));
     }
 }
@@ -246,7 +316,8 @@ fn shown_beside_another_program(journal: &str) -> (usize, usize) {
     if journal == "wal" {
         writer.env("THREADGREP_WRITER_SLOW", "1");
     }
-    let mut writer = ChildGuard(writer.stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap());
+    let writer = Writer::start(&mut writer);
+    let before = writer.commits();
     let (started, shown, asked) = (Instant::now(), AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|scope| {
         for _ in 0..3 {
@@ -258,7 +329,9 @@ fn shown_beside_another_program(journal: &str) -> (usize, usize) {
             });
         }
     });
-    assert!(writer.0.try_wait().unwrap().is_none(), "the writer has stopped");
+    writer.must_run();
+    let commits = writer.commits() - before;
+    assert!(commits >= LEAST_COMMITS, "only {commits} commits");
     drop(writer);
     (shown.into_inner(), asked.into_inner())
 }
@@ -301,7 +374,8 @@ fn two_requests_in_one_process_beside_another_program_never_show_a_hidden_thread
         if journal == "wal" {
             writer.env("THREADGREP_WRITER_SLOW", "1");
         }
-        let mut writer = ChildGuard(writer.stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap());
+        let writer = Writer::start(&mut writer);
+        let before = writer.commits();
         let (started, shown, asked) = (Instant::now(), AtomicUsize::new(0), AtomicUsize::new(0));
         std::thread::scope(|scope| {
             for _ in 0..2 {
@@ -315,7 +389,9 @@ fn two_requests_in_one_process_beside_another_program_never_show_a_hidden_thread
                 });
             }
         });
-        assert!(writer.0.try_wait().unwrap().is_none(), "{journal}: the writer has stopped");
+        writer.must_run();
+        let commits = writer.commits() - before;
+        assert!(commits >= LEAST_COMMITS, "{journal}: only {commits} commits");
         drop(writer);
         let (shown, asked) = (shown.into_inner(), asked.into_inner());
         eprintln!("in-process two requests ({journal}): shown {shown} of {asked}");
@@ -327,13 +403,13 @@ fn two_requests_in_one_process_beside_another_program_never_show_a_hidden_thread
 #[ignore = "helper writer for the closed WAL database test"]
 fn wal_reopen_writer_in_another_program() {
     let Some(path) = std::env::var_os("THREADGREP_REOPEN_DB") else { return };
-    let (stop, deadline) = start_writer_watchdog(60);
+    let (stop, deadline) = start_writer_watchdog(300);
     let mut n = 0u64;
     while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
         n += 1;
         if let Ok(db) = Connection::open(&path) {
             let _ = db.busy_timeout(Duration::from_secs(5));
-            let _ = db.execute("update pulse set n = ?1", [n as i64]);
+            report(&db, db.execute("update pulse set n = ?1", [n as i64]));
             std::thread::sleep(Duration::from_millis(2));
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -388,18 +464,14 @@ fn a_writer_opening_a_closed_wal_database_never_duplicates_rows() {
     );
 
     let show_req = json!({"version": 1, "show": {"ref": "mycustom:c1"}}).to_string().into_bytes();
-    let writer = ChildGuard(
+    let writer = Writer::start(
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "wal_reopen_writer_in_another_program", "--ignored"])
-            .env("THREADGREP_REOPEN_DB", &db_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
+            .env("THREADGREP_REOPEN_DB", &db_path),
     );
 
     let mut checked = 0usize;
-    for _ in 0..80 {
+    for _ in writer.rounds(80) {
         let ans = serve::answer(
             &show_req,
             &settings,
@@ -422,16 +494,12 @@ fn a_writer_opening_a_closed_wal_database_never_duplicates_rows() {
     db.execute("update aa_notes set body = 'Juniper Bay' where n = 6", []).unwrap();
     drop(db);
     let settings2 = t3_settings(&home2, 4);
-    let writer2 = ChildGuard(
+    let writer2 = Writer::start(
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "wal_reopen_writer_in_another_program", "--ignored"])
-            .env("THREADGREP_REOPEN_DB", &t3_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
+            .env("THREADGREP_REOPEN_DB", &t3_path),
     );
-    for _ in 0..40 {
+    for _ in writer2.rounds(40) {
         let got = refs(&home2.ask(&settings2));
         assert!(!got.contains("t3code:t-005"), "hidden thread leaked during WAL reopen");
     }
@@ -606,7 +674,7 @@ fn external_writer_process() {
     let journal = std::env::var("TG_SINGLE_JOURNAL").unwrap();
     let live = PathBuf::from(std::env::var("TG_SINGLE_DB").unwrap());
     let folder = std::env::var("TG_SINGLE_FOLDER").unwrap_or_else(|_| "/open".to_owned());
-    let (stop, deadline) = start_writer_watchdog(60);
+    let (stop, deadline) = start_writer_watchdog(300);
     let clean_body = "lantern clean message";
     let hidden_body = format!("lantern {HIDDEN_MARKER} message");
     let mut toggle = false;
@@ -640,8 +708,9 @@ fn external_writer_process() {
             } else {
                 &clean_src
             };
-            let _ = fs::copy(src, &stage);
-            let _ = fs::rename(&stage, &live);
+            if fs::copy(src, &stage).and_then(|_| fs::rename(&stage, &live)).is_ok() {
+                report_commit();
+            }
             std::thread::sleep(Duration::from_micros(300));
         }
     } else {
@@ -650,7 +719,7 @@ fn external_writer_process() {
         while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
             toggle = !toggle;
             let (body, extra) = if toggle { (hidden_body.as_str(), SECRET_WORD) } else { (clean_body, "ok") };
-            let _ = match source.as_str() {
+            let result = match source.as_str() {
                 "crush" => {
                     let parts = json!([{"type": "text", "data": {"text": body}}]).to_string();
                     db.execute_batch("begin immediate;")
@@ -683,6 +752,7 @@ fn external_writer_process() {
                 }
                 other => panic!("unknown source {other}"),
             };
+            report(&db, result);
             std::thread::sleep(Duration::from_micros(300));
         }
     }
@@ -760,7 +830,7 @@ fn check_and_read_share_one_transaction_under_external_writer() {
                     "baseline clean db for {source}/{mode}/{journal} did not show {show_ref}: {before:?}"
                 );
 
-                let writer = ChildGuard(
+                let writer = Writer::start(
                     Command::new(std::env::current_exe().unwrap())
                         .args(["--exact", "external_writer_process", "--ignored"])
                         .env("TG_SINGLE_MODE", mode)
@@ -768,15 +838,11 @@ fn check_and_read_share_one_transaction_under_external_writer() {
                         .env("TG_SINGLE_JOURNAL", journal)
                         .env("TG_SINGLE_DB", &db_path)
                         .env("TG_SINGLE_FOLDER", &open_str)
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                        .unwrap(),
+                        .stderr(Stdio::null()),
                 );
 
                 let show_req = json!({"version": 1, "show": {"ref": show_ref}}).to_string().into_bytes();
-                for _ in 0..25 {
+                for _ in writer.rounds(25) {
                     let ans = home.ask(&settings);
                     if mode != "empty_rename" || source != "t3code" {
                         assert!(ans.error.is_none(), "unexpected error for {source}/{mode}/{journal}: {:?}", ans.error);
@@ -857,7 +923,7 @@ fn linked_writer_process() {
     let folder = std::env::var("TG_LINKED_FOLDER").unwrap();
     let driver = std::env::var("TG_LINKED_DRIVER").unwrap();
     let native_id = std::env::var("TG_LINKED_NATIVE").unwrap();
-    let (stop, deadline) = start_writer_watchdog(60);
+    let (stop, deadline) = start_writer_watchdog(300);
     let mut toggle = false;
 
     if mode == "rename" {
@@ -875,8 +941,9 @@ fn linked_writer_process() {
         while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
             toggle = !toggle;
             let src = if toggle { &state1 } else { &state2 };
-            let _ = fs::copy(src, &stage);
-            let _ = fs::rename(&stage, &live);
+            if fs::copy(src, &stage).and_then(|_| fs::rename(&stage, &live)).is_ok() {
+                report_commit();
+            }
             std::thread::sleep(Duration::from_millis(4));
         }
     } else {
@@ -885,7 +952,7 @@ fn linked_writer_process() {
         while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
             toggle = !toggle;
             let (title, extra) = if toggle { (OLD_T3_TITLE, SECRET_WORD) } else { (NEW_T3_TITLE, "ok") };
-            let _ = db
+            let result = db
                 .execute_batch("begin immediate;")
                 .and_then(|_| {
                     db.execute(
@@ -895,6 +962,7 @@ fn linked_writer_process() {
                 })
                 .and_then(|_| db.execute("update notes set body = ?1 where id = 1", [extra]))
                 .and_then(|_| db.execute_batch("commit;"));
+            report(&db, result);
             std::thread::sleep(Duration::from_millis(4));
         }
     }
@@ -947,7 +1015,7 @@ fn linked_t3_title_never_leaks_under_external_writer() {
                 let before = home.found(&settings);
                 assert!(before.contains(&show_ref), "baseline did not show {show_ref}: {before:?}");
 
-                let writer = ChildGuard(
+                let writer = Writer::start(
                     Command::new(std::env::current_exe().unwrap())
                         .args(["--exact", "linked_writer_process", "--ignored"])
                         .env("TG_LINKED_MODE", mode)
@@ -956,18 +1024,14 @@ fn linked_t3_title_never_leaks_under_external_writer() {
                         .env("TG_LINKED_FOLDER", &open_str)
                         .env("TG_LINKED_DRIVER", driver)
                         .env("TG_LINKED_NATIVE", native_id)
-                        .stdin(Stdio::piped())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                        .unwrap(),
+                        .stderr(Stdio::null()),
                 );
 
                 let title_query = json!({"version": 1, "search": {"queries": ["secret_title_9921"], "limit": 10}})
                     .to_string()
                     .into_bytes();
                 let show_req = json!({"version": 1, "show": {"ref": show_ref}}).to_string().into_bytes();
-                for _ in 0..25 {
+                for _ in writer.rounds(25) {
                     let ans = home.ask(&settings);
                     let txt = serde_json::to_string(&ans).unwrap();
                     assert!(
@@ -1165,7 +1229,7 @@ fn family_writer_process() {
     let source = std::env::var("TG_FAMILY_SOURCE").unwrap();
     let _journal = std::env::var("TG_FAMILY_JOURNAL").unwrap();
     let live = PathBuf::from(std::env::var("TG_FAMILY_DB").unwrap());
-    let (stop, deadline) = start_writer_watchdog(60);
+    let (stop, deadline) = start_writer_watchdog(300);
     let db = Connection::open(&live).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
     let mut toggle = false;
@@ -1176,7 +1240,7 @@ fn family_writer_process() {
         } else {
             ("lantern STATE_TWO_CLEAN".to_owned(), "ok")
         };
-        let _ = db
+        let result = db
             .execute_batch("begin immediate;")
             .and_then(|_| match source.as_str() {
                 "t3code" => db
@@ -1218,6 +1282,7 @@ fn family_writer_process() {
                 other => panic!("unknown source {other}"),
             })
             .and_then(|_| db.execute_batch("commit;"));
+        report(&db, result);
         std::thread::sleep(Duration::from_millis(3));
     }
 }
@@ -1311,22 +1376,18 @@ fn parent_and_subagent_share_one_transaction_under_external_writer() {
             let before = home.found(&settings);
             assert!(before.contains(sub_ref), "baseline {source}/{journal} missing {sub_ref}: {before:?}");
 
-            let writer = ChildGuard(
+            let writer = Writer::start(
                 Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "family_writer_process", "--ignored"])
                     .env("TG_FAMILY_SOURCE", source)
                     .env("TG_FAMILY_JOURNAL", journal)
                     .env("TG_FAMILY_DB", &db_path)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .unwrap(),
+                    .stderr(Stdio::null()),
             );
 
             let show_sub = json!({"version": 1, "show": {"ref": sub_ref}}).to_string().into_bytes();
             let show_msg = json!({"version": 1, "show": {"ref": sub_msg_ref}}).to_string().into_bytes();
-            for _ in 0..30 {
+            for _ in writer.rounds(30) {
                 for req in [search(true), show_sub.clone(), show_msg.clone()] {
                     let ans = serve::answer(
                         &req,
