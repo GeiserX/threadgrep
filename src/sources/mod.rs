@@ -1446,9 +1446,7 @@ pub mod testing {
         // Where the error is reported in another way, or hides nothing.
         let known = [
             ("codex.rs", 1, "looks for an old format, for `sources`"),
-            ("crush.rs", 1, "the registry is read again as a unit, with a report"),
             ("gemini.rs", 1, "`names` tells its caller"),
-            ("pi.rs", 1, "the settings only add a root"),
             ("t3code.rs", 1, "the name is only for a link"),
             ("zed.rs", 1, "looks for old formats, for `sources`"),
         ];
@@ -1471,7 +1469,7 @@ pub mod testing {
             assert_eq!(count, allowed, "{name}: use `side_file` or `names_in`, which report what is lost");
             seen += count;
         }
-        assert_eq!(seen, 6, "the search finds the known ones");
+        assert_eq!(seen, 4, "the search finds the known ones");
     }
 
     #[test]
