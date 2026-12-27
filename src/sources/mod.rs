@@ -62,8 +62,9 @@ pub struct Unit {
     pub changed: i64,
     /// Set when it lies in a `.tar.gz`. `path` then goes on inside of it.
     pub pack: Option<Packed>,
-    /// The patterns that found it. What they do not match is not read beside it.
-    pub files: Arc<[String]>,
+    /// The real path of each file that was found together with it, for an adapter that
+    /// [looks beside](Adapter::looks_beside) the file. What is not here is not read.
+    pub listed: Arc<HashSet<PathBuf>>,
 }
 
 impl Unit {
@@ -278,9 +279,10 @@ pub trait Adapter: Send + Sync {
         vec![]
     }
 
-    /// The files that are read, and those of them that the config leaves out. For a reader
-    /// that looks beside the file that it gets.
-    fn set_files(&mut self, _files: &[String], _exclude: &[String]) {}
+    /// True when the reader asks whether a file beside its own is read too. See [`Unit::listed`].
+    fn looks_beside(&self) -> bool {
+        false
+    }
 
     /// Something found on this computer that cannot be read, for `sources`.
     fn unreadable(&self, _env: &Env) -> Vec<(PathBuf, String)> {
@@ -294,7 +296,7 @@ pub fn builtin() -> Vec<Box<dyn Adapter>> {
         Box::new(claude::Claude),
         Box::new(codex::Codex),
         Box::new(gemini::Gemini),
-        Box::new(opencode::OpenCode::default()),
+        Box::new(opencode::OpenCode),
         Box::new(qwen::Qwen),
         Box::new(crush::Crush),
         Box::new(goose::Goose),
@@ -567,19 +569,17 @@ fn with_compressed(adapter: &dyn Adapter) -> Vec<String> {
 
 pub fn configured(settings: &Settings, env: &Env) -> Vec<Configured> {
     let mut out = Vec::new();
-    for mut adapter in builtin() {
+    for adapter in builtin() {
         let own = settings.sources.get(adapter.id()).cloned().unwrap_or_default();
         let mut roots = Vec::new();
         if own.default_roots {
             roots.extend(adapter.default_roots(env).into_iter().map(|r| (r, Place::Default)));
         }
         roots.extend(own.roots.iter().map(|r| (env.expand(r), Place::Extra)));
-        let files = if own.files.is_empty() { with_compressed(&*adapter) } else { own.files };
-        adapter.set_files(&files, &own.exclude_files);
         out.push(Configured {
             enabled: own.enabled,
             roots,
-            files,
+            files: if own.files.is_empty() { with_compressed(&*adapter) } else { own.files },
             exclude: own.exclude_files,
             link: own.link.or_else(|| adapter.link().map(str::to_owned)).filter(|t| !t.is_empty()),
             resume: own.resume.or_else(|| adapter.resume().map(str::to_owned)).filter(|t| !t.is_empty()),
@@ -692,7 +692,7 @@ impl Configured {
             size: meta.len(),
             changed,
             pack: None,
-            files: [].into(),
+            listed: Default::default(),
         };
         if !meta.is_file() && !meta.is_dir() {
             self.missed(path, root, place, "a file cannot be read: it is not a regular file", ctx);
@@ -710,7 +710,7 @@ impl Configured {
             size: 0,
             changed: 0,
             pack: None,
-            files: [].into(),
+            listed: Default::default(),
         };
         self.lost(&unit, path, what, ctx);
     }
@@ -762,7 +762,7 @@ impl Configured {
 
     /// The files of all roots, each once, however many roots lead to it.
     pub fn units(&self, ctx: &Ctx, seen: &mut HashSet<PathBuf>) -> Vec<Unit> {
-        let mut out = Vec::new();
+        let mut out = Walked::default();
         if self.roots.iter().any(|(_, place)| *place == Place::Default) {
             for (path, why) in self.adapter.lost_settings(&ctx.env) {
                 ctx.warn(self.adapter.id(), why, Some(&path));
@@ -771,18 +771,18 @@ impl Configured {
         for (root, place) in self.roots(ctx) {
             self.walk(&root, place, &self.files, ctx, seen, &mut out);
         }
-        out
+        out.done()
     }
 
     /// The files of one archive folder.
     pub fn archive(&self, root: &Path, files: &[String], ctx: &Ctx, seen: &mut HashSet<PathBuf>) -> Vec<Unit> {
         let own = self.adapter.archive_files().unwrap_or_default();
         let files = if files.is_empty() { &own } else { files };
-        let mut out = Vec::new();
+        let mut out = Walked::default();
         for root in self.expanded(root, ctx) {
             self.walk(&root, Place::Archive, files, ctx, seen, &mut out);
         }
-        out
+        out.done()
     }
 
     fn walk(
@@ -792,7 +792,7 @@ impl Configured {
         files: &[String],
         ctx: &Ctx,
         seen: &mut HashSet<PathBuf>,
-        out: &mut Vec<Unit>,
+        out: &mut Walked,
     ) {
         let can_pack = place == Place::Archive && self.adapter.packs();
         let packs: Vec<&String> = files.iter().filter(|f| can_pack && is_pack(f)).collect();
@@ -804,7 +804,7 @@ impl Configured {
             Some(path.join(format!("{name}.jsonl")))
         };
         let id = self.adapter.id();
-        let files: Arc<[String]> = files.into();
+        let looks_beside = self.adapter.looks_beside();
         let top = match root.canonicalize() {
             Ok(top) => top,
             // Most people do not have most tools. A root from the config is
@@ -817,8 +817,9 @@ impl Configured {
         }
         if top.is_file() {
             // A root may name one file.
+            out.listed.extend(looks_beside.then(|| top.clone()));
             let unit = self.unit(&top, root, place, ctx);
-            return out.extend(unit.filter(|_| seen.insert(top)));
+            return out.units.extend(unit.filter(|_| seen.insert(top)));
         }
         // A link can lead to a folder that is also reached in another way, and each way can
         // find other files there. What is left of the patterns also ends a circle of links.
@@ -878,10 +879,10 @@ impl Configured {
                     }
                     Ok(_) if !is_file => {}
                     Ok(_) => {
+                        out.listed.extend(looks_beside.then(|| path.clone()));
                         if seen.insert(path.clone()) {
                             let unit = self.unit(&path, root, place, ctx);
-                            let unit = unit.map(|unit| Unit { files: files.clone(), ..unit });
-                            out.extend(unit.map(|unit| match in_pack(&path, &rel) {
+                            out.units.extend(unit.map(|unit| match in_pack(&path, &rel) {
                                 Some(inner) => {
                                     Unit { path: inner, pack: Some(Packed { file: path, open: None }), ..unit }
                                 }
@@ -903,6 +904,21 @@ impl Configured {
                 }
             }
         }
+    }
+}
+
+/// What the walks through the folders of one source found.
+#[derive(Default)]
+struct Walked {
+    units: Vec<Unit>,
+    listed: HashSet<PathBuf>,
+}
+
+impl Walked {
+    fn done(mut self) -> Vec<Unit> {
+        let listed = Arc::new(self.listed);
+        self.units.iter_mut().for_each(|unit| unit.listed = listed.clone());
+        self.units
     }
 }
 
@@ -1284,7 +1300,7 @@ pub mod testing {
             size,
             changed: 0,
             pack: None,
-            files: [].into(),
+            listed: Default::default(),
         }
     }
 

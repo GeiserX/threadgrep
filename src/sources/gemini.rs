@@ -1270,7 +1270,7 @@ mod tests {
             size: 1,
             changed: 0,
             pack: None,
-            files: [].into(),
+            listed: Default::default(),
         };
         let name = format!("/r/{FILE}");
         assert!(may_hold(&unit(&name, Place::Default), ID1));

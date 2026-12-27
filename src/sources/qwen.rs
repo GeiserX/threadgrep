@@ -719,7 +719,7 @@ mod tests {
             size: 1,
             changed: 0,
             pack: None,
-            files: [].into(),
+            listed: Default::default(),
         };
         assert!(Qwen.may_hold(&unit, "s1"));
         assert!(!Qwen.may_hold(&unit, "s2"));
