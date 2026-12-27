@@ -1550,13 +1550,16 @@ fn read_again(gate: &Gate, family: usize) -> Option<FreshFamily> {
 }
 
 /// The record that `old` became when it was read again. Its first message can have
-/// changed, and with it the mark. Another conversation with the same id does not count.
+/// changed, and with it the mark. Another conversation with the same id does not count,
+/// unless a session joined both of them to one record.
 fn again<'a>(all: &'a [Found], old: &Found) -> Option<&'a Found> {
     let rank = |new: &Found| match (new.reference == old.reference, new.file == old.file, new.mark == old.mark) {
         (true, true, true) => Some(0),
         (true, true, false) => Some(1),
         (true, false, true) => Some(2),
-        (true, false, false) => is_unique(&new.reference).then_some(3),
+        (true, false, false) => {
+            (is_unique(&new.reference) || new.also.iter().any(|name| old.also.contains(name))).then_some(3)
+        }
         _ => (new.also.contains(&old.reference) || old.also.contains(&new.reference)).then_some(3),
     };
     all.iter().filter_map(|new| Some((rank(new)?, new))).min_by_key(|(rank, _)| *rank).map(|(_, new)| new)
@@ -1747,6 +1750,63 @@ mod tests {
         assert_eq!(got, ["a lantern one", "a lantern three and more words"]);
     }
 
+    fn claude(home: &Path, session: &str, text: &str) {
+        let path = home.join(".claude/projects/p").join(session).with_extension("jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let said = json!({"type": "user", "cwd": "/w/open", "timestamp": "2030-01-02T10:00:00.000Z",
+            "sessionId": session, "message": {"role": "user", "content": text}});
+        std::fs::write(path, format!("{said}\n")).unwrap();
+    }
+
+    /// Two databases have the same id, and both threads ran one session. This is one record,
+    /// with the text of the better one. Here the other one becomes better, as it also happens
+    /// by the order of the threads when both are equally good.
+    #[test]
+    fn a_record_of_two_threads_with_one_session_is_found_when_the_other_one_is_better() {
+        let long = "a lantern with many more words after it, so that it counts for less";
+        for is_first in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let first = t3(home, ".t3", &[["root", "a lantern one"]]);
+            let second = t3(home, "second", &[["root", "a lantern two and more words"]]);
+            claude(home, SESSION, &format!("{long}, in the session"));
+            let (db, now) = if is_first { (first, "a lantern two and more words") } else { (second, "a lantern one") };
+            let ask = json!({"version": 1, "search": {"queries": ["lantern"]}});
+            assert_eq!(texts(answer(home, ask, move || say(&db, "root", long))), [now]);
+        }
+    }
+
+    /// Nothing joins them, so an edit in one of them does not lose it or show the other one twice.
+    #[test]
+    fn two_threads_with_the_same_id_and_no_common_session_stay_two() {
+        let edited = "a lantern three and even some more words";
+        for is_first in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let first = t3(home, ".t3", &[["root", "a lantern one"]]);
+            let second = t3(home, "second", &[["root", "a lantern two and more"]]);
+            let (db, other) = if is_first { (first, "a lantern two and more") } else { (second, "a lantern one") };
+            let ask = json!({"version": 1, "search": {"queries": ["lantern"]}});
+            assert_eq!(texts(answer(home, ask, move || say(&db, "root", edited))), [other, edited]);
+        }
+    }
+
+    #[test]
+    fn a_record_is_found_again_only_by_a_name_that_joined_it() {
+        let with = |file: &str, mark: &str, also: &[&str]| Found {
+            file: file.into(),
+            mark: mark.into(),
+            ..found("t3code:t0", also, 0.5)
+        };
+        let old = with("/a", "1", &["opencode:s0"]);
+        let get = |all: &[Found]| again(all, &old).map(|new| new.mark.clone());
+        assert_eq!(get(&[with("/b", "2", &["opencode:s0"])]).as_deref(), Some("2"));
+        assert_eq!(get(&[with("/b", "2", &["opencode:s1"])]), None);
+        assert_eq!(get(&[with("/b", "2", &[])]), None);
+        // Its own file goes first.
+        assert_eq!(get(&[with("/b", "2", &["opencode:s0"]), with("/a", "3", &[])]).as_deref(), Some("3"));
+    }
+
     #[test]
     fn a_session_that_leaves_the_archive_before_the_last_check_is_not_shown_as_archived() {
         for is_archived in [true, false] {
@@ -1754,11 +1814,7 @@ mod tests {
             let home = home.path();
             let db = t3(home, ".t3", &[["t-1", "wool"]]);
             db.execute("update orchestration_v2_projection_threads set archived_at = '2030-01-03'", []).unwrap();
-            let path = home.join(".claude/projects/p").join(SESSION).with_extension("jsonl");
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let said = json!({"type": "user", "cwd": "/w/open", "timestamp": "2030-01-02T10:00:00.000Z",
-                "sessionId": SESSION, "message": {"role": "user", "content": "a lantern"}});
-            std::fs::write(path, format!("{said}\n")).unwrap();
+            claude(home, SESSION, "a lantern");
             let sql = "update orchestration_v2_projection_threads set archived_at = null where ?1";
             let ask = json!({"version": 1, "show": {"ref": format!("claude:{SESSION}")}});
             let got = answer(home, ask, move || assert!(db.execute(sql, [!is_archived]).is_ok()));
