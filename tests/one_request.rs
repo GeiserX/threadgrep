@@ -440,6 +440,25 @@ fn a_deleted_worktree_is_a_part_of_its_project() {
     assert_eq!(t.found(&["--exclude-file", &list]), 1);
 }
 
+/// The last check must see the project of the worktree too, or the session loses the title.
+#[test]
+fn a_session_keeps_the_title_of_its_thread_in_a_deleted_worktree() {
+    let t = trees();
+    t.db.execute("update orchestration_v2_projection_threads set title = 'velvet'", []).unwrap();
+    t.db.execute("update orchestration_v2_projection_messages set payload_json = '{\"text\":\"wool\"}'", []).unwrap();
+    let list = t.home.write("list.toml", RULE).display().to_string();
+    let search = json!({"version": 1, "search": {"queries": ["velvet"], "sources": ["claude"]}});
+    let show = json!({"version": 1, "show": {"ref": "claude:s1"}});
+    for more in [&["--exclude-file", &list][..], &["--strict"]] {
+        let args = [&["--only-under", &t.root], more].concat();
+        let ask = |ask: &Value| t.home.serve(&args, ask.to_string().as_bytes()).0;
+        let found = ask(&search);
+        assert_eq!(refs(&found), ["claude:s1"], "{more:?}: {found}");
+        assert_eq!(found["search"]["conversations"][0]["title"], "velvet", "{more:?}");
+        assert_eq!(ask(&show)["show"]["title"], "velvet", "{more:?}");
+    }
+}
+
 #[test]
 fn a_worktree_without_proof_stays_hidden() {
     let change = |what: &dyn Fn(&Trees)| {

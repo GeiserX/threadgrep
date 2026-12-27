@@ -935,6 +935,7 @@ impl<'a> Gate<'a> {
                 let mut link = ls.into_iter().rfind(|l| !l.deleted)?;
                 link.not_typed = not_typed;
                 link.title = link.title.filter(|t| !new_titles.contains(t));
+                link.folder = link.folder.map(|f| self.project(&f).cloned().unwrap_or(f));
                 if let Some(left) = outer_left.get(&link.outer) {
                     if matches!(left, Left::Some { title: false, .. }) {
                         link.title = None;
