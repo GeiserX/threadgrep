@@ -747,3 +747,30 @@ fn an_old_file_of_qwen_knows_a_compressed_session() {
         }
     }
 }
+
+/// Cline and Continue can write a second entry for a conversation. The last one says what
+/// is shown, and all of them count for the rules.
+#[test]
+fn the_last_entry_of_a_list_is_shown_and_all_count() {
+    let entry = |folder: &str, title: &str, day: &str| {
+        let day = format!("{day}T10:00:00.000Z");
+        json!({"id": TASK, "ts": 1, "cwdOnTaskInitialization": folder, "sessionId": "s1", "title": title, "dateCreated": day})
+    };
+    let all = json!([
+        entry("/w/first", "First", "2030-01-02"),
+        entry("/w/shut", "Cedar plan", "2030-01-03"),
+        entry("/w/last", "Last", "2030-01-04"),
+    ]);
+    let home = Home::new();
+    for (path, text) in cline_task(GOOD).into_iter().chain(continued(GOOD)) {
+        home.write(&path, text);
+    }
+    home.write(".cline/data/state/taskHistory.json", all.to_string());
+    home.write(".continue/sessions/sessions.json", all.to_string());
+    let found = home.json(&["lantern"]);
+    let of = |id: &str| found["conversations"].as_array().unwrap().iter().find(|c| c["ref"] == id).unwrap();
+    assert_eq!(of("cline:1893578400000")["folder"], "/w/last");
+    assert_eq!(of("continue:s1")["hits"][0]["time"], "2030-01-04T10:00:00.000Z");
+    assert!(!is_shown(&home, "folders = [\"/w/shut\"]\n", &[], "cline:1893578400000"));
+    assert!(!is_shown(&home, "titles = [\"*Cedar*\"]\n", &[], "continue:s1"));
+}

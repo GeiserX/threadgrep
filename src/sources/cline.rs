@@ -488,12 +488,14 @@ fn abouts(folder: &Path, id: &str, ctx: &Ctx) -> Vec<About> {
                 match item.and_then(|i| Some((json::string(i.id)?, About::from(&i)))) {
                     Some((id, about)) => {
                         let all = known.entry(id).or_default();
-                        all.about.insert(0, about);
+                        all.about.push(about);
                         all.raw.push(raw.get().to_owned());
                     }
                     None => whole = false,
                 }
             }
+            // The last entry of an id counts first.
+            known.values_mut().for_each(|all| all.about.reverse());
             (known, whole)
         });
         let Some((known, whole)) = known.as_deref() else { continue };
