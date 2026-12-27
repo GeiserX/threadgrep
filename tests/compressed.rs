@@ -666,6 +666,34 @@ fn an_older_state_of_a_conversation_of_a_custom_source_is_not_found() {
     }
 }
 
+/// An archive folder can read other files than the source. A newer copy that it does not read
+/// takes nothing away.
+#[test]
+fn a_copy_that_an_archive_does_not_read_takes_nothing_from_it() {
+    let said = |id: &str| json!({"id": id, "who": "me", "text": "a kettle"});
+    for (own, files, all) in [
+        ("", "files = [\"*.jsonl.gz\"]\n", &["notes:a", "notes:b"][..]),
+        ("", "files = [\"*.jsonl\", \"*.jsonl.gz\"]\n", &["notes:b"]),
+        ("", "", &["notes:b"]),
+        // The source itself reads only the compressed files, and the archive both.
+        ("files = [\"*.jsonl.gz\"]\n", "files = [\"*.jsonl*\"]\n", &["notes:b"]),
+    ] {
+        let home = Home::new();
+        home.config(&format!(
+            "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nroles = {{ user = [\"me\"] }}\nfields = {{ id = \"id\", role = \"who\", text = \"text\" }}\n{own}[[archives]]\npath = \"~/old\"\nsource = \"notes\"\n{files}"
+        ));
+        home.write("notes/other.txt", "");
+        home.write("old/f.jsonl.gz", gzip(lines(&[said("a"), said("b")]).as_bytes()));
+        // The newer state of the first one has another text.
+        home.write("old/f.jsonl", lines(&[json!({"id": "a", "who": "me", "text": "a teapot"})]));
+        let v = home.json(&["kettle"]);
+        let mut found: Vec<&str> =
+            v["conversations"].as_array().unwrap().iter().map(|c| c["ref"].as_str().unwrap()).collect();
+        found.sort();
+        assert_eq!(found, all, "{own}{files}: {v:#}");
+    }
+}
+
 /// The command must name the file that was found.
 #[test]
 fn two_spaces_in_a_path_stay_in_the_command() {

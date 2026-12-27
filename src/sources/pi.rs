@@ -473,6 +473,7 @@ mod tests {
             size: 0,
             changed: 0,
             pack: None,
+            files: [].into(),
         };
         assert!(Pi.may_hold(&unit("/r/mine.jsonl"), "own-id"));
         assert!(Pi.may_hold(&unit(NAME), "s1") && !Pi.may_hold(&unit(NAME), "s2"));

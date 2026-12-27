@@ -1574,8 +1574,15 @@ mod tests {
 
     #[test]
     fn a_file_is_skipped_only_when_its_messages_are_certainly_older() {
-        let unit =
-            |changed| Unit { path: "/x".into(), root: "/".into(), place: Place::Default, size: 1, changed, pack: None };
+        let unit = |changed| Unit {
+            path: "/x".into(),
+            root: "/".into(),
+            place: Place::Default,
+            size: 1,
+            changed,
+            pack: None,
+            files: [].into(),
+        };
         let since = 100 * time::DAY_MS;
         for adapter in sources::builtin() {
             let own = matches!(adapter.id(), "claude" | "codex" | "pi");

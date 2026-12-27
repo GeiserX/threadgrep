@@ -1352,6 +1352,7 @@ mod tests {
             size: 0,
             changed: 0,
             pack: None,
+            files: [].into(),
         };
         let session = unit("/r/sessions/s/s.messages.json");
         assert!(Cline.may_hold(&session, "s") && !Cline.may_hold(&session, "t") && !Cline.may_hold(&session, "ts"));
