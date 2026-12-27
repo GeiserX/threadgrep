@@ -157,7 +157,10 @@ impl Talk<'_> {
 
     fn user(&mut self, key: &str, when: Option<i64>, text: String) {
         match injected::typed(&text).map(|t| t.into_owned()) {
-            Some(typed) => self.say(key, when, Role::User, typed),
+            Some(typed) => {
+                self.say(key, when, Role::User, typed);
+                self.hide(key, when, Role::System, Some(injected::added(&text)));
+            }
             None => self.hide(key, when, Role::System, Some(text)),
         }
     }

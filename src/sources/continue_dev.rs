@@ -292,7 +292,10 @@ fn item(raw: &str, number: usize, when: &mut Option<i64>, ask: &Ask, out: &mut V
     let mut said = None;
     match &*role {
         "user" => match injected::typed(&text) {
-            Some(typed) => said = Some(Message::new(number, *when, Role::User, typed)),
+            Some(typed) => {
+                said = Some(Message::new(number, *when, Role::User, typed));
+                hide(Role::System, &injected::added(&text), *when);
+            }
             None => hide(Role::System, &text, *when),
         },
         // `cn` replaces a compacted conversation by its summary.

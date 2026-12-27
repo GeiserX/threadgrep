@@ -302,7 +302,10 @@ fn split(text: &str) -> (Option<String>, Vec<String>) {
         return (Some(format!("/skill:{name} {}", rest[end..].trim()).trim().to_owned()), added);
     }
     match injected::typed(rest) {
-        Some(typed) => (Some(typed.into_owned()), added),
+        Some(typed) => {
+            added.extend(Some(injected::added(rest)).filter(|t| !t.is_empty()));
+            (Some(typed.into_owned()), added)
+        }
         None => {
             added.push(rest.to_owned());
             (None, added)

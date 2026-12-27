@@ -453,7 +453,7 @@ fn text_of(content: Raw) -> Vec<String> {
 }
 
 fn item(p: &Payload, number: u64, when: Option<i64>, ask: &Ask, out: &mut Vec<Message>, known: &mut HashSet<String>) {
-    let mut hide = |role, text: String| {
+    let hide = |out: &mut Vec<Message>, role, text: String| {
         if ask.hidden && !text.trim().is_empty() {
             out.push(Message::new(number, when, role, text).hidden());
         }
@@ -477,22 +477,20 @@ fn item(p: &Payload, number: u64, when: Option<i64>, ask: &Ask, out: &mut Vec<Me
                         Some(typed) => {
                             known.insert(plain(&typed));
                             out.push(Message::new(number, when, Role::User, typed));
+                            hide(out, Role::System, injected::added(&text));
                         }
-                        None if ask.hidden && !text.trim().is_empty() => {
-                            out.push(Message::new(number, when, Role::System, text).hidden());
-                        }
-                        None => {}
+                        None => hide(out, Role::System, text),
                     }
                 }
             }
-            _ => hide(Role::System, text_of(p.content).join("\n")),
+            _ => hide(out, Role::System, text_of(p.content).join("\n")),
         },
-        Some("reasoning") => hide(Role::Assistant, text_of(p.summary).join("\n")),
+        Some("reasoning") => hide(out, Role::Assistant, text_of(p.summary).join("\n")),
         Some(_) if ask.hidden => {
             for raw in [p.arguments, p.input].into_iter().flatten() {
-                hide(Role::Tool, json::string(Some(raw)).unwrap_or_else(|| raw.get().to_owned()));
+                hide(out, Role::Tool, json::string(Some(raw)).unwrap_or_else(|| raw.get().to_owned()));
             }
-            hide(Role::Tool, text_of(p.output).join("\n"));
+            hide(out, Role::Tool, text_of(p.output).join("\n"));
         }
         _ => {}
     }

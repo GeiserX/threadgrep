@@ -71,6 +71,10 @@ fn tag_name(text: &str) -> Option<&str> {
 pub fn is_injected(text: &str) -> bool {
     let text = text.trim_start();
     if let Some(name) = tag_name(text) {
+        // Without its end, the tag is something the person wrote about.
+        if name == "system-reminder" && !text.contains(CLOSE) {
+            return false;
+        }
         // These two are also names in other people's XML.
         return TAGS.contains(&name)
             || text.starts_with("<permissions instructions>")
@@ -111,23 +115,32 @@ pub fn typed(text: &str) -> Option<Cow<'_, str>> {
     {
         return Some(Cow::Owned(command.to_owned()));
     }
-    const OPEN: &str = "<system-reminder>";
-    const CLOSE: &str = "</system-reminder>";
-    let text = if text.contains(OPEN) {
-        let mut out = String::with_capacity(text.len());
-        let mut rest = text;
-        while let Some(at) = rest.find(OPEN) {
-            // Without its end, the tag is something the person wrote about.
-            let Some(end) = rest[at..].find(CLOSE) else { break };
-            out.push_str(&rest[..at]);
-            rest = &rest[at + end + CLOSE.len()..];
-        }
-        out.push_str(rest);
-        Cow::Owned(out)
-    } else {
-        Cow::Borrowed(text)
-    };
+    let text = if text.contains(OPEN) { Cow::Owned(reminders(text).0) } else { Cow::Borrowed(text) };
     (!text.trim().is_empty() && !is_injected(&text)).then_some(text)
+}
+
+/// The reminder blocks that [`typed`] cuts out of what a person typed. Empty when there
+/// are none.
+pub fn added(text: &str) -> String {
+    if text.contains(OPEN) { reminders(text).1 } else { String::new() }
+}
+
+const OPEN: &str = "<system-reminder>";
+const CLOSE: &str = "</system-reminder>";
+
+/// The text without its reminder blocks, and these blocks.
+fn reminders(text: &str) -> (String, String) {
+    let (mut own, mut added) = (String::with_capacity(text.len()), String::new());
+    let mut rest = text;
+    while let Some(at) = rest.find(OPEN) {
+        // Without its end, the tag is something the person wrote about.
+        let Some(end) = rest[at..].find(CLOSE).map(|end| at + end + CLOSE.len()) else { break };
+        own.push_str(&rest[..at]);
+        added.push_str(&rest[at..end]);
+        rest = &rest[end..];
+    }
+    own.push_str(rest);
+    (own, added)
 }
 
 #[cfg(test)]
@@ -155,6 +168,7 @@ mod tests {
     fn what_a_person_wrote_stays() {
         for text in [
             "why does <system-reminder> show up",
+            "<system-reminder> why this lantern?",
             "<div>centre this</div>",
             "[T3 Code] is slow today",
             "[T3 Code: a title] fix this",
@@ -167,7 +181,10 @@ mod tests {
         ] {
             assert_eq!(typed(text).as_deref(), Some(text));
         }
-        assert_eq!(typed("a<system-reminder>x</system-reminder>b").as_deref(), Some("ab"));
+        let mixed = "a<system-reminder>x</system-reminder>b<system-reminder>y</system-reminder><system-reminder>";
+        assert_eq!(typed(mixed).as_deref(), Some("ab<system-reminder>"));
+        assert_eq!(added(mixed), "<system-reminder>x</system-reminder><system-reminder>y</system-reminder>");
+        assert_eq!(added("a<system-reminder>x"), "");
         assert_eq!(
             typed("<command-message>go</command-message>\n<command-name>/go</command-name>\n<command-args>fast</command-args>").as_deref(),
             Some("/go fast")

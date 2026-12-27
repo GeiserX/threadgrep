@@ -45,6 +45,7 @@ If you only search on your own computer, or let nobody else use `serve`, the lea
 - With `hidden_text = false`, a word that is only in tool text hides a conversation only from a caller who gets hidden messages.
 - Settings of Pi and Qwen Code that cannot be read are reported. Comments in them are allowed, and a compressed copy counts too. The same goes for a compressed list of projects of Crush.
 - A folder that is reached by a link and also in the usual way is read for both. Until now, some of its conversations could be missing. A circle of links no longer makes `serve` slow.
+- `--include-hidden` finds a reminder that a tool put into a typed message. A typed message that begins with `<system-reminder>`, without the closing tag, is no longer hidden.
 - A pipe with the name of a transcript is reported. Until now it was skipped without a word.
 - A session of Cline that continues an old task shows the messages from before, also when the folder of that task is there but empty.
 - A search in a large T3 Code database reads several threads at the same time.

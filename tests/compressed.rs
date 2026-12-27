@@ -679,3 +679,72 @@ fn two_spaces_in_a_path_stay_in_the_command() {
         assert!(run.out.contains(&command), "{args:?}: {}", run.out);
     }
 }
+
+/// A tool puts a reminder into what the person typed. The two are told apart in every tool,
+/// and hidden text has the reminder. Without its end, the tag is the person's own text.
+#[test]
+fn a_reminder_inside_a_typed_message_is_hidden_text() {
+    const MIXED: &str = "a cart<system-reminder>a lantern</system-reminder>";
+    const OPEN: &str = "<system-reminder> why this lantern?";
+    let mut wrong = Vec::new();
+    let mut judge = |home: &Home, name: &str, text: &str, has_reminders: bool| {
+        let (plain, all) = (home.run(&["lantern"]).out, home.run(&["--include-hidden", "lantern"]).out);
+        let (plain, all) = (plain.contains("lantern"), all.contains("a lantern"));
+        let good = if text == OPEN { plain } else { !plain && all == has_reminders };
+        if !good || !home.run(&["cart"]).out.contains("a cart") && text != OPEN {
+            wrong.push(format!("{name} {text}: {plain} {all}"));
+        }
+    };
+    for text in [MIXED, OPEN] {
+        for tool in TOOLS {
+            let home = Home::new();
+            home.write(tool.path, (tool.text)(text));
+            // These lists have only what a person typed.
+            judge(&home, tool.path, text, !tool.path.ends_with("logs.json"));
+        }
+        let home = Home::new();
+        home.config("[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nroles = { user = [\"me\"] }\nfields = { role = \"who\", text = \"text\" }\n");
+        home.write("notes/a.jsonl", lines(&[json!({"who": "me", "text": text})]));
+        judge(&home, "custom", text, true);
+
+        let home = Home::new();
+        let db = rusqlite::Connection::open(home.write(".local/share/crush/crush.db", "")).unwrap();
+        db.execute_batch(
+            "create table sessions(id text, parent_session_id text, title text, summary_message_id text);
+             create table messages(id text, session_id text, role text, parts text, created_at integer);
+             insert into sessions values('s1', null, 'Cart', null);",
+        )
+        .unwrap();
+        let parts = json!([{"type": "text", "data": {"text": text}}]).to_string();
+        db.execute("insert into messages values('m1', 's1', 'user', ?1, 1893578400)", [parts]).unwrap();
+        judge(&home, "crush", text, true);
+
+        let home = Home::new();
+        let at = ".local/share/opencode/storage";
+        home.write(
+            &format!("{at}/session/p/s1.json"),
+            json!({"id": "s1", "directory": "/w", "title": "x"}).to_string(),
+        );
+        home.write(&format!("{at}/message/s1/m1.json"), json!({"id": "m1", "role": "user"}).to_string());
+        home.write(&format!("{at}/part/m1/p1.json"), json!({"id": "p1", "type": "text", "text": text}).to_string());
+        judge(&home, "opencode", text, true);
+
+        let home = Home::new();
+        let thread = json!({"title": "x", "messages": [{"User": {"id": "u1", "content": [{"Text": text}]}}],
+            "updated_at": "2030-01-02T10:00:00Z", "version": "0.3.0"});
+        let file = home.write(".local/share/zed/threads/threads.db", "");
+        let db = rusqlite::Connection::open(file).unwrap();
+        db.execute_batch(
+            "create table threads(id text primary key, summary text not null, updated_at text not null,
+               data_type text not null, data blob not null);",
+        )
+        .unwrap();
+        db.execute(
+            "insert into threads values('z1', 'x', '2030-01-02T10:00:00+00:00', 'json', ?1)",
+            [thread.to_string()],
+        )
+        .unwrap();
+        judge(&home, "zed", text, true);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

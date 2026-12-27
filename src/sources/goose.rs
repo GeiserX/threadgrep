@@ -330,7 +330,10 @@ fn messages(
             out.push(Message::new(key, when, Role::Assistant, said));
         }
         "user" => match injected::typed(&said) {
-            Some(typed) => out.push(Message::new(key, when, Role::User, typed)),
+            Some(typed) => {
+                out.push(Message::new(key, when, Role::User, typed));
+                hidden.push((Role::System, injected::added(&said)));
+            }
             None => hidden.push((Role::System, said)),
         },
         _ => hidden.push((Role::System, said)),

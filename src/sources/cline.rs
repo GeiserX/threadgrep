@@ -857,6 +857,7 @@ impl Talk<'_> {
             && let Some(typed) = injected::typed(own)
         {
             self.say(key, when, Role::User, typed);
+            self.hide(key, when, Role::System, &injected::added(own));
         } else {
             self.hide(key, when, Role::System, text);
         }

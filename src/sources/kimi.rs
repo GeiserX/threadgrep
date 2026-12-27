@@ -531,7 +531,12 @@ fn user(parts: Vec<String>, when: Option<i64>, ask: &Ask, out: &mut Vec<Message>
             rest = text[end..].trim_start();
         }
         match injected::typed(rest).filter(|_| !added) {
-            Some(typed) => push(out, when, Role::User, false, typed.into_owned()),
+            Some(typed) => {
+                push(out, when, Role::User, false, typed.into_owned());
+                if ask.hidden {
+                    push(out, when, Role::System, true, injected::added(rest));
+                }
+            }
             None if ask.hidden => push(out, when, Role::System, true, rest.to_owned()),
             None => {}
         }

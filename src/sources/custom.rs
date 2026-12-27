@@ -105,17 +105,22 @@ impl CustomSource {
         Self { id: id.to_owned(), config: config.clone() }
     }
 
-    fn message(&self, key: String, when: Option<i64>, role: &str, text: String) -> Message {
+    /// The message, and after it what a tool put into the person's text.
+    fn messages(&self, key: String, when: Option<i64>, role: &str, text: String) -> Vec<Message> {
         let has = |names: &[String]| names.iter().any(|n| n == role);
+        let hidden = |text: String| Message::new(&key, when, Role::System, text).hidden();
         if has(&self.config.roles.user) {
             match injected::typed(&text) {
-                Some(typed) => Message::new(key, when, Role::User, typed),
-                None => Message::new(key, when, Role::System, text).hidden(),
+                Some(typed) => {
+                    let added = Some(injected::added(&text)).filter(|t| !t.is_empty());
+                    [Message::new(&key, when, Role::User, typed)].into_iter().chain(added.map(hidden)).collect()
+                }
+                None => vec![hidden(text)],
             }
         } else if has(&self.config.roles.assistant) {
-            Message::new(key, when, Role::Assistant, text)
+            vec![Message::new(key, when, Role::Assistant, text)]
         } else {
-            Message::new(key, when, Role::System, text).hidden()
+            vec![hidden(text)]
         }
     }
 
@@ -147,7 +152,7 @@ impl CustomSource {
                     return Some(());
                 };
                 let when = f.time.as_ref().and_then(|p| json::value_time(at(&v, p).first().copied()));
-                c.messages.push(self.message(number.to_string(), when, &role, text));
+                c.messages.extend(self.messages(number.to_string(), when, &role, text));
             }
             Some(())
         });
@@ -243,7 +248,7 @@ impl CustomSource {
                 Err(_) => crate::time::parse(&t),
             });
             if !text.trim().is_empty() {
-                c.messages.push(self.message(key, when, &role, text));
+                c.messages.extend(self.messages(key, when, &role, text));
             }
             Ok(!ctx.expired())
         });
