@@ -10,11 +10,12 @@ use crate::context::{Ctx, Lost};
 use crate::engine::{Engine, Job};
 use crate::exclude::{Exclusions, Left};
 use crate::facts::{Before, Facts};
-use crate::model::Conversation;
+use crate::model::{Conversation, Message};
 use crate::policy::Policy;
 use crate::protocol::{Code, Failure};
 use crate::sources::{self, Adapter, Ask, Configured, Link, Place, Unit};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,16 @@ use unicode_normalization::UnicodeNormalization;
 /// Fresh conversations and live link metadata read from one single-transaction
 /// check of a family per database.
 pub type FreshFamily = (Vec<(Job, Conversation, Left)>, HashMap<String, Link>);
+
+/// What one record said before the last check looked at anything that decides about it.
+#[derive(Default)]
+struct Early {
+    titles: HashSet<String>,
+    folders: HashSet<String>,
+    /// How often it had each message, by a hash of all that is shown of it except its name.
+    /// A tool that writes its file anew can move the lines, and with them the names.
+    messages: HashMap<u64, usize>,
+}
 
 /// What the survey learned about one record of a conversation.
 struct Record {
@@ -788,17 +799,32 @@ impl<'a> Gate<'a> {
 
     /// True if any job in `family` was checked via batched `hear_all` or any
     /// member of `family` has a link from a `drives_others` database (T3 Code),
-    /// so the family needs a final single-transaction check before showing.
+    /// so the family needs a final single-transaction check before showing. The same
+    /// goes for a database when something else is read for this family too.
     pub fn family_needs_fresh(&self, family: usize) -> bool {
         let told = self.told_jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let has_told = self.family_work(&[family]).iter().any(|(_, job, _)| told.contains(job));
+        let work = self.family_work(&[family]);
+        let has_told = work.iter().any(|(_, job, _)| told.contains(job));
+        let is_database = |job: usize| self.is_shared(self.jobs[job].0, &self.jobs[job].1);
+        let has_more = work.len() > 1 && work.iter().any(|(_, job, _)| is_database(*job));
         let has_link = self.names.get(&family).into_iter().flatten().any(|n| self.links.contains_key(n));
-        has_told || has_link
+        has_told || has_link || has_more
     }
 
     /// Re-checks every member of `family`, grouped by database, with `told = None`
     /// so every database checks all members of the family and reads all shown
     /// conversations and fresh link metadata in ONE single transaction.
+    ///
+    /// Several files and databases cannot be read at one moment, so every text is read first
+    /// ([`Self::early`]), and then everything once more. Only a text that is in both readings
+    /// is shown. This makes the transaction of the first T3 Code database a moment at which
+    /// all of it was true:
+    /// - A text of another file or database was there before this moment and after it. A rule
+    ///   that came before the text is seen at this moment or in the reading after it.
+    /// - A text of T3 Code is from this moment. The others passed the rules earlier in the
+    ///   request, and pass them again after it.
+    ///
+    /// No file times are needed. The limit is a record that changes twice within a request.
     ///
     /// Returns `None` if any job fails the check, if a previously-live link's
     /// outer thread disappeared or was deleted, or if the deadline passes.
@@ -815,10 +841,37 @@ impl<'a> Gate<'a> {
                 others.push((job, ids));
             }
         }
+        // The text of the first of these databases needs no reading before: it is from the same
+        // transaction as its rules, and everything else is read after it.
+        let hasher = RandomState::new();
+        let later = drivers.iter().skip(1).chain(&others);
+        let early: HashMap<usize, _> =
+            later.map(|(job, ids)| (*job, self.early((family, &files), *job, ids, &hasher))).collect();
         let mut out_convs: Vec<(Job, Conversation, Left)> = Vec::new();
         let mut fresh_links_vec: Vec<Link> = Vec::new();
         let mut outer_left: HashMap<String, Left> = HashMap::new();
+        let mut new_titles: HashSet<String> = HashSet::new();
+        let keep = |job: usize, mut c: Conversation, left: Left, out: &mut Vec<_>| {
+            if let Some(early) = early.get(&job) {
+                // The rules have seen what is left out here.
+                let Some(known) = early.get(&c.id) else { return };
+                let mut left = known.messages.clone();
+                c.messages.retain(|m| {
+                    let count = left.get_mut(&shown_hash(&hasher, m)).filter(|count| **count > 0);
+                    count.is_some_and(|count| {
+                        *count -= 1;
+                        true
+                    })
+                });
+                c.title = c.title.filter(|t| known.titles.contains(t));
+                c.folders.retain(|f| known.folders.contains(f));
+            }
+            out.push((self.jobs[job].clone(), c, left));
+        };
         for (job, ids) in drivers {
+            #[cfg(test)]
+            crate::engine::another_program_writes();
+            let before = fresh_links_vec.len();
             let ok = self.check_job_members(
                 (family, &files, &cancel),
                 job,
@@ -827,12 +880,19 @@ impl<'a> Gate<'a> {
                 None,
                 Some(&mut |c, left| {
                     outer_left.insert(c.key(), left);
-                    out_convs.push((self.jobs[job].clone(), c, left));
+                    keep(job, c, left, &mut out_convs);
                 }),
                 Some(&mut fresh_links_vec),
             );
             if !ok || self.was_stopped() {
                 return None;
+            }
+            // The session shows this title, also when its thread is not shown itself.
+            if let Some(early) = early.get(&job) {
+                let known = |l: &Link| l.outer.split_once(':').and_then(|(_, id)| early.get(id));
+                let titles = fresh_links_vec[before..].iter().filter_map(|l| Some((l.title.as_ref()?, known(l))));
+                let titles = titles.filter(|(title, known)| known.is_none_or(|k| !k.titles.contains(*title)));
+                new_titles.extend(titles.map(|(title, _)| title.clone()));
             }
         }
         // Fail closed if a previously-live link's outer thread disappeared or was
@@ -851,13 +911,15 @@ impl<'a> Gate<'a> {
             by_inner.entry(link.inner.clone()).or_default().push(link);
         }
         for (job, ids) in others {
+            #[cfg(test)]
+            crate::engine::another_program_writes();
             let ok = self.check_job_members(
                 (family, &files, &cancel),
                 job,
                 &ids,
                 None,
                 Some(&by_inner),
-                Some(&mut |c, left| out_convs.push((self.jobs[job].clone(), c, left))),
+                Some(&mut |c, left| keep(job, c, left, &mut out_convs)),
                 None,
             );
             if !ok || self.was_stopped() {
@@ -872,6 +934,7 @@ impl<'a> Gate<'a> {
                 let not_typed = sources::all_not_typed(ls.iter().chain(before));
                 let mut link = ls.into_iter().rfind(|l| !l.deleted)?;
                 link.not_typed = not_typed;
+                link.title = link.title.filter(|t| !new_titles.contains(t));
                 if let Some(left) = outer_left.get(&link.outer) {
                     if matches!(left, Left::Some { title: false, .. }) {
                         link.title = None;
@@ -884,6 +947,50 @@ impl<'a> Gate<'a> {
             })
             .collect();
         Some((out_convs, live))
+    }
+
+    /// What this job says about these conversations, by id. It decides nothing, so it does
+    /// not look for the words of the list.
+    fn early(
+        &self,
+        (family, files): (usize, &Arc<HashSet<PathBuf>>),
+        job: usize,
+        ids: &[&str],
+        hasher: &RandomState,
+    ) -> HashMap<String, Early> {
+        let mut all: HashMap<String, Early> = HashMap::new();
+        // Nothing of this family is shown from a file that the survey found nothing in.
+        let ids: Vec<&str> = ids.iter().copied().filter(|id| self.is_member(family, job, id)).collect();
+        if ids.is_empty() {
+            return all;
+        }
+        #[cfg(test)]
+        crate::engine::another_program_writes();
+        let (source, unit) = &self.jobs[job];
+        let mut ctx = self.quiet.quiet(None);
+        ctx.checked = files.clone();
+        let mut take = |mut c: Conversation| {
+            self.add_projects(&mut c);
+            let known = all.entry(c.id).or_default();
+            known.titles.extend(c.title);
+            known.folders.extend(c.folders);
+            for m in &c.messages {
+                *known.messages.entry(shown_hash(hasher, m)).or_default() += 1;
+            }
+        };
+        sources::read_family(&*self.all[*source].adapter, unit, &ids, &self.ask(), &ctx, &mut take, &mut vec![]);
+        all
+    }
+
+    /// What a check reads.
+    fn ask(&self) -> Ask {
+        Ask {
+            // With `hidden_text = false`, the owner does not want it to count.
+            hidden: self.shows_hidden || self.policy.strict || self.list.as_ref().is_none_or(|l| l.needs_hidden_text()),
+            subagents: true,
+            old_titles: self.list.as_ref().is_some_and(|l| l.needs_old_titles()),
+            ..Ask::default()
+        }
     }
 
     /// A database can have something about a conversation whose record is in another
@@ -988,13 +1095,7 @@ impl<'a> Gate<'a> {
                 ctx.absorb(told, Some(id));
             }
         }
-        let ask = Ask {
-            // With `hidden_text = false`, the owner does not want it to count.
-            hidden: self.shows_hidden || self.policy.strict || self.list.as_ref().is_none_or(|l| l.needs_hidden_text()),
-            subagents: true,
-            old_titles: self.list.as_ref().is_some_and(|l| l.needs_old_titles()),
-            ..Ask::default()
-        };
+        let ask = self.ask();
         let wanted: HashSet<&str> = ids.iter().copied().collect();
         let mut found = Vec::new();
         let mut links_out = Vec::new();
@@ -1100,6 +1201,10 @@ impl<'a> Gate<'a> {
         }
         true
     }
+}
+
+fn shown_hash(hasher: &RandomState, m: &Message) -> u64 {
+    hasher.hash_one((m.role as u8, m.time, m.hidden, m.sidechain, &m.text))
 }
 
 /// The names that differ only in how their accents are stored. They are one name.

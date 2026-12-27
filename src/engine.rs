@@ -1554,7 +1554,7 @@ fn is_unique(reference: &str) -> bool {
 /// The last check, which gives the text that is shown.
 fn read_again(gate: &Gate, family: usize) -> Option<FreshFamily> {
     #[cfg(test)]
-    tests::another_program_writes();
+    another_program_writes();
     gate.check_family_fresh(family)
 }
 
@@ -1671,19 +1671,32 @@ pub fn join_hosts<T>(mut all: Vec<T>, found: impl Fn(&T) -> (&Found, bool)) -> V
 }
 
 #[cfg(test)]
+pub use tests::another_program_writes;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::Connection;
     use serde_json::json;
     use std::cell::RefCell;
 
+    type Write = Box<dyn FnOnce()>;
+
     thread_local! {
-        static WRITE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::default();
+        static WRITE: RefCell<Option<(usize, Write)>> = RefCell::default();
     }
 
-    /// Does once what a test wants between the search and the last check.
-    pub(super) fn another_program_writes() {
-        if let Some(write) = WRITE.take() {
+    /// Does once what a test wants before the last check, or before one of its readings.
+    pub fn another_program_writes() {
+        let now = WRITE.with_borrow_mut(|write| match write {
+            Some((0, _)) => write.take(),
+            Some((later, _)) => {
+                *later -= 1;
+                None
+            }
+            None => None,
+        });
+        if let Some((_, write)) = now {
             write();
         }
     }
@@ -1727,6 +1740,17 @@ mod tests {
 
     /// The answer when another program writes before the last check.
     fn answer(home: &Path, ask: serde_json::Value, write: impl FnOnce() + 'static) -> crate::protocol::Response {
+        answer_at(0, home, ask, write).expect("there was no last check")
+    }
+
+    /// The same when it writes before this reading of the last check. `None` when there are
+    /// fewer.
+    fn answer_at(
+        reading: usize,
+        home: &Path,
+        ask: serde_json::Value,
+        write: impl FnOnce() + 'static,
+    ) -> Option<crate::protocol::Response> {
         let mut settings = Settings::default();
         settings.search.threads = 1;
         let list = home.join("list.toml");
@@ -1739,13 +1763,19 @@ mod tests {
             ..Default::default()
         };
         settings.sources.insert("t3code".into(), more);
+        let roots = ["crush-1", "crush-2"].map(|f| home.join(f)).into_iter().filter(|f| f.exists());
+        let roots: Vec<_> = roots.map(|f| f.display().to_string()).collect();
+        if !roots.is_empty() {
+            settings
+                .sources
+                .insert("crush".into(), crate::config::Source { enabled: true, roots, ..Default::default() });
+        }
         settings.serve.hidden = false;
         let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
         let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
-        WRITE.set(Some(Box::new(write)));
+        WRITE.set(Some((reading, Box::new(write))));
         let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
-        assert!(WRITE.take().is_none(), "there was no last check: {answer:?}");
-        answer
+        WRITE.take().is_none().then_some(answer)
     }
 
     fn texts(answer: crate::protocol::Response) -> Vec<String> {
@@ -1872,6 +1902,242 @@ mod tests {
             let got = format!("{:?}", answer(home, ask, write));
             assert!(got.contains("typed lantern"), "{got}");
             assert!(!got.contains("a lantern"), "database {knows}, new: {is_new}, show: {is_show}: {got}");
+        }
+    }
+
+    const OPENCODE: &str = r#"create table session(id text primary key, project_id text, parent_id text, slug text,
+            directory text, title text, version text, time_created integer, time_updated integer, time_archived integer);
+        create table message(id text primary key, session_id text, time_created integer, time_updated integer, data text);
+        create table part(id text primary key, message_id text, session_id text, time_created integer,
+            time_updated integer, data text);
+        insert into session values('s1', 'global', null, 'x', '/w/open', 'cart', '1', 1, 1, null);
+        insert into message values('m1', 's1', 1, 1, '{"role":"user","time":{"created":1}}');
+        insert into part values('p1', 'm1', 's1', 1, 1, '{"type":"text","text":"a lantern"}');"#;
+    const OPENCODE_TURN: &str = r#"insert into message values('m2', 's1', 2, 2, '{"role":"user","time":{"created":2}}');
+        insert into part values('p2', 'm2', 's1', 2, 2, '{"type":"text","text":"TEXT"}');"#;
+    const CRUSH: &str = r#"create table sessions(id text primary key, parent_session_id text, title text not null,
+            message_count integer not null default 0, updated_at integer not null, created_at integer not null);
+        create table messages(id text primary key, session_id text not null, role text not null,
+            parts text not null default '[]', model text, created_at integer not null, updated_at integer not null,
+            finished_at integer);
+        insert into sessions values('s1', null, 'cart', 1, 1, 1);
+        insert into messages values('m1', 's1', 'user', '[{"type":"text","data":{"text":"a lantern"}}]', null, 1, 1, null);"#;
+    const CRUSH_TURN: &str = r#"insert into messages
+        values('m2', 's1', 'user', '[{"type":"text","data":{"text":"TEXT"}}]', null, 2, 2, null);"#;
+
+    fn database(home: &Path, path: &str, schema: &str) -> Connection {
+        let path = home.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(schema).unwrap();
+        db
+    }
+
+    /// Another program puts the word into one record and then writes a new turn into another
+    /// one. No state has both the turn and a rule that allows it, so nobody may see it,
+    /// whatever was read in between.
+    #[test]
+    fn a_turn_after_the_word_is_never_shown() {
+        let mut wrong = Vec::new();
+        let second = SESSION.replace("001", "002");
+        let line = |session: &str, text: &str, more: serde_json::Value| {
+            let mut said = json!({"type": "user", "cwd": "/w/open", "timestamp": "2030-01-02T10:00:00.000Z",
+                "sessionId": session, "message": {"role": "user", "content": text}});
+            said.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            format!("{said}\n")
+        };
+        let cases = [
+            "title",
+            "word",
+            "injected",
+            "fork",
+            "database 1",
+            "database 2",
+            "empty",
+            "thread",
+            "opencode",
+            "crush 1",
+            "crush 2",
+        ];
+        for (case, is_show) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
+            let mut readings = 0;
+            loop {
+                let home = tempfile::tempdir().unwrap();
+                let home = home.path();
+                let project = home.join(".claude/projects/p");
+                let file = project.join(SESSION).with_extension("jsonl");
+                let add = |path: &Path, text: String| {
+                    use std::io::Write;
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    let mut file = std::fs::File::options().create(true).append(true).open(path).unwrap();
+                    file.write_all(text.as_bytes()).unwrap();
+                };
+                add(&file, line(SESSION, "a lantern", json!({})));
+                let has_t3 = !case.starts_with("crush");
+                let mut dbs = Vec::new();
+                if has_t3 {
+                    let threads = [["root", "a lantern"], ["fork", "a lantern"]];
+                    dbs.push(t3(home, ".t3", &threads[..if case == "fork" { 2 } else { 1 }]));
+                    if case.starts_with("database") || case == "empty" {
+                        dbs.push(t3(home, "second", &[["other", "a lantern"]]));
+                    }
+                    // This thread has no message, so only the session shows its title.
+                    if case == "empty" {
+                        dbs[1].execute("delete from orchestration_v2_projection_messages", []).unwrap();
+                    }
+                }
+                if case == "opencode" {
+                    let native = json!({"nativeThreadRef": {"nativeId": "s1"}}).to_string();
+                    let sql = "update orchestration_v2_projection_provider_threads
+                         set driver = 'opencode', payload_json = ?1";
+                    dbs[0].execute(sql, [native]).unwrap();
+                    dbs.push(database(home, ".local/share/opencode/opencode.db", OPENCODE));
+                } else if case.starts_with("crush") {
+                    dbs.extend(["crush-1", "crush-2"].map(|f| database(home, &format!("{f}/crush.db"), CRUSH)));
+                }
+                if case == "fork" {
+                    let sql =
+                        "update orchestration_v2_projection_threads set payload_json = ?1 where thread_id = 'fork'";
+                    dbs[0].execute(sql, [json!({"forkedFrom": {"threadId": "root"}}).to_string()]).unwrap();
+                    add(&project.join(&second).with_extension("jsonl"), line(&second, "a lantern", json!({})));
+                }
+                let name = match case {
+                    "database 1" => "t3code:other".to_owned(),
+                    "database 2" | "thread" => "t3code:root".to_owned(),
+                    "fork" => format!("claude:{second}"),
+                    "opencode" => "opencode:s1".to_owned(),
+                    "crush 1" | "crush 2" => "crush:s1".to_owned(),
+                    _ => format!("claude:{SESSION}"),
+                };
+                let new = "a lantern that is late";
+                let write = {
+                    let (second, project, file) = (second.clone(), project.clone(), file.clone());
+                    move || {
+                        let late = |db: &Connection, id: &str| {
+                            let sql = "insert into orchestration_v2_projection_messages
+                                 values('late', ?1, 'user', '2030-01-02T10:00:01Z', ?2)";
+                            db.execute(sql, [id, &json!({"text": new}).to_string()]).unwrap();
+                        };
+                        match case {
+                            "title" => {
+                                let sql = "update orchestration_v2_projection_threads set title = 'Juniper Bay'";
+                                dbs[0].execute(sql, []).unwrap();
+                            }
+                            "word" | "fork" | "database 1" | "empty" | "opencode" => {
+                                say(&dbs[0], "root", "Juniper Bay")
+                            }
+                            "database 2" => say(&dbs[1], "other", "Juniper Bay"),
+                            "injected" => inject(&dbs[0], new),
+                            "crush 1" => dbs[0].execute_batch(&CRUSH_TURN.replace("TEXT", "Juniper Bay")).unwrap(),
+                            "crush 2" => dbs[1].execute_batch(&CRUSH_TURN.replace("TEXT", "Juniper Bay")).unwrap(),
+                            _ => add(&file, line(SESSION, "Juniper Bay", json!({}))),
+                        }
+                        match case {
+                            "database 1" => late(&dbs[1], "other"),
+                            "opencode" => dbs[1].execute_batch(&OPENCODE_TURN.replace("TEXT", new)).unwrap(),
+                            "crush 1" => dbs[1].execute_batch(&CRUSH_TURN.replace("TEXT", new)).unwrap(),
+                            "crush 2" => dbs[0].execute_batch(&CRUSH_TURN.replace("TEXT", new)).unwrap(),
+                            "empty" => {
+                                let sql = "update orchestration_v2_projection_threads set title = ?1";
+                                dbs[1].execute(sql, [new]).unwrap();
+                            }
+                            "database 2" | "thread" => late(&dbs[0], "root"),
+                            "fork" => {
+                                add(&project.join(&second).with_extension("jsonl"), line(&second, new, json!({})))
+                            }
+                            _ => add(&file, line(SESSION, new, json!({}))),
+                        }
+                    }
+                };
+                let ask = if is_show {
+                    json!({"version": 1, "show": {"ref": name, "before": 9, "after": 9}})
+                } else {
+                    json!({"version": 1, "search": {"queries": ["lantern"], "subagents": true, "hits": 9}})
+                };
+                let Some(got) = answer_at(readings, home, ask, write) else { break };
+                let got = format!("{got:?}");
+                if got.contains(new) {
+                    wrong.push(format!("{case}, show: {is_show}, before reading {readings}"));
+                }
+                readings += 1;
+            }
+            // Before the check, each text, and then each rule.
+            assert!(readings >= 4, "{case}: {readings}");
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// What another program writes into the session after its text was read for the first
+    /// time does not change the answer: no count, order, time, mark, title or folder.
+    #[test]
+    fn what_arrives_after_the_first_reading_changes_nothing_in_the_answer() {
+        let line = |second: u8, text: &str, folder: &str| {
+            let said = json!({"type": "user", "cwd": folder, "timestamp": format!("2030-01-02T10:00:{second:02}.000Z"),
+                "sessionId": SESSION, "message": {"role": "user", "content": text}});
+            format!("{said}\n")
+        };
+        let old = [line(1, "a lantern", "/w/open"), line(2, "wool", "/w/open"), line(3, "a lantern", "/w/open")];
+        let title = json!({"type": "custom-title", "sessionId": SESSION, "customTitle": "velvet"});
+        let cases = [
+            ("new", format!("{}{}", old.concat(), line(9, "lantern", "/w/open"))),
+            ("the same again", format!("{0}{1}{1}", old.concat(), old[2])),
+            ("moved", format!("{}\n{}{title}\n", line(0, "lantern", "/w/velvet"), old.concat())),
+            ("title and folder", format!("{}{title}\n{}", old.concat(), line(9, "lantern", "/w/velvet"))),
+            ("gone for a moment", old.concat()),
+        ];
+        let asks = [
+            json!({"version": 1, "search": {"queries": ["lantern"], "hits": 1}}),
+            json!({"version": 1, "search": {"queries": ["lantern"], "hits": 9}}),
+            json!({"version": 1, "show": {"ref": format!("claude:{SESSION}"), "before": 9, "after": 9}}),
+        ];
+        // The names of the messages are those of the last reading.
+        let without_names = |mut answer: crate::protocol::Response| {
+            answer.search.iter_mut().flat_map(|s| &mut s.conversations).flat_map(|c| &mut c.hits).for_each(|hit| {
+                hit.reference = String::new();
+            });
+            answer.show.iter_mut().flat_map(|s| &mut s.messages).for_each(|m| m.message = String::new());
+            serde_json::to_string(&answer).unwrap()
+        };
+        for ((case, new), ask) in cases.iter().flat_map(|case| asks.iter().map(move |ask| (case, ask))) {
+            let get = |reading: usize| {
+                let home = tempfile::tempdir().unwrap();
+                let db = t3(home.path(), ".t3", &[["root", "wool"]]);
+                let file = home.path().join(".claude/projects/p").join(SESSION).with_extension("jsonl");
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, old.concat()).unwrap();
+                let (new, is_gone) = (new.clone(), *case == "gone for a moment");
+                let write = move || {
+                    let _db = db;
+                    if is_gone {
+                        std::fs::write(&file, "").unwrap();
+                        WRITE.set(Some((0, Box::new(move || std::fs::write(&file, new).unwrap()))));
+                    } else {
+                        std::fs::write(&file, new).unwrap();
+                    }
+                };
+                let base = home.path().display().to_string();
+                Some(without_names(answer_at(reading, home.path(), ask.clone(), write)?).replace(&base, ""))
+            };
+            // Before reading 1 the first text is read, then T3 Code (2), then the file again (3).
+            assert!(get(4).is_none(), "{case}: there are more readings");
+            if *case == "gone for a moment" {
+                let got = get(1).unwrap();
+                assert!(!got.contains("a lantern"), "a text that the first reading did not see: {got}");
+                continue;
+            }
+            let quiet = {
+                let home = tempfile::tempdir().unwrap();
+                let _db = t3(home.path(), ".t3", &[["root", "wool"]]);
+                let file = home.path().join(".claude/projects/p").join(SESSION).with_extension("jsonl");
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, old.concat()).unwrap();
+                without_names(answer(home.path(), ask.clone(), || ()))
+            };
+            assert!(quiet.contains("a lantern"), "{quiet}");
+            for reading in [2, 3] {
+                assert_eq!(get(reading).unwrap(), quiet, "{case}, before reading {reading}: {ask}");
+            }
+            assert_ne!(get(1).unwrap(), quiet, "{case}: the control, it is there in both readings: {ask}");
         }
     }
 
