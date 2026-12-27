@@ -782,6 +782,74 @@ fn a_folder_in_a_compressed_copy_of_a_message_counts() {
     assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join("\n"));
 }
 
+/// What only a compressed copy of a message says about the folder can hide a conversation. It
+/// allows nothing, and it is not the folder that is shown.
+#[test]
+fn a_folder_that_only_a_compressed_copy_has_allows_nothing() {
+    let mut wrong = vec![];
+    for is_first in [false, true] {
+        for end in [".zst", ".gz"] {
+            let home = Home::new();
+            let folder = |name: &str| {
+                home.write(&format!("{name}/a"), "");
+                home.path(name).canonicalize().unwrap().display().to_string()
+            };
+            let (open, more, shut) = (folder("open"), folder("open/more"), folder("shut"));
+            home.config("[sources.t3code]\nenabled = false\n");
+            let list = home.write("list.toml", format!("folders = [\"{shut}\"]\n")).display().to_string();
+            for (path, bytes) in opencode_files(&open, SAID, is_first) {
+                let mut v: Value = serde_json::from_slice(&bytes).unwrap();
+                v.as_object_mut().unwrap().remove("directory");
+                home.write(&path, v.to_string());
+            }
+            let files = opencode_files(&open, SAID, is_first);
+            let (path, bytes) = files.iter().find(|(path, _)| path.contains("/message/")).unwrap();
+            let message = |folder: Option<&String>| {
+                let mut v: Value = serde_json::from_slice(bytes).unwrap();
+                folder.into_iter().for_each(|f| v["path"] = json!({"cwd": f}));
+                v.to_string().into_bytes()
+            };
+            for (plain, copy, is_shown) in [
+                (None, &open, false),
+                (None, &shut, false),
+                (Some(&open), &open, true),
+                (Some(&open), &more, true),
+                (Some(&open), &shut, false),
+                (Some(&shut), &open, false),
+            ] {
+                home.write(path, message(plain));
+                let copy = message(Some(copy));
+                let packed = if end == ".gz" { gzip(&copy) } else { zstd::encode_all(&copy[..], 3).unwrap() };
+                home.write(&format!("{path}{end}"), packed);
+                let all = home.json(&["lantern"]);
+                let own = &all["conversations"][0];
+                if own["ref"] != "opencode:s1" || own["folder"].as_str() != plain.map(String::as_str) {
+                    wrong.push(format!("{is_first} {end} {plain:?}: {own}"));
+                }
+                for args in [
+                    &["--exclude-file", &list][..],
+                    &["--only-under", &open],
+                    &["--strict"],
+                    &["--only-under", &open, "--strict"],
+                ] {
+                    // Strict mode alone forbids no folder. It only wants to know it.
+                    let is_shown = is_shown || args == ["--strict"] && plain.is_some();
+                    for ask in [
+                        json!({"version": 1, "search": {"queries": ["lantern"]}}),
+                        json!({"version": 1, "show": {"ref": "opencode:s1"}}),
+                    ] {
+                        let (v, _) = home.serve(args, ask.to_string().as_bytes());
+                        if v.to_string().contains(SAID) != is_shown {
+                            wrong.push(format!("{is_first} {end} {plain:?} {is_shown} {args:?} {ask}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join("\n"));
+}
+
 /// Somebody compressed the session file, or all files, and removed the plain ones or not.
 /// A row in the database without messages neither hides the conversation nor stands beside it.
 #[test]
