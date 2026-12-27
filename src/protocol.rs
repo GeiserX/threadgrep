@@ -223,6 +223,9 @@ pub struct Found {
     /// The file or database of this record. It never leaves this computer.
     #[serde(skip)]
     pub file: std::path::PathBuf,
+    /// The time of the newest message and the number of the source, for the order.
+    #[serde(skip)]
+    pub newest: (i64, usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

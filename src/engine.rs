@@ -758,6 +758,8 @@ impl Engine<'_> {
             return Err(Failure::new(Code::Broken, LATE));
         }
         found = verified;
+        // The text of some can have changed, and their scores with it.
+        found.sort_by(|a, b| best_first((a.score, a.newest, &a.reference), (b.score, b.newest, &b.reference)));
         name_apart(&mut found, &marks);
         let warnings = self.warnings();
         if !self.policy.totals {
@@ -1434,6 +1436,12 @@ fn weights(messages: u64, exact: &[u64], near: &[u64], s: &Scoring) -> Vec<(f64,
     both.map(|(&e, &n)| if e == 0 && n > 0 { (weigh(n), weigh(n) * s.typo_weight) } else { (weigh(e), 0.0) }).collect()
 }
 
+/// The order of an answer: by score, then the newest, then by source and by id.
+fn best_first(a: (f64, (i64, usize), &str), b: (f64, (i64, usize), &str)) -> std::cmp::Ordering {
+    let ((x, (latest_a, source_a), id_a), (y, (latest_b, source_b), id_b)) = (a, b);
+    y.total_cmp(&x).then(latest_b.cmp(&latest_a)).then(source_a.cmp(&source_b)).then_with(|| id_a.cmp(id_b))
+}
+
 fn score(
     talks: Vec<Talk>,
     matcher: &Matcher,
@@ -1455,11 +1463,8 @@ fn score(
         })
         .collect();
     scored.sort_by(|(a, x), (b, y)| {
-        y.score
-            .total_cmp(&x.score)
-            .then(b.head.latest.cmp(&a.head.latest))
-            .then(a.head.source.cmp(&b.head.source))
-            .then_with(|| a.head.id.cmp(&b.head.id))
+        let place = |t: &Talk| (t.head.latest, t.head.source);
+        best_first((x.score, place(a), &a.head.id), (y.score, place(b), &b.head.id))
     });
     let found = scored.into_iter().map(|(talk, scored)| {
         let Talk { head, mut matches, .. } = talk;
@@ -1483,6 +1488,7 @@ fn score(
             also: head.keys.into_iter().skip(1).collect(),
             mark: head.mark,
             file: head.file,
+            newest: (head.latest, head.source),
             reference,
             source: head.source_id,
             title: head.title,
@@ -1708,9 +1714,10 @@ mod tests {
         let list = home.join("list.toml");
         std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
         settings.serve.exclude_file = list.display().to_string();
+        let second = home.join("second");
         let more = crate::config::Source {
             enabled: true,
-            roots: vec![home.join("second").display().to_string()],
+            roots: second.exists().then(|| second.display().to_string()).into_iter().collect(),
             ..Default::default()
         };
         settings.sources.insert("t3code".into(), more);
@@ -1718,13 +1725,12 @@ mod tests {
         let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
         WRITE.set(Some(Box::new(write)));
         let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
-        assert!(WRITE.take().is_none(), "there was no last check");
+        assert!(WRITE.take().is_none(), "there was no last check: {answer:?}");
         answer
     }
 
     fn texts(answer: crate::protocol::Response) -> Vec<String> {
         let all = answer.search.unwrap().conversations;
-        assert!(all.is_sorted_by(|a, b| a.score >= b.score), "{all:#?}");
         all.into_iter().map(|f| f.hits[0].text.clone()).collect()
     }
 
@@ -1737,6 +1743,26 @@ mod tests {
         let ask = json!({"version": 1, "search": {"queries": ["lantern"]}});
         let got = texts(answer(home, ask, move || say(&second, "root", "a lantern three and more words")));
         assert_eq!(got, ["a lantern one", "a lantern three and more words"]);
+    }
+
+    #[test]
+    fn what_changed_before_the_last_check_is_put_in_order_again() {
+        let ask = || json!({"version": 1, "search": {"queries": ["lantern"]}});
+        let long = "a lantern one with many more words after it, so that it counts for less";
+        let first = [["t-1", "a lantern one"], ["t-2", "a lantern two"]];
+        let home = tempfile::tempdir().unwrap();
+        let db = t3(home.path(), ".t3", &first);
+        assert_eq!(texts(answer(home.path(), ask(), || ())), ["a lantern one", "a lantern two"]);
+        let got = texts(answer(home.path(), ask(), move || say(&db, "t-1", long)));
+        assert_eq!(got, ["a lantern two", long]);
+
+        // With the same score, the newest comes first.
+        let home = tempfile::tempdir().unwrap();
+        let db = t3(home.path(), ".t3", &first);
+        let sql = "update orchestration_v2_projection_messages set created_at = '2030-01-03T10:00:00Z'
+             where thread_id = 't-2'";
+        let got = texts(answer(home.path(), ask(), move || assert_eq!(db.execute(sql, []).unwrap(), 1)));
+        assert_eq!(got, ["a lantern two", "a lantern one"]);
     }
 
     fn found(reference: &str, also: &[&str], score: f64) -> Found {
