@@ -854,7 +854,8 @@ impl<'a> Gate<'a> {
         let mut out_convs: Vec<(Job, Conversation, Left)> = Vec::new();
         let mut fresh_links_vec: Vec<Link> = Vec::new();
         let mut outer_left: HashMap<String, Left> = HashMap::new();
-        let mut new_titles: HashSet<String> = HashSet::new();
+        // With the session and its thread: another one can have the same title for long.
+        let mut new_titles: HashSet<[String; 3]> = HashSet::new();
         let keep = |job: usize, mut c: Conversation, left: Left, is_shown: bool, out: &mut Vec<_>| {
             if !is_shown {
                 return;
@@ -908,9 +909,12 @@ impl<'a> Gate<'a> {
             // The session shows this title, also when its thread is not shown itself.
             if let Some(early) = early.get(&job) {
                 let known = |l: &Link| l.outer.split_once(':').and_then(|(_, id)| early.get(id));
-                let titles = fresh_links_vec[before..].iter().filter_map(|l| Some((l.title.as_ref()?, known(l))));
-                let titles = titles.filter(|(title, known)| known.is_none_or(|k| !k.titles.contains(*title)));
-                new_titles.extend(titles.map(|(title, _)| title.clone()));
+                for l in &fresh_links_vec[before..] {
+                    let Some(title) = &l.title else { continue };
+                    if known(l).is_none_or(|k| !k.titles.contains(title)) {
+                        new_titles.insert([l.inner.clone(), l.outer.clone(), title.clone()]);
+                    }
+                }
             }
         }
         // Fail closed if a previously-live link's outer thread disappeared or was
@@ -952,7 +956,7 @@ impl<'a> Gate<'a> {
                 let not_typed = sources::all_not_typed(ls.iter().chain(before));
                 let mut link = ls.into_iter().rfind(|l| !l.deleted)?;
                 link.not_typed = not_typed;
-                link.title = link.title.filter(|t| !new_titles.contains(t));
+                link.title = link.title.filter(|t| !new_titles.contains(&[k.clone(), link.outer.clone(), t.clone()]));
                 link.folder = link.folder.map(|f| self.project(&f).cloned().unwrap_or(f));
                 if let Some(left) = outer_left.get(&link.outer) {
                     if matches!(left, Left::Some { title: false, .. }) {
