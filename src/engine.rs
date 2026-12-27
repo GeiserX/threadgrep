@@ -4,7 +4,7 @@
 use crate::config::{Archived, Scoring, Settings};
 use crate::context::{Ctx, Warning};
 use crate::exclude::Left;
-use crate::gate::{FreshFamily, Gate};
+use crate::gate::Gate;
 use crate::model::{Conversation, Message, Resume, Role};
 use crate::policy::{Policy, Refusal};
 use crate::protocol::{
@@ -701,8 +701,20 @@ impl Engine<'_> {
                 to_refresh.push(family);
             }
         }
-        let mut fresh_results: HashMap<usize, Option<FreshFamily>> = if to_refresh.len() <= 1 || self.threads() <= 1 {
-            to_refresh.into_iter().map(|fam| (fam, gate.check_family_fresh(fam))).collect()
+        // Only what the answer needs is kept. The whole texts of a family are gone before
+        // the same thread reads the next one.
+        let refresh = |family: usize| -> Option<Vec<Found>> {
+            let (convs, raw_links) = gate.check_family_fresh(family)?;
+            let fresh_links = self.allowed(raw_links);
+            let fresh_filter = self.filter(request, &fresh_links, &all, false);
+            let mut part = Part::new(matcher, kept());
+            for ((source, unit), c, left) in convs {
+                fresh_filter.take(source, &unit, c, left, matcher, &mut part);
+            }
+            Some(score(part.talks, matcher, request, USUAL_SIZE, &exact, &near, sample))
+        };
+        let fresh: HashMap<usize, Option<Vec<Found>>> = if to_refresh.len() <= 1 || self.threads() <= 1 {
+            to_refresh.into_iter().map(|fam| (fam, refresh(fam))).collect()
         } else {
             let next = AtomicUsize::new(0);
             let out = Mutex::new(HashMap::with_capacity(to_refresh.len()));
@@ -711,7 +723,7 @@ impl Engine<'_> {
                     scope.spawn(|| {
                         while !self.ctx.expired() && !gate.was_stopped() {
                             let Some(&fam) = to_refresh.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                            let res = gate.check_family_fresh(fam);
+                            let res = refresh(fam);
                             out.lock().unwrap_or_else(|e| e.into_inner()).insert(fam, res);
                         }
                     });
@@ -719,7 +731,6 @@ impl Engine<'_> {
             });
             out.into_inner().unwrap_or_else(|e| e.into_inner())
         };
-        let mut fresh_cache: HashMap<usize, Option<Vec<Found>>> = HashMap::new();
         let mut verified = Vec::with_capacity(found.len());
         let mut seen: HashSet<(String, String)> = HashSet::new();
         for f in found {
@@ -735,17 +746,7 @@ impl Engine<'_> {
                 }
                 continue;
             }
-            let rebuilt = fresh_cache.entry(family).or_insert_with(|| {
-                let (convs, raw_links) = fresh_results.remove(&family).flatten()?;
-                let fresh_links = self.allowed(raw_links);
-                let fresh_filter = self.filter(request, &fresh_links, &all, false);
-                let mut part = Part::new(matcher, kept());
-                for ((source, unit), c, left) in convs {
-                    fresh_filter.take(source, &unit, c, left, matcher, &mut part);
-                }
-                Some(score(part.talks, matcher, request, USUAL_SIZE, &exact, &near, sample))
-            });
-            if let Some(entries) = rebuilt {
+            if let Some(entries) = fresh.get(&family).and_then(Option::as_ref) {
                 let picked = entries.iter().find(|r| r.reference == f.reference && r.mark == f.mark).or_else(|| {
                     entries.iter().find(|r| {
                         r.reference == f.reference || r.also.contains(&f.reference) || f.also.contains(&r.reference)
