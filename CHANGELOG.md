@@ -58,6 +58,7 @@ If you only search on your own computer, or let nobody else use `serve`, the lea
 - `--since` and `--until` refuse an impossible time zone such as `+00:99`.
 - A wording without a letter or digit is a usage error with `--host` too, and ends with 2. The time limit of a computer also holds when its connection stays open after the answer.
 - `--since` finds a task of Cline whose first file is old and empty, when the file beside it has newer messages.
+- The size limit for a thread of Zed also counts for a thread that is not compressed.
 
 #### Leaks of `serve` in 0.1.0
 

@@ -396,6 +396,7 @@ fn in_order<'a>(paths: &'a str, order: &str) -> Vec<&'a str> {
 fn document<'a>(kind: Option<&str>, data: ValueRef<'a>, ctx: &Ctx) -> Result<Option<Cow<'a, str>>, ()> {
     let (ValueRef::Blob(bytes) | ValueRef::Text(bytes)) = data else { return Err(()) };
     match kind {
+        Some("json") if bytes.len() as u64 > MAX_THREAD => Ok(None),
         Some("json") => Ok(Some(String::from_utf8_lossy(bytes))),
         Some("zstd") => {
             let mut out = Vec::new();
