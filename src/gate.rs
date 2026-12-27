@@ -753,7 +753,11 @@ impl<'a> Gate<'a> {
                             ids,
                             told.get(job),
                             None,
-                            Some(&mut |c, left| visit(&self.jobs[*job], c, left, &mut own)),
+                            Some(&mut |c, left, is_shown| {
+                                if is_shown {
+                                    visit(&self.jobs[*job], c, left, &mut own);
+                                }
+                            }),
                             None,
                         );
                         if is_clear {
@@ -851,7 +855,10 @@ impl<'a> Gate<'a> {
         let mut fresh_links_vec: Vec<Link> = Vec::new();
         let mut outer_left: HashMap<String, Left> = HashMap::new();
         let mut new_titles: HashSet<String> = HashSet::new();
-        let keep = |job: usize, mut c: Conversation, left: Left, out: &mut Vec<_>| {
+        let keep = |job: usize, mut c: Conversation, left: Left, is_shown: bool, out: &mut Vec<_>| {
+            if !is_shown {
+                return;
+            }
             if let Some(early) = early.get(&job) {
                 // The rules have seen what is left out here.
                 let Some(known) = early.get(&c.id) else { return };
@@ -878,9 +885,11 @@ impl<'a> Gate<'a> {
                 &ids,
                 None,
                 None,
-                Some(&mut |c, left| {
+                Some(&mut |c, left, is_shown| {
+                    // Also for a thread that is not shown, such as one without messages: the
+                    // session has its title.
                     outer_left.insert(c.key(), left);
-                    keep(job, c, left, &mut out_convs);
+                    keep(job, c, left, is_shown, &mut out_convs);
                 }),
                 Some(&mut fresh_links_vec),
             );
@@ -919,7 +928,7 @@ impl<'a> Gate<'a> {
                 &ids,
                 None,
                 Some(&by_inner),
-                Some(&mut |c, left| keep(job, c, left, &mut out_convs)),
+                Some(&mut |c, left, is_shown| keep(job, c, left, is_shown, &mut out_convs)),
                 None,
             );
             if !ok || self.was_stopped() {
@@ -1038,7 +1047,7 @@ impl<'a> Gate<'a> {
         ids: &[&str],
         told: Option<&Ctx>,
         override_links: Option<&HashMap<String, Vec<Link>>>,
-        visit: Option<&mut dyn FnMut(Conversation, Left)>,
+        visit: Option<&mut dyn FnMut(Conversation, Left, bool)>,
         fresh_links: Option<&mut Vec<Link>>,
     ) -> bool {
         let (source, unit) = &self.jobs[job];
@@ -1071,6 +1080,7 @@ impl<'a> Gate<'a> {
         })
     }
 
+    /// `visit` gets each conversation, and whether it may be shown itself.
     /// Without `visit`, this is an older state. Its folders, its login and its origin
     /// then count as well, because the survey has not seen them.
     #[allow(clippy::too_many_arguments)]
@@ -1083,7 +1093,7 @@ impl<'a> Gate<'a> {
         ids: &[&str],
         told: Option<&Ctx>,
         override_links: Option<&HashMap<String, Vec<Link>>>,
-        mut visit: Option<&mut dyn FnMut(Conversation, Left)>,
+        mut visit: Option<&mut dyn FnMut(Conversation, Left, bool)>,
         fresh_links: Option<&mut Vec<Link>>,
     ) -> bool {
         let adapter = &self.all[source].adapter;
@@ -1196,8 +1206,9 @@ impl<'a> Gate<'a> {
             if left == Left::Nothing {
                 return false;
             }
-            if let Some(visit) = visit.as_mut().filter(|_| !c.gone && is_open) {
-                visit(c, left);
+            if let Some(visit) = visit.as_mut() {
+                let is_shown = !c.gone && is_open;
+                visit(c, left, is_shown);
             }
         }
         true

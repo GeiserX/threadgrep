@@ -459,6 +459,37 @@ fn a_session_keeps_the_title_of_its_thread_in_a_deleted_worktree() {
     }
 }
 
+/// A rule takes the title away from a thread. The thread has no messages, so nobody sees it,
+/// but its session would show that title.
+#[test]
+fn a_session_does_not_show_the_withheld_title_of_an_empty_thread() {
+    let t = trees();
+    let rule =
+        |folder: &str| format!("[[terms]]\nhide = \"messages\"\nwords = [\"Juniper Bay\"]\nfolders = [{folder:?}]\n");
+    t.db.execute(
+        "update orchestration_v2_projection_threads set title = 'Juniper Bay velvet', payload_json = '{}'",
+        [],
+    )
+    .unwrap();
+    t.home.claude("s1", &t.home.path("bank").display().to_string(), &["a lantern"]);
+    for is_empty in [false, true] {
+        if is_empty {
+            t.db.execute("delete from orchestration_v2_projection_messages", []).unwrap();
+        }
+        for (folder, is_shown) in [(t.root.as_str(), false), ("/w/other", true)] {
+            let list = t.home.write("list.toml", rule(folder)).display().to_string();
+            for ask in [
+                json!({"version": 1, "search": {"queries": ["lantern"], "sources": ["claude"]}}),
+                json!({"version": 1, "show": {"ref": "claude:s1"}}),
+            ] {
+                let v = t.home.serve(&["--exclude-file", &list], ask.to_string().as_bytes()).0.to_string();
+                assert!(v.contains("a lantern"), "{folder}, empty {is_empty}: {v}");
+                assert_eq!(v.contains("velvet"), is_shown, "{folder}, empty {is_empty}: {v}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_worktree_without_proof_stays_hidden() {
     let change = |what: &dyn Fn(&Trees)| {
