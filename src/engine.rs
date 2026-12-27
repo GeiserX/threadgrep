@@ -869,7 +869,7 @@ impl Engine<'_> {
         };
         // More than one when several conversations have this id.
         let mut found: Vec<(Conversation, Job, Left, u64)> = Vec::new();
-        let mut take = |mut c: Conversation, job: &Job, left: Left| {
+        let mut take = |mut c: Conversation, job: &Job, left: Left, links: &HashMap<String, Link>| {
             c.archived |= job.1.place == Place::Archive || links.get(&c.key()).is_some_and(|l| l.archived);
             let is_allowed =
                 checked.is_some() || self.policy.check(&c).is_ok() && self.policy.admits(&c, links.get(&c.key()));
@@ -908,7 +908,9 @@ impl Engine<'_> {
                     .collect();
             }
             own.sort_by(|a, b| (a.1.0, &a.1.1.path).cmp(&(b.1.0, &b.1.1.path)));
-            own.into_iter().for_each(|(c, job, left)| take(c, &job, left));
+            // Only the newest link counts: the older one can say that it is archived.
+            let links = fresh_links.as_ref().unwrap_or(&links);
+            own.into_iter().for_each(|(c, job, left)| take(c, &job, left, links));
         } else {
             let ask = Ask { hidden, subagents: true, id: Some(id.to_owned()), ..Ask::default() };
             let jobs = self.jobs(all, &[source.to_owned()], Archived::Include, &request.archives);
@@ -918,7 +920,7 @@ impl Engine<'_> {
                 sources::read(&*all[job.0].adapter, &job.1, &ask, self.ctx, &mut |c| {
                     // Half a conversation does not name all of its folders.
                     if !restricted || !self.ctx.expired() {
-                        take(c, job, Left::All);
+                        take(c, job, Left::All, &links);
                     }
                 });
                 if self.ctx.expired() {
@@ -1743,6 +1745,25 @@ mod tests {
         let ask = json!({"version": 1, "search": {"queries": ["lantern"]}});
         let got = texts(answer(home, ask, move || say(&second, "root", "a lantern three and more words")));
         assert_eq!(got, ["a lantern one", "a lantern three and more words"]);
+    }
+
+    #[test]
+    fn a_session_that_leaves_the_archive_before_the_last_check_is_not_shown_as_archived() {
+        for is_archived in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let db = t3(home, ".t3", &[["t-1", "wool"]]);
+            db.execute("update orchestration_v2_projection_threads set archived_at = '2030-01-03'", []).unwrap();
+            let path = home.join(".claude/projects/p").join(SESSION).with_extension("jsonl");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let said = json!({"type": "user", "cwd": "/w/open", "timestamp": "2030-01-02T10:00:00.000Z",
+                "sessionId": SESSION, "message": {"role": "user", "content": "a lantern"}});
+            std::fs::write(path, format!("{said}\n")).unwrap();
+            let sql = "update orchestration_v2_projection_threads set archived_at = null where ?1";
+            let ask = json!({"version": 1, "show": {"ref": format!("claude:{SESSION}")}});
+            let got = answer(home, ask, move || assert!(db.execute(sql, [!is_archived]).is_ok()));
+            assert_eq!(got.show.unwrap().archived, is_archived);
+        }
     }
 
     #[test]
