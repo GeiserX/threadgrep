@@ -432,8 +432,20 @@ fn best_piece<'a>(text: &'a str, finders: &[&Finder], slips: Option<&Slips>, fol
     let mut best = (0, text);
     let mut rest = text;
     while !rest.is_empty() {
-        let piece = &rest[..rest.floor_char_boundary(PIECE + MORE)];
+        let start = text.len() - rest.len();
+        let end = start + rest.floor_char_boundary(PIECE + MORE);
         rest = &rest[rest.floor_char_boundary(PIECE)..];
+        // A word that a border cuts is not the whole word. A longer run has no spaces, and a
+        // term can be anywhere in it.
+        let cut = |word: Option<usize>| word.filter(|len| *len < MORE).unwrap_or(0);
+        let is_inside = |at: usize| {
+            text[..at].chars().next_back().is_some_and(word_char) && text[at..].chars().next().is_some_and(word_char)
+        };
+        let piece = &text[start..end];
+        let first = cut(piece.find(|c| !word_char(c)).filter(|_| is_inside(start)));
+        let last =
+            cut(piece.char_indices().rfind(|(_, c)| !word_char(*c)).map(|(i, c)| piece.len() - i - c.len_utf8()));
+        let piece = &piece[first..piece.len() - if is_inside(end) { last } else { 0 }];
         let low = normalize(piece, fold);
         // A misspelled word counts only where nothing else is found.
         let mut found = 2 * finders.iter().filter(|f| f.find(&low).is_some()).count();
@@ -672,6 +684,28 @@ mod tests {
         let text = format!("{}é green red {}", "é ".repeat(200_000), "y ".repeat(200_000));
         let shown = snippet(&text, &[&Finder::new("green", 4, true)], None, true, 100);
         assert!(shown.contains("green red") && shown.starts_with('…'), "{shown}");
+    }
+
+    #[test]
+    fn a_word_that_a_border_cuts_is_not_the_end_of_a_word() {
+        let cat = Finder::new("cat", 4, true);
+        let shown = |text: &str| snippet(text, &[&cat], None, true, 60);
+        let tail = format!(" {}cat yes {}", "z ".repeat(20_000), "y ".repeat(20_000));
+        for at in (32_745..32_785).chain(33_770..33_810) {
+            // The word ends after the border of a piece, or begins before it.
+            for word in ["catfish", "tomcat", "tomcatfish"] {
+                for fill in ["x", "x "] {
+                    let mut text = fill.repeat(at / fill.len() - 1);
+                    text = format!("{text} {word}{tail}");
+                    assert!(shown(&text).contains("cat yes"), "{word} at {at}: {}", shown(&text));
+                }
+            }
+        }
+        // A term inside a long run without spaces is still found.
+        let run = "\u{4e2d}".repeat(9_000);
+        let text = format!("{}{run}lantern{run} {}", "x ".repeat(1_000), "y ".repeat(20_000));
+        let shown = snippet(&text, &[&Finder::new("lantern", 4, true)], None, true, 60);
+        assert!(shown.contains("lantern"), "{shown}");
     }
 
     #[test]
