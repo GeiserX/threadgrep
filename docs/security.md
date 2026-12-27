@@ -361,7 +361,7 @@ A conversation records the folders that it ran in. threadgrep follows symlinks a
 - The caller can see everything that the rules allow, passwords in those conversations included.
 - A caller can keep the computer busy for `max_seconds` per request, and can send many requests.
 - The files that hold the conversations belong to the user who runs `serve`. Whoever can change those files can also change the folders that they record.
-- With `--no-hidden`, only the record of T3 Code tells that T3 Code or another agent wrote a turn. If T3 Code no longer has that record, later answers can show the text of the turn from the session file of the tool.
+- With `--no-hidden`, only the record of T3 Code tells that T3 Code or another agent wrote a turn. If the thread was deleted, or T3 Code no longer has that record, later answers can show the text of the turn from the session file of the tool.
 
 ## The other direction
 
