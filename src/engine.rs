@@ -712,7 +712,14 @@ impl Engine<'_> {
             for ((source, unit), c, left) in convs {
                 fresh_filter.take(source, &unit, c, left, matcher, &mut part);
             }
-            Some(score(part.talks, matcher, request, USUAL_SIZE, &exact, &near, sample))
+            // The limit counts for the whole answer. An edit can put another record of the
+            // family before the one that was found.
+            let every = SearchRequest { limit: usize::MAX, ..request.clone() };
+            let mut entries = score(part.talks, matcher, &every, USUAL_SIZE, &exact, &near, sample);
+            let of_family = found.iter().filter(|f| gate.family(&f.reference) == Some(family));
+            let wanted: HashSet<_> = of_family.filter_map(|f| Some(name_of(again(&entries, f)?))).collect();
+            entries.retain(|e| wanted.contains(&name_of(e)));
+            Some(entries)
         };
         let fresh: HashMap<usize, Option<Vec<Found>>> = if to_refresh.len() <= 1 || self.threads() <= 1 {
             to_refresh.into_iter().map(|fam| (fam, refresh(fam))).collect()
@@ -736,20 +743,20 @@ impl Engine<'_> {
         let mut seen: HashSet<(String, String)> = HashSet::new();
         for f in found {
             let Some(family) = gate.family(&f.reference) else {
-                if seen.insert((f.reference.clone(), f.mark.clone())) {
+                if seen.insert(name_of(&f)) {
                     verified.push(f);
                 }
                 continue;
             };
             if !gate.family_needs_fresh(family) {
-                if seen.insert((f.reference.clone(), f.mark.clone())) {
+                if seen.insert(name_of(&f)) {
                     verified.push(f);
                 }
                 continue;
             }
             if let Some(entries) = fresh.get(&family).and_then(Option::as_ref)
                 && let Some(g) = again(entries, &f)
-                && seen.insert((g.reference.clone(), g.mark.clone()))
+                && seen.insert(name_of(g))
             {
                 verified.push(g.clone());
             }
@@ -1549,6 +1556,10 @@ fn read_again(gate: &Gate, family: usize) -> Option<FreshFamily> {
     gate.check_family_fresh(family)
 }
 
+fn name_of(found: &Found) -> (String, String) {
+    (found.reference.clone(), found.mark.clone())
+}
+
 /// The record that `old` became when it was read again. Its first message can have
 /// changed, and with it the mark. Another conversation with the same id does not count,
 /// unless a session joined both of them to one record.
@@ -1789,6 +1800,19 @@ mod tests {
             let ask = json!({"version": 1, "search": {"queries": ["lantern"]}});
             assert_eq!(texts(answer(home, ask, move || say(&db, "root", edited))), [other, edited]);
         }
+    }
+
+    /// The edit puts the other fork first, and only one of them is in the answer.
+    #[test]
+    fn an_edited_fork_is_found_again_behind_another_one() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let db = t3(home, ".t3", &[["root", "a lantern one"], ["fork", "a lantern two and more words"]]);
+        let sql = "update orchestration_v2_projection_threads set payload_json = ?1 where thread_id = 'fork'";
+        db.execute(sql, [json!({"forkedFrom": {"threadId": "root"}}).to_string()]).unwrap();
+        let long = "a lantern three with many more words after it, so that it counts for less";
+        let ask = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 1}});
+        assert_eq!(texts(answer(home, ask, move || say(&db, "root", long))), [long]);
     }
 
     #[test]
