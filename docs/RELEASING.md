@@ -21,12 +21,10 @@ A version tag starts [the release workflow](../.github/workflows/release.yml). I
 
 5. Run the two ignored tests, because CI skips them. Write both results in the pull request of the release.
 
-   The first one asks the real program of version 0.1.0. It must pass. Take the archive for your computer:
+   The first one asks the released program of version 0.1.0. It must pass. The release workflow runs it too, for each platform. Give the target of your computer:
 
    ```sh
-   gh release download v0.1.0 --dir target/old --pattern '*aarch64-apple-darwin*'
-   tar -xzf target/old/*.tar.gz -C target/old --strip-components 1
-   THREADGREP_OLD="$PWD/target/old/threadgrep" cargo test --locked --test hosts an_older_computer -- --ignored
+   scripts/test-old-version.sh aarch64-apple-darwin
    ```
 
    The second one measures a [known limit](security.md#what-the-list-cannot-do) of the exclusion list, so it ends with `FAILED`:

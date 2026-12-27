@@ -251,7 +251,7 @@ Tools and backups can leave more than one copy of a conversation. The rules read
 
 threadgrep does not know a copy in a folder that is not in its config. It does not read the older JSON files of OpenCode or the history of Aider when somebody compressed them in the folder of the tool. It also does not unpack a compressed file inside a `.tar.gz`.
 
-The settings of a tool are read only as plain files: `projects.json` of Crush, and `settings.json` of Pi and Qwen Code. When somebody compressed one of them, a folder that only this file names is not searched, or the folder of its conversations is not known.
+Some tools can name another folder for conversations in a file: Crush in `projects.json`, Pi and Qwen Code in `settings.json`. threadgrep reads the plain file and its compressed copies, and searches each folder that one of them names. It cannot find a folder that is written as a relative path or with a variable, such as `$HOME/talks`. Add that folder to the config.
 
 ### When something cannot be read
 
@@ -262,6 +262,7 @@ What cannot be read cannot be checked. With an exclusion list, `serve` then hide
 - A link that leads nowhere hides the conversation whose file or folder it should be. When it has the place of no conversation, it hides nothing.
 - When a folder of Claude Code belongs to one session and cannot be read, that session is hidden. When it is the folder of a project, nobody knows which sessions are in it. The sessions in other folders stay visible. A thread of T3 Code is hidden when its session is not found anywhere, because it can be in that folder.
 - For the other tools, a folder that cannot be read hides all conversations of the tool. So does a file whose name does not tell the conversation.
+- When a file that names another folder for conversations cannot be read, nobody knows what is in that folder. That hides all conversations of the tool. It can happen with the settings of Pi and Qwen Code and with the list of projects of Crush.
 - A damaged record in a database hides the conversation that it belongs to. That includes a record of a tool call that is not complete JSON.
 
 When it is not known which conversations a folder or a file holds, the answer warns that some data could not be read. It names no tool and no path. The caller is not told about damage in a single conversation. With `totals = true`, the answer warns about that too, unless the damage is in a text that is never shown.
@@ -299,9 +300,11 @@ Where the answer is no, a fork is judged by its own text, title and folder. The 
 - Programs that escape their own signs are tested too. With two levels, a test tries each pair of common escapes on a letter and on a space, with each choice of nearby characters, and finds every name. More levels are tested by chance only. No name got through in 2,000,000 texts with three levels, in 300,000 with four and in 60,000 with five. A rare gap is still possible there.
 - It does not look at field names of only letters, digits and `_`, at ids, or at encoded data of 200 characters or more, such as a picture. A long path is not encoded data. In a database, it does not look into a binary value that is not text.
 - It does not check sources that are switched off, or files that `exclude_files` skips. The caller gets nothing from them either, but a title or a word that is only there hides no copy elsewhere.
+- When a Crush database is outside the folder of its project, and no list names that project, a word in the name of the project folder is not seen.
 - It cannot know that a damaged line said which other conversation started this one. That other conversation stays visible.
 - A conversation that a hidden one only mentions stays visible. So does text that somebody copied from a hidden conversation, unless it contains one of the words.
-- What belongs together is decided at the start of a request, and the text is read once more just before it is returned. A new subagent or fork that arrives in between, usually within seconds, can be missed for one answer.
+- What belongs together is decided at the start of a request, and the text is read once more just before it is returned. A new subagent or fork that arrives in between, usually within seconds, can be missed for one answer. Just before the answer, `serve` reads the side tables of each changed database again for the conversations that it is about to return. A word that arrives there after that second look is missed for one answer.
+- It cannot check a conversation file that was deleted, or that was renamed or moved so that threadgrep does not find it. Another record of the same conversation, such as its thread in T3 Code, then stays visible, also in strict mode.
 - Someone with two copies of an answer, from before and after a change, can see that something changed. The size of an answer and [the time that it takes](#what-the-caller-learns) can also show this.
 
 ## Rules that come with a request
@@ -320,7 +323,7 @@ A computer that keeps old conversations for others may not be the right place fo
 The list has the format of the [exclusion list](#exclusion-list). It goes over standard input, inside the request.
 
 - It is added to the rules of the serving side. A conversation is hidden when either of them hides it. Nothing in it can loosen a rule there.
-- threadgrep does not write it to a file, an argument, a variable or a log. An error names the place of a mistake, such as `rules: terms section 1`, and never quotes the list. This also holds for the [cache](#a-faster-answer).
+- threadgrep does not write it to a file, an argument, a variable or a log. An error names the place of a mistake, such as `rules: terms section 1`, and never quotes the list. This also holds for the [cache](#a-faster-answer). The caller shows an error as the other computer sends it, so send the list only to a computer that you trust.
 - If the list is empty or has a mistake, the answer is an error without results. If the caller cannot read its own file, it does not ask that host and says so.
 - `~` in the list is the home folder on the serving side.
 - Such a request cannot also name archive folders.

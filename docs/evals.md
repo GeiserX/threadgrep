@@ -14,7 +14,7 @@ cargo build --release && cargo run --release -p threadgrep-evals -- --perf
 
 `--size` sets the number of conversations, `--seed` writes another corpus, and `--split` takes `tune`, `held-out` or `all`. Your own config file and environment variables have no effect on the results.
 
-`--check` ends with exit code 1 and names each result that is below the floor. It also prints any unguarded classes whose floor is `0.00`, so near-zero classes are never mistaken for passing checks. Size, split and seed come from `evals/floor.toml` unless you give a flag. The floors belong to that seed: another seed writes other conversations and can move a class by one to three queries.
+`--check` ends with exit code 1 and names each result that is below the floor. It also prints any unguarded classes whose floor is `0.00`, so near-zero classes are never mistaken for passing checks. Size, split and seed come from `evals/floor.toml` unless you give a flag. Another seed writes other conversations and can move a class by one to three queries. So each floor is the mean of the seeds 1 to 6, minus 0.05, and never above the lowest of the six. The two limits for questions without an answer hold for seed 1 only: with the seeds 3 to 5, `none` has one more false hit than its limit allows.
 
 ## How many answers do hiding rules cost?
 
@@ -63,7 +63,7 @@ Each of the 64 topics has one query of each core class and each of the four extr
 | reword | 32 | a half-remembered paraphrase: 1 or 2 real words mixed with 3 to 5 different words |
 | bilingual | 32 | English and Spanish mixed in one query |
 | rare | 32 | 4 or 5 common words plus one rare word |
-| split | 32 | words spread across 2 or 3 different messages, none in the title |
+| split | 32 | words spread across 2 or 3 different messages. No message has them all, also not together with the title |
 | tool_text | 30 | a file name, command or flag that appears only in tool calls, never in prose |
 | folder_name | 30 | a project or repo name that appears only in the workspace folder path, never in prose |
 | context | 24 | a short, broad query plus a rough date window (20 to 30 days) and/or a project folder |
@@ -89,34 +89,36 @@ Topics, scenarios and unanswerable queries belong to `tune` and `held-out` in ba
 
 **Measured with the current defaults**, held-out split, 1000 conversations, seed 1:
 
-| Class | Queries | Top 1 | Top 3 | Top 10 | MRR | Empty | Guarded |
-| --- | --: | --: | --: | --: | --: | --: | --- |
-| exact | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
-| phrase | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
-| sibling | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
-| typo | 32 | 0.78 | 0.84 | 0.84 | 0.81 | 0.12 | yes |
-| order | 32 | 0.91 | 0.91 | 0.91 | 0.91 | 0.09 | yes |
-| reword | 32 | 0.91 | 0.91 | 0.91 | 0.91 | 0.09 | yes |
-| bilingual | 32 | 0.78 | 0.78 | 0.78 | 0.78 | 0.22 | yes |
-| rare | 32 | 0.62 | 0.66 | 0.66 | 0.64 | 0.28 | yes |
-| split | 32 | 0.88 | 0.88 | 0.88 | 0.88 | 0.12 | yes |
-| context | 24 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
-| near_dup | 20 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
-| long | 20 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
-| long_work | 8 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | yes |
-| subagent | 30 | 0.50 | 0.50 | 0.50 | 0.50 | 0.50 | yes |
-| cross | 32 | 0.03 | 0.03 | 0.03 | 0.03 | 0.84 | no (floor 0.00) |
-| vague | 32 | 0.00 | 0.00 | 0.00 | 0.00 | 0.84 | no (floor 0.00) |
-| tool_text | 30 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | no (floor 0.00) |
-| folder_name | 30 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | no (floor 0.00) |
-| all | 514 | 0.66 | 0.67 | 0.67 | 0.66 | 0.31 | |
+| Class | Queries | Top 1 | Top 3 | Top 10 | MRR | Empty | Top 1, seeds 1 to 6 | Guarded |
+| --- | --: | --: | --: | --: | --: | --: | --: | --- |
+| exact | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 | yes |
+| phrase | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 | yes |
+| sibling | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 | yes |
+| typo | 32 | 0.72 | 0.84 | 0.84 | 0.78 | 0.12 | 0.72 to 0.78 | yes |
+| order | 32 | 0.91 | 0.91 | 0.91 | 0.91 | 0.09 | 0.91 | yes |
+| reword | 32 | 0.91 | 0.91 | 0.91 | 0.91 | 0.06 | 0.88 to 0.94 | yes |
+| bilingual | 32 | 0.84 | 0.84 | 0.84 | 0.84 | 0.16 | 0.81 to 0.84 | yes |
+| rare | 32 | 0.62 | 0.66 | 0.66 | 0.64 | 0.28 | 0.62 | yes |
+| split | 32 | 0.88 | 0.88 | 0.88 | 0.88 | 0.12 | 0.88 to 0.91 | yes |
+| context | 24 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 | yes |
+| near_dup | 20 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 0.95 to 1.00 | yes |
+| long | 20 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 | yes |
+| long_work | 8 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 | yes |
+| subagent | 30 | 0.50 | 0.50 | 0.50 | 0.50 | 0.50 | 0.50 | yes |
+| cross | 32 | 0.03 | 0.03 | 0.03 | 0.03 | 0.84 | 0.03 | no (floor 0.00) |
+| vague | 32 | 0.00 | 0.00 | 0.00 | 0.00 | 0.84 | 0.00 to 0.03 | no (floor 0.00) |
+| tool_text | 30 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | 0.00 | no (floor 0.00) |
+| folder_name | 30 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | 0.00 | no (floor 0.00) |
+| all | 514 | 0.66 | 0.67 | 0.67 | 0.67 | 0.30 | 0.66 to 0.67 | |
+
+The numbers are those of seed 1, which `--check` uses. The column before the last one has the lowest and the highest Top 1 of six seeds.
 
 Top 1, 3 and 10 are the shares of queries whose conversation is among the first 1, 3 or 10 results. MRR is the mean of 1 / rank. Empty is the share of queries that returned nothing at all.
 
 Unanswerable queries (held-out, size 1000, seed 1):
 
-- **`none`**: 21 queries, **0.05** false hits (limit `0.05`), 0.00 above median. Lowering `scoring.min_share` to `0.30` raises `none` false hits to **0.57** and fails `--check`.
-- **`none_mixed`**: 30 near-miss queries, **0.60** false hits (limit `0.62`), 0.00 above median.
+- **`none`**: 21 queries, **0.05** false hits (limit `0.05`), 0.00 above median. Lowering `scoring.min_share` to `0.30` raises `none` false hits to **0.52** and fails `--check`.
+- **`none_mixed`**: 30 near-miss queries, **0.57** false hits (limit `0.62`), 0.00 above median.
 
 Time and memory of the program for one search with three wordings, median of three runs, on an Apple silicon Mac that was busy with other work:
 
@@ -135,13 +137,13 @@ Real stores hold much more tool output for each conversation, so compare the siz
 - **`tool_text` (0.00):** threadgrep skips tool calls (`tool_use`/`function_call`) unless `search.hidden=true` is set. Enabling `--set search.hidden=true` raises `tool_text` from 0.00 to **1.00** on the tune split.
 - **`folder_name` (0.00):** workspace folder paths are used only for `--folder` filtering, never matched as query text. Even with `search.hidden=true`, `folder_name` only reaches 0.33 (the Codex sessions whose hidden `AGENTS.md` header happens to include the path).
 - **`subagent` (0.50):** With default `search.subagents=false`, details that were only discussed inside a spawned subagent thread are invisible, so half of the `subagent` scenarios return nothing.
-- **`rare` (0.62 top 1, 0.66 top 3) and `none_mixed` (0.60 false hits):** When a query mixes four or five common words with one rare word, more than a quarter of the queries fall below `scoring.min_share` (0.4). Queries that combine words from two unrelated topics still pass `min_share` on one topic more than half the time.
-- **`bilingual` (0.78), `split` (0.88) and `reword` (0.91):** Queries in English and Spanish lose weight on the half that is in the other language. Details in several messages [count together](configuration.md#clues-in-different-messages) only when one message matches three terms. A paraphrase with few of the same words often falls below `min_share`.
+- **`rare` (0.62 top 1, 0.66 top 3) and `none_mixed` (0.57 false hits):** When a query mixes four or five common words with one rare word, more than a quarter of the queries fall below `scoring.min_share` (0.4). Queries that combine words from two unrelated topics still pass `min_share` on one topic more than half the time.
+- **`bilingual` (0.84), `split` (0.88) and `reword` (0.91):** Queries in English and Spanish lose weight on the half that is in the other language. Details in several messages [count together](configuration.md#clues-in-different-messages) only when one message matches three terms. A paraphrase with few of the same words often falls below `min_share`.
 - **`vague` (0.00) and `cross` (0.03):** Lexical matching does not bridge synonyms ("bills" vs "invoices") or full translations ("factura" vs "invoice").
 
 **Only the common endings of a word match.** "failing" finds "fails", because `scoring.word_forms` compares words without -s, -es, -ed, -ing and -ies. "decision" does not find "decide". With `scoring.context_weight=0` on the tune split, this setting raised the order class from 0.31 to 0.81 in the top 3, without more false hits.
 
-A message with only another form of a word counts it at `scoring.form_weight`, which is 0.9. With `scoring.context_weight=0` on the tune split, every value from 0.5 to 1.0 gave the same results with three seeds, so the corpus does not decide this value. At 0, the order class fell from 0.81 to 0.72 in the first place. The setting is there so that a message with the word itself comes first when two are otherwise equal.
+A message with only another form of a word counts it at `scoring.form_weight`, which is 0.9. With `scoring.context_weight=0` on the tune split, the values 0.9 and 1.0 gave the same results with three seeds. 0.5 gave them with one of the three. So the corpus does not decide between 0.9 and 1.0. At 0, the order class fell from 0.81 to 0.72 in the first place. The setting is there so that a message with the word itself comes first when two are otherwise equal.
 
 **Most misses are empty answers, not wrong ones.** A message must hold 40% of a wording (`scoring.min_share`), and rare words count more. A lower limit finds more and also returns more for queries without an answer. The tune split gave these results with `scoring.context_weight=0`.
 
@@ -151,7 +153,7 @@ A message with only another form of a word counts it at `scoring.form_weight`, w
 | 0.3 | 0.94 | 0.97 | 0.09 | 0.43 |
 | 0.2 | 1.00 | 1.00 | 0.09 | 0.95 |
 
-**Scattered clues can still miss.** Three terms must match in one message, including its title, before [other messages count](configuration.md#clues-in-different-messages). On the held-out split, this raised the share of queries with the right conversation in the first place from 0.62 to 0.66. The false hits of `none_mixed` went from 0.57 to 0.60.
+**Scattered clues can still miss.** Three terms must match in one message, including its title, before [other messages count](configuration.md#clues-in-different-messages). On the held-out split, this raised the share of queries with the right conversation in the first place from 0.62 to 0.66. The false hits of `none_mixed` went from 0.53 to 0.57.
 
 `scoring.context_weight` is 0.5. On the tune split, 0.75 gave the same first places for 1000 conversations and 0.02 more for 500, with more false hits of `none_mixed`. With 500 held-out conversations, 0.75 also returned something for 2 of the 21 `none` queries, which is over the limit.
 

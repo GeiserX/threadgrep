@@ -210,9 +210,6 @@ fn load_from(dirs: &[&str]) -> Result<Suite, String> {
     };
     for dir in dirs {
         let folder = root.join(dir);
-        if !folder.exists() {
-            continue;
-        }
         let entries = std::fs::read_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
         paths.retain(|p| p.extension().is_some_and(|e| e == "toml"));

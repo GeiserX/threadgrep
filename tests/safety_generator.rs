@@ -2570,6 +2570,18 @@ fn byte_for_byte_parity_with_reference_binary() {
                                         .filter_map(|c| c["ref"].as_str().map(str::to_owned))
                                         .collect()
                                 };
+                                // Its other hits keep their places. Only the scores can differ, because
+                                // the hidden one counted for the weights.
+                                let others = |v: &Value| -> Value {
+                                    let mut v = v.clone();
+                                    if let Some(all) = v["search"]["conversations"].as_array_mut() {
+                                        all.retain(|c| c["ref"] != "t3code:012345");
+                                        all.iter_mut().filter_map(Value::as_object_mut).for_each(|c| {
+                                            c.remove("score");
+                                        });
+                                    }
+                                    v
+                                };
                                 let is_known_ref_bug = has_int_id_shape
                                     && mode.exclude
                                     && c_code == 0
@@ -2579,8 +2591,7 @@ fn byte_for_byte_parity_with_reference_binary() {
                                         let r_refs = all_refs(rv);
                                         !c_refs.contains("t3code:012345")
                                             && r_refs.contains("t3code:012345")
-                                            && r_refs.difference(&c_refs).all(|k| k == "t3code:012345")
-                                            && c_refs.difference(&r_refs).next().is_none()
+                                            && others(cv) == others(rv)
                                     });
                                 if is_known_ref_bug {
                                     known_ref_int_id_leaks.fetch_add(1, Ordering::Relaxed);

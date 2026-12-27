@@ -6,7 +6,7 @@
 //! 2. `many_families`: many families with 50 subagents each
 //! 3. `nested_json`: heavily nested/escaped JSON in tool output
 //! 4. `non_ascii`: heavy non-ASCII UTF-8 text with `\b` regex rules
-//! 5. `many_old_files`: many small old files with a 30-day `since` limit (65,536 at full scale)
+//! 5. `many_old_files`: many small old files with a `since` limit (65,536 at full scale)
 //! 6. `three_of_200`: 200 matching families where only 3 are allowed
 //!
 //! By default (`cargo test --test perf_shapes`), runs at a small scale in under
@@ -24,7 +24,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const QUERY: &str = "lantern calibration";
 const SECRET_WORD: &str = "cobalt orchid";
@@ -169,9 +169,8 @@ impl Scale {
     }
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
-}
+/// 2026-11-20, between the two dates of the stores, so that no result follows the clock.
+const SINCE: i64 = 1_795_132_800_000;
 
 fn setup_base(root: &Path, threads: usize) -> (PathBuf, PathBuf) {
     let open = root.join("work/open-project");
@@ -1041,7 +1040,6 @@ fn perf_shapes_smoke_and_bench() {
         }
     };
 
-    let thirty_days_ago = now_ms() - 30 * 86_400_000;
     let total_start = Instant::now();
     eprintln!("\n=== perf_shapes scale={} threads={} bin={} ===", scale.name, threads, bin.display());
     eprintln!(
@@ -1053,7 +1051,7 @@ fn perf_shapes_smoke_and_bench() {
         let store_dir = base_dir.join(format!("{}-{}", shape, scale.name));
         generate_shape(&store_dir, shape, scale, threads);
         let mb = dir_bytes(&store_dir) as f64 / (1024.0 * 1024.0);
-        let since = if shape == "many_old_files" { Some(thirty_days_ago) } else { None };
+        let since = if shape == "many_old_files" { Some(SINCE) } else { None };
 
         // Clear cache before cold run
         let _ = fs::remove_dir_all(store_dir.join("cache"));

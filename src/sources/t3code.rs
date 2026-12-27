@@ -11,7 +11,7 @@ use crate::time;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use unicode_normalization::UnicodeNormalization;
 
 /// Maximum database file size for combining `links` and `read` into a single
@@ -500,8 +500,7 @@ fn should_scan_messages(path: &Path, ctx: &Ctx, wanted_threads: usize) -> bool {
 type RowRange = Option<(&'static str, i64, i64)>;
 type PiecePlan = [Vec<RowRange>; 2];
 type OrderedMsg = (Option<String>, i64, Option<Message>);
-type RowItem = (String, Option<String>, i64, Option<Message>);
-type LinkScanPart = (HashMap<String, HashSet<u64>>, Vec<RowItem>);
+type LinkScanPart = (HashMap<String, HashSet<u64>>, Vec<(String, OrderedMsg)>);
 
 fn message_pieces(path: &Path, ctx: &Ctx) -> Result<PiecePlan, String> {
     let numbers = db::read(path, ctx.deadline, |db| Ok(db::row_numbers(db, MESSAGES)))?;
@@ -528,6 +527,76 @@ fn message_pieces(path: &Path, ctx: &Ctx) -> Result<PiecePlan, String> {
     Ok([main, tails])
 }
 
+/// Reads `MESSAGES` in pieces on several threads. `take` gets each row, with the number of
+/// the row after `columns`. Each piece has a result of its own.
+fn scan_messages<T: Default + Send>(
+    path: &Path,
+    ctx: &Ctx,
+    (columns, only): (&str, Option<&str>),
+    take: impl Fn(&rusqlite::Row, &mut T) -> rusqlite::Result<()> + Sync,
+) -> Result<Vec<T>, String> {
+    let read = |range: &RowRange| {
+        let number = range.map_or("0", |(name, ..)| name);
+        let place = range.map(|(name, ..)| format!("{name} between ?1 and ?2"));
+        let which: Vec<&str> = place.as_deref().into_iter().chain(only).collect();
+        let which = if which.is_empty() { String::new() } else { format!("where {}", which.join(" and ")) };
+        let query = format!("select {columns}, {number} from {MESSAGES} {which}");
+        db::read(path, ctx.deadline, |db| {
+            // `read` can start again.
+            let mut part = T::default();
+            let mut stmt = db.prepare_cached(&query)?;
+            let mut rows = match range {
+                Some((_, from, to)) => stmt.query([from, to])?,
+                None => stmt.query([])?,
+            };
+            while !ctx.expired() {
+                match rows.next() {
+                    Ok(Some(row)) => take(row, &mut part)?,
+                    Ok(None) => break,
+                    Err(_) if ctx.expired() => break,
+                    Err(why) => return Err(why),
+                }
+            }
+            Ok(part)
+        })
+    };
+    let mut all = Vec::new();
+    for pieces in &message_pieces(path, ctx)? {
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut own = Vec::new();
+            while !ctx.expired()
+                && let Some(range) = pieces.get(next.fetch_add(1, Ordering::Relaxed))
+            {
+                own.push(read(range)?);
+            }
+            Ok(own)
+        };
+        let parts: Vec<Result<Vec<T>, String>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..ctx.threads.min(pieces.len())).map(|_| scope.spawn(work)).collect();
+            workers.into_iter().map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+        });
+        for part in parts {
+            all.extend(part?);
+        }
+    }
+    Ok(all)
+}
+
+/// The messages in the order that SQLite gives them for one thread.
+fn in_order(mut items: Vec<OrderedMsg>) -> Vec<Option<Message>> {
+    items.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    items.into_iter().map(|(_, _, m)| m).collect()
+}
+
+/// The marks of each of these threads, by its name in other tools.
+fn by_thread(threads: &[&str], mut marks: HashMap<String, HashSet<u64>>) -> HashMap<String, Arc<HashSet<u64>>> {
+    let mut marks = |t: &&str| Arc::new(marks.remove(*t).unwrap_or_default());
+    threads.iter().map(|t| (format!("{ID}:{t}"), marks(t))).collect()
+}
+
+const WHOLE: &str = "thread_id, message_id, role, created_at, payload_json";
+
 /// Reads `MESSAGES` once for both `T3Code::links` and `T3Code::read` on small/medium
 /// databases, storing the parsed messages in `ctx.db_cache` if they fit within
 /// `MAX_CACHED_MSG_BYTES`.
@@ -538,127 +607,38 @@ fn links_and_cache_messages(
 ) -> Result<HashMap<String, Arc<HashSet<u64>>>, String> {
     let before_stamp = db::stamps(path);
     let wanted: HashSet<&str> = wanted_threads.iter().copied().collect();
-    let plan = message_pieces(path, ctx)?;
     let bytes_used = AtomicUsize::new(0);
-    let over_budget = AtomicBool::new(false);
-
-    let mut all_marks: HashMap<String, HashSet<u64>> = HashMap::new();
-    let mut all_rows: Vec<RowItem> = Vec::new();
-
-    for pieces in &plan {
-        if pieces.is_empty() || ctx.expired() {
-            continue;
+    let is_over = || bytes_used.load(Ordering::Relaxed) > MAX_CACHED_MSG_BYTES;
+    let parts = scan_messages(path, ctx, (WHOLE, None), |row, (marks, rows): &mut LinkScanPart| {
+        let Ok(thread) = row.get::<_, String>(0) else { return Ok(()) };
+        let message = parse_message_row(row, 1);
+        if wanted.contains(thread.as_str())
+            && row.get::<_, String>(2).is_ok_and(|r| r == "user")
+            && let Some(m) = message.as_ref().filter(|m| m.hidden)
+        {
+            marks.entry(thread.clone()).or_default().insert(super::mark(&m.text));
         }
-        let next = AtomicUsize::new(0);
-        let parts: Vec<Result<LinkScanPart, String>> = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..ctx.threads.min(pieces.len()).max(1))
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut local_marks: HashMap<String, HashSet<u64>> = HashMap::new();
-                        let mut local_rows: Vec<RowItem> = Vec::new();
-                        while !ctx.expired()
-                            && let Some(range) = pieces.get(next.fetch_add(1, Ordering::Relaxed))
-                        {
-                            let kept = local_rows.len();
-                            db::read(path, ctx.deadline, |db| {
-                                // `read` can start again.
-                                local_rows.truncate(kept);
-                                let (sql, has_range) = match range {
-                                    Some((number, ..)) => (
-                                        format!(
-                                            "select thread_id, message_id, role, created_at, payload_json, {number} \
-                                             from {MESSAGES} where {number} between ?1 and ?2"
-                                        ),
-                                        true,
-                                    ),
-                                    None => (
-                                        format!(
-                                            "select thread_id, message_id, role, created_at, payload_json, 0 \
-                                             from {MESSAGES}"
-                                        ),
-                                        false,
-                                    ),
-                                };
-                                let mut stmt = db.prepare_cached(&sql)?;
-                                let mut rows = match range {
-                                    Some((_, from, to)) if has_range => stmt.query([from, to])?,
-                                    _ => stmt.query([])?,
-                                };
-                                while !ctx.expired() {
-                                    match rows.next() {
-                                        Ok(Some(row)) => {
-                                            let Ok(tid) = row.get::<_, String>(0) else { continue };
-                                            let created_at = row.get::<_, String>(3).ok();
-                                            let rowid = row.get::<_, i64>(5).unwrap_or(0);
-                                            let msg = parse_message_row(row, 1);
-                                            if wanted.contains(tid.as_str())
-                                                && row.get::<_, String>(2).is_ok_and(|r| r == "user")
-                                                && let Some(m) = msg.as_ref().filter(|m| m.hidden)
-                                            {
-                                                local_marks
-                                                    .entry(tid.clone())
-                                                    .or_default()
-                                                    .insert(super::mark(&m.text));
-                                            }
-                                            if !over_budget.load(Ordering::Relaxed) {
-                                                let sz = msg.as_ref().map_or(0, |m| m.text.len()) + 64;
-                                                if bytes_used.fetch_add(sz, Ordering::Relaxed) + sz
-                                                    > MAX_CACHED_MSG_BYTES
-                                                {
-                                                    over_budget.store(true, Ordering::Relaxed);
-                                                    local_rows.clear();
-                                                } else {
-                                                    local_rows.push((tid, created_at, rowid, msg));
-                                                }
-                                            }
-                                        }
-                                        Ok(None) => break,
-                                        Err(_) if ctx.expired() => break,
-                                        Err(why) => return Err(why),
-                                    }
-                                }
-                                Ok(())
-                            })?;
-                        }
-                        Ok((local_marks, local_rows))
-                    })
-                })
-                .collect();
-            workers.into_iter().map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
-        });
-        for part in parts {
-            let (marks, rows) = part?;
-            for (tid, set) in marks {
-                all_marks.entry(tid).or_default().extend(set);
-            }
-            if !over_budget.load(Ordering::Relaxed) {
-                all_rows.extend(rows);
-            } else {
-                all_rows.clear();
-            }
+        if is_over() {
+            rows.clear();
+        } else {
+            bytes_used.fetch_add(message.as_ref().map_or(0, |m| m.text.len()) + 64, Ordering::Relaxed);
+            rows.push((thread, (row.get(3).ok(), row.get(5).unwrap_or(0), message)));
+        }
+        Ok(())
+    })?;
+    let mut all_marks: HashMap<String, HashSet<u64>> = HashMap::new();
+    let mut grouped: HashMap<String, Vec<OrderedMsg>> = HashMap::new();
+    for (marks, rows) in parts {
+        marks.into_iter().for_each(|(thread, set)| all_marks.entry(thread).or_default().extend(set));
+        if !is_over() {
+            rows.into_iter().for_each(|(thread, row)| grouped.entry(thread).or_default().push(row));
         }
     }
-
-    if !over_budget.load(Ordering::Relaxed)
-        && !ctx.expired()
-        && let Some(cache) = &ctx.db_cache
-    {
-        let mut grouped: HashMap<String, Vec<OrderedMsg>> = HashMap::new();
-        for (tid, created_at, rowid, msg) in all_rows {
-            grouped.entry(tid).or_default().push((created_at, rowid, msg));
-        }
-        let mut cached: HashMap<String, Vec<Option<Message>>> = HashMap::with_capacity(grouped.len());
-        for (tid, mut items) in grouped {
-            items.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-            cached.insert(tid, items.into_iter().map(|(_, _, m)| m).collect());
-        }
+    if let Some(cache) = ctx.db_cache.as_ref().filter(|_| !is_over() && !ctx.expired()) {
+        let cached = grouped.into_iter().map(|(thread, items)| (thread, in_order(items))).collect();
         cache.put_t3_messages(path, before_stamp, cached);
     }
-
-    Ok(wanted_threads
-        .iter()
-        .map(|t| (format!("{ID}:{t}"), Arc::new(all_marks.remove(*t).unwrap_or_default())))
-        .collect())
+    Ok(by_thread(wanted_threads, all_marks))
 }
 
 /// Computes `not_typed` marks for `T3Code::links` by reading only `role = 'user'`
@@ -670,76 +650,20 @@ fn not_typed_user_messages(
 ) -> Result<HashMap<String, Arc<HashSet<u64>>>, String> {
     if threads.len() >= MIN_SCAN_THREADS && should_scan_messages(path, ctx, threads.len()) {
         let wanted: HashSet<&str> = threads.iter().copied().collect();
-        let plan = message_pieces(path, ctx)?;
-        let mut all_marks: HashMap<String, HashSet<u64>> = HashMap::new();
-        for pieces in &plan {
-            if pieces.is_empty() || ctx.expired() {
-                continue;
+        type Marks = HashMap<String, HashSet<u64>>;
+        let what = ("thread_id, payload_json", Some("role = 'user'"));
+        let parts = scan_messages(path, ctx, what, |row, marks: &mut Marks| {
+            if let Ok(thread) = row.get::<_, String>(0)
+                && wanted.contains(thread.as_str())
+                && let Some(mark) = not_typed_mark(row, 1)
+            {
+                marks.entry(thread).or_default().insert(mark);
             }
-            let next = AtomicUsize::new(0);
-            let parts: Vec<Result<HashMap<String, HashSet<u64>>, String>> = std::thread::scope(|scope| {
-                let workers: Vec<_> = (0..ctx.threads.min(pieces.len()).max(1))
-                    .map(|_| {
-                        scope.spawn(|| {
-                            let mut local: HashMap<String, HashSet<u64>> = HashMap::new();
-                            while !ctx.expired()
-                                && let Some(range) = pieces.get(next.fetch_add(1, Ordering::Relaxed))
-                            {
-                                db::read(path, ctx.deadline, |db| {
-                                    let (sql, has_range) = match range {
-                                        Some((number, ..)) => (
-                                            format!(
-                                                "select thread_id, payload_json from {MESSAGES} \
-                                                 where {number} between ?1 and ?2 and role = 'user'"
-                                            ),
-                                            true,
-                                        ),
-                                        None => (
-                                            format!(
-                                                "select thread_id, payload_json from {MESSAGES} where role = 'user'"
-                                            ),
-                                            false,
-                                        ),
-                                    };
-                                    let mut stmt = db.prepare_cached(&sql)?;
-                                    let mut rows = match range {
-                                        Some((_, from, to)) if has_range => stmt.query([from, to])?,
-                                        _ => stmt.query([])?,
-                                    };
-                                    while !ctx.expired() {
-                                        match rows.next() {
-                                            Ok(Some(row)) => {
-                                                let Ok(tid) = row.get::<_, String>(0) else { continue };
-                                                if wanted.contains(tid.as_str())
-                                                    && let Some(mark) = not_typed_mark(row, 1)
-                                                {
-                                                    local.entry(tid).or_default().insert(mark);
-                                                }
-                                            }
-                                            Ok(None) => break,
-                                            Err(_) if ctx.expired() => break,
-                                            Err(why) => return Err(why),
-                                        }
-                                    }
-                                    Ok(())
-                                })?;
-                            }
-                            Ok(local)
-                        })
-                    })
-                    .collect();
-                workers.into_iter().map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
-            });
-            for part in parts {
-                for (tid, set) in part? {
-                    all_marks.entry(tid).or_default().extend(set);
-                }
-            }
-        }
-        return Ok(threads
-            .iter()
-            .map(|t| (format!("{ID}:{t}"), Arc::new(all_marks.remove(*t).unwrap_or_default())))
-            .collect());
+            Ok(())
+        })?;
+        let mut all = Marks::new();
+        parts.into_iter().flatten().for_each(|(thread, set)| all.entry(thread).or_default().extend(set));
+        return Ok(by_thread(threads, all));
     }
     let query = format!("select payload_json from {MESSAGES} where thread_id = ?1 and role = 'user'");
     let marks = db::read_each(path, ctx, &query, threads, |stmt, thread| {
@@ -766,85 +690,17 @@ fn not_typed_user_messages(
 /// sorting each thread's rows by `(created_at, rowid)` to match SQLite ordering.
 fn messages_by_scan(path: &Path, ctx: &Ctx, threads: &[&str]) -> Result<Vec<Vec<Option<Message>>>, String> {
     let index: HashMap<&str, usize> = threads.iter().enumerate().map(|(i, t)| (*t, i)).collect();
-    let plan = message_pieces(path, ctx)?;
-    type Item = (usize, Option<String>, i64, Option<Message>);
+    let parts = scan_messages(path, ctx, (WHOLE, None), |row, rows: &mut Vec<(usize, OrderedMsg)>| {
+        if let Ok(thread) = row.get::<_, String>(0)
+            && let Some(slot) = index.get(thread.as_str())
+        {
+            rows.push((*slot, (row.get(3).ok(), row.get(5).unwrap_or(0), parse_message_row(row, 1))));
+        }
+        Ok(())
+    })?;
     let mut grouped: Vec<Vec<OrderedMsg>> = vec![Vec::new(); threads.len()];
-
-    for pieces in &plan {
-        if pieces.is_empty() || ctx.expired() {
-            continue;
-        }
-        let next = AtomicUsize::new(0);
-        let parts: Vec<Result<Vec<Item>, String>> = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..ctx.threads.min(pieces.len()).max(1))
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut local = Vec::new();
-                        while !ctx.expired()
-                            && let Some(range) = pieces.get(next.fetch_add(1, Ordering::Relaxed))
-                        {
-                            let kept = local.len();
-                            db::read(path, ctx.deadline, |db| {
-                                // `read` can start again.
-                                local.truncate(kept);
-                                let (sql, has_range) = match range {
-                                    Some((number, ..)) => (
-                                        format!(
-                                            "select thread_id, message_id, role, created_at, payload_json, {number} \
-                                             from {MESSAGES} where {number} between ?1 and ?2"
-                                        ),
-                                        true,
-                                    ),
-                                    None => (
-                                        format!(
-                                            "select thread_id, message_id, role, created_at, payload_json, 0 \
-                                             from {MESSAGES}"
-                                        ),
-                                        false,
-                                    ),
-                                };
-                                let mut stmt = db.prepare_cached(&sql)?;
-                                let mut rows = match range {
-                                    Some((_, from, to)) if has_range => stmt.query([from, to])?,
-                                    _ => stmt.query([])?,
-                                };
-                                while !ctx.expired() {
-                                    match rows.next() {
-                                        Ok(Some(row)) => {
-                                            let Ok(tid) = row.get::<_, String>(0) else { continue };
-                                            let Some(&slot) = index.get(tid.as_str()) else { continue };
-                                            let created_at = row.get::<_, String>(3).ok();
-                                            let rowid = row.get::<_, i64>(5).unwrap_or(0);
-                                            local.push((slot, created_at, rowid, parse_message_row(row, 1)));
-                                        }
-                                        Ok(None) => break,
-                                        Err(_) if ctx.expired() => break,
-                                        Err(why) => return Err(why),
-                                    }
-                                }
-                                Ok(())
-                            })?;
-                        }
-                        Ok(local)
-                    })
-                })
-                .collect();
-            workers.into_iter().map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
-        });
-        for part in parts {
-            for (slot, created_at, rowid, msg) in part? {
-                grouped[slot].push((created_at, rowid, msg));
-            }
-        }
-    }
-
-    Ok(grouped
-        .into_iter()
-        .map(|mut items| {
-            items.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-            items.into_iter().map(|(_, _, m)| m).collect()
-        })
-        .collect())
+    parts.into_iter().flatten().for_each(|(slot, row)| grouped[slot].push(row));
+    Ok(grouped.into_iter().map(in_order).collect())
 }
 
 /// The messages of each of these threads, with `None` for a damaged one. When the

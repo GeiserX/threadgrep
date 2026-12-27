@@ -7,8 +7,9 @@
 
 use crate::config::Settings;
 use crate::context::{Ctx, Lost};
+use crate::db::{self, FileStamp};
 use crate::engine::{Engine, Job};
-use crate::exclude::{Exclusions, Left};
+use crate::exclude::{Exclusions, Heard, Left};
 use crate::facts::{Before, Facts};
 use crate::model::Conversation;
 use crate::policy::Policy;
@@ -19,6 +20,19 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use unicode_normalization::UnicodeNormalization;
+
+/// What tells that a database changed: its file and the log beside it.
+type Stamps = (Option<FileStamp>, Option<FileStamp>);
+
+/// What a check heard about one conversation in a database, and when.
+struct Look {
+    family: usize,
+    source: usize,
+    unit: Unit,
+    id: String,
+    before: Stamps,
+    heard: Heard,
+}
 
 /// What the survey learned about one record of a conversation.
 struct Record {
@@ -69,7 +83,7 @@ pub struct Gate<'a> {
     /// By the conversation of the other tool.
     pub links: HashMap<String, Vec<Link>>,
     /// For each source, where links lead to, with the places of these links.
-    aliases: Vec<HashMap<PathBuf, Vec<PathBuf>>>,
+    aliases: Vec<Aliases>,
     /// Deleted worktrees that a tool made, with the folder of their project.
     worktrees: BTreeMap<PathBuf, String>,
     lost: Lost,
@@ -101,6 +115,7 @@ pub struct Gate<'a> {
     pub excluded: u64,
     /// Conversations and messages that it did not leave out, for each source.
     pub counts: BTreeMap<usize, (u64, u64)>,
+    looked: Mutex<Vec<Look>>,
 }
 
 fn unknown() -> Failure {
@@ -229,6 +244,7 @@ impl<'a> Gate<'a> {
             is_loud: cfg!(debug_assertions),
             excluded: 0,
             counts: BTreeMap::new(),
+            looked: Mutex::default(),
         };
         gate.quiet.is_ruled = is_guarded;
         gate.quiet.db_cache = Some(Arc::default());
@@ -267,7 +283,7 @@ impl<'a> Gate<'a> {
             for (from, to) in ctx.followed() {
                 led.entry(to).or_default().push(from);
             }
-            gate.aliases.push(led);
+            gate.aliases.push(Aliases::new(led));
             gate.jobs.extend(units.into_iter().map(|u| (i, u)));
         }
         gate.jobs.sort_by_key(|(_, u)| std::cmp::Reverse(u.size));
@@ -377,7 +393,7 @@ impl<'a> Gate<'a> {
                         let given: HashSet<&str> = records[own_first..].iter().map(|r| r.names[0].as_str()).collect();
                         let named = named.into_iter().map(|id| format!("{}:{id}", adapter.id()));
                         let named: Vec<_> = named.filter(|name| !given.contains(name.as_str())).collect();
-                        if !named.is_empty() && !self.is_shared(job) {
+                        if !named.is_empty() && !self.is_shared(job.0, &job.1) {
                             let mut mentioned = mentioned.lock().unwrap_or_else(|e| e.into_inner());
                             named.into_iter().for_each(|name| mentioned.entry(name).or_default().push(number));
                         }
@@ -676,7 +692,7 @@ impl<'a> Gate<'a> {
         visit: impl Fn(&Job, Conversation, Left, &mut T) + Sync,
     ) -> Vec<Option<Vec<T>>> {
         let mut shared: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (number, job) in self.jobs.iter().enumerate().filter(|(_, job)| self.is_shared(job)) {
+        for (number, job) in self.jobs.iter().enumerate().filter(|(_, (source, unit))| self.is_shared(*source, unit)) {
             shared.entry(self.all[job.0].adapter.id()).or_default().push(number);
         }
         let mut work: Vec<(usize, usize, &str)> = Vec::new();
@@ -739,7 +755,7 @@ impl<'a> Gate<'a> {
     /// What the databases say about all the conversations in `work`, by job, where
     /// reading it at once is faster. It closes the families that it hides, and it
     /// stops when hardly any is left.
-    fn told(&self, work: &[(usize, usize, &str)], closed: &[Arc<AtomicBool>]) -> HashMap<usize, Ctx> {
+    fn told(&self, work: &[(usize, usize, &str)], closed: &[Arc<AtomicBool>]) -> HashMap<usize, (Ctx, Stamps)> {
         let mut jobs: HashMap<usize, HashMap<&str, Vec<usize>>> = HashMap::new();
         for (at, job, id) in work {
             jobs.entry(*job).or_default().entry(id).or_default().push(*at);
@@ -756,18 +772,70 @@ impl<'a> Gate<'a> {
                 owners.values().filter(|families| !families.iter().all(is_closed)).count()
             };
             let ids = owners.keys().map(|id| (*id).to_owned()).collect();
+            let before = db::stamps(&unit.path);
             if self.all[*source].adapter.hear_all(unit, &ids, &ctx, &left) {
-                told.insert(job, ctx);
+                told.insert(job, (ctx, before));
             }
         }
         told
     }
 
+    fn ask(&self, id: &str) -> Ask {
+        Ask {
+            // With `hidden_text = false`, the owner does not want it to count.
+            hidden: self.shows_hidden || self.policy.strict || self.list.as_ref().is_none_or(|l| l.needs_hidden_text()),
+            subagents: true,
+            old_titles: self.list.as_ref().is_some_and(|l| l.needs_old_titles()),
+            id: Some(id.to_owned()),
+            ..Ask::default()
+        }
+    }
+
+    /// Those of these checked families that a rule has another word in by now. A tool can
+    /// write to its database while the families are checked, so a database that changed
+    /// since is read once more, only for them.
+    pub fn closed_since(&self, families: &HashSet<usize>) -> HashSet<usize> {
+        let looked = self.looked.lock().unwrap_or_else(|e| e.into_inner());
+        let mut again: HashMap<(usize, &Path), Vec<&Look>> = HashMap::new();
+        for look in looked.iter().filter(|look| families.contains(&look.family)) {
+            again.entry((look.source, &look.unit.path)).or_default().push(look);
+        }
+        let mut closed = HashSet::new();
+        for ((source, path), looks) in again {
+            let now = db::stamps(path);
+            if looks.iter().all(|look| look.before == now) {
+                continue;
+            }
+            let (adapter, unit) = (&self.all[source].adapter, &looks[0].unit);
+            let mut ctx = self.quiet.one();
+            // What it holds is from before the change.
+            ctx.db_cache = None;
+            let ids: HashSet<String> = looks.iter().map(|look| look.id.clone()).collect();
+            if !adapter.hear_all(unit, &ids, &ctx, &|_| ids.len()) {
+                for id in &ids {
+                    let one = ctx.one();
+                    sources::read(&**adapter, unit, &self.ask(id), &one, &mut |_| ());
+                    ctx.absorb_as(&one, id);
+                }
+            }
+            let missed = ctx.lost();
+            let is_lost = |family: usize| {
+                ctx.expired()
+                    || missed.unit
+                    || !missed.sources.is_empty()
+                    || missed.names.iter().any(|name| self.families.of(name) == Some(family))
+            };
+            let is_closed = |look: &&&Look| ctx.heard(&look.id).is_more_than(&look.heard) || is_lost(look.family);
+            closed.extend(looks.iter().filter(is_closed).map(|look| look.family));
+        }
+        closed
+    }
+
     /// A database can have something about a conversation whose record is in another
     /// one or nowhere, so it is read for each family of its source. A file of one
     /// conversation speaks for itself alone.
-    fn is_shared(&self, (source, unit): &Job) -> bool {
-        let adapter = &self.all[*source].adapter;
+    fn is_shared(&self, source: usize, unit: &Unit) -> bool {
+        let adapter = &self.all[source].adapter;
         adapter.archive_files().is_none() && adapter.id_in_name(unit).is_none() && adapter.owners(unit).is_none()
     }
 
@@ -779,7 +847,7 @@ impl<'a> Gate<'a> {
     /// in it passes. Only its adapter can know that, so an adapter for such files names
     /// the conversation of every record with [`Ctx::hear_about`] before it leaves one out.
     fn needs_account(&self, job: &Job) -> bool {
-        self.is_guarded && !self.is_shared(job)
+        self.is_guarded && !self.is_shared(job.0, &job.1)
     }
 
     /// Every file that is read when this family is checked.
@@ -806,23 +874,17 @@ impl<'a> Gate<'a> {
         (family, files, cancel): (usize, &Arc<HashSet<PathBuf>>, &Arc<AtomicBool>),
         source: usize,
         unit: &Unit,
-        (id, is_member, told): (&str, bool, Option<&Ctx>),
+        (id, is_member, told): (&str, bool, Option<&(Ctx, Stamps)>),
         mut visit: Option<&mut dyn FnMut(Conversation, Left)>,
     ) -> bool {
         let adapter = &self.all[source].adapter;
         let mut ctx = self.quiet.one();
+        let before = told.map_or_else(|| db::stamps(&unit.path), |(_, before)| *before);
         ctx.is_told = told.is_some();
         ctx.checked = files.clone();
         ctx.cancel = Some(cancel.clone());
-        told.into_iter().for_each(|told| ctx.absorb(told, Some(id)));
-        let ask = Ask {
-            // With `hidden_text = false`, the owner does not want it to count.
-            hidden: self.shows_hidden || self.policy.strict || self.list.as_ref().is_none_or(|l| l.needs_hidden_text()),
-            subagents: true,
-            old_titles: self.list.as_ref().is_some_and(|l| l.needs_old_titles()),
-            id: Some(id.to_owned()),
-            ..Ask::default()
-        };
+        told.into_iter().for_each(|(told, _)| ctx.absorb(told, Some(id)));
+        let ask = self.ask(id);
         let mut found = Vec::new();
         sources::read(&**adapter, unit, &ask, &ctx, &mut |c| {
             // The subagents in a pack have no other record.
@@ -830,6 +892,11 @@ impl<'a> Gate<'a> {
                 found.push(c);
             }
         });
+        if self.list.is_some() && self.is_shared(source, unit) {
+            let heard = ctx.heard(id);
+            let look = Look { family, source, unit: unit.clone(), id: id.to_owned(), before, heard };
+            self.looked.lock().unwrap_or_else(|e| e.into_inner()).push(look);
+        }
         let missed = ctx.lost();
         let is_ours = |name: &String| self.families.of(name) == Some(family);
         if ctx.is_cancelled()
@@ -921,19 +988,37 @@ fn other_forms<'a>(names: impl Iterator<Item = &'a String>) -> Vec<[String; 2]> 
     out
 }
 
+/// Where links lead to, with the places of these links.
+struct Aliases {
+    led: HashMap<PathBuf, Vec<PathBuf>>,
+    /// The parts of the longest path in `led`.
+    deepest: usize,
+}
+
+impl Aliases {
+    fn new(led: HashMap<PathBuf, Vec<PathBuf>>) -> Self {
+        let deepest = led.keys().map(|to| to.components().count()).max().unwrap_or(0);
+        Self { led, deepest }
+    }
+}
+
 /// Every path that leads to a file, with the links on the way.
-fn ways_to(file: &Path, led: &HashMap<PathBuf, Vec<PathBuf>>) -> Vec<PathBuf> {
+fn ways_to(file: &Path, Aliases { led, deepest }: &Aliases) -> Vec<PathBuf> {
     let mut out = vec![file.to_owned()];
+    let mut seen: HashSet<PathBuf> = out.iter().cloned().collect();
     let mut at = 0;
-    // A loop of links ends, because each path is taken once. The limit is for
-    // links that contain each other.
+    // A loop of links ends, because each path is taken once. The limits are for
+    // links that contain each other. No system opens a longer path.
+    const LONGEST: usize = 4096;
     while at < out.len() && out.len() < 1000 {
         let path = out[at].clone();
-        for to in path.ancestors() {
+        // A loop makes long paths, and no link leads to the long ones.
+        let too_deep = path.components().count().saturating_sub(*deepest);
+        for to in path.ancestors().skip(too_deep) {
             for from in led.get(to).into_iter().flatten() {
                 let way = path.strip_prefix(to).ok().filter(|r| !r.as_os_str().is_empty());
                 let way = way.map_or_else(|| from.clone(), |rest| from.join(rest));
-                if !out.contains(&way) {
+                if way.as_os_str().len() <= LONGEST && seen.insert(way.clone()) {
                     out.push(way);
                 }
             }
@@ -1016,6 +1101,55 @@ mod tests {
     use super::*;
     use crate::config::{LoginOf, Serve};
     use crate::context::Env;
+
+    /// The plain way to find them: every folder above every path.
+    fn plain_ways_to(file: &Path, led: &HashMap<PathBuf, Vec<PathBuf>>) -> Vec<PathBuf> {
+        let mut out = vec![file.to_owned()];
+        let mut at = 0;
+        while at < out.len() && out.len() < 1000 {
+            let path = out[at].clone();
+            for to in path.ancestors() {
+                for from in led.get(to).into_iter().flatten() {
+                    let rest = path.strip_prefix(to).unwrap();
+                    let way = if rest.as_os_str().is_empty() { from.clone() } else { from.join(rest) };
+                    if way.as_os_str().len() <= 4096 && !out.contains(&way) {
+                        out.push(way);
+                    }
+                }
+            }
+            at += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn no_way_to_a_file_is_missed() {
+        // Long names, so that a loop reaches the limit after a few rounds.
+        let name = |first: &str| format!("{first}{}", "n".repeat(200));
+        let [back, juniper] = ["back", "Juniper"].map(|n| format!("/s/p/{}", name(n)));
+        let bay = format!("/s/{}", name("Bay"));
+        let odd = format!("/s//p/{}/", name("odd"));
+        let deep = format!("/s/{}/{}", name("a"), name("b"));
+        // From, and where it leads to.
+        let cases: [&[(&str, &str)]; 8] = [
+            &[],
+            &[("/link", "/s/p/a")],
+            &[("/link", "/s"), ("/other", "/s/p"), ("/third", "/link/p")],
+            &[(&back, "/s")],
+            &[(&juniper, "/s"), (&bay, "/s/p")],
+            &[(&odd, "/s"), ("/x/./y", "/s/p")],
+            &[(&back, "/s"), (&deep, "/s/p"), (&bay, "/")],
+            &[("/a", "/b"), ("/b", "/a"), ("/b", "/s")],
+        ];
+        for links in cases {
+            let mut led: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+            links.iter().for_each(|(from, to)| led.entry(to.into()).or_default().push(from.into()));
+            for file in ["/s/p/a", "/s/a", "/s/p/q/r/a", "/elsewhere/a", "/s//p/a"] {
+                let want = plain_ways_to(Path::new(file), &led);
+                assert_eq!(ways_to(Path::new(file), &Aliases::new(led.clone())), want, "{links:?} {file}");
+            }
+        }
+    }
 
     /// A reader that skips one of its files and says nothing.
     struct Silent;
@@ -1131,7 +1265,7 @@ mod tests {
             assert!(gate.is_open(&key), "{what}");
             match what {
                 "the folder" => std::fs::remove_dir(&first).unwrap(),
-                "the login" => gate.aliases.iter_mut().for_each(HashMap::clear),
+                "the login" => gate.aliases.iter_mut().for_each(|a| a.led.clear()),
                 _ => {}
             }
             if what == "the login" {
@@ -1188,6 +1322,48 @@ mod tests {
             let family = gate.family("claude:s1").unwrap();
             let got = gate.check(&[family], || 0, |_, _, _, n| *n += 1);
             assert_eq!(got[0].is_some(), to == "first", "{to}, hide_parents {hide_parents}: {got:?}");
+        }
+    }
+
+    /// T3 Code can write a blocked word into any table while families are checked.
+    #[test]
+    fn a_word_that_a_database_gets_after_the_check_closes_the_family() {
+        for (id, text, want) in
+            [("t1", "for Juniper Bay", true), ("t1", "for nobody", false), ("t2", "for Juniper Bay", false)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            std::fs::create_dir_all(home.join(".t3/userdata")).unwrap();
+            let db = rusqlite::Connection::open(home.join(".t3/userdata/statev2.sqlite")).unwrap();
+            db.execute_batch(
+                r#"pragma journal_mode = wal;
+                create table orchestration_v2_projection_threads(thread_id text primary key, project_id text, title text, archived_at text, deleted_at text, payload_json text);
+                create table orchestration_v2_projection_messages(message_id text primary key, thread_id text, role text, created_at text, payload_json text);
+                create table projection_projects(project_id text, workspace_root text);
+                create table notes(thread_id text, said text);
+                insert into projection_projects values('p1', '/w/shop');
+                insert into orchestration_v2_projection_threads values('t1', 'p1', 'One', null, null, '{}'), ('t2', 'p1', 'Two', null, null, '{}');
+                insert into orchestration_v2_projection_messages values
+                ('m1', 't1', 'user', '2030-01-02T10:00:00.000Z', '{"text":"a lantern"}'),
+                ('m2', 't2', 'user', '2030-01-02T10:00:00.000Z', '{"text":"a lantern"}');"#,
+            )
+            .unwrap();
+            let list = home.join("list.toml");
+            std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+            let serve = Serve { exclude_file: list.display().to_string(), ..Serve::default() };
+            let settings = Settings { serve, ..Settings::default() };
+            let env = Env { home, ..Env::default() };
+            let policy = Policy::new(&settings.serve, &env).unwrap();
+            let ctx = Ctx::new(env, None);
+            let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+            let mut gate = Gate::new(&engine, None).unwrap();
+            gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+            let family = gate.family("t3code:t1").unwrap();
+            let got = gate.check(&[family], || 0, |_, _, _, n| *n += 1);
+            assert!(got[0].is_some());
+            assert!(gate.closed_since(&HashSet::from([family])).is_empty());
+            db.execute("insert into notes values(?1, ?2)", [id, text]).unwrap();
+            assert_eq!(gate.closed_since(&HashSet::from([family])).contains(&family), want, "{id} {text}");
         }
     }
 

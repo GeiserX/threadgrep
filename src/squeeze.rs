@@ -5,7 +5,10 @@
 use crate::{entities, json};
 use std::cell::RefCell;
 use std::sync::LazyLock;
-use unicode_normalization::{UnicodeNormalization, char::canonical_combining_class};
+use unicode_normalization::{
+    UnicodeNormalization,
+    char::{canonical_combining_class, is_combining_mark},
+};
 
 /// What a character becomes. It depends on nothing around the character, so a
 /// text can be compared in pieces.
@@ -26,11 +29,11 @@ fn of_char(c: char, out: &mut Vec<u8>) {
     }
 }
 
-/// The same as `squeeze`, but only accents are left out. All other marks count, and
-/// so does their order.
+/// The same as `squeeze`, but only accents such as the one in `é` are left out. All
+/// other marks count.
 pub fn with_marks(text: &str) -> String {
-    let parts = text.chars().flat_map(|c| std::iter::once(c).nfkd()).flat_map(char::to_lowercase);
-    parts.filter(|part| part.is_alphanumeric() && !is_accent(*part)).collect()
+    let counts = |c: &char| (c.is_alphanumeric() || is_combining_mark(*c)) && !matches!(c, '\u{300}'..='\u{36f}');
+    text.nfkd().flat_map(char::to_lowercase).filter(counts).collect()
 }
 
 pub fn is_accent(c: char) -> bool {

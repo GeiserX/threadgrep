@@ -96,11 +96,14 @@ fn chosen_scenarios(scenarios: &[Scenario], budget: usize) -> Vec<usize> {
     out
 }
 
+/// Tune and held-out scenarios take turns, so a pair of them shares a tool. Each split
+/// then has both tools.
 fn scenario_store(s: &Scenario, index: usize) -> Store {
+    let is_claude = (index / 2).is_multiple_of(2);
     if !s.tool_calls.is_empty() {
-        if index.is_multiple_of(2) { Store::Claude } else { Store::Codex }
+        if is_claude { Store::Claude } else { Store::Codex }
     } else if s.subagent.is_some() {
-        if index.is_multiple_of(2) { Store::Claude } else { Store::T3Code }
+        if is_claude { Store::Claude } else { Store::T3Code }
     } else {
         STORES[index % 3]
     }
@@ -469,4 +472,23 @@ fn t3code(db: &Connection, entry: &Entry, id: &str, start: i64, folder: &str, rn
         add(&child, "assistant", "agent", &noise(rng, &task), rng)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topics::Split;
+
+    #[test]
+    fn each_split_has_every_tool_of_a_class() {
+        let suite = crate::topics::load().unwrap();
+        for class in ["tool_text", "subagent"] {
+            for split in [Split::Tune, Split::HeldOut] {
+                let all = suite.scenarios.iter().enumerate().filter(|(_, s)| s.class == class && s.split == split);
+                let (claude, other): (Vec<_>, Vec<_>) =
+                    all.partition(|(i, s)| matches!(scenario_store(s, *i), Store::Claude));
+                assert!(claude.len().abs_diff(other.len()) <= 1, "{class}: {} and {}", claude.len(), other.len());
+            }
+        }
+    }
 }

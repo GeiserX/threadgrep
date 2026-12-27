@@ -72,7 +72,13 @@ fn compare(
         write(&dir, &hidden)?;
     }
     let guarded = search(&env, settings, &policy, query)?;
-    if serde_json::to_vec(&clean).unwrap() != serde_json::to_vec(&guarded).unwrap() {
+    // With totals, the answer also counts what it hides.
+    let shown = |answer: &SearchAnswer| {
+        let found = serde_json::to_value(&answer.conversations).unwrap();
+        let searched = (!settings.serve.totals).then(|| serde_json::to_value(&answer.searched).unwrap());
+        (found, searched)
+    };
+    if shown(&clean) != shown(&guarded) {
         return Err(format!("hidden conversations changed the answer for {query}"));
     }
     let was = row.local.record(&local, id.as_deref());

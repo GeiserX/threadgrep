@@ -43,6 +43,10 @@ If you only search on your own computer, or let nobody else use `serve`, the lea
 - A search no longer reads Codex runs without a person to their end, only to leave them out. A request to `serve` with rules is faster too, and more so with `serve.cache`.
 - An exclusion list no longer reads the tool text of every conversation before each answer. `serve` ranks first and then checks only the conversations that it is about to return, with everything that belongs to them. On a made-up store of 37 GB, a request with a word rule went from 97 to 9 seconds.
 - With `hidden_text = false`, a word that is only in tool text hides a conversation only from a caller who gets hidden messages.
+- Settings of Pi and Qwen Code that cannot be read are reported. Comments in them are allowed, and a compressed copy counts too. The same goes for a compressed list of projects of Crush.
+- A folder that is reached by a link and also in the usual way is read for both. Until now, some of its conversations could be missing. A circle of links no longer makes `serve` slow.
+- A pipe with the name of a transcript is reported. Until now it was skipped without a word.
+- A session of Cline that continues an old task shows the messages from before, also when the folder of that task is there but empty.
 - A search in a large T3 Code database reads several threads at the same time.
 
 #### Leaks of `serve` in 0.1.0
@@ -56,6 +60,16 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - A word that was only in a compressed copy of a list or a small file of the tool was not seen. This was so for the names of Codex, the tasks or sessions of Cline and Continue, and the project folders of Kimi CLI, Gemini CLI and Qwen Code. An archived conversation of Kimi CLI stayed visible with `--no-archive` when that mark was only in a compressed file.
 - A word, title or folder that was only in the common task list of Cline was not seen, when the task also had its own file `history_item.json`.
 - A word that is only in an older copy of a conversation was not seen, when the tool keeps that copy beside a newer one. This was so for Goose, OpenCode, Gemini CLI and Qwen Code.
+- When the settings file of Pi or Qwen Code was damaged or could not be read, a store that it names was not checked, and nothing said so. A word that was only in the copy there was not seen.
+- When the list of projects of Crush gave the same data folder to two projects, neither of them was checked. A word in the folder of one of them was not seen.
+- The list of projects of Crush can give the `.crush` folder of one project to another project. That other project was not checked, so a rule about its folder, or a word in it, did not hide the conversation.
+- When the config and the list of projects of Crush gave the same data folder by two different paths, the project was not known. A word in its folder was not seen.
+- When the list of projects of Crush was damaged, or had an entry for a data folder without its project, the folder was not known. A word in it was not seen.
+- A session of Gemini CLI or Qwen Code can have the hash of another folder than its project. That folder was not checked, so a rule about it, or a word in it, did not hide the conversation.
+- Two projects of Qwen Code can share one folder in its store. The folder of an old session was then not always known, and a word in it was not seen.
+- When a link and the usual path both led to a folder, it was sometimes read in only one of the two ways. A word in a conversation that only the other way finds was not seen, so a copy of that conversation stayed visible.
+- An older copy of a conversation of OpenCode 2 stayed visible after the conversation was archived or moved to another folder, although `--no-archive` or `--only-under` hides the newer copy.
+- A session of OpenCode that was archived or moved to another folder came back from its older JSON files, although `--no-archive` or `--only-under` hides it, when the database did not have its messages.
 - What a list or a database says that many conversations share was not checked, except for a few fields. This was so for the lists of Cline, Codex and Continue, and for the sidebar of Zed. A title there was not checked either in Zed.
 - A session of Cline that continues an old task was judged without the folder of that task.
 - A subagent of Cline without the usual header counted as a conversation of its own, and stayed visible when its session was hidden.

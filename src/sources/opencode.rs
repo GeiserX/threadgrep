@@ -93,7 +93,8 @@ impl Adapter for OpenCode {
         db::listen(ID, &unit.path, &OWNERS, ask.id.as_deref(), ctx);
         let result = db::read(&unit.path, ctx.deadline, |db| {
             found = Found::default();
-            database(db, ask, ctx, &mut found)
+            database(db, ask, ctx, &mut found)?;
+            unit.path.parent().map_or(Ok(()), |data| leave_to_files(db, data, ctx, &mut found.all))
         });
         if let Err(why) = result {
             ctx.warn(ID, format!("the database {why}"), path);
@@ -603,7 +604,8 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     let (messages, parts, data, first) = folders(path, &id)?;
     // The newest copy counts. An older one does not know that the session was
     // archived or went on since.
-    let is_older = first && data.join("storage/message").join(&id).is_dir() || in_database(data, &id, ctx);
+    let rows = in_databases(data, &id, ctx);
+    let is_older = first && data.join("storage/message").join(&id).is_dir() || rows.iter().any(|row| row.has_messages);
     if is_older && ctx.may_skip_copies() {
         return None;
     }
@@ -612,10 +614,15 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
         not_json(path, ctx);
         return None;
     };
-    let archived = inner(s.time, "/archived").is_some_and(|t| !t.is_null());
+    // The database knows it better.
+    let archived = match &rows[..] {
+        [] => inner(s.time, "/archived").is_some_and(|t| !t.is_null()),
+        rows => rows.iter().any(|row| row.is_archived),
+    };
     let folder = json::string(s.directory).unwrap_or_default();
     let mut c = session(id, json::string(s.parent), &folder, json::string(s.title), archived);
     c.gone = is_older;
+    rows.iter().filter_map(|row| row.folder.as_ref()).for_each(|f| c.add_folder(f));
     if c.subagent && !ask.subagents && ask.id.is_none() {
         return None;
     }
@@ -679,21 +686,56 @@ fn listing(folder: &Path, ctx: &Ctx) -> Vec<PathBuf> {
     out
 }
 
-/// True when a database beside the files has this session with its messages. A
-/// database that cannot be read is reported when it is read as a unit.
-fn in_database(data: &Path, id: &str, ctx: &Ctx) -> bool {
-    names_in(ID, data, ctx).into_iter().any(|name| {
-        name.starts_with("opencode")
-            && name.ends_with(".db")
-            && db::read(&data.join(&name), ctx.deadline, |db| {
-                let wanted: [(&str, &[&str]); 3] =
-                    [("session", SESSION), ("message", &["session_id", "data"]), ("part", &["message_id", "data"])];
-                let sql = "select exists(select 1 from session where id = ?1) \
-                           and exists(select 1 from message where session_id = ?1)";
-                Ok(db::has_columns(db, &wanted)? && db.query_row(sql, [id], |r| r.get(0))?)
-            })
-            .unwrap_or(false)
-    })
+/// The row of a session in a database beside the files.
+struct Row {
+    folder: Option<String>,
+    is_archived: bool,
+    /// Otherwise only the files have them.
+    has_messages: bool,
+}
+
+/// The row of this session in each database beside the files. A database that cannot be
+/// read is reported when it is read as a unit.
+fn in_databases(data: &Path, id: &str, ctx: &Ctx) -> Vec<Row> {
+    let names = names_in(ID, data, ctx).into_iter().filter(|n| n.starts_with("opencode") && n.ends_with(".db"));
+    names.filter_map(|name| db::read(&data.join(&name), ctx.deadline, |db| row(db, id)).ok().flatten()).collect()
+}
+
+/// A session whose messages are only in the files comes from there. The rules still hear its row.
+fn leave_to_files(db: &Connection, data: &Path, ctx: &Ctx, all: &mut Vec<Conversation>) -> rusqlite::Result<()> {
+    let has_file = |id: &str| {
+        let is_in = |folder: PathBuf, below: &str| {
+            let names = names_in(ID, &folder, ctx).into_iter();
+            names.map(|n| folder.join(n).join(below)).any(|f| f.join(format!("{id}.json")).is_file())
+        };
+        is_in(data.join("storage/session"), "") || is_in(data.join("project"), "storage/session/info")
+    };
+    for c in all.iter_mut().filter(|c| c.messages.is_empty() && !c.gone) {
+        c.gone = row(db, &c.id)?.is_some_and(|row| !row.has_messages) && has_file(&c.id);
+    }
+    all.retain(|c| !c.gone || !ctx.may_skip_copies());
+    Ok(())
+}
+
+fn row(db: &Connection, id: &str) -> rusqlite::Result<Option<Row>> {
+    let new: &[(&str, &[&str])] = &[("session_message", PROJECTED)];
+    let first = &[("message", &["session_id", "data"][..]), ("part", &["message_id", "data"])];
+    // Version 2 keeps the old row, which does not know what happened since. The messages
+    // are looked for in the same tables as in `database`.
+    for (table, stores) in [("session_v2", &[new][..]), ("session", &[new, &[(PARKED, PROJECTED)], first])] {
+        let sql = format!("select directory, time_archived is not null from {table} where id = ?1");
+        let read = |r: &rusqlite::Row| Ok(Row { folder: r.get(0).ok(), is_archived: r.get(1)?, has_messages: false });
+        if !db::has_columns(db, &[(table, SESSION)])? {
+            continue;
+        }
+        let Some(mut row) = db.query_row(&sql, [id], read).optional()? else { continue };
+        for store in stores {
+            let sql = format!("select exists(select 1 from {} where session_id = ?1)", store[0].0);
+            row.has_messages |= db::has_columns(db, store)? && db.query_row(&sql, [id], |r| r.get(0))?;
+        }
+        return Ok(Some(row));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

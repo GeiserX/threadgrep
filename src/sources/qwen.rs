@@ -15,7 +15,7 @@
 //! Until December 2025 it wrote the files of Gemini CLI, below `tmp/`.
 
 use super::gemini::{self, Family, Said};
-use super::{Adapter, Ask, Unit, copies, is_member, names_in, records, stem};
+use super::{Adapter, Ask, Unit, copies, folder_in, is_member, names_in, plain, records, settings, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::json::{self, Raw};
@@ -23,6 +23,7 @@ use crate::lines::{Line, Lines};
 use crate::model::{Conversation, Message, Role};
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub struct Qwen;
@@ -138,13 +139,14 @@ impl Adapter for Qwen {
     }
 
     fn default_roots(&self, env: &Env) -> Vec<PathBuf> {
-        let homes = [Some(env.home.join(".qwen")), env.var("QWEN_HOME").map(|v| env.expand(v))];
-        let mut roots: Vec<PathBuf> = homes.into_iter().flatten().collect();
-        roots.extend(env.var("QWEN_RUNTIME_DIR").map(|v| env.expand(v)));
+        let mut roots = homes(env);
         // The settings can also name the folder for sessions.
-        let named: Vec<PathBuf> = roots.iter().filter_map(|r| runtime_folder(r, env)).collect();
-        roots.extend(named);
+        roots.extend(runtime_folders(env).into_iter().filter_map(|(_, folder)| folder.ok()?));
         roots
+    }
+
+    fn lost_settings(&self, env: &Env) -> Vec<(PathBuf, String)> {
+        runtime_folders(env).into_iter().filter_map(|(path, folder)| Some((path, folder.err()?))).collect()
     }
 
     fn files(&self) -> Vec<String> {
@@ -444,33 +446,48 @@ fn body(folder: &Path, reference: &Reference, ctx: &Ctx) -> Option<String> {
     Some(gemini::text_of(bytes))
 }
 
-/// `advanced.runtimeOutputDir` in the settings. A relative folder depends on
+/// `advanced.runtimeOutputDir` in each copy of the settings. A relative folder depends on
 /// where the tool was started, so it cannot be found.
-fn runtime_folder(home: &Path, env: &Env) -> Option<PathBuf> {
-    let text = gemini::text_of(gemini::read_capped(&home.join("settings.json"), 4 << 20, gemini::SMALL).ok()??);
-    let value: Value = serde_json::from_str(&text).ok()?;
-    let folder = env.expand(value.get("advanced")?.get("runtimeOutputDir")?.as_str()?);
-    folder.is_absolute().then_some(folder)
+fn runtime_folders(env: &Env) -> Vec<(PathBuf, Result<Option<PathBuf>, String>)> {
+    let all = homes(env).into_iter().flat_map(|home| settings(&home.join("settings.json")));
+    all.map(|(path, value)| {
+        let folder = value.and_then(|v| folder_in(&v, &["advanced", "runtimeOutputDir"]));
+        (path, folder.map(|f| f.map(|f| env.expand(&f)).filter(|p| p.is_absolute())))
+    })
+    .collect()
 }
 
-/// The working folder in one session of each project.
+/// The folders that can have a settings file.
+fn homes(env: &Env) -> Vec<PathBuf> {
+    let homes = [Some(env.home.join(".qwen")), env.var("QWEN_HOME").map(|v| env.expand(v))];
+    homes.into_iter().flatten().chain(env.var("QWEN_RUNTIME_DIR").map(|v| env.expand(v))).collect()
+}
+
+/// The working folders of the sessions of all projects. The tool writes `-` for each sign
+/// of a path that is no letter or digit, so projects can share one folder here.
 fn working_folders(home: &Path, whole: &mut bool) -> Vec<String> {
     let projects = home.join("projects");
-    let mut out = Vec::new();
+    let mut out = HashSet::new();
     for name in gemini::names(&projects, whole) {
         let chats = projects.join(name).join("chats");
-        let Some(file) = gemini::names(&chats, whole).into_iter().find(|n| n.ends_with(".jsonl")) else { continue };
-        let mut lines = Lines::open(&chats.join(file), 1 << 20, gemini::SMALL);
-        let folder = match lines.as_mut().map(Lines::next_line) {
-            Ok(Ok(Some(Line::Text { bytes, .. }))) => {
-                json::with_record(bytes, |text| json::string(serde_json::from_str::<Record>(text).ok()?.cwd))
+        for chats in [chats.join("archive"), chats] {
+            for file in gemini::names(&chats, whole) {
+                if plain(Path::new(&file)).extension().is_none_or(|end| end != "jsonl") {
+                    continue;
+                }
+                let mut lines = Lines::open(&chats.join(file), 1 << 20, gemini::SMALL);
+                let folder = match lines.as_mut().map(Lines::next_line) {
+                    Ok(Ok(Some(Line::Text { bytes, .. }))) => {
+                        json::with_record(bytes, |text| json::string(serde_json::from_str::<Record>(text).ok()?.cwd))
+                    }
+                    _ => None,
+                };
+                *whole &= folder.is_some();
+                out.extend(folder);
             }
-            _ => None,
-        };
-        *whole &= folder.is_some();
-        out.extend(folder);
+        }
     }
-    out
+    out.into_iter().collect()
 }
 
 /// True when a session file holds the same session as the list of typed messages.
@@ -654,6 +671,20 @@ mod tests {
         assert_eq!(warnings, ["1 a file is not valid JSON and was skipped"]);
         let (_, warnings) = read_files(&Qwen, &[(&session, b"{\"version\":9}")], &Ask::default());
         assert_eq!(warnings, ["1 a file has an unknown shape and was skipped"]);
+    }
+
+    /// The folder of the older files is known only from a session of the project.
+    #[test]
+    fn a_compressed_session_tells_the_folder_of_the_old_files() {
+        let log = format!("tmp/{}/logs.json", gemini::sha256("/work/shop"));
+        let logs = r#"[{"sessionId":"s9","messageId":0,"type":"user","message":"Pick a colour"}]"#;
+        let packed = zstd::encode_all(&*lines(&[ASKED]), 3).unwrap();
+        let session = format!("{FILE}.zst");
+        let files: [(&str, &[u8]); 2] = [(&session, &packed), (&log, logs.as_bytes())];
+        let (c, warnings) = read_files(&Qwen, &files, &Ask::default());
+        assert_eq!(warnings, Vec::<String>::new());
+        assert_eq!(c.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["s1", "s9"]);
+        assert_eq!(c[1].folders, ["/work/shop"]);
     }
 
     #[test]

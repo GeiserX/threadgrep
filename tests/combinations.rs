@@ -518,6 +518,10 @@ fn an_unreadable_folder_hides_what_can_be_in_it() {
     let all = ["claude:agent-a", "claude:s1", "claude:s2", "t3code:t1"];
     for args in [&["--exclude-file", &list][..], &["--exclude-file", &list, "--strict"]] {
         assert_eq!(s.ask(args, &search(json!({}))).0["search"]["searched"]["warnings"], json!([]), "the control");
+        // Root can read everything, for example in a container.
+        if nix::unistd::getuid().is_root() {
+            continue;
+        }
         close(&folder, 0o000);
         let (v, _) = s.ask(args, &search(json!({})));
         close(&folder, 0o755);

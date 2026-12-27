@@ -846,20 +846,16 @@ fn look_up(family: &Family, project: &Path, hash: Option<&str>) -> (Vec<String>,
     let of = |is: &dyn Fn(&Known) -> bool, all: &Folders| -> Vec<String> {
         all.all.iter().filter(|k| is(k)).map(|k| k.folder.clone()).collect()
     };
-    let named = of(&|k| k.name.as_ref() == Some(&name), &near);
-    if !named.is_empty() {
-        return (named, is_whole);
-    }
+    let mut found = of(&|k| k.name.as_ref() == Some(&name), &near);
     let mut has_gap = near.has_gap;
+    // A session can also have the hash of another folder than its project has now.
     for home in std::iter::once(home).chain(family.homes.iter().map(PathBuf::as_path)) {
         let all = known(family, home);
-        let same = of(&|k| k.hash == name || hash == Some(&*k.hash), &all);
-        if !same.is_empty() {
-            return (same, is_whole);
-        }
+        found.extend(of(&|k| k.hash == name || hash == Some(&*k.hash), &all));
         has_gap |= all.has_gap;
     }
-    (vec![], !has_gap)
+    let is_whole = is_whole && !(found.is_empty() && has_gap);
+    (found, is_whole)
 }
 
 /// Every copy of a small file, the plain one first, and whether all could be read.

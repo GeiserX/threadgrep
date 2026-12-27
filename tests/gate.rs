@@ -153,6 +153,22 @@ fn a_link_out_of_an_excluded_folder_is_followed_back() {
     assert_eq!(found(&home, "roots = [\"~/store\"]"), ["claude:s0"], "as resolved");
 }
 
+/// The paths to a file then repeat the link up to the longest path that a system opens.
+/// A word that only such a path has counts, and to look at them takes no long time.
+#[test]
+fn a_link_back_to_its_own_store_does_not_use_up_the_time() {
+    let home = Home::new();
+    home.config("[serve]\nmax_seconds = 10\n");
+    home.claude("s0", "/w/shop", &["a lantern here"]);
+    let store = home.path(".claude/projects");
+    let project = std::fs::read_dir(&store).unwrap().next().unwrap().unwrap().path();
+    symlink(&store, project.join("Juniper")).unwrap();
+    let name = project.file_name().unwrap().to_str().unwrap();
+    assert_eq!(found(&home, "[[terms]]\nwords = [\"Maple Bay\"]\n"), ["claude:s0"]);
+    let around = format!("roots = [\"~/.claude/projects/{name}/Juniper/{name}/Juniper\"]");
+    assert_eq!(found(&home, &around), Vec::<String>::new());
+}
+
 #[test]
 fn a_word_counts_wherever_the_tool_recorded_it() {
     let line = |more: Value| {
@@ -1071,4 +1087,25 @@ fn a_whole_match_is_found_behind_many_partial_ones() {
     let scoring = json!({"min_share": 1.0, "user_boost": 2.0, "phrase_boost": 1.0, "length_penalty": 0.0});
     let more = json!({"queries": ["lantern harbour kettle"], "limit": 1, "scoring": scoring});
     assert_eq!(refs(&answer(&home, TERM, more)), ["claude:whole"]);
+}
+
+/// Nobody can read a pipe that has the name of a transcript, so it is like a damaged one.
+#[test]
+fn a_pipe_with_the_name_of_a_transcript_hides_its_conversation() {
+    let home = Home::new();
+    common::whole_t3(&home, "human");
+    home.claude("s2", "/work/shop", &["a lantern"]);
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+    let ask = |id: &str| {
+        let ask = serde_json::json!({"version": 1, "show": {"ref": id}}).to_string();
+        home.serve(&["--exclude-file", &list], ask.as_bytes()).1 == 0
+    };
+    assert!(ask("t3code:t1") && ask("claude:s2"), "without the pipe");
+    let pipe = home.path(".claude/projects/p/s1.jsonl");
+    std::fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    assert!(!ask("t3code:t1"), "the thread that ran the session");
+    assert!(ask("claude:s2"), "another session");
+    let run = home.run(&["lantern"]);
+    assert!(run.err.contains("not a regular file") || run.out.contains("not a regular file"), "{run:?}");
 }

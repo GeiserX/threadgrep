@@ -488,12 +488,14 @@ fn abouts(folder: &Path, id: &str, ctx: &Ctx) -> Vec<About> {
                 match item.and_then(|i| Some((json::string(i.id)?, About::from(&i)))) {
                     Some((id, about)) => {
                         let all = known.entry(id).or_default();
-                        all.about.insert(0, about);
+                        all.about.push(about);
                         all.raw.push(raw.get().to_owned());
                     }
                     None => whole = false,
                 }
             }
+            // The last entry of an id counts first.
+            known.values_mut().for_each(|all| all.about.reverse());
             (known, whole)
         });
         let Some((known, whole)) = known.as_deref() else { continue };
@@ -620,9 +622,10 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
     });
     if let Some(at) = resumed {
         // The session starts with a shortened copy of the old task.
-        match &task {
-            Some(old) => talk.messages = task_messages(old, ask, ctx),
-            None => talk.read(&records[..at], 0, true, &unit.path, ctx),
+        let old = task.as_ref().map(|old| task_messages(old, ask, ctx)).unwrap_or_default();
+        match old.iter().any(|m| !m.hidden) {
+            true => talk.messages = old,
+            false => talk.read(&records[..at], 0, true, &unit.path, ctx),
         }
     }
     let start = resumed.unwrap_or(0);
@@ -1279,6 +1282,8 @@ mod tests {
         let new = ("sessions/7/7.messages.json", session.as_bytes());
         let (all, _) = read_files(&Cline, &[new], &Ask::default());
         assert_eq!(visible(&all[0]), ["User: Plan the garden", "User: Add a pond"]);
+        let (all, _) = read_files(&Cline, &[new, ("tasks/7/ui_messages.json", b"[]")], &Ask::default());
+        assert_eq!(visible(&all[0]), ["User: Plan the garden", "User: Add a pond"], "nothing is left of the old task");
         let (all, _) = read_files(&Cline, &[new, ("tasks/7/ui_messages.json", UI_FILE.as_bytes())], &Ask::default());
         assert_eq!(all.len(), 1);
         let seen = visible(&all[0]);

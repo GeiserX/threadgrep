@@ -223,12 +223,14 @@ fn in_list(path: &Path, id: &str, ctx: &Ctx) -> Vec<Entry> {
                 match entry.and_then(|e| Some((json::string(e.session_id)?, e))) {
                     Some((id, e)) => {
                         let all = known.entry(id).or_default();
-                        all.about.insert(0, (date(e.date_created), json::string(e.title)));
+                        all.about.push((date(e.date_created), json::string(e.title)));
                         all.raw.push(raw.get().to_owned());
                     }
                     None => whole = false,
                 }
             }
+            // The last entry of an id counts first.
+            known.values_mut().for_each(|all| all.about.reverse());
             (known, whole)
         });
         let Some((known, whole)) = known.as_deref() else { continue };

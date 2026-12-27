@@ -405,70 +405,135 @@ const TALKS: &str = ".aider.chat.history.md projects/**/*.jsonl **/*.messages.js
     tmp/*/logs.json data/sessions/*.jsonl sessions/*.jsonl sessions/*/*.jsonl {session}/{file}.jsonl {name}.jsonl
     project/*/storage/session/info/*.json storage/session/*/*.json *.jsonl --*--/*.jsonl sessions/**/*.jsonl
     projects/*/chats/*.jsonl projects/*/chats/archive/*.jsonl projects/*/subagents/*/agent-*.jsonl {id}.jsonl
-    {id}{SESSION} {name}.{end} .json .jsonl {}.json";
+    {id}{SESSION} {name}.{end} {}.{end} {name}{end} .json .jsonl {}.json {id}.json";
 
 /// Databases. No tool compresses them, and `tests/two_databases.rs` has their copies.
 const DATABASES: &str = "crush.db **/*.db **/*.sqlite **/*.sqlite3 data/sessions/sessions.db sessions.db
     sessions/sessions.db .db opencode*.db statev2.sqlite userdata/state.sqlite userdata/statev2.sqlite
     db/0-{channel}/db.sqlite threads/threads-db.1.mdb threads/threads.db";
 
-/// Files that say nothing about a conversation: a store in another place, the name of this
+/// Files that say nothing about a conversation: a store in another place (`tests/settings.rs`), the name of this
 /// installation for a link, and the text threads of Zed, which are only reported.
 const OTHERS: &str = "settings.json environment-id .zed.json";
 
 const FOLDERS: &str = ".claude .cline/data .vscode-mock/global-storage User/globalStorage data sessions tasks .codex
     .continue .cache/.gemini .gemini chats .config/goose .local/share goose .kimi .kimi-code message part
-    storage/message .pi/agent .qwen archive projects resources subagents .t3 worktrees
+    storage/message storage/session project .pi/agent .qwen archive projects resources subagents .t3 worktrees
     .config/zed/conversations conversations zed";
 
+/// Where a name is no text in the code: the adapter, what stands there, and why no small
+/// file is forgotten.
+const VARIABLES: &[(&str, &str, &str)] = &[
+    ("aider", "FILE", "a constant, and its text is checked"),
+    ("cline", "API n name", "constants with the names of the transcripts of a task"),
+    ("cline", "editor s e id", "folders of editors and of one conversation"),
+    ("crush", "REGISTRY", "a constant, and its text is checked"),
+    ("crush", "data", "the folder of a project, from the registry"),
+    ("goose", "DATABASE", "a constant, and its text is checked"),
+    ("gemini", "place &name file", "constants, and the names that a folder has. Their texts are checked"),
+    ("gemini", "&name file_part(id", "the folder beside a conversation, where every file is checked"),
+    ("kimi", "name n", "transcripts of one session"),
+    (
+        "opencode",
+        "f n below name &name key id &id stem(Path::new(name",
+        "a record of its own, or the folder of one conversation",
+    ),
+    (
+        "qwen",
+        "session n id &r.kind &r.resource_id &name file name folder.chars(",
+        "a session, its folder or a project, by its name",
+    ),
+    ("claude custom kimi qwen mod", "stem(&unit.path", "the folder beside a transcript, where every file is checked"),
+    (
+        "mod",
+        "p n &rel &name &entry.path fixed(f",
+        "from a folder, or from the patterns of an adapter, which are checked",
+    ),
+];
+
 /// The file names in the code of an adapter: each text with the ending of a file, and each
-/// text that is joined to a path.
-fn names(code: &str) -> BTreeSet<String> {
+/// text that becomes part of a path. The second list has what is no text there.
+fn names(code: &str) -> [BTreeSet<String>; 2] {
     let code = code.split("\n#[cfg(test)]").next().unwrap();
     let code: Vec<&str> = code.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
-    let ends = regex::Regex::new(
-        r#""([^"\s]*(?:\.(?:jsonl?|toml|ya?ml|db|sqlite3?|mdb|txt|md|log|lock|ini)\b|\.\w+_root)[^"\s]*)""#,
-    );
-    let joined = regex::Regex::new(r#"\.join\((?:&?format!\()?"([^"\s\\]+)""#);
     let code = code.join("\n");
-    [ends.unwrap(), joined.unwrap()]
-        .iter()
-        .flat_map(|r| r.captures_iter(&code).map(|c| c[1].to_owned()).collect::<Vec<_>>())
-        .collect()
+    let all = |pattern: &str| -> BTreeSet<String> {
+        regex::Regex::new(pattern).unwrap().captures_iter(&code).map(|c| c[1].to_owned()).collect()
+    };
+    let mut texts =
+        all(r#""([^"\s]*(?:\.(?:jsonl?|toml|ya?ml|db|sqlite3?|mdb|txt|md|log|lock|ini)\b|\.\w+_root|\*\.\w)[^"\s]*)""#);
+    texts.extend(all(r#"\.(?:join|with_file_name|with_extension)\(\s*(?:&?format!\(\s*)?"([^"\s\\]+)""#));
+    texts.extend(all(r#"format!\(\s*"([^"\s]*\.\w[^"\s]*)""#));
+    let mut others = all(r#"\.(?:join|with_file_name|with_extension)\(\s*([^"\s),][^\s),]*)"#);
+    others.retain(|arg| !arg.contains("format!"));
+    [texts, others]
 }
 
-/// Whoever adds a file to an adapter also adds it to `ROWS`, or says here what it is.
+/// Whoever adds a file to an adapter also adds it to `ROWS`, or says here what it is. This
+/// sees a text with a known ending or a pattern, each text that becomes part of a path, and
+/// each other argument there. It cannot see a new value in a variable that is already known.
 #[test]
 fn every_file_that_an_adapter_opens_is_known_here() {
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sources");
     let known: BTreeSet<&str> = [TALKS, DATABASES, OTHERS, FOLDERS].iter().flat_map(|l| l.split_whitespace()).collect();
+    let variables: BTreeSet<(&str, &str)> = VARIABLES
+        .iter()
+        .flat_map(|(adapters, args, _)| {
+            adapters.split(' ').flat_map(|adapter| args.split(' ').map(move |arg| (adapter, arg)))
+        })
+        .collect();
     let mut wrong = Vec::new();
-    let mut seen = BTreeSet::new();
+    let (mut seen, mut seen_variables) = (BTreeSet::new(), BTreeSet::new());
     for entry in std::fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();
-        let adapter = path.file_stem().unwrap().to_string_lossy().into_owned();
-        for name in names(&std::fs::read_to_string(&path).unwrap()) {
+        let adapter = path.file_stem().unwrap().to_string_lossy().replace("continue_dev", "continue");
+        let [texts, others] = names(&std::fs::read_to_string(&path).unwrap());
+        for name in texts {
             let file = name.rsplit('/').next().unwrap().replace("{root}", TASK);
-            let of_adapter = |r: &&Row| {
-                r.name.split(' ').next()
-                    == Some(match adapter.as_str() {
-                        "continue_dev" => "continue",
-                        other => other,
-                    })
-            };
+            let of_adapter = |r: &&Row| r.name.split(' ').next() == Some(&*adapter);
             let has_row = ROWS.iter().filter(of_adapter).any(|r| (r.path)(GOOD).ends_with(&format!("/{file}")));
             // Crush keeps the places of its stores in a file that has the name of a list of Gemini CLI.
-            let is_known =
-                known.contains(name.as_str()) || (adapter.as_str(), name.as_str()) == ("crush", "projects.json");
+            let is_known = known.contains(&*name) || (&*adapter, &*name) == ("crush", "projects.json");
             if !has_row && !is_known {
                 wrong.push(format!("{adapter}: {name}"));
             }
             seen.insert(name);
         }
+        for arg in others {
+            if !variables.contains(&(&*adapter, &*arg)) {
+                wrong.push(format!("{adapter}: the variable {arg}"));
+            }
+            seen_variables.insert((adapter.clone(), arg));
+        }
     }
-    let gone: Vec<_> = known.iter().filter(|n| !seen.contains(**n)).collect();
+    let mut gone: Vec<_> = known.iter().filter(|n| !seen.contains(**n)).map(|n| (*n).to_owned()).collect();
+    let is_gone =
+        |(adapter, arg): &&(&str, &str)| !seen_variables.contains(&((*adapter).to_owned(), (*arg).to_owned()));
+    gone.extend(variables.iter().filter(is_gone).map(|(adapter, arg)| format!("{adapter}: {arg}")));
     assert!(wrong.is_empty() && gone.is_empty(), "not in ROWS: {wrong:#?}\nno longer in the code: {gone:?}");
-    assert_eq!(names("a.join(\"new-list\");\nlet n = \"notes.json\";").len(), 2);
+}
+
+/// The test above is worth no more than what `names` sees.
+#[test]
+fn a_new_file_name_is_seen_in_each_form() {
+    for (code, texts, others) in [
+        (r#"a.join("new-list")"#, 1, 0),
+        (r#"let n = "notes.json";"#, 1, 0),
+        (r#"path.with_file_name("marks")"#, 1, 0),
+        (r#"path.with_extension("meta")"#, 1, 0),
+        (r#"let n = format!("{id}.meta");"#, 1, 0),
+        (r#"vec!["*/*.index".into()]"#, 1, 0),
+        ("a.join(\n    \"marks\",\n)", 1, 0),
+        (r#"a.join(format!("{id}-marks"))"#, 1, 0),
+        ("a.join(MARKS)", 0, 1),
+        ("a.with_file_name(&marks)", 0, 1),
+        ("a.join(marks(id))", 0, 1),
+        ("thread.join().unwrap()", 0, 0),
+        ("// a.join(\"old\")", 0, 0),
+    ] {
+        let [t, o] = names(code);
+        assert_eq!((t.len(), o.len()), (texts, others), "{code}: {t:?} {o:?}");
+    }
 }
 
 #[test]
@@ -681,4 +746,31 @@ fn an_old_file_of_qwen_knows_a_compressed_session() {
             assert_eq!(found(&home, &["--no-archive"]).len(), count, "{place:?} {end:?}");
         }
     }
+}
+
+/// Cline and Continue can write a second entry for a conversation. The last one says what
+/// is shown, and all of them count for the rules.
+#[test]
+fn the_last_entry_of_a_list_is_shown_and_all_count() {
+    let entry = |folder: &str, title: &str, day: &str| {
+        let day = format!("{day}T10:00:00.000Z");
+        json!({"id": TASK, "ts": 1, "cwdOnTaskInitialization": folder, "sessionId": "s1", "title": title, "dateCreated": day})
+    };
+    let all = json!([
+        entry("/w/first", "First", "2030-01-02"),
+        entry("/w/shut", "Cedar plan", "2030-01-03"),
+        entry("/w/last", "Last", "2030-01-04"),
+    ]);
+    let home = Home::new();
+    for (path, text) in cline_task(GOOD).into_iter().chain(continued(GOOD)) {
+        home.write(&path, text);
+    }
+    home.write(".cline/data/state/taskHistory.json", all.to_string());
+    home.write(".continue/sessions/sessions.json", all.to_string());
+    let found = home.json(&["lantern"]);
+    let of = |id: &str| found["conversations"].as_array().unwrap().iter().find(|c| c["ref"] == id).unwrap();
+    assert_eq!(of("cline:1893578400000")["folder"], "/w/last");
+    assert_eq!(of("continue:s1")["hits"][0]["time"], "2030-01-04T10:00:00.000Z");
+    assert!(!is_shown(&home, "folders = [\"/w/shut\"]\n", &[], "cline:1893578400000"));
+    assert!(!is_shown(&home, "titles = [\"*Cedar*\"]\n", &[], "continue:s1"));
 }

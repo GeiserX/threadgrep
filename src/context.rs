@@ -405,6 +405,12 @@ impl Ctx {
         heard.into_iter().for_each(|(id, h)| notes.heard_by_id.entry(id).or_default().add(h));
     }
 
+    /// The same for a reading that was only about this conversation.
+    pub fn absorb_as(&self, part: &Ctx, id: &str) {
+        self.absorb(part, None);
+        self.notes().heard_by_id.entry(id.to_owned()).or_default().add(part.heard(id));
+    }
+
     /// The record on this line only gives a title, so it belongs to no message.
     pub fn title_at(&self, line: u64) {
         if self.list.is_some() {

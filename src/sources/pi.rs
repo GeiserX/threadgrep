@@ -9,7 +9,7 @@
 //! into the wrong folder), `src/core/agent-session.ts` and
 //! `src/cli/file-processor.ts` (what is put into a user's message).
 
-use super::{Adapter, Ask, Unit, records, stem};
+use super::{Adapter, Ask, Unit, folder_in, records, settings, stem};
 use crate::context::{Ctx, Env};
 use crate::injected;
 use crate::json::{self, Raw};
@@ -89,12 +89,23 @@ fn id_in(name: &str) -> Option<&str> {
     (dated && !id.is_empty()).then_some(id)
 }
 
-/// Another place for sessions, from the settings file of the tool.
-fn configured_folder(agent: &Path, env: &Env) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(agent.join("settings.json")).ok()?;
-    let settings: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-    // A relative path means another folder in each project.
-    Some(env.expand(settings.get("sessionDir")?.as_str()?)).filter(|p| p.is_absolute())
+/// The folders that can have a settings file.
+fn agents(env: &Env) -> Vec<PathBuf> {
+    [Some(env.home.join(".pi/agent")), env.var("PI_CODING_AGENT_DIR").map(|p| env.expand(p))]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Other places for sessions, from each copy of the settings of the tool.
+fn configured_folders(env: &Env) -> Vec<(PathBuf, Result<Option<PathBuf>, String>)> {
+    let all = agents(env).into_iter().flat_map(|agent| settings(&agent.join("settings.json")));
+    all.map(|(path, value)| {
+        let folder = value.and_then(|v| folder_in(&v, &["sessionDir"]));
+        // A relative path means another folder in each project.
+        (path, folder.map(|f| f.map(|f| env.expand(&f)).filter(|p| p.is_absolute())))
+    })
+    .collect()
 }
 
 impl Adapter for Pi {
@@ -107,12 +118,14 @@ impl Adapter for Pi {
     }
 
     fn default_roots(&self, env: &Env) -> Vec<PathBuf> {
-        let mut roots = vec![env.home.join(".pi/agent")];
-        roots.extend(env.var("PI_CODING_AGENT_DIR").map(|p| env.expand(p)));
-        let configured: Vec<PathBuf> = roots.iter().filter_map(|r| configured_folder(r, env)).collect();
-        roots.extend(configured);
+        let mut roots = agents(env);
+        roots.extend(configured_folders(env).into_iter().filter_map(|(_, folder)| folder.ok()?));
         roots.extend(env.var("PI_CODING_AGENT_SESSION_DIR").map(|p| env.expand(p)));
         roots
+    }
+
+    fn lost_settings(&self, env: &Env) -> Vec<(PathBuf, String)> {
+        configured_folders(env).into_iter().filter_map(|(path, folder)| Some((path, folder.err()?))).collect()
     }
 
     fn files(&self) -> Vec<String> {

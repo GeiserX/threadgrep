@@ -442,6 +442,38 @@ fn an_exception_does_not_cover_a_folder_with_other_marks() {
     }
 }
 
+/// The same for the marks of other scripts, however the folder and the rule store them.
+#[test]
+fn an_exception_covers_only_its_own_folder_in_every_script() {
+    use unicode_normalization::UnicodeNormalization;
+    for (script, folders) in [
+        ("thai", ["\u{e01}\u{e48}\u{e32}", "\u{e01}\u{e49}\u{e32}", "\u{e01}\u{e32}"]),
+        ("hindi", ["\u{915}\u{94d}\u{937}", "\u{915}\u{93c}\u{937}", "\u{915}\u{937}"]),
+        ("hebrew", ["\u{5e9}\u{5bc}\u{5b8}\u{5dc}", "\u{5e9}\u{5bc}\u{5b4}\u{5dc}", "\u{5e9}\u{5dc}"]),
+        ("arabic", ["\u{643}\u{651}\u{64e}\u{628}", "\u{643}\u{652}\u{628}", "\u{643}\u{628}"]),
+        ("arabic letter", ["\u{622}\u{628}", "\u{623}\u{628}", "\u{627}\u{628}"]),
+        ("japanese", ["\u{304c}\u{304d}", "\u{304b}\u{304e}", "\u{304b}\u{304d}"]),
+    ] {
+        for is_apart in [false, true] {
+            let stored = |name: &str| if is_apart { name.nfd().collect::<String>() } else { name.nfc().collect() };
+            let home = Home::new();
+            for (i, name) in folders.iter().enumerate() {
+                home.claude(&format!("n{i}"), &format!("/w/{}", stored(name)), &["a lantern", "for Juniper Bay"]);
+            }
+            for (i, name) in folders.iter().enumerate() {
+                for except in [name.nfc().collect::<String>(), name.nfd().collect()] {
+                    let rule = format!(
+                        "[[terms]]\nwords = [\"Juniper Bay\"]\nexcept_folders = [\"{except}\", \"/w/{except}\"]\n"
+                    );
+                    let list = home.write("list.toml", rule).display().to_string();
+                    let got = refs(&home.serve(&["--exclude-file", &list], &search(json!({}))).0);
+                    assert_eq!(got, [format!("claude:n{i}")], "{script}, apart: {is_apart}, {except:?}");
+                }
+            }
+        }
+    }
+}
+
 /// A list beside the conversations can name one with its id in another form.
 #[test]
 fn a_list_of_prompts_names_an_id_however_its_accent_is_stored() {
