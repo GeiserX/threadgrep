@@ -3357,6 +3357,7 @@ mod tests {
         let path = dir.path().join("uneven.sqlite");
         let n_ids = 320usize; // 20 blocks of 16 IDs
         let chunk_text = "alpha bravo charlie delta echo foxtrot golf hotel ".repeat(200); // ~10 KB
+        let payload = format!(r#"{{"body":"{chunk_text}"}}"#);
         {
             let db = Connection::open(&path).unwrap();
             db.execute_batch(
@@ -3368,7 +3369,6 @@ mod tests {
             .unwrap();
             let tx = db.unchecked_transaction().unwrap();
             let mut stmt = tx.prepare("insert into turn_items values(?1, ?2, ?3)").unwrap();
-            let payload = format!(r#"{{"body":"{chunk_text}"}}"#);
             let mut seq = 0usize;
             // Very uneven distribution: 4 giant conversations (~90 MiB each),
             // 16 medium conversations (~15 MiB each), and 300 tiny conversations (~10 KB each).
@@ -3404,7 +3404,10 @@ mod tests {
         listen_and_read_many("t3code", &path, &owners, &ids, &ctx, |_, _| Ok(())).unwrap();
 
         let peak = PREFETCH_LAST_PEAK_BYTES.load(Ordering::Relaxed);
-        let ceiling = PREFETCH_MAX_INFLIGHT_BYTES + MAX_PREFETCH_WORKERS * PREFETCH_FLUSH_BYTES;
+        // By design the helpers fill the budget. Each one can add one more batch before it waits,
+        // and a batch ends only after the row that fills it. The rest of a row is short.
+        let row = payload.len() + 256;
+        let ceiling = PREFETCH_MAX_INFLIGHT_BYTES + MAX_PREFETCH_WORKERS * (PREFETCH_FLUSH_BYTES + row);
         eprintln!(
             "uneven store: db={:.1} MiB, budget={:.1} MiB, peak_in_flight={:.2} MiB, ceiling={:.2} MiB",
             db_bytes as f64 / (1024.0 * 1024.0),
