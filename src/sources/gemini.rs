@@ -346,10 +346,7 @@ fn session(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn Fn
     let folders = project.map(|p| folders(family, p, s.hash.as_deref(), ctx)).unwrap_or_default();
     folders.iter().for_each(|f| c.add_folder(f));
     s.directories.iter().for_each(|d| c.add_folder(d));
-    // Nobody can turn a hash back, so it names an unknown folder when it is of none of these.
-    let name = project.and_then(Path::file_name).and_then(|n| n.to_str());
-    let is_lost = |hash: &str| is_hash(hash) && !c.folders.iter().any(|f| sha256(f) == hash);
-    c.lost_folder = name.into_iter().chain(s.hash.as_deref()).any(is_lost);
+    c.lost_folder = is_unexplained(project, s.hash.as_deref(), &c.folders);
     c.messages = s.entries.into_iter().flat_map(|e| e.messages).collect();
     sink(c);
 }
@@ -689,6 +686,7 @@ fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversati
         let mut c = Conversation::new(family.id, id);
         c.gone = twice;
         folders.iter().for_each(|f| c.add_folder(f));
+        c.lost_folder = is_unexplained(Some(project), None, &folders);
         c.messages = messages;
         c.no_resume = true;
         sink(c);
@@ -720,6 +718,7 @@ fn checkpoint(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn
     // `/chat resume <name>` opens it, inside the tool.
     c.no_resume = true;
     folders.iter().for_each(|f| c.add_folder(f));
+    c.lost_folder = is_unexplained(unit.path.parent(), None, &folders);
     let mut bad = 0;
     for (i, turn) in turns.into_iter().enumerate() {
         let Ok(mut t) = serde_json::from_str::<Turn>(turn.get()) else {
@@ -813,6 +812,13 @@ fn project(unit: &Unit) -> Option<&Path> {
 /// Whether it can be the hash of a folder. The name of a project is one or a short name.
 fn is_hash(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Nobody can turn a hash back. So the name of a project or the hash in its session names an
+/// unknown folder when it is the hash of none of these.
+fn is_unexplained(project: Option<&Path>, hash: Option<&str>, folders: &[String]) -> bool {
+    let name = project.and_then(Path::file_name).and_then(|n| n.to_str());
+    name.into_iter().chain(hash).any(|hash| is_hash(hash) && !folders.iter().any(|f| sha256(f) == hash))
 }
 
 /// The folder that holds `tmp`.
