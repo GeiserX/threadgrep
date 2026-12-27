@@ -101,7 +101,11 @@ fn command(text: &str) -> Option<(String, String)> {
     let is_slash = start.starts_with("<command-name>") || start.starts_with("<command-message>");
     let mut own: Vec<_> = if is_slash && start.contains("</command-name>") {
         let name = between("<command-name>", "</command-name>");
-        name.into_iter().chain(between("<command-args>", "</command-args>")).collect()
+        match (name, between("<command-args>", "</command-args>")) {
+            // One is inside the other, so they are one text.
+            (Some(n), Some(a)) if n.start < a.end && a.start < n.end => vec![n.start.min(a.start)..n.end.max(a.end)],
+            (name, args) => name.into_iter().chain(args).collect(),
+        }
     } else if start.starts_with("<bash-input>") {
         vec![between("<bash-input>", "</bash-input>")?]
     } else {
@@ -234,6 +238,25 @@ mod tests {
                 format!("/go {NOTE}"),
                 NOTE,
             ),
+            // The arguments inside the name, the name inside the arguments, and
+            // the two overlapping: all of the text stays, once.
+            (
+                format!("<command-name>/go <command-args>a {NOTE}</command-args> b</command-name>"),
+                format!("/go <command-args>a {NOTE}</command-args> b"),
+                "",
+            ),
+            (
+                format!(
+                    "<command-message>go</command-message><command-args>a <command-name>/go</command-name> {NOTE} b</command-args>"
+                ),
+                format!("a <command-name>/go</command-name> {NOTE} b"),
+                "",
+            ),
+            (
+                "<command-name><command-args></system-reminder></command-name></command-args>".into(),
+                "<command-args></system-reminder></command-name>".into(),
+                "",
+            ),
         ] {
             assert_eq!((typed(&text).as_deref(), added(&text).as_str()), (Some(line.as_str()), more), "{text}");
         }
@@ -243,9 +266,11 @@ mod tests {
         #[test]
         fn never_panics(s in "(<|>|/|system-reminder|<system-reminder>|</system-reminder>|<bash-input>|</bash-input>|<command-name>|</command-name>|<command-args>|</command-args>|command-name|command-args|[a-zé \\]\\[]|\\[T3 Code: ){0,30}") {
             let _ = typed(&s);
-            // Nothing comes out twice.
+            // Nothing comes out twice. Each reminder tag has one "y" and the other tags have none.
+            // A count of whole tags would be wrong: a cut can join two pieces to a new tag.
             if let Some(typed) = typed(&s) {
-                prop_assert!(typed.matches(CLOSE).count() + added(&s).matches(CLOSE).count() <= s.matches(CLOSE).count());
+                let count = |text: &str| text.matches('y').count();
+                prop_assert!(count(&typed) + count(&added(&s)) <= count(&s));
             }
         }
     }
