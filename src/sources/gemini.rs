@@ -396,9 +396,15 @@ impl Session {
         let speaker = json::string(r.speaker).unwrap_or_default();
         let mut entry = Entry { messages: messages(&id, &speaker, r, ask), speaker };
         if let Some(at) = self.places.get(&id) {
-            // A later copy can lack text that was dropped to save space.
-            if entry.is_visible() || !self.entries[*at].is_visible() {
-                self.entries[*at] = entry;
+            // A later copy can lack text that was dropped to save space, and have the
+            // result of a tool that came since.
+            let old = &mut self.entries[*at];
+            if entry.is_visible() || !old.is_visible() {
+                *old = entry;
+            } else {
+                let is_new = |m: &Message| !old.messages.iter().any(|o| o.hidden && o.text == m.text);
+                let new: Vec<_> = entry.messages.into_iter().filter(is_new).collect();
+                old.messages.extend(new);
             }
             return;
         }
@@ -406,8 +412,10 @@ impl Session {
             && let Some(typed) = entry.messages.iter().find(|m| !m.hidden).map(|m| m.text.clone())
         {
             // When the tool sends something on its own in the same turn, it
-            // stores the person's last message beside it once more.
-            if r.display_content.is_some() && typed == self.last_typed {
+            // stores the person's last message beside it once more. What was sent is
+            // then something else.
+            let sent = || self::typed(&Said::new(r.content, true).text);
+            if r.display_content.is_some() && typed == self.last_typed && sent().as_ref() != Some(&typed) {
                 entry.messages.retain(|m| m.hidden);
             }
             self.last_typed = typed;
@@ -1079,6 +1087,32 @@ mod tests {
         ];
         let (c, _) = read_files(&Gemini, &[(FILE, &jsonl(&lines))], &Ask::default());
         assert_eq!(visible(&c[0]), ["Assistant: Beans go north."]);
+    }
+
+    #[test]
+    fn a_later_copy_adds_the_result_of_a_tool() {
+        let lines = [
+            r#"{"id":"g1","type":"gemini","content":"Beans go north.","toolCalls":[{"args":{"at":"bed"}}]}"#,
+            r#"{"id":"g1","type":"gemini","content":"","toolCalls":[{"args":{"at":"bed"},"result":"wet soil"}]}"#,
+        ];
+        let (c, _) = read_files(&Gemini, &[(FILE, &jsonl(&lines))], &all());
+        let texts: Vec<_> = c[0].messages.iter().map(|m| (m.hidden, m.text.as_str())).collect();
+        assert_eq!(texts, [(false, "Beans go north."), (true, r#"{"at":"bed"}"#), (true, "wet soil")]);
+    }
+
+    #[test]
+    fn the_same_prompt_twice_is_two_messages() {
+        let lines = [
+            r#"{"id":"u1","type":"user","content":"Plan @a.txt","displayContent":"Plan @a.txt"}"#,
+            r#"{"id":"g1","type":"gemini","content":"Beans"}"#,
+            // The tool goes on by itself.
+            r#"{"id":"u2","type":"user","content":"Please continue.","displayContent":"Plan @a.txt"}"#,
+            r#"{"id":"u3","type":"user","content":[{"functionResponse":{"response":{"output":"x"}}}],"displayContent":"Plan @a.txt"}"#,
+            r#"{"$rewindTo":"u1"}"#,
+            r#"{"id":"u4","type":"user","content":"Plan @a.txt\n--- Content from a ---\nx\n--- End of content ---","displayContent":"Plan @a.txt"}"#,
+        ];
+        let (c, _) = read_files(&Gemini, &[(FILE, &jsonl(&lines))], &Ask::default());
+        assert_eq!(visible(&c[0]), ["User: Plan @a.txt", "Assistant: Beans", "User: Plan @a.txt"]);
     }
 
     #[test]
