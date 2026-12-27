@@ -41,7 +41,7 @@ If you only search on your own computer, or let nobody else use `serve`, the lea
 - A subagent of Claude Code or Qwen Code that names no session belongs to the session whose folder it is in.
 - A broken link below the folder of a tool hides only the conversation that it belongs to. Until now it hid every conversation of that tool. A project folder of Claude Code that cannot be read no longer hides the sessions in other folders, and the answer says that something could not be read.
 - A search no longer reads Codex runs without a person to their end, only to leave them out. A request to `serve` with rules is faster too, and more so with `serve.cache`.
-- An exclusion list no longer reads the tool text of every conversation before each answer. `serve` ranks first and then checks only the conversations that it is about to return, with everything that belongs to them.
+- An exclusion list no longer reads the tool text of every conversation before each answer. `serve` ranks first and then checks only the conversations that it is about to return, with everything that belongs to them. In a large T3 Code database, a search with these rules can take longer than in 0.1.0, because everything is checked once more directly before it is shown.
 - With `hidden_text = false`, a word that is only in tool text hides a conversation only from a caller who gets hidden messages.
 - Settings of Pi and Qwen Code that cannot be read are reported. Comments in them are allowed, and a compressed copy counts too. The same goes for a compressed list of projects of Crush.
 - A folder that is reached by a link and also in the usual way is read for both. Until now, some of its conversations could be missing. A circle of links no longer makes `serve` slow.
