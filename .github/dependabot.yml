@@ -19,6 +19,9 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: [version-update:semver-major]
+      # Newer ones have no safe `fstat` for a plain number. See Cargo.toml.
+      - dependency-name: nix
+        versions: [">=0.30"]
 
   - package-ecosystem: github-actions
     directory: /

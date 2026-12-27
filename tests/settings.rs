@@ -841,3 +841,225 @@ fn messages_of_goose_in_one_second_keep_their_order() {
     let at = |text: &str| run.out.find(text).unwrap_or_else(|| panic!("{run:?}"));
     assert!(at("first lantern") < at("second lantern"), "{run:?}");
 }
+
+/// A pipe in place of `.git/config` or `.git` must not hang `serve`; it hides
+/// that conversation while keeping normal files and links to normal files working.
+#[test]
+fn a_pipe_in_place_of_git_config_hides_without_blocking() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let home = Home::new();
+    let piped_cfg = home.path("repos/piped-cfg");
+    let piped_git = home.path("repos/piped-git");
+    let plain = home.path("repos/plain");
+    let linked = home.path("repos/linked");
+    let linked_hidden = home.path("repos/linked-hidden");
+    let target_clean = home.write("targets/clean.cfg", "[remote \"origin\"]\n\turl = git@example.com:open/app.git\n");
+    let target_hidden =
+        home.write("targets/hidden.cfg", "[remote \"origin\"]\n\turl = git@example.com:secret/juniper-bay.git\n");
+
+    std::fs::create_dir_all(piped_cfg.join(".git")).unwrap();
+    assert!(Command::new("mkfifo").arg(piped_cfg.join(".git/config")).status().unwrap().success());
+    std::fs::create_dir_all(&piped_git).unwrap();
+    assert!(Command::new("mkfifo").arg(piped_git.join(".git")).status().unwrap().success());
+    home.write("repos/plain/.git/config", "[remote \"origin\"]\n\turl = git@example.com:open/app.git\n");
+    std::fs::create_dir_all(linked.join(".git")).unwrap();
+    std::os::unix::fs::symlink(&target_clean, linked.join(".git/config")).unwrap();
+    std::fs::create_dir_all(linked_hidden.join(".git")).unwrap();
+    std::os::unix::fs::symlink(&target_hidden, linked_hidden.join(".git/config")).unwrap();
+
+    home.claude("s-piped-cfg", &piped_cfg.display().to_string(), &["a lantern"]);
+    home.claude("s-piped-git", &piped_git.display().to_string(), &["a lantern"]);
+    home.claude("s-plain", &plain.display().to_string(), &["a lantern"]);
+    home.claude("s-linked", &linked.display().to_string(), &["a lantern"]);
+    home.claude("s-linked-hidden", &linked_hidden.display().to_string(), &["a lantern"]);
+
+    let req = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 20}}).to_string();
+
+    let run_with_rules = |name: &str, rules_text: &str| -> Vec<String> {
+        let rules = home.write(name, rules_text);
+        let start = std::time::Instant::now();
+        let mut child = home
+            .serve_command(&["--exclude-file", &rules.display().to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(req.as_bytes()).unwrap();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if start.elapsed().as_secs() >= 8 {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(status.and_then(|s| s.code()), Some(0), "{name}: serve hung or failed");
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut out).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+        let mut refs: Vec<String> = val["search"]["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["ref"].as_str().unwrap().to_owned())
+            .collect();
+        refs.sort();
+        refs
+    };
+
+    let by_folder = run_with_rules("folder-rules.toml", "folders = [\"secret/juniper-bay\"]\n");
+    assert_eq!(by_folder, ["claude:s-linked", "claude:s-plain"], "folder rule: {by_folder:?}");
+
+    let by_word = run_with_rules("word-rules.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n");
+    assert_eq!(by_word, ["claude:s-linked", "claude:s-plain"], "word rule: {by_word:?}");
+}
+
+/// A worktree is a part of its repository, so a rule about the repository hides what lies in
+/// the worktree (`roots`) or was started there (`folders`). When its `.git` file does not
+/// tell the repository, both must hide it too.
+#[test]
+fn a_worktree_with_a_broken_git_file_is_in_an_unknown_place() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let close = |home: &Home, mode: u32| {
+        std::fs::set_permissions(home.path("hidden"), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let make = |kind: &str| {
+        let home = Home::new();
+        let repo = home.path("hidden/repo").display().to_string();
+        home.write("hidden/repo/.git/config", "[core]\n");
+        home.write("hidden/repo/.git/worktrees/tree/commondir", "../..\n");
+        let good = format!("gitdir: {repo}/.git/worktrees/tree\n");
+        let git = home.write("tree/.git", &good);
+        let instead = |text: &[u8]| std::fs::write(&git, text).unwrap();
+        let link = |to: &std::path::Path| {
+            std::fs::remove_file(&git).unwrap();
+            symlink(to, &git).unwrap();
+        };
+        match kind {
+            "good" => {}
+            "good, relative" => instead(b"gitdir: ../hidden/repo/.git/worktrees/tree\n"),
+            "good, by a link" => link(&home.write("real", &good)),
+            "good, large" => instead((good + &"\n".repeat(9000)).as_bytes()),
+            "good, repository gone" => std::fs::remove_dir_all(home.path("hidden/repo")).unwrap(),
+            "good, folder of the repository gone" => std::fs::remove_dir_all(home.path("hidden")).unwrap(),
+            "good, repository moved" => std::fs::rename(home.path("hidden/repo"), home.path("moved")).unwrap(),
+            "repository behind a closed folder" => close(&home, 0o000),
+            "repository behind a broken link" => {
+                std::fs::remove_dir_all(home.path("hidden")).unwrap();
+                symlink(home.path("nowhere"), home.path("hidden")).unwrap();
+            }
+            "empty" => instead(b""),
+            "empty, by a link" => link(&home.write("real", "")),
+            "too large" => instead((good + &"\n".repeat(1 << 20)).as_bytes()),
+            "no gitdir line" => instead(b"something\n"),
+            "no text" => instead(&[b"\xff\xfe", good.as_bytes()].concat()),
+            "no text in the path" => {
+                let at = good.find("repo").unwrap();
+                instead(&[&good.as_bytes()[..at], b"\xff", &good.as_bytes()[at + 1..]].concat());
+            }
+            "no right" => std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o000)).unwrap(),
+            "pipe" => {
+                std::fs::remove_file(&git).unwrap();
+                assert!(std::process::Command::new("mkfifo").arg(&git).status().unwrap().success());
+            }
+            "socket" => {
+                // The name of a socket must be short, and `/tmp` can be another disk.
+                std::fs::remove_file(&git).unwrap();
+                let short = tempfile::tempdir_in("/tmp").unwrap();
+                symlink(home.path("tree"), short.path().join("t")).unwrap();
+                std::os::unix::net::UnixListener::bind(short.path().join("t/.git")).unwrap();
+            }
+            "device" => link("/dev/null".as_ref()),
+            "endless device" => link("/dev/zero".as_ref()),
+            "link to itself" => link(&git),
+            "link to nothing" => link(&home.path("nowhere")),
+            "missing" => std::fs::remove_file(&git).unwrap(),
+            "submodule" => {
+                home.write("hidden/repo/.git/modules/tree/config", "[core]\n");
+                instead(format!("gitdir: {repo}/.git/modules/tree\n").as_bytes());
+            }
+            "own repository" => {
+                std::fs::remove_file(&git).unwrap();
+                home.write("tree/.git/config", "[core]\n");
+            }
+            other => panic!("{other}"),
+        }
+        // `in` lies in the worktree, `from` was started there, and `beside` has nothing to do with it.
+        let elsewhere = home.path("plain").display().to_string();
+        home.claude("beside", &elsewhere, &["a lantern"]);
+        home.claude("from", &home.path("tree/x").display().to_string(), &["a lantern"]);
+        let from = home.claude("in", &elsewhere, &["a lantern"]);
+        let to = home.path("tree/claude/projects/p/in.jsonl");
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::rename(from, to).unwrap();
+        let roots = [".claude", "tree/claude"].map(|p| home.path(p).display().to_string());
+        home.config(&format!("[sources.t3code]\nenabled = false\n[sources.claude]\nroots = {roots:?}\n"));
+        home
+    };
+    let shown = |kind: &str, rule: &str, folder: &str| {
+        let home = make(kind);
+        let hidden = home.path(folder).display().to_string();
+        let list = home.write("list.toml", format!("{rule} = [{hidden:?}]\n")).display().to_string();
+        let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+        let (v, _) = home.serve(&["--exclude-file", &list], ask.as_bytes());
+        if kind == "repository behind a closed folder" {
+            close(&home, 0o700);
+        }
+        let all = v["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{kind}, {rule}: {v:#}"));
+        let mut all: Vec<_> = all.iter().map(|c| c["ref"].as_str().unwrap()["claude:".len()..].to_owned()).collect();
+        all.sort();
+        all.join(" ")
+    };
+    let mut wrong = Vec::new();
+    let known = [
+        "good",
+        "good, relative",
+        "good, by a link",
+        "good, large",
+        "good, repository gone",
+        "good, folder of the repository gone",
+        "good, repository moved",
+    ];
+    let broken = [
+        "empty",
+        "empty, by a link",
+        "too large",
+        "no gitdir line",
+        "no text",
+        "no text in the path",
+        "no right",
+        "pipe",
+        "socket",
+        "device",
+        "endless device",
+        "link to itself",
+        "repository behind a closed folder",
+        "repository behind a broken link",
+    ];
+    let none = ["link to nothing", "missing", "submodule", "own repository"];
+    let all = "beside from in";
+    for (kinds, folder, by_root, by_folder) in [
+        (&known[..], "hidden", "beside from", "beside in"),
+        (&broken[..], "hidden", "beside from", "beside in"),
+        (&none[..], "hidden", all, all),
+        // A rule about another folder hides nothing here, also when the repository is gone.
+        (&known[..], "another", all, all),
+        (&none[..], "another", all, all),
+    ] {
+        for kind in kinds {
+            for (rule, wanted) in [("roots", by_root), ("folders", by_folder)] {
+                let got = shown(kind, rule, folder);
+                if got != wanted {
+                    wrong.push(format!("{kind}, {rule} about {folder}: {got}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

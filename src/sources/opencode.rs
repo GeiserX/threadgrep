@@ -89,28 +89,66 @@ impl Adapter for OpenCode {
             }
             return;
         }
-        let path = Some(unit.path.as_path());
-        let mut found = Found::default();
-        db::listen(ID, &unit.path, &OWNERS, ask.id.as_deref(), ctx);
-        let result = db::read(&unit.path, ctx.deadline, |db| {
-            found = Found::default();
-            database(db, ask, ctx, &mut found)?;
-            unit.path
-                .parent()
-                .map_or(Ok(()), |data| leave_to_files(db, data, ask, ctx, &mut found.all, |f| unit.listed.contains(f)))
-        });
-        if let Err(why) = result {
-            ctx.warn(ID, format!("the database {why}"), path);
+        let ids: Vec<&str> = ask.id.as_deref().into_iter().collect();
+        read_database_ids(unit, &ids, ask, ctx, sink);
+    }
+
+    fn read_family(
+        &self,
+        unit: &Unit,
+        ids: &[&str],
+        ask: &Ask,
+        ctx: &Ctx,
+        sink: &mut dyn FnMut(Conversation),
+        _fresh_links: &mut Vec<super::Link>,
+    ) -> bool {
+        if is_json(&unit.path) {
+            return false;
         }
-        if found.strange {
-            ctx.warn(ID, "the database has an unknown layout, probably from another version", path);
-        }
-        ctx.note(ID, "records in the database are damaged and were skipped", path, found.bad);
-        ctx.note(ID, "messages have an unknown kind and were skipped", path, found.unknown);
-        found.all.into_iter().for_each(sink);
+        read_database_ids(unit, ids, ask, ctx, sink);
+        true
     }
 }
 
+fn read_database_ids(unit: &Unit, ids: &[&str], ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+    let path = Some(unit.path.as_path());
+    let result = db::listen_and_read_many(ID, &unit.path, &OWNERS, ids, ctx, |db, part| {
+        let mut found = Found::default();
+        if ids.is_empty() {
+            database(db, ask, part, &mut found)?;
+            if let Some(data) = unit.path.parent() {
+                leave_to_files(db, data, ask, part, &mut found.all, |f| unit.listed.contains(f))?;
+            }
+        } else {
+            for &id in ids {
+                let one = Ask { id: Some(id.to_owned()), ..ask.clone() };
+                let before = found.all.len();
+                database(db, &one, part, &mut found)?;
+                if let Some(data) = unit.path.parent()
+                    && found.all.len() > before
+                {
+                    let mut added = found.all.split_off(before);
+                    leave_to_files(db, data, &one, part, &mut added, |f| unit.listed.contains(f))?;
+                    found.all.extend(added);
+                }
+            }
+        }
+        Ok(found)
+    });
+    let found = match result {
+        Ok(found) => found,
+        Err(why) => {
+            ctx.warn(ID, format!("the database {why}"), path);
+            Found::default()
+        }
+    };
+    if found.strange {
+        ctx.warn(ID, "the database has an unknown layout, probably from another version", path);
+    }
+    ctx.note(ID, "records in the database are damaged and were skipped", path, found.bad);
+    ctx.note(ID, "messages have an unknown kind and were skipped", path, found.unknown);
+    found.all.into_iter().for_each(sink);
+}
 /// Somebody can have compressed the file.
 fn is_json(path: &Path) -> bool {
     super::plain(path).extension().is_some_and(|e| e == "json")

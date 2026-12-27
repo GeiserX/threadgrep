@@ -124,3 +124,109 @@ fn a_word_in_the_second_database_hides_the_conversation_of_the_first() {
     }
     assert_eq!(wrong, [""; 0]);
 }
+
+const T3: &str = "create table projection_projects(project_id text primary key, workspace_root text);
+    create table orchestration_v2_projection_threads(thread_id text primary key, project_id text,
+        title text, archived_at text, deleted_at text, payload_json text);
+    create table orchestration_v2_projection_messages(message_id text primary key, thread_id text,
+        role text, created_at text, payload_json text);
+    create table orchestration_v2_projection_provider_threads(thread_id text, driver text, payload_json text);";
+
+/// Two databases have a thread with the same id, for the same session. What a rule takes away
+/// in one of them, the session does not show from the other one.
+#[test]
+fn a_title_that_one_database_withholds_is_not_shown_from_the_other() {
+    const SESSION: &str = "00000000-aaaa-4bbb-8ccc-000000000001";
+    let list = "[[terms]]\nhide = \"messages\"\nwords = [\"Juniper Bay\"]\nexcept_folders = [\"/w/open\"]\n";
+    let in_shut = ("/w/shut", "Juniper Bay velvet");
+    // The other database: the same title without the rule, and a folder with the word.
+    for (other, is_control) in [
+        (("/w/open", "Juniper Bay velvet"), false),
+        (("/w/juniper-bay", "velvet"), false),
+        (("/w/open", "velvet"), true),
+    ] {
+        for (first, bigger) in (0..4).map(|i| (i & 1, i >> 1)) {
+            let home = Home::new();
+            home.config("[sources.t3code]\nroots = [\"~/second\"]\n");
+            home.claude(SESSION, "/w/open", &["a lantern"]);
+            for (i, folder) in [".t3", "second"].into_iter().enumerate() {
+                let path = home.path(folder).join("userdata/statev2.sqlite");
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let db = rusqlite::Connection::open(path).unwrap();
+                db.execute_batch(T3).unwrap();
+                let (folder, title) = if i == first && !is_control { in_shut } else { other };
+                db.execute("insert into projection_projects values('p', ?1)", [folder]).unwrap();
+                let sql = "insert into orchestration_v2_projection_threads values('t', 'p', ?1, null, null, '{}')";
+                db.execute(sql, [title]).unwrap();
+                let native = json!({"nativeThreadRef": {"nativeId": SESSION}}).to_string();
+                let sql = "insert into orchestration_v2_projection_provider_threads values('t', 'claudeAgent', ?1)";
+                db.execute(sql, [native]).unwrap();
+                if i == bigger {
+                    db.execute_batch("create table filler as select zeroblob(100000)").unwrap();
+                }
+            }
+            let list = home.write("exclude.toml", list).display().to_string();
+            let ask = |ask: serde_json::Value| {
+                home.serve(&["--exclude-file", &list], ask.to_string().as_bytes()).0.to_string()
+            };
+            for ask in [
+                ask(json!({"version": 1, "search": {"queries": ["lantern"]}})),
+                ask(json!({"version": 1, "show": {"ref": format!("claude:{SESSION}")}})),
+            ] {
+                assert!(ask.contains("a lantern"), "{other:?}, {first} withholds, {bigger} is bigger: {ask}");
+                assert_eq!(
+                    ask.contains("velvet"),
+                    is_control,
+                    "{other:?}, {first} withholds, {bigger} is bigger: {ask}"
+                );
+            }
+        }
+    }
+}
+
+/// Two databases of T3 Code run the same session, and only one of them knows that
+/// another agent wrote a turn. Neither the order nor the size of the files counts.
+#[test]
+fn a_turn_that_one_database_knows_as_injected_is_hidden() {
+    const SESSION: &str = "00000000-aaaa-4bbb-8ccc-000000000001";
+    let mut wrong = vec![];
+    for (knows, bigger, with_list) in (0..8).map(|i| (i & 1, i >> 1 & 1, i >> 2 == 1)) {
+        let home = Home::new();
+        home.config("[sources.t3code]\nroots = [\"~/second\"]\n");
+        home.claude(SESSION, "/w/open", &["a lantern", "yes", "some wool"]);
+        for (i, folder) in [".t3", "second"].into_iter().enumerate() {
+            let path = home.path(folder).join("userdata/statev2.sqlite");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let db = rusqlite::Connection::open(path).unwrap();
+            db.execute_batch(T3).unwrap();
+            db.execute("insert into projection_projects values('p', '/w/open')", []).unwrap();
+            let sql = "insert into orchestration_v2_projection_threads values(?1, 'p', 'cart', null, null, '{}')";
+            db.execute(sql, [format!("t-{i}")]).unwrap();
+            let native = json!({"nativeThreadRef": {"nativeId": SESSION}}).to_string();
+            let sql = "insert into orchestration_v2_projection_provider_threads values(?1, 'claudeAgent', ?2)";
+            db.execute(sql, [format!("t-{i}"), native]).unwrap();
+            if i == knows {
+                let sql = "insert into orchestration_v2_projection_messages
+                     values('m', ?1, 'user', '2030-01-02T10:00:00Z', ?2)";
+                let turn = json!({"text": "a lantern", "createdBy": "agent"}).to_string();
+                db.execute(sql, [format!("t-{i}"), turn]).unwrap();
+            }
+            if i == bigger {
+                db.execute_batch("create table filler as select zeroblob(100000)").unwrap();
+            }
+        }
+        let list = home.write("exclude.toml", RULES).display().to_string();
+        let args = if with_list { vec!["--no-hidden", "--exclude-file", &list] } else { vec!["--no-hidden"] };
+        let ask = |ask: serde_json::Value| home.serve(&args, ask.to_string().as_bytes()).0.to_string();
+        let search = |word: &str| ask(json!({"version": 1, "search": {"queries": [word]}}));
+        assert!(search("wool").contains("some wool"));
+        let show = ask(json!({"version": 1, "show": {"ref": format!("claude:{SESSION}"), "before": 9, "after": 9}}));
+        assert!(show.contains("some wool"), "{show}");
+        for (what, answer) in [("search", search("lantern")), ("show", show)] {
+            if answer.contains("a lantern") {
+                wrong.push(format!("{what}: database {knows} knows it, {bigger} is bigger, list: {with_list}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

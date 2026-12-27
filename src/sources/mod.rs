@@ -114,6 +114,12 @@ pub struct Link {
     pub not_typed: Arc<HashSet<u64>>,
 }
 
+/// What any of these links says that no person typed. Two databases can have a thread
+/// for the same conversation, and only one of them can know it.
+pub fn all_not_typed<'a>(links: impl IntoIterator<Item = &'a Link>) -> Arc<HashSet<u64>> {
+    Arc::new(links.into_iter().flat_map(|l| l.not_typed.iter().copied()).collect())
+}
+
 /// A mark for comparing one message in two records, which can differ in
 /// spacing and in what follows a long text.
 pub fn mark(text: &str) -> u64 {
@@ -231,6 +237,23 @@ pub trait Adapter: Send + Sync {
         _ids: &HashSet<String>,
         _ctx: &Ctx,
         _left: &(dyn Fn(&Ctx) -> usize + Sync),
+    ) -> bool {
+        false
+    }
+
+    /// Checks and reads all conversations of one family (`ids`) from a database
+    /// unit inside ONE single SQLite transaction on ONE connection. Returns
+    /// `true` if handled; `false` falls back to per-id `sources::read`.
+    /// A `drives_others` adapter also appends fresh `Link`s read in that same
+    /// transaction to `fresh_links`.
+    fn read_family(
+        &self,
+        _unit: &Unit,
+        _ids: &[&str],
+        _ask: &Ask,
+        _ctx: &Ctx,
+        _sink: &mut dyn FnMut(Conversation),
+        _fresh_links: &mut Vec<Link>,
     ) -> bool {
         false
     }
@@ -369,6 +392,31 @@ pub fn name_in_pack(pattern: &str, path: &str) -> Option<String> {
         glob::matches(before, &path[..from]).then_some(())?;
         ends(from).find(|to| glob::matches(after, &path[*to..])).map(|to| path[from..to].to_owned())
     })
+}
+
+/// Reads all conversations of one family (`ids`) from `unit`. Database adapters
+/// check and read every member in one single transaction; file adapters fall
+/// back to `read` per id.
+pub fn read_family(
+    adapter: &dyn Adapter,
+    unit: &Unit,
+    ids: &[&str],
+    ask: &Ask,
+    ctx: &Ctx,
+    sink: &mut dyn FnMut(Conversation),
+    fresh_links: &mut Vec<Link>,
+) {
+    if unit.pack.is_none() && adapter.read_family(unit, ids, ask, ctx, sink, fresh_links) {
+        return;
+    }
+    for (i, &id) in ids.iter().enumerate() {
+        let one = Ask { id: Some(id.to_owned()), ..ask.clone() };
+        read(adapter, unit, &one, ctx, &mut |c| {
+            if c.id == id || (i == 0 && unit.pack.is_some() && c.gone) {
+                sink(c);
+            }
+        });
+    }
 }
 
 /// Reads one unit. All reading goes through here, because an adapter does not

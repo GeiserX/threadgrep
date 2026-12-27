@@ -344,3 +344,112 @@ fn a_caller_cannot_tell_a_source_that_is_off_from_an_unknown_one() {
     assert_eq!(off, unknown);
     assert_ne!(said("", "quarry"), said("", "nowhere"), "without rules, the reason helps");
 }
+
+/// The answer of `serve` when it may have only so many files open. `None` when it cannot
+/// even start.
+fn with_open_files(limit: u32, home: &Home, args: &[&str], ask: &str) -> Option<Value> {
+    let whole = home.serve_command(args);
+    let mut limited = std::process::Command::new("sh");
+    limited.args(["-c", &format!("ulimit -n {limit} && exec \"$0\" \"$@\"")]);
+    limited.arg(whole.get_program()).args(whole.get_args());
+    limited.env_clear().envs(whole.get_envs().filter_map(|(k, v)| Some((k, v?))));
+    let ask = home.write("ask.json", ask);
+    let out = limited.stdin(std::fs::File::open(ask).unwrap()).output().unwrap();
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+/// Threads of T3 Code with the names `w0`, `w1` and so on.
+fn t3_threads(home: &Home, count: usize) {
+    t3(home, "root");
+    let db = rusqlite::Connection::open(home.path(".t3/userdata/statev2.sqlite")).unwrap();
+    for i in 0..count {
+        db.execute_batch(&format!(
+            r#"insert into orchestration_v2_projection_threads values('w{i}','p1','Garden',null,null,'{{}}');
+               insert into orchestration_v2_projection_messages
+                 values('wm{i}','w{i}','user','2030-01-02T10:00:00.000Z','{{"text":"a lantern","createdBy":"user"}}');"#
+        ))
+        .unwrap();
+    }
+}
+
+/// A database, or its shared memory, can have the name of a transcript. It is then read as
+/// text, and beside a database that is open its handle must not close.
+#[test]
+fn databases_that_are_read_as_text_need_few_open_files() {
+    const ASK: &str = r#"{"version": 1, "search": {"queries": ["lantern"], "limit": 100}}"#;
+    let home = Home::new();
+    let at = home.path("plain").display().to_string();
+    t3_threads(&home, 2);
+    home.claude("s1", &at, &["a lantern"]);
+    // The memory is there only while somebody has the database open.
+    let db = rusqlite::Connection::open(home.path("one.sqlite")).unwrap();
+    db.execute_batch(
+        "pragma journal_mode = wal; create table t(a);
+         insert into t values(char(10) || '{\"id\":\"inside\",\"role\":\"user\",\"text\":\"a lantern\"}' || char(10));",
+    )
+    .unwrap();
+    db.execute_batch("pragma wal_checkpoint; insert into t values('more');").unwrap();
+    for i in 0..60 {
+        for (from, to) in [
+            ("one.sqlite", format!(".claude/projects/p/00000000-0000-4000-8000-{i:012}.jsonl")),
+            ("one.sqlite", format!("many/{i}.sqlite")),
+            ("one.sqlite-wal", format!("many/{i}.sqlite-wal")),
+            ("one.sqlite-shm", format!("many/{i}.sqlite-shm")),
+        ] {
+            let bytes = std::fs::read(home.path(from)).unwrap();
+            home.write(&to, bytes);
+        }
+    }
+    home.write("many/talk.jsonl", "{\"id\":\"talk\",\"role\":\"user\",\"text\":\"a lantern\"}\n");
+    home.config(&format!(
+        "[custom.my]\nkind = \"jsonl\"\nroots = [{:?}]\nfiles = [\"*\"]\nfields = {{ id = \"id\", role = \"role\", text = \"text\" }}\n",
+        home.path("many").display().to_string()
+    ));
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+    for (args, wanted) in [
+        (&[][..], ["claude:s1", "my:inside", "my:talk", "t3code:w0", "t3code:w1"].as_slice()),
+        // A file with lines that are no records can belong to any conversation of its source.
+        (&["--exclude-file", &list], &["t3code:w0", "t3code:w1"]),
+    ] {
+        let mut free = with_open_files(1024, &home, args, ASK).unwrap();
+        let mut few = with_open_files(48, &home, args, ASK).unwrap();
+        for answer in [&mut free, &mut few] {
+            answer.as_object_mut().unwrap().remove("elapsed_ms");
+            // Which file is the example depends on the threads.
+            for warning in answer["search"]["searched"]["warnings"].as_array_mut().into_iter().flatten() {
+                warning.as_object_mut().unwrap().remove("example");
+            }
+        }
+        let all = few["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{args:?}: {few:#}"));
+        let mut names: Vec<_> = all.iter().map(|c| c["ref"].as_str().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, wanted, "{args:?}");
+        assert_eq!(few, free, "{args:?}: the answer and the warnings must not depend on the limit");
+    }
+}
+
+/// A Mac allows 256 open files, and a request can read more databases than that.
+#[test]
+fn many_databases_need_few_open_files() {
+    for mode in ["delete", "wal"] {
+        let home = Home::new();
+        std::fs::create_dir_all(home.path("many")).unwrap();
+        for i in 0..100 {
+            let db = rusqlite::Connection::open(home.path(&format!("many/{i}.sqlite"))).unwrap();
+            db.execute_batch(&format!(
+                "pragma journal_mode = {mode}; pragma synchronous = off; create table msgs(id, k, role, text);
+                 insert into msgs values('c{i}', 'k', 'user', 'a lantern');"
+            ))
+            .unwrap();
+        }
+        home.config(&format!(
+            "[sources.t3code]\nenabled = false\n[custom.my]\nkind = \"sqlite\"\nroots = [{:?}]\n\
+             files = [\"*.sqlite\"]\nquery = \"select id, k as key, role, text from msgs\"\n",
+            home.path("many").display().to_string()
+        ));
+        let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+        let ask = r#"{"version": 1, "search": {"queries": ["lantern"], "limit": 100}}"#;
+        let answer = with_open_files(48, &home, &["--exclude-file", &list], ask).unwrap();
+        assert_eq!(answer["search"]["conversations"].as_array().map(Vec::len), Some(100), "{mode}: {answer:#}");
+    }
+}

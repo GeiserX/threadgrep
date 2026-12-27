@@ -57,6 +57,8 @@ If you only search on your own computer, or let nobody else use `serve`, the lea
 - The excerpt of a long message shows the match when the word there is misspelled or crosses an inner border of the text. A hit always has an excerpt, also with `user_boost = 0.0`.
 - `--since` and `--until` refuse an impossible time zone such as `+00:99`.
 - A wording without a letter or digit is a usage error with `--host` too, and ends with 2. The time limit of a computer also holds when its connection stays open after the answer.
+- `--since` finds a task of Cline whose first file is old and empty, when the file beside it has newer messages.
+- The size limit for a thread of Zed also counts for a thread that is not compressed.
 
 #### Leaks of `serve` in 0.1.0
 
@@ -77,6 +79,7 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - A session of Gemini CLI or Qwen Code can have the hash of another folder than its project. That folder was not checked, so a rule about it, or a word in it, did not hide the conversation.
 - When nothing tells which folder such a hash is of, a rule about folders did not hide the session. The same goes for the typed messages in `logs.json` and for a saved chat (`checkpoint-*.json`), when the folder of their project has such a hash as its name. Now the folder counts as not known.
 - Kimi CLI names the folder of a project by a hash. When its list of projects did not have that folder, a rule about folders judged only the further folders of the session. Now the folder counts as not known.
+- A git worktree is a part of its repository. When the `.git` file of the worktree was empty, had no `gitdir:` line, was larger than 8 KB or not readable, a `roots` rule about the folder of the repository did not hide a store in the worktree. Now the store is hidden.
 - The list of sessions of Continue can still have the folder that a session had before. A rule about that folder did not hide the session.
 - A session of Continue, its entry in the list, or a task record of Cline can have a folder that is no text. It was read as an entry without a folder, so a rule about folders did not hide the conversation. Now the folder counts as not known.
 - Two projects of Qwen Code can share one folder in its store. The folder of an old session was then not always known, and a word in it was not seen.
@@ -85,6 +88,7 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - A session of OpenCode that was archived or moved to another folder came back from its older JSON files, although `--no-archive` or `--only-under` hides it, when the database did not have its messages.
 - A subagent of OpenCode was returned to a caller who did not ask for subagents, when only the database knew that it is one, and its messages were only in the older JSON files.
 - A second folder in one message of OpenCode was not checked, and neither was the folder of a message whose role threadgrep did not know.
+- When the config leaves out the database of OpenCode, what it says about the folder and the archive mark of a session was not checked. The session came back from its older JSON files, although a rule about folders, `--no-archive` or `--only-under` hides it.
 - What a list or a database says that many conversations share was not checked, except for a few fields. This was so for the lists of Cline, Codex and Continue, and for the sidebar of Zed. A title there was not checked either in Zed.
 - A session of Cline that continues an old task was judged without the folder of that task.
 - A subagent of Cline without the usual header counted as a conversation of its own, and stayed visible when its session was hidden.
@@ -96,6 +100,9 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - A word in a T3 Code table with both a `thread_id` and a `stream_id` column was not seen when only `stream_id` named the conversation.
 - A word in a field that threadgrep does not know, in a part of an OpenCode message, was not seen when only the message, and not the part itself, named the conversation.
 - A word in a database table was not seen when SQLite generates the id column of that table, or when the name of the column has other capitals.
+- While a program wrote to its database, one check could read two states of it. A word that moved from one table to another at that moment was not seen, and the conversation could be shown.
+- While a program wrote to its database, a session that T3 Code runs could be shown with the old title of a thread that was hidden at that moment.
+- While a program wrote to its database, a subagent could be shown although the conversation that started it was hidden at that moment.
 - With `hide = "messages"`, a message stayed visible when the word was only in an attachment, a reminder, a linked pull request or a tool result that belongs to the message.
 - A damaged record of a tool call in T3 Code was skipped, so a word in it did not hide the conversation.
 - With `hide = "messages"`, the number of excluded conversations changed when a caller also asked for hidden text. So the caller could learn that a hidden text has the word.

@@ -93,7 +93,28 @@ impl Adapter for Goose {
     }
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
-        if is_text(unit) { read_file(unit, ask, ctx, sink) } else { read_database(unit, ask, ctx, sink) }
+        if is_text(unit) {
+            read_file(unit, ask, ctx, sink)
+        } else {
+            let ids: Vec<&str> = ask.id.as_deref().into_iter().collect();
+            read_database(unit, &ids, ask, ctx, sink)
+        }
+    }
+
+    fn read_family(
+        &self,
+        unit: &Unit,
+        ids: &[&str],
+        ask: &Ask,
+        ctx: &Ctx,
+        sink: &mut dyn FnMut(Conversation),
+        _fresh_links: &mut Vec<super::Link>,
+    ) -> bool {
+        if is_text(unit) {
+            return false;
+        }
+        read_database(unit, ids, ask, ctx, sink);
+        true
     }
 }
 
@@ -161,24 +182,39 @@ struct Outcome {
     damaged: u64,
 }
 
-fn read_database(unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
-    let mut all: Vec<Conversation> = Vec::new();
-    db::listen(ID, &unit.path, &OWNERS, ask.id.as_deref(), ctx);
-    let result = db::read(&unit.path, ctx.deadline, |db| {
-        all.clear();
-        rows(db, ask, ctx, &mut |c| all.push(c))
+fn read_database(unit: &Unit, ids: &[&str], ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+    let result = db::listen_and_read_many(ID, &unit.path, &OWNERS, ids, ctx, |db, part| {
+        let mut all: Vec<Conversation> = Vec::new();
+        let mut outcome = Outcome { known: true, nameless: 0, damaged: 0 };
+        if ids.is_empty() {
+            outcome = rows(db, ask, part, &mut |c| all.push(c))?;
+        } else {
+            for &id in ids {
+                let one = Ask { id: Some(id.to_owned()), ..ask.clone() };
+                let o = rows(db, &one, part, &mut |c| all.push(c))?;
+                outcome.known &= o.known;
+                outcome.nameless += o.nameless;
+                outcome.damaged += o.damaged;
+            }
+        }
+        Ok((outcome, all))
     });
     let path = Some(unit.path.as_path());
-    match result {
-        Ok(Outcome { known: false, .. }) => {
+    let all = match result {
+        Ok((Outcome { known: false, .. }, all)) => {
             ctx.warn(ID, "the database has an unknown layout, probably from another version", path);
+            all
         }
-        Ok(o) => {
+        Ok((o, all)) => {
             ctx.warn_many(ID, "sessions have damaged records and were skipped", path, o.nameless);
             ctx.note(ID, "messages are damaged and were skipped, whole or in part", path, o.damaged);
+            all
         }
-        Err(why) => ctx.warn(ID, format!("the database {why}"), path),
-    }
+        Err(why) => {
+            ctx.warn(ID, format!("the database {why}"), path);
+            Vec::new()
+        }
+    };
     all.into_iter().for_each(sink);
 }
 

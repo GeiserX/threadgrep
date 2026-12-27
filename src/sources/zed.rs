@@ -94,23 +94,53 @@ impl Adapter for Zed {
     }
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+        let ids: Vec<&str> = ask.id.as_deref().into_iter().collect();
+        self.read_ids(unit, &ids, ask, ctx, sink);
+    }
+
+    fn read_family(
+        &self,
+        unit: &Unit,
+        ids: &[&str],
+        ask: &Ask,
+        ctx: &Ctx,
+        sink: &mut dyn FnMut(Conversation),
+        _fresh_links: &mut Vec<super::Link>,
+    ) -> bool {
+        self.read_ids(unit, ids, ask, ctx, sink);
+        true
+    }
+}
+
+impl Zed {
+    fn read_ids(&self, unit: &Unit, ids: &[&str], ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let path = Some(unit.path.as_path());
         let sidebar = sidebar(&unit.path, ctx);
-        let mut all: Vec<Conversation> = Vec::new();
-        let mut trouble = Trouble::default();
-        db::listen(ID, &unit.path, &OWNERS, ask.id.as_deref(), ctx);
-        let result = db::read(&unit.path, ctx.deadline, |db| {
-            all.clear();
-            trouble = Trouble::default();
-            rows(db, ask, ctx, &mut trouble, &mut |c| all.push(c))
-        });
-        match result {
-            Ok(true) => {}
-            Ok(false) => {
-                ctx.warn(ID, "the database has an unknown layout, probably from another version", path);
+        let result = db::listen_and_read_many(ID, &unit.path, &OWNERS, ids, ctx, |db, part| {
+            let mut all: Vec<Conversation> = Vec::new();
+            let mut trouble = Trouble::default();
+            let mut known = true;
+            if ids.is_empty() {
+                known = rows(db, ask, part, &mut trouble, &mut |c| all.push(c))?;
+            } else {
+                for &id in ids {
+                    let one = Ask { id: Some(id.to_owned()), ..ask.clone() };
+                    known &= rows(db, &one, part, &mut trouble, &mut |c| all.push(c))?;
+                }
             }
-            Err(why) => ctx.warn(ID, format!("the database {why}"), path),
-        }
+            Ok((known, trouble, all))
+        });
+        let (trouble, all) = match result {
+            Ok((true, trouble, all)) => (trouble, all),
+            Ok((false, trouble, all)) => {
+                ctx.warn(ID, "the database has an unknown layout, probably from another version", path);
+                (trouble, all)
+            }
+            Err(why) => {
+                ctx.warn(ID, format!("the database {why}"), path);
+                (Trouble::default(), Vec::new())
+            }
+        };
         ctx.warn_many(ID, "threads have no id and were skipped", path, trouble.nameless);
         ctx.note(ID, "threads are damaged and were skipped", path, trouble.threads);
         ctx.note(ID, "threads are larger than 512 MB and were skipped", path, trouble.large);
@@ -366,6 +396,7 @@ fn in_order<'a>(paths: &'a str, order: &str) -> Vec<&'a str> {
 fn document<'a>(kind: Option<&str>, data: ValueRef<'a>, ctx: &Ctx) -> Result<Option<Cow<'a, str>>, ()> {
     let (ValueRef::Blob(bytes) | ValueRef::Text(bytes)) = data else { return Err(()) };
     match kind {
+        Some("json") if bytes.len() as u64 > MAX_THREAD => Ok(None),
         Some("json") => Ok(Some(String::from_utf8_lossy(bytes))),
         Some("zstd") => {
             let mut out = Vec::new();

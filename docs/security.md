@@ -222,7 +222,7 @@ Name the file with `--exclude-file` in the forced command, or with `exclude_file
 - Conversations that nobody sees any more still count: deleted threads, and threads without a message. If a rule hides one of them, the conversations that belong to it are hidden too.
 - A word is looked for in everything that the tool stored: thinking, tool text, injected text, attachments and fields that threadgrep does not know. The caller does not get these texts. `hidden_text = false` at the top of the file switches this off.
 - threadgrep searches and ranks first. Then it reads everything that is stored about the best conversations and about all that belongs to them. If a rule hides one of them, the next one takes its place. So the time follows the amount of messages, and tool text adds little. On a Mac with 12 cores, a request with a word rule took 9 seconds. The store had 37 GB, of which 0.8 GB were messages.
-- With `hide = "messages"`, a message is also hidden when an attachment, a reminder, a linked pull request or a tool result that was recorded with it contains the word. When threadgrep cannot tell which message such a record belongs to, the whole conversation is hidden.
+- With `hide = "messages"`, a message is also hidden when an attachment, a reminder, a linked pull request or a tool result that was recorded with it contains the word. A database row that names only the conversation does not count with `hide = "messages"`. Its text is never shown, and the conversation stays visible. If such rows must count, use a rule without `hide = "messages"`.
 - A title rule counts for every title that a conversation had, as far as the tool keeps the old ones.
 - A `roots` rule counts for the path in the config, for every link on the way, and for the real place of the file.
 - Words, patterns and bare names in `folders` are also looked for in the remotes of the git repository around a folder. When its configuration is there and cannot be read, the conversation is hidden.
@@ -231,7 +231,7 @@ Name the file with `--exclude-file` in the forced command, or with `exclude_file
 - With a folder rule, a conversation without a known folder is hidden. The same goes for a session of Gemini CLI or Qwen Code with the hash of a folder that nothing else names, and for the `logs.json` and the saved chats (`checkpoint-*.json`) of a project with such a hash. It also goes for a session of Kimi CLI when `kimi.json` does not have its folder. The further folders of that session do not make it known. A git worktree counts as part of its repository, as long as it still exists. For worktrees of T3 Code, see [deleted worktrees](#deleted-worktrees).
 - With [`totals = true`](#what-the-caller-learns), the answer holds the number of conversations that were left out, wholly or in part. It counts what a title, a folder, a store or a visible message hides. It is the same for every request, so a caller cannot use it to test for a word. Subagents and copies are counted separately. A source that the caller may not ask for does not count.
 - That number does not include a conversation that is hidden only by a text that is never shown, such as tool text or an attachment. The number of conversations that were searched does include it.
-- The order of the answer and its scores are the same as if the hidden conversations did not exist.
+- The order of the answer and its scores are the same as if the hidden conversations did not exist. The only exception is when a conversation with a record in a database becomes hidden between the first check and the repeat check at the end of the request: it is dropped before anything is shown, without recomputing scores or refilling the limit.
 
 ### Older copies of a conversation
 
@@ -295,6 +295,7 @@ Where the answer is no, a fork is judged by its own text, title and folder. The 
 ### What the list cannot do
 
 - It does not follow `include` in the configuration of a repository. A folder that was deleted has no remotes any more. Strict mode hides its conversations, except in a [deleted worktree](#deleted-worktrees) of a known project, whose remotes count.
+- When the `.git` file of a git worktree has a wrong path, threadgrep does not know its repository, so a rule about that repository does not hide the worktree.
 - It compares letters. A nickname, a translation, a misspelling, or a letter from another alphabet that looks the same is not found. Neither is a word inside an image.
 - It can miss a name below two or more levels of escapes, when a program did not escape the `\`, `%` or `&` that was already in the text. One example is `&&#3574;uniper`: HTML reads the number as another letter, so the `J` is lost. In a test with such programs, 33 of 24,000 random sets of conversations showed a name that way.
 - Programs that escape their own signs are tested too. With two levels, a test tries each pair of common escapes on a letter and on a space, with each choice of nearby characters, and finds every name. More levels are tested by chance only. No name got through in 2,000,000 texts with three levels, in 300,000 with four and in 60,000 with five. A rare gap is still possible there.
@@ -305,7 +306,7 @@ Where the answer is no, a fork is judged by its own text, title and folder. The 
 - When a damaged record has a folder that is not text, and the conversation also has a folder that can be read, most readers judge it by the readable one alone, also in strict mode.
 - It cannot know that a damaged line said which other conversation started this one. That other conversation stays visible.
 - A conversation that a hidden one only mentions stays visible. So does text that somebody copied from a hidden conversation, unless it contains one of the words.
-- What belongs together is decided at the start of a request, and the text is read once more just before it is returned. A new subagent or fork that arrives in between, usually within seconds, can be missed for one answer. Just before the answer, `serve` reads the side tables of each changed database again for the conversations that it is about to return. A word that arrives there after that second look is missed for one answer.
+- What belongs together is decided at the start of a request. Before `serve` returns a conversation, it checks everything that belongs to it. For each database, the check and the reading of the text are one step. When a database and another file or database have records of a conversation, `serve` reads the text once more at the end of the request. After that, it reads everything that decides about it. A message that arrives in between is not in the answer, and the next request finds it. On a large store this can take a while. A word that arrives later counts from the next request on. Some changes during a request can be missed for that one answer: a thread of T3 Code that runs a conversation for the first time, a new subagent or fork, also with `--hide-parents`, a record that changes twice, and a word that moves from one store to another. When all records are files, so can a word in one file just before a new turn in another one. With `--no-hidden` and no exclusion list or strict mode, a new turn that another agent wrote can be missed too. An exclusion list looks up where a folder leads and which git remotes it has once per request, so a change of these during a request counts from the next one on.
 - It cannot check a conversation file that was deleted, or that was renamed or moved so that threadgrep does not find it. Another record of the same conversation, such as its thread in T3 Code, then stays visible, also in strict mode.
 - Someone with two copies of an answer, from before and after a change, can see that something changed. The size of an answer and [the time that it takes](#what-the-caller-learns) can also show this.
 
@@ -360,6 +361,7 @@ A conversation records the folders that it ran in. threadgrep follows symlinks a
 - The caller can see everything that the rules allow, passwords in those conversations included.
 - A caller can keep the computer busy for `max_seconds` per request, and can send many requests.
 - The files that hold the conversations belong to the user who runs `serve`. Whoever can change those files can also change the folders that they record.
+- With `--no-hidden`, only the record of T3 Code tells that T3 Code or another agent wrote a turn. If the thread was deleted, or T3 Code no longer has that record, later answers can show the text of the turn from the session file of the tool.
 
 ## The other direction
 

@@ -359,6 +359,11 @@ impl Adapter for Cline {
         Some("CLINE_DATA_DIR")
     }
 
+    /// When the first file of a task is empty, its messages are in the file beside it.
+    fn dated_by_file(&self) -> bool {
+        false
+    }
+
     /// Everything in the folder of a task counts, also a second copy of a file.
     fn is_one_state(&self, _unit: &Unit) -> bool {
         false

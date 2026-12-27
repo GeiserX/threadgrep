@@ -14,6 +14,7 @@ pub mod exclude;
 mod facts;
 mod gate;
 pub mod glob;
+mod handles;
 pub mod injected;
 pub mod json;
 pub mod lines;

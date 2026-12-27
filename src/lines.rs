@@ -1,6 +1,6 @@
 //! Reads text files line by line, compressed or not, with a cap on line size.
 
-use std::fs::File;
+use crate::handles::Direct;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::time::Instant;
@@ -91,7 +91,8 @@ pub fn open(path: &Path, guard: Guard) -> io::Result<Box<dyn BufRead + Send>> {
     if !path.metadata()?.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
-    let mut file = File::open(path)?;
+    // Any file can be a database, for example when a pattern of the config matches one.
+    let mut file = Direct::open(path)?;
     let mut magic = [0u8; 4];
     let mut have = 0;
     while have < 4 {
@@ -100,6 +101,7 @@ pub fn open(path: &Path, guard: Guard) -> io::Result<Box<dyn BufRead + Send>> {
             n => have += n,
         }
     }
+    file.begins_with(&magic[..have]);
     let whole = io::Cursor::new(magic[..have].to_vec()).chain(file);
     fn buffered(reader: impl Read + Send + 'static) -> Box<dyn BufRead + Send> {
         Box::new(BufReader::with_capacity(1 << 18, reader))

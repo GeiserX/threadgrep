@@ -877,7 +877,7 @@ fn look_up(family: &Family, project: &Path, hash: Option<&str>, is_ruled: bool) 
     let is_sure = if is_hash(&name) {
         !has_gap || homes.iter().flat_map(|all| &all.all).any(|k| k.hash == name)
     } else {
-        !near.damaged.contains(&None) && !(is_ruled && near.is_strange)
+        !(near.damaged.contains(&None) || is_ruled && near.is_strange)
     };
     let is_whole = is_sure && !near.damaged.contains(&Some(name.clone()));
     let of = |is: &dyn Fn(&Known) -> bool, all: &Folders| -> Vec<String> {

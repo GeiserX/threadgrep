@@ -19,7 +19,7 @@ A version tag starts [the release workflow](../.github/workflows/release.yml). I
    scripts/release-notes.sh 0.1.0
    ```
 
-5. Run the two ignored tests, because CI skips them. Write both results in the pull request of the release.
+5. Run the ignored tests, because CI skips them. Write the results in the pull request of the release.
 
    The first one asks the released program of version 0.1.0. It must pass. The release workflow runs it too, for each platform. Give the target of your computer:
 
@@ -36,7 +36,16 @@ A version tag starts [the release workflow](../.github/workflows/release.yml). I
 
    Look at `Total failing stores`. About 13 of 6,000 are normal. Do not release if there are more than 20, or if the report has a line with `UNKNOWN`.
 
-   `cargo test --workspace -- --ignored --list` shows all ignored tests. If there is a third one, add it here.
+   The third command runs seven slow tests. They change a database while `serve` answers. All of them must pass. This takes a few minutes with the build:
+
+   ```sh
+   cargo test --locked --no-fail-fast --test safety_last_check --test safety_repeated_check \
+     --test safety_one_conn -- --ignored --skip writer_
+   ```
+
+   `--skip writer_` leaves out five helpers, such as `external_writer_process`. They are not tests. Other tests start them as the program that writes.
+
+   `cargo test --workspace -- --ignored --list` shows all ignored tests and the helpers. If there is another one, add it here.
 6. Merge this in a pull request.
 
 ## The tag

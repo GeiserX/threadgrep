@@ -7,31 +7,32 @@
 
 use crate::config::Settings;
 use crate::context::{Ctx, Lost};
-use crate::db::{self, FileStamp};
 use crate::engine::{Engine, Job};
-use crate::exclude::{Exclusions, Heard, Left};
+use crate::exclude::{Exclusions, Left};
 use crate::facts::{Before, Facts};
-use crate::model::Conversation;
+use crate::model::{Conversation, Message};
 use crate::policy::Policy;
 use crate::protocol::{Code, Failure};
 use crate::sources::{self, Adapter, Ask, Configured, Link, Place, Unit};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use unicode_normalization::UnicodeNormalization;
 
-/// What tells that a database changed: its file and the log beside it.
-type Stamps = (Option<FileStamp>, Option<FileStamp>);
+/// Fresh conversations and live link metadata read from one single-transaction
+/// check of a family per database.
+pub type FreshFamily = (Vec<(Job, Conversation, Left)>, HashMap<String, Link>);
 
-/// What a check heard about one conversation in a database, and when.
-struct Look {
-    family: usize,
-    source: usize,
-    unit: Unit,
-    id: String,
-    before: Stamps,
-    heard: Heard,
+/// What one record said before the last check looked at anything that decides about it.
+#[derive(Default)]
+struct Early {
+    titles: HashSet<String>,
+    folders: HashSet<String>,
+    /// How often it had each message, by a hash of all that is shown of it except its name.
+    /// A tool that writes its file anew can move the lines, and with them the names.
+    messages: HashMap<u64, usize>,
 }
 
 /// What the survey learned about one record of a conversation.
@@ -115,7 +116,9 @@ pub struct Gate<'a> {
     pub excluded: u64,
     /// Conversations and messages that it did not leave out, for each source.
     pub counts: BTreeMap<usize, (u64, u64)>,
-    looked: Mutex<Vec<Look>>,
+    /// Jobs checked via `hear_all`, whose shown conversations must be re-checked
+    /// and re-read in one single transaction before any text is returned.
+    told_jobs: Mutex<HashSet<usize>>,
 }
 
 fn unknown() -> Failure {
@@ -244,7 +247,7 @@ impl<'a> Gate<'a> {
             is_loud: cfg!(debug_assertions),
             excluded: 0,
             counts: BTreeMap::new(),
-            looked: Mutex::default(),
+            told_jobs: Mutex::default(),
         };
         gate.quiet.is_ruled = is_guarded;
         gate.quiet.db_cache = Some(Arc::default());
@@ -641,6 +644,7 @@ impl<'a> Gate<'a> {
     pub fn live_links(&self) -> HashMap<String, Link> {
         let live = |links: &Vec<Link>| {
             let mut link = links.iter().rfind(|l| !l.deleted)?.clone();
+            link.not_typed = sources::all_not_typed(links);
             link.folder = link.folder.map(|f| self.project(&f).cloned().unwrap_or(f));
             Some((link.inner.clone(), link))
         };
@@ -683,6 +687,39 @@ impl<'a> Gate<'a> {
         }
     }
 
+    /// Groups all `(job, id)` work for `families` by `(family_idx, job)`,
+    /// deduplicating ids per job so each database job checks and reads an entire
+    /// family in one single transaction.
+    fn family_work<'b>(&'b self, families: &[usize]) -> Vec<(usize, usize, Vec<&'b str>)> {
+        let mut shared: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (number, job) in self.jobs.iter().enumerate().filter(|(_, (source, unit))| self.is_shared(*source, unit)) {
+            shared.entry(self.all[job.0].adapter.id()).or_default().push(number);
+        }
+        let mut by_job: BTreeMap<(usize, usize), Vec<&'b str>> = BTreeMap::new();
+        let mut add = |at: usize, job: usize, id: &'b str| {
+            let list = by_job.entry((at, job)).or_default();
+            if !list.contains(&id) {
+                list.push(id);
+            }
+        };
+        for (at, family) in families.iter().enumerate() {
+            for (job, id) in self.members.get(family).into_iter().flatten() {
+                add(at, *job, id.as_str());
+            }
+            for name in self.names.get(family).into_iter().flatten() {
+                let Some((source, id)) = name.split_once(':') else { continue };
+                let jobs = shared.get(source).into_iter().chain(self.mentioned.get(name)).flatten();
+                for job in jobs.filter(|job| !self.is_member(*family, **job, id)) {
+                    add(at, *job, id);
+                }
+            }
+        }
+        let mut grouped: Vec<(usize, usize, Vec<&str>)> =
+            by_job.into_iter().map(|((at, job), ids)| (at, job, ids)).collect();
+        grouped.sort_by_key(|(_, job, _)| std::cmp::Reverse(self.jobs[*job].1.size));
+        grouped
+    }
+
     /// Reads everything that is stored about these families. The result is
     /// `None` for a family with something in it that a rule hides or that
     /// cannot be read. Otherwise `visit` got each of its conversations, with
@@ -693,55 +730,37 @@ impl<'a> Gate<'a> {
         new: impl Fn() -> T + Sync,
         visit: impl Fn(&Job, Conversation, Left, &mut T) + Sync,
     ) -> Vec<Option<Vec<T>>> {
-        let mut shared: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (number, job) in self.jobs.iter().enumerate().filter(|(_, (source, unit))| self.is_shared(*source, unit)) {
-            shared.entry(self.all[job.0].adapter.id()).or_default().push(number);
-        }
-        let mut work: Vec<(usize, usize, &str)> = Vec::new();
-        for (at, family) in families.iter().enumerate() {
-            let own = self.members.get(family).into_iter().flatten();
-            work.extend(own.map(|(job, id)| (at, *job, id.as_str())));
-            for name in self.names.get(family).into_iter().flatten() {
-                let Some((source, id)) = name.split_once(':') else { continue };
-                let jobs = shared.get(source).into_iter().chain(self.mentioned.get(name)).flatten();
-                work.extend(jobs.filter(|job| !self.is_member(*family, **job, id)).map(|job| (at, *job, id)));
-            }
-        }
-        work.sort_by_key(|(_, job, _)| std::cmp::Reverse(self.jobs[*job].1.size));
+        let grouped = self.family_work(families);
+        let flat: Vec<(usize, usize, &str)> =
+            grouped.iter().flat_map(|(at, job, ids)| ids.iter().map(move |id| (*at, *job, *id))).collect();
         let closed: Vec<Arc<AtomicBool>> = families.iter().map(|_| Arc::new(AtomicBool::new(false))).collect();
         let done: Vec<Mutex<Vec<T>>> = families.iter().map(|_| Mutex::default()).collect();
-        let told = self.told(&work, &closed);
+        let told = self.told(&flat, &closed);
         let files: Vec<_> = families.iter().map(|family| self.files(*family)).collect();
         let next = AtomicUsize::new(0);
         std::thread::scope(|scope| {
-            for _ in 0..self.threads.min(work.len()).max(1) {
+            for _ in 0..self.threads.min(grouped.len()).max(1) {
                 scope.spawn(|| {
-                    while let Some((at, job, id)) = work.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    while let Some((at, job, ids)) = grouped.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if closed[*at].load(Ordering::Relaxed) {
                             continue;
                         }
                         let mut own = new();
-                        let (family, (source, unit)) = (families[*at], &self.jobs[*job]);
-                        let is_member = self.is_member(family, *job, id);
-                        let mut older = self.older[*source].get(&unit.path).into_iter().flatten();
-                        let is_clear = self.is_clear(
+                        let family = families[*at];
+                        let is_clear = self.check_job_members(
                             (family, &files[*at], &closed[*at]),
-                            *source,
-                            unit,
-                            (id, is_member, told.get(job)),
-                            Some(&mut |c, left| visit(&self.jobs[*job], c, left, &mut own)),
+                            *job,
+                            ids,
+                            told.get(job),
+                            None,
+                            Some(&mut |c, left, is_shown| {
+                                if is_shown {
+                                    visit(&self.jobs[*job], c, left, &mut own);
+                                }
+                            }),
+                            None,
                         );
-                        if is_clear
-                            && older.all(|unit| {
-                                self.is_clear(
-                                    (family, &files[*at], &closed[*at]),
-                                    *source,
-                                    unit,
-                                    (id, is_member, None),
-                                    None,
-                                )
-                            })
-                        {
+                        if is_clear {
                             done[*at].lock().unwrap_or_else(|e| e.into_inner()).push(own);
                         } else {
                             closed[*at].store(true, Ordering::Relaxed);
@@ -757,7 +776,7 @@ impl<'a> Gate<'a> {
     /// What the databases say about all the conversations in `work`, by job, where
     /// reading it at once is faster. It closes the families that it hides, and it
     /// stops when hardly any is left.
-    fn told(&self, work: &[(usize, usize, &str)], closed: &[Arc<AtomicBool>]) -> HashMap<usize, (Ctx, Stamps)> {
+    fn told(&self, work: &[(usize, usize, &str)], closed: &[Arc<AtomicBool>]) -> HashMap<usize, Ctx> {
         let mut jobs: HashMap<usize, HashMap<&str, Vec<usize>>> = HashMap::new();
         for (at, job, id) in work {
             jobs.entry(*job).or_default().entry(id).or_default().push(*at);
@@ -774,63 +793,223 @@ impl<'a> Gate<'a> {
                 owners.values().filter(|families| !families.iter().all(is_closed)).count()
             };
             let ids = owners.keys().map(|id| (*id).to_owned()).collect();
-            let before = db::stamps(&unit.path);
             if self.all[*source].adapter.hear_all(unit, &ids, &ctx, &left) {
-                told.insert(job, (ctx, before));
+                self.told_jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(job);
+                told.insert(job, ctx);
             }
         }
         told
     }
 
-    fn ask(&self, id: &str) -> Ask {
+    /// True if any job in `family` was checked via batched `hear_all` or any
+    /// member of `family` has a link from a `drives_others` database (T3 Code),
+    /// so the family needs a final single-transaction check before showing. The same
+    /// goes for a database when something else is read for this family too.
+    pub fn family_needs_fresh(&self, family: usize) -> bool {
+        let told = self.told_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let work = self.family_work(&[family]);
+        let has_told = work.iter().any(|(_, job, _)| told.contains(job));
+        let is_database = |job: usize| self.is_shared(self.jobs[job].0, &self.jobs[job].1);
+        let has_more = work.len() > 1 && work.iter().any(|(_, job, _)| is_database(*job));
+        let has_link = self.names.get(&family).into_iter().flatten().any(|n| self.links.contains_key(n));
+        has_told || has_link || has_more
+    }
+
+    /// Re-checks every member of `family`, grouped by database, with `told = None`
+    /// so every database checks all members of the family and reads all shown
+    /// conversations and fresh link metadata in ONE single transaction.
+    ///
+    /// Several files and databases cannot be read at one moment, so every text is read first
+    /// ([`Self::early`]), and then everything once more. Only a text that is in both readings
+    /// is shown. This makes the transaction of the first T3 Code database a moment at which
+    /// all of it was true:
+    /// - A text of another file or database was there before this moment and after it. A rule
+    ///   that came before the text is seen at this moment or in the reading after it.
+    /// - A text of T3 Code is from this moment. The others passed the rules earlier in the
+    ///   request, and pass them again after it.
+    ///
+    /// No file times are needed. The limit is a record that changes twice within a request.
+    ///
+    /// Returns `None` if any job fails the check, if a previously-live link's
+    /// outer thread disappeared or was deleted, or if the deadline passes.
+    pub fn check_family_fresh(&self, family: usize) -> Option<FreshFamily> {
+        let grouped = self.family_work(&[family]);
+        let files = self.files(family);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut drivers = Vec::new();
+        let mut others = Vec::new();
+        for (_, job, ids) in grouped {
+            if self.all[self.jobs[job].0].adapter.drives_others() {
+                drivers.push((job, ids));
+            } else {
+                others.push((job, ids));
+            }
+        }
+        // The text of the first of these databases needs no reading before: it is from the same
+        // transaction as its rules, and everything else is read after it.
+        let hasher = RandomState::new();
+        let later = drivers.iter().skip(1).chain(&others);
+        let early: HashMap<usize, _> =
+            later.map(|(job, ids)| (*job, self.early((family, &files), *job, ids, &hasher))).collect();
+        let mut out_convs: Vec<(Job, Conversation, Left)> = Vec::new();
+        let mut fresh_links_vec: Vec<Link> = Vec::new();
+        let mut outer_left: HashMap<String, Left> = HashMap::new();
+        let mut new_titles: HashSet<String> = HashSet::new();
+        let keep = |job: usize, mut c: Conversation, left: Left, is_shown: bool, out: &mut Vec<_>| {
+            if !is_shown {
+                return;
+            }
+            if let Some(early) = early.get(&job) {
+                // The rules have seen what is left out here.
+                let Some(known) = early.get(&c.id) else { return };
+                let mut left = known.messages.clone();
+                c.messages.retain(|m| {
+                    let count = left.get_mut(&shown_hash(&hasher, m)).filter(|count| **count > 0);
+                    count.is_some_and(|count| {
+                        *count -= 1;
+                        true
+                    })
+                });
+                c.title = c.title.filter(|t| known.titles.contains(t));
+                c.folders.retain(|f| known.folders.contains(f));
+            }
+            out.push((self.jobs[job].clone(), c, left));
+        };
+        for (job, ids) in drivers {
+            #[cfg(test)]
+            crate::engine::another_program_writes();
+            let before = fresh_links_vec.len();
+            let ok = self.check_job_members(
+                (family, &files, &cancel),
+                job,
+                &ids,
+                None,
+                None,
+                Some(&mut |c, left, is_shown| {
+                    // Also for a thread that is not shown, such as one without messages: the
+                    // session has its title. Two databases can have this thread. What one
+                    // withholds stays withheld.
+                    let both = match (outer_left.get(&c.key()), left) {
+                        (None | Some(Left::All), left) => left,
+                        (Some(before), Left::All) => *before,
+                        (Some(Left::Some { title: a, folder: b }), Left::Some { title, folder }) => {
+                            Left::Some { title: *a && title, folder: *b && folder }
+                        }
+                        _ => Left::Nothing,
+                    };
+                    outer_left.insert(c.key(), both);
+                    keep(job, c, left, is_shown, &mut out_convs);
+                }),
+                Some(&mut fresh_links_vec),
+            );
+            if !ok || self.was_stopped() {
+                return None;
+            }
+            // The session shows this title, also when its thread is not shown itself.
+            if let Some(early) = early.get(&job) {
+                let known = |l: &Link| l.outer.split_once(':').and_then(|(_, id)| early.get(id));
+                let titles = fresh_links_vec[before..].iter().filter_map(|l| Some((l.title.as_ref()?, known(l))));
+                let titles = titles.filter(|(title, known)| known.is_none_or(|k| !k.titles.contains(*title)));
+                new_titles.extend(titles.map(|(title, _)| title.clone()));
+            }
+        }
+        // Fail closed if a previously-live link's outer thread disappeared or was
+        // deleted between the survey and the final check (prevents opening a
+        // subagent or folder/login-restricted conversation).
+        for name in self.names.get(&family).into_iter().flatten() {
+            let had_live = self.links.get(name).is_some_and(|ls| ls.iter().any(|l| !l.deleted));
+            if had_live && !fresh_links_vec.iter().any(|l| &l.inner == name && !l.deleted) {
+                return None;
+            }
+        }
+        // Judge driven sessions with the full link titles and folders, then strip
+        // withheld titles/folders only in the returned `live` map.
+        let mut by_inner: HashMap<String, Vec<Link>> = HashMap::new();
+        for link in fresh_links_vec {
+            by_inner.entry(link.inner.clone()).or_default().push(link);
+        }
+        for (job, ids) in others {
+            #[cfg(test)]
+            crate::engine::another_program_writes();
+            let ok = self.check_job_members(
+                (family, &files, &cancel),
+                job,
+                &ids,
+                None,
+                Some(&by_inner),
+                Some(&mut |c, left, is_shown| keep(job, c, left, is_shown, &mut out_convs)),
+                None,
+            );
+            if !ok || self.was_stopped() {
+                return None;
+            }
+        }
+        let live: HashMap<String, Link> = by_inner
+            .into_iter()
+            .filter_map(|(k, ls)| {
+                // Also what the survey found, because a record can be gone since then.
+                let before = self.links.get(&k).into_iter().flatten();
+                let not_typed = sources::all_not_typed(ls.iter().chain(before));
+                let mut link = ls.into_iter().rfind(|l| !l.deleted)?;
+                link.not_typed = not_typed;
+                link.title = link.title.filter(|t| !new_titles.contains(t));
+                link.folder = link.folder.map(|f| self.project(&f).cloned().unwrap_or(f));
+                if let Some(left) = outer_left.get(&link.outer) {
+                    if matches!(left, Left::Some { title: false, .. }) {
+                        link.title = None;
+                    }
+                    if matches!(left, Left::Some { folder: false, .. }) {
+                        link.folder = None;
+                    }
+                }
+                Some((k, link))
+            })
+            .collect();
+        Some((out_convs, live))
+    }
+
+    /// What this job says about these conversations, by id. It decides nothing, so it does
+    /// not look for the words of the list.
+    fn early(
+        &self,
+        (family, files): (usize, &Arc<HashSet<PathBuf>>),
+        job: usize,
+        ids: &[&str],
+        hasher: &RandomState,
+    ) -> HashMap<String, Early> {
+        let mut all: HashMap<String, Early> = HashMap::new();
+        // Nothing of this family is shown from a file that the survey found nothing in.
+        let ids: Vec<&str> = ids.iter().copied().filter(|id| self.is_member(family, job, id)).collect();
+        if ids.is_empty() {
+            return all;
+        }
+        #[cfg(test)]
+        crate::engine::another_program_writes();
+        let (source, unit) = &self.jobs[job];
+        let mut ctx = self.quiet.quiet(None);
+        ctx.checked = files.clone();
+        let mut take = |mut c: Conversation| {
+            self.add_projects(&mut c);
+            let known = all.entry(c.id).or_default();
+            known.titles.extend(c.title);
+            known.folders.extend(c.folders);
+            for m in &c.messages {
+                *known.messages.entry(shown_hash(hasher, m)).or_default() += 1;
+            }
+        };
+        sources::read_family(&*self.all[*source].adapter, unit, &ids, &self.ask(), &ctx, &mut take, &mut vec![]);
+        all
+    }
+
+    /// What a check reads.
+    fn ask(&self) -> Ask {
         Ask {
             // With `hidden_text = false`, the owner does not want it to count.
             hidden: self.shows_hidden || self.policy.strict || self.list.as_ref().is_none_or(|l| l.needs_hidden_text()),
             subagents: true,
             old_titles: self.list.as_ref().is_some_and(|l| l.needs_old_titles()),
-            id: Some(id.to_owned()),
             ..Ask::default()
         }
-    }
-
-    /// Those of these checked families that a rule has another word in by now. A tool can
-    /// write to its database while the families are checked, so a database that changed
-    /// since is read once more, only for them.
-    pub fn closed_since(&self, families: &HashSet<usize>) -> HashSet<usize> {
-        let looked = self.looked.lock().unwrap_or_else(|e| e.into_inner());
-        let mut again: HashMap<(usize, &Path), Vec<&Look>> = HashMap::new();
-        for look in looked.iter().filter(|look| families.contains(&look.family)) {
-            again.entry((look.source, &look.unit.path)).or_default().push(look);
-        }
-        let mut closed = HashSet::new();
-        for ((source, path), looks) in again {
-            let now = db::stamps(path);
-            if looks.iter().all(|look| look.before == now) {
-                continue;
-            }
-            let (adapter, unit) = (&self.all[source].adapter, &looks[0].unit);
-            let mut ctx = self.quiet.one();
-            // What it holds is from before the change.
-            ctx.db_cache = None;
-            let ids: HashSet<String> = looks.iter().map(|look| look.id.clone()).collect();
-            if !adapter.hear_all(unit, &ids, &ctx, &|_| ids.len()) {
-                for id in &ids {
-                    let one = ctx.one();
-                    sources::read(&**adapter, unit, &self.ask(id), &one, &mut |_| ());
-                    ctx.absorb_as(&one, id);
-                }
-            }
-            let missed = ctx.lost();
-            let is_lost = |family: usize| {
-                ctx.expired()
-                    || missed.unit
-                    || !missed.sources.is_empty()
-                    || missed.names.iter().any(|name| self.families.of(name) == Some(family))
-            };
-            let is_closed = |look: &&&Look| ctx.heard(&look.id).is_more_than(&look.heard) || is_lost(look.family);
-            closed.extend(looks.iter().filter(is_closed).map(|look| look.family));
-        }
-        closed
     }
 
     /// A database can have something about a conversation whose record is in another
@@ -869,35 +1048,93 @@ impl<'a> Gate<'a> {
         self.quiet.was_stopped()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn check_job_members(
+        &self,
+        (family, files, cancel): (usize, &Arc<HashSet<PathBuf>>, &Arc<AtomicBool>),
+        job: usize,
+        ids: &[&str],
+        told: Option<&Ctx>,
+        override_links: Option<&HashMap<String, Vec<Link>>>,
+        visit: Option<&mut dyn FnMut(Conversation, Left, bool)>,
+        fresh_links: Option<&mut Vec<Link>>,
+    ) -> bool {
+        let (source, unit) = &self.jobs[job];
+        let ok = self.check_unit_members(
+            (family, files, cancel),
+            *source,
+            job,
+            unit,
+            ids,
+            told,
+            override_links,
+            visit,
+            fresh_links,
+        );
+        if !ok {
+            return false;
+        }
+        self.older[*source].get(&unit.path).into_iter().flatten().all(|older_unit| {
+            self.check_unit_members(
+                (family, files, cancel),
+                *source,
+                job,
+                older_unit,
+                ids,
+                None,
+                override_links,
+                None,
+                None,
+            )
+        })
+    }
+
+    /// `visit` gets each conversation, and whether it may be shown itself.
     /// Without `visit`, this is an older state. Its folders, its login and its origin
     /// then count as well, because the survey has not seen them.
-    fn is_clear(
+    #[allow(clippy::too_many_arguments)]
+    fn check_unit_members(
         &self,
         (family, files, cancel): (usize, &Arc<HashSet<PathBuf>>, &Arc<AtomicBool>),
         source: usize,
+        job: usize,
         unit: &Unit,
-        (id, is_member, told): (&str, bool, Option<&(Ctx, Stamps)>),
-        mut visit: Option<&mut dyn FnMut(Conversation, Left)>,
+        ids: &[&str],
+        told: Option<&Ctx>,
+        override_links: Option<&HashMap<String, Vec<Link>>>,
+        mut visit: Option<&mut dyn FnMut(Conversation, Left, bool)>,
+        fresh_links: Option<&mut Vec<Link>>,
     ) -> bool {
         let adapter = &self.all[source].adapter;
         let mut ctx = self.quiet.one();
-        let before = told.map_or_else(|| db::stamps(&unit.path), |(_, before)| *before);
         ctx.is_told = told.is_some();
         ctx.checked = files.clone();
         ctx.cancel = Some(cancel.clone());
-        told.into_iter().for_each(|(told, _)| ctx.absorb(told, Some(id)));
-        let ask = self.ask(id);
-        let mut found = Vec::new();
-        sources::read(&**adapter, unit, &ask, &ctx, &mut |c| {
-            // The subagents in a pack have no other record.
-            if c.id == id || unit.pack.is_some() && c.gone {
-                found.push(c);
+        if let Some(told) = told {
+            for &id in ids {
+                ctx.absorb(told, Some(id));
             }
-        });
-        if self.list.is_some() && self.is_shared(source, unit) {
-            let heard = ctx.heard(id);
-            let look = Look { family, source, unit: unit.clone(), id: id.to_owned(), before, heard };
-            self.looked.lock().unwrap_or_else(|e| e.into_inner()).push(look);
+        }
+        let ask = self.ask();
+        let wanted: HashSet<&str> = ids.iter().copied().collect();
+        let mut found = Vec::new();
+        let mut links_out = Vec::new();
+        sources::read_family(
+            &**adapter,
+            unit,
+            ids,
+            &ask,
+            &ctx,
+            &mut |c| {
+                // The subagents in a pack have no other record.
+                if wanted.contains(c.id.as_str()) || unit.pack.is_some() && c.gone {
+                    found.push(c);
+                }
+            },
+            &mut links_out,
+        );
+        if let Some(out) = fresh_links {
+            out.extend(links_out);
         }
         let missed = ctx.lost();
         let is_ours = |name: &String| self.families.of(name) == Some(family);
@@ -909,32 +1146,41 @@ impl<'a> Gate<'a> {
         {
             return false;
         }
-        if found.is_empty() {
-            // Its folder is not known. A record that the survey saw is gone now.
-            let heard = ctx.heard_about(id);
-            let mut nobody = Conversation::new(adapter.id(), id);
-            let is_named = |l: &Arc<Exclusions>| l.hides(&[], &heard) || !l.mute(&mut nobody, &[], &heard);
-            return !is_member && !self.list.as_ref().is_some_and(is_named);
+        let seen_ids: HashSet<String> = found.iter().map(|c| c.id.clone()).collect();
+        for &id in ids {
+            if !seen_ids.contains(id) {
+                // Its folder is not known. A record that the survey saw is gone now.
+                let heard = ctx.heard_about(id);
+                let mut nobody = Conversation::new(adapter.id(), id);
+                let is_named = |l: &Arc<Exclusions>| l.hides(&[], &heard) || !l.mute(&mut nobody, &[], &heard);
+                if self.is_member(family, job, id) || self.list.as_ref().is_some_and(is_named) {
+                    return false;
+                }
+            }
         }
-        let files = ways_to(unit.file(), &self.aliases[source]);
+        let ways = ways_to(unit.file(), &self.aliases[source]);
         for mut c in found {
-            let heard = if c.id == id { ctx.heard(id) } else { ctx.heard_about(&c.id) };
-            let known = self.links.get(&c.key()).map_or(&[][..], Vec::as_slice);
+            let is_agent = !wanted.contains(c.id.as_str());
+            let heard = if !is_agent { ctx.heard(&c.id) } else { ctx.heard_about(&c.id) };
+            let known: &[Link] = match override_links {
+                Some(map) => map.get(&c.key()).map_or(&[][..], Vec::as_slice),
+                None => self.links.get(&c.key()).map_or(&[][..], Vec::as_slice),
+            };
             c.archived |= unit.place == Place::Archive || known.iter().any(|l| l.archived && !l.deleted);
             let titles: Vec<&str> = known.iter().filter_map(|l| l.title.as_deref()).collect();
             self.add_projects(&mut c);
             let judged = self.in_projects(&c);
-            let (is_barred, is_nobody) = self.is_barred(&c, known, &files);
-            let is_agent = c.id != id;
+            let (is_barred, is_nobody) = self.is_barred(&c, known, &ways);
+            // A conversation whose parent or family changed after the survey may now
+            // belong to a hidden conversation that was not checked with this family.
+            let is_real = |name: &&String| name.split_once(':').is_some_and(|(_, id)| !id.trim().is_empty());
+            if !c.parent.iter().chain(&c.family).filter(is_real).all(is_ours) {
+                return false;
+            }
             // What such an older state can hide is hidden already, except above a subagent.
             let is_settled = self.barred.contains(&c.key()) && !c.subagent && !known.iter().any(|l| l.subagent);
             let counts = if is_agent { self.policy.hide_parents } else { visit.is_none() && !is_settled };
-            if counts
-                && (is_barred
-                    || is_nobody && !is_agent
-                    || self.policy.check_folders(&judged).is_err()
-                    || !c.parent.iter().chain(&c.family).all(is_ours))
-            {
+            if counts && (is_barred || is_nobody && !is_agent || self.policy.check_folders(&judged).is_err()) {
                 return false;
             }
             // Its folder or its login can have gone or changed since the survey. What belongs
@@ -961,7 +1207,7 @@ impl<'a> Gate<'a> {
                 {
                     return false;
                 }
-                left = list.apply(&mut c, &titles, &files);
+                left = list.apply(&mut c, &titles, &ways);
                 if is_aside && left != Left::All {
                     return false;
                 }
@@ -969,12 +1215,17 @@ impl<'a> Gate<'a> {
             if left == Left::Nothing {
                 return false;
             }
-            if let Some(visit) = visit.as_mut().filter(|_| !c.gone && is_open) {
-                visit(c, left);
+            if let Some(visit) = visit.as_mut() {
+                let is_shown = !c.gone && is_open;
+                visit(c, left, is_shown);
             }
         }
         true
     }
+}
+
+fn shown_hash(hasher: &RandomState, m: &Message) -> u64 {
+    hasher.hash_one((m.role as u8, m.time, m.hidden, m.sidechain, &m.text))
 }
 
 /// The names that differ only in how their accents are stored. They are one name.
@@ -1363,9 +1614,9 @@ mod tests {
             let family = gate.family("t3code:t1").unwrap();
             let got = gate.check(&[family], || 0, |_, _, _, n| *n += 1);
             assert!(got[0].is_some());
-            assert!(gate.closed_since(&HashSet::from([family])).is_empty());
+            assert!(gate.check_family_fresh(family).is_some());
             db.execute("insert into notes values(?1, ?2)", [id, text]).unwrap();
-            assert_eq!(gate.closed_since(&HashSet::from([family])).contains(&family), want, "{id} {text}");
+            assert_eq!(gate.check_family_fresh(family).is_none(), want, "{id} {text}");
         }
     }
 
@@ -1402,5 +1653,384 @@ mod tests {
         let families = Families::new(&records, &pairs, &Lost::default());
         let open = |name: &str| families.open.contains(name);
         assert_eq!(["a:1", "a:2", "a:3", "a:4", "b:"].map(open), [false, true, false, false, false]);
+    }
+
+    #[test]
+    fn recheck_shown_reads_all_jobs_of_source_when_only_one_was_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let open = home.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        let rules = home.join("rules.toml");
+        std::fs::write(&rules, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+
+        let make_db = |sub: &str, tid: &str| {
+            let root = home.join(sub);
+            let db_path = root.join("userdata/statev2.sqlite");
+            std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "create table projection_projects(project_id text primary key, workspace_root text);
+                 create table orchestration_v2_projection_threads(
+                     thread_id text primary key, project_id text, title text,
+                     archived_at text, deleted_at text, payload_json text);
+                 create table orchestration_v2_projection_messages(
+                     message_id text primary key, thread_id text, role text, created_at text, payload_json text);
+                 create table orchestration_v2_projection_provider_threads(
+                     provider_thread_id text primary key, thread_id text, driver text, payload_json text);",
+            )
+            .unwrap();
+            db.execute("insert into projection_projects values ('p1', ?1)", [open.display().to_string()]).unwrap();
+            db.execute(
+                "insert into orchestration_v2_projection_threads values (?1, 'p1', 'Clean thread', null, null, '{}')",
+                [tid],
+            )
+            .unwrap();
+            let msg = format!(r#"{{"text":"lantern in {tid}"}}"#);
+            db.execute(
+                "insert into orchestration_v2_projection_messages values ('m1', ?1, 'user', '2030-01-02T10:00:00Z', ?2)",
+                [tid, &msg],
+            )
+            .unwrap();
+            root
+        };
+        let root_a = make_db("t3_a", "t-a");
+        let root_b = make_db("t3_b", "t-b");
+
+        let mut settings = Settings::default();
+        settings.serve.only_under = vec![open.display().to_string()];
+        settings.serve.exclude_file = rules.display().to_string();
+        settings.serve.sources = vec!["t3code".into()];
+        settings.serve.totals = false;
+        settings.sources.insert(
+            "t3code".into(),
+            crate::config::Source {
+                enabled: true,
+                roots: vec![root_a.display().to_string(), root_b.display().to_string()],
+                ..Default::default()
+            },
+        );
+
+        let env = Env { home, ..Env::default() };
+        let policy = Policy::new(&settings.serve, &env).unwrap();
+        let ctx = Ctx::new(env, None);
+        let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+        let mut gate = Gate::new(&engine, Some("t3code")).unwrap();
+        gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+
+        let t3_jobs: Vec<usize> = gate
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, (src, _))| gate.all[*src].adapter.id() == "t3code")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(t3_jobs.len(), 2, "expected two t3code database jobs");
+
+        // Simulate only the first database having been marked told by `hear_all`.
+        gate.told_jobs.lock().unwrap().insert(t3_jobs[0]);
+
+        let fam_a = gate.family("t3code:t-a").unwrap();
+        let fam_b = gate.family("t3code:t-b").unwrap();
+        let (got_a, _) = gate.check_family_fresh(fam_a).expect("t-a should pass recheck");
+        let (got_b, _) =
+            gate.check_family_fresh(fam_b).expect("t-b should pass recheck even when its db was not in told_jobs");
+        assert!(got_a.iter().any(|(_, c, _)| c.key() == "t3code:t-a"), "missing t-a");
+        assert!(got_b.iter().any(|(_, c, _)| c.key() == "t3code:t-b"), "missing t-b");
+    }
+
+    #[test]
+    fn deleted_outer_thread_mid_request_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let open = home.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        let rules = home.join("rules.toml");
+        std::fs::write(&rules, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+
+        let db_path = home.join(".t3/userdata/statev2.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "create table projection_projects(project_id text primary key, workspace_root text);
+                 create table orchestration_v2_projection_threads(
+                     thread_id text primary key, project_id text, title text,
+                     archived_at text, deleted_at text, payload_json text);
+                 create table orchestration_v2_projection_messages(
+                     message_id text primary key, thread_id text, role text, created_at text, payload_json text);
+                 create table orchestration_v2_projection_provider_threads(
+                     provider_thread_id text primary key, thread_id text, driver text, payload_json text);",
+            )
+            .unwrap();
+            db.execute("insert into projection_projects values ('p1', ?1)", [open.display().to_string()]).unwrap();
+            db.execute(
+                "insert into orchestration_v2_projection_threads values ('t-000', 'p1', 'Outer', null, null, '{}')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "insert into orchestration_v2_projection_messages values ('m1', 't-000', 'user', '2030-01-02T10:00:00Z', '{\"text\":\"hello\"}')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "insert into orchestration_v2_projection_provider_threads values ('pt1', 't-000', 'claudeAgent', '{\"nativeThreadRef\":{\"nativeId\":\"c-del\"}}')",
+                [],
+            )
+            .unwrap();
+        }
+        let c_path = home.join(".claude/projects/p1/c-del.jsonl");
+        std::fs::create_dir_all(c_path.parent().unwrap()).unwrap();
+        let line = serde_json::json!({
+            "type": "user",
+            "sessionId": "c-del",
+            "cwd": open.display().to_string(),
+            "timestamp": "2030-01-02T10:00:00Z",
+            "message": {"role": "user", "content": "lantern check"}
+        });
+        std::fs::write(&c_path, format!("{line}\n")).unwrap();
+
+        let mut settings = Settings::default();
+        settings.serve.only_under = vec![open.display().to_string()];
+        settings.serve.exclude_file = rules.display().to_string();
+        settings.serve.sources = vec!["claude".into(), "t3code".into()];
+        settings.serve.totals = false;
+
+        let env = Env { home, ..Env::default() };
+        let policy = Policy::new(&settings.serve, &env).unwrap();
+        let ctx = Ctx::new(env, None);
+        let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+        let mut gate = Gate::new(&engine, None).unwrap();
+        gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+        let fam = gate.family("claude:c-del").unwrap();
+        assert!(gate.check_family_fresh(fam).is_some(), "live outer thread should pass");
+
+        // Delete the outer T3 thread between survey and final check: must fail closed.
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute(
+            "update orchestration_v2_projection_threads set deleted_at = '2030-01-03T00:00:00Z' where thread_id = 't-000'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        assert!(gate.check_family_fresh(fam).is_none(), "deleted outer thread must fail closed");
+    }
+
+    #[test]
+    fn also_member_hidden_between_check_and_fresh_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let open = home.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        let rules = home.join("rules.toml");
+        std::fs::write(&rules, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+
+        let db_path = home.join(".t3/userdata/statev2.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "create table projection_projects(project_id text primary key, workspace_root text);
+                 create table orchestration_v2_projection_threads(
+                     thread_id text primary key, project_id text, title text,
+                     archived_at text, deleted_at text, payload_json text);
+                 create table orchestration_v2_projection_messages(
+                     message_id text primary key, thread_id text, role text, created_at text, payload_json text);
+                 create table orchestration_v2_projection_provider_threads(
+                     provider_thread_id text primary key, thread_id text, driver text, payload_json text);
+                 create table side(thread_id text, body text);",
+            )
+            .unwrap();
+            db.execute("insert into projection_projects values ('p1', ?1)", [open.display().to_string()]).unwrap();
+            db.execute(
+                "insert into orchestration_v2_projection_threads values ('t-000', 'p1', 'Linked', null, null, '{}')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "insert into orchestration_v2_projection_messages values ('m1', 't-000', 'user', '2030-01-02T10:00:00Z', '{\"text\":\"hello\"}')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "insert into orchestration_v2_projection_provider_threads values ('pt1', 't-000', 'claudeAgent', '{\"nativeThreadRef\":{\"nativeId\":\"c-also\"}}')",
+                [],
+            )
+            .unwrap();
+            db.execute("insert into side values ('t-000', 'clean')", []).unwrap();
+        }
+        let c_path = home.join(".claude/projects/p1/c-also.jsonl");
+        std::fs::create_dir_all(c_path.parent().unwrap()).unwrap();
+        let line = serde_json::json!({
+            "type": "user",
+            "sessionId": "c-also",
+            "cwd": open.display().to_string(),
+            "timestamp": "2030-01-02T10:00:00Z",
+            "message": {"role": "user", "content": "lantern check"}
+        });
+        std::fs::write(&c_path, format!("{line}\n")).unwrap();
+
+        let mut settings = Settings::default();
+        settings.serve.only_under = vec![open.display().to_string()];
+        settings.serve.exclude_file = rules.display().to_string();
+        settings.serve.sources = vec!["claude".into(), "t3code".into()];
+        settings.serve.totals = false;
+
+        let env = Env { home, ..Env::default() };
+        let policy = Policy::new(&settings.serve, &env).unwrap();
+        let ctx = Ctx::new(env, None);
+        let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+        let mut gate = Gate::new(&engine, None).unwrap();
+        gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+        let fam = gate.family("claude:c-also").unwrap();
+        assert!(gate.check(&[fam], || (), |_, _, _, _| ())[0].is_some(), "initial check should pass");
+
+        // Now hide the linked `also` T3 thread before the final fresh check.
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute("update side set body = 'Juniper Bay' where thread_id = 't-000'", []).unwrap();
+        drop(db);
+        assert!(gate.check_family_fresh(fam).is_none(), "hidden `also` member must drop the family");
+    }
+
+    #[test]
+    fn new_parent_or_family_mid_request_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let open = home.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        let rules = home.join("rules.toml");
+        std::fs::write(&rules, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+
+        let db_path = home.join(".t3/userdata/statev2.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "create table projection_projects(project_id text primary key, workspace_root text);
+                 create table orchestration_v2_projection_threads(
+                     thread_id text primary key, project_id text, title text,
+                     archived_at text, deleted_at text, payload_json text);
+                 create table orchestration_v2_projection_messages(
+                     message_id text primary key, thread_id text, role text, created_at text, payload_json text);
+                 create table orchestration_v2_projection_provider_threads(
+                     provider_thread_id text primary key, thread_id text, driver text, payload_json text);",
+            )
+            .unwrap();
+            db.execute("insert into projection_projects values ('p1', ?1)", [open.display().to_string()]).unwrap();
+            db.execute(
+                "insert into orchestration_v2_projection_threads values ('t-child', 'p1', 'Child', null, null, '{}')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "insert into orchestration_v2_projection_messages values ('m1', 't-child', 'user', '2030-01-02T10:00:00Z', '{\"text\":\"lantern\"}')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "insert into orchestration_v2_projection_threads values ('t-new-parent', 'p1', 'Secret Juniper Bay', null, null, '{}')",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "insert into orchestration_v2_projection_messages values ('m2', 't-new-parent', 'user', '2030-01-02T10:00:00Z', '{\"text\":\"Juniper Bay\"}')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let mut settings = Settings::default();
+        settings.serve.only_under = vec![open.display().to_string()];
+        settings.serve.exclude_file = rules.display().to_string();
+        settings.serve.sources = vec!["t3code".into()];
+        settings.serve.hide_parents = true;
+        settings.serve.totals = false;
+
+        let env = Env { home, ..Env::default() };
+        let policy = Policy::new(&settings.serve, &env).unwrap();
+        let ctx = Ctx::new(env, None);
+        let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+        let mut gate = Gate::new(&engine, Some("t3code")).unwrap();
+        gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+        let fam = gate.family("t3code:t-child").unwrap();
+        assert!(gate.check(&[fam], || 0, |_, _, _, n| *n += 1)[0].is_some());
+
+        // Mid-request: `t-child` gets a new parent `t-new-parent` that is not in `fam`.
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute(
+            "update orchestration_v2_projection_threads set payload_json = '{\"lineage\":{\"relationshipToParent\":\"subagent\",\"parentThreadId\":\"t-new-parent\"}}' where thread_id = 't-child'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        assert!(
+            gate.check(&[fam], || 0, |_, _, _, n| *n += 1)[0].is_none(),
+            "new parent outside family mid-request must fail closed"
+        );
+        assert!(
+            gate.check_family_fresh(fam).is_none(),
+            "fresh check must also fail closed when parent changes mid-request"
+        );
+    }
+
+    #[test]
+    fn every_family_with_a_told_job_requires_fresh_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let open = home.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        let rules = home.join("rules.toml");
+        std::fs::write(&rules, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+
+        let db_path = home.join(".t3/userdata/statev2.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "create table projection_projects(project_id text primary key, workspace_root text);
+                 create table orchestration_v2_projection_threads(
+                     thread_id text primary key, project_id text, title text,
+                     archived_at text, deleted_at text, payload_json text);
+                 create table orchestration_v2_projection_messages(
+                     message_id text primary key, thread_id text, role text, created_at text, payload_json text);
+                 create table orchestration_v2_projection_provider_threads(
+                     provider_thread_id text primary key, thread_id text, driver text, payload_json text);",
+            )
+            .unwrap();
+            db.execute("insert into projection_projects values ('p1', ?1)", [open.display().to_string()]).unwrap();
+            for tid in ["t-1", "t-2"] {
+                db.execute(
+                    "insert into orchestration_v2_projection_threads values (?1, 'p1', 'Clean', null, null, '{}')",
+                    [tid],
+                )
+                .unwrap();
+                db.execute(
+                    "insert into orchestration_v2_projection_messages values (?1, ?2, 'user', '2030-01-02T10:00:00Z', '{\"text\":\"lantern\"}')",
+                    [format!("m-{tid}"), tid.to_owned()],
+                )
+                .unwrap();
+            }
+        }
+        let mut settings = Settings::default();
+        settings.serve.only_under = vec![open.display().to_string()];
+        settings.serve.exclude_file = rules.display().to_string();
+        settings.serve.sources = vec!["t3code".into()];
+        settings.serve.totals = false;
+
+        let env = Env { home, ..Env::default() };
+        let policy = Policy::new(&settings.serve, &env).unwrap();
+        let ctx = Ctx::new(env, None);
+        let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+        let mut gate = Gate::new(&engine, Some("t3code")).unwrap();
+        gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+
+        let f1 = gate.family("t3code:t-1").unwrap();
+        let f2 = gate.family("t3code:t-2").unwrap();
+        let checked = gate.check(&[f1, f2], || 0, |_, _, _, n| *n += 1);
+        assert!(checked[0].is_some() && checked[1].is_some());
+        assert!(!gate.told_jobs.lock().unwrap().is_empty(), "hear_all should have run and recorded told_jobs");
+        assert!(gate.family_needs_fresh(f1), "every family with a told job must require check_family_fresh");
+        assert!(gate.family_needs_fresh(f2), "every family with a told job must require check_family_fresh");
     }
 }

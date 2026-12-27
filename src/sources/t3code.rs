@@ -110,8 +110,9 @@ impl Adapter for T3Code {
             )
         };
         let read = db::read(&unit.path, ctx.deadline, |db| {
+            let part = ctx.one();
             if !db::has_columns(db, &[(NATIVE, &["thread_id", "driver", "payload_json"])])? {
-                return Ok(vec![]);
+                return Ok((vec![], part));
             }
             let mut stmt = db.prepare_cached(&query(&folder(db)?))?;
             let mut rows = stmt.query([])?;
@@ -122,14 +123,14 @@ impl Adapter for T3Code {
                 let (link_valid, thread_valid): (bool, bool) = (row.get(8)?, row.get(9)?);
                 let source = driver.as_deref().and_then(ours);
                 if !link_valid || !thread_valid {
-                    ctx.lose(format!("{ID}:{thread}"));
+                    part.lose(format!("{ID}:{thread}"));
                     match (source, &native) {
-                        (Some(source), Some(native)) => ctx.lose(format!("{source}:{native}")),
-                        (Some(source), None) if !link_valid => ctx.lose_source(source),
-                        (None, _) if driver.is_none() => DRIVERS.iter().for_each(|(_, ours)| ctx.lose_source(ours)),
+                        (Some(source), Some(native)) => part.lose(format!("{source}:{native}")),
+                        (Some(source), None) if !link_valid => part.lose_source(source),
+                        (None, _) if driver.is_none() => DRIVERS.iter().for_each(|(_, ours)| part.lose_source(ours)),
                         _ => {}
                     }
-                    ctx.note(ID, "links to other tools are damaged and were skipped", Some(&unit.path), 1);
+                    part.note(ID, "links to other tools are damaged and were skipped", Some(&unit.path), 1);
                     continue;
                 }
                 if let (Some(source), Some(native)) = (source, native) {
@@ -146,9 +147,10 @@ impl Adapter for T3Code {
                     });
                 }
             }
-            Ok(out)
+            Ok((out, part))
         });
-        let read = read.and_then(|mut links| {
+        let read = read.and_then(|(mut links, part)| {
+            ctx.absorb(&part, None);
             let threads: Vec<&str> = links
                 .iter()
                 .filter(|l| !l.subagent && !l.deleted)
@@ -215,30 +217,36 @@ impl Adapter for T3Code {
         db::listen_to_many(ID, &unit.path, &OWNERS, ids, ctx, left)
     }
 
+    fn read_family(
+        &self,
+        unit: &Unit,
+        ids: &[&str],
+        ask: &Ask,
+        ctx: &Ctx,
+        sink: &mut dyn FnMut(Conversation),
+        fresh_links: &mut Vec<Link>,
+    ) -> bool {
+        read_ids_in_tx(unit, ids, ask, ctx, sink, Some(fresh_links));
+        true
+    }
+
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+        if let Some(id) = ask.id.as_deref() {
+            read_ids_in_tx(unit, &[id], ask, ctx, sink, None);
+            return;
+        }
         // Only for a link that opens the thread.
-        let environment = unit
-            .path
-            .parent()
-            .and_then(|p| std::fs::read_to_string(p.join("environment-id")).ok())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let environment = environment(unit);
         let mut all: Vec<Conversation> = Vec::new();
-        db::listen(ID, &unit.path, &OWNERS, ask.id.as_deref(), ctx);
         let result = threads(&unit.path, ask, ctx).and_then(|found| {
             let Some(found) = found else { return Ok(false) };
-            let cached = if ask.id.is_none() {
-                ctx.db_cache.as_ref().and_then(|c| c.take_t3_messages(&unit.path))
-            } else {
-                None
-            };
+            let cached = ctx.db_cache.as_ref().and_then(|c| c.take_t3_messages(&unit.path));
             let texts = match cached {
                 Some(mut by_thread) => found.iter().map(|c| by_thread.remove(&c.id).unwrap_or_default()).collect(),
                 None => {
                     let ids: Vec<&str> = found.iter().map(|c| c.id.as_str()).collect();
                     let use_scan = ids.len() >= MIN_SCAN_THREADS
-                        && ((ask.id.is_none() && ctx.is_ruled && ask.subagents)
-                            || should_scan_messages(&unit.path, ctx, ids.len()));
+                        && ((ctx.is_ruled && ask.subagents) || should_scan_messages(&unit.path, ctx, ids.len()));
                     if use_scan {
                         messages_by_scan(&unit.path, ctx, &ids)?
                     } else {
@@ -286,6 +294,166 @@ impl Adapter for T3Code {
     }
 }
 
+fn environment(unit: &Unit) -> Option<String> {
+    unit.path
+        .parent()
+        .and_then(|p| std::fs::read_to_string(p.join("environment-id")).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_ids_in_tx(
+    unit: &Unit,
+    ids: &[&str],
+    ask: &Ask,
+    ctx: &Ctx,
+    sink: &mut dyn FnMut(Conversation),
+    fresh_links: Option<&mut Vec<Link>>,
+) {
+    let environment = environment(unit);
+    let want_links = fresh_links.is_some();
+    let res = db::listen_and_read_many(ID, &unit.path, &OWNERS, ids, ctx, |db, part| {
+        if !part.surely_hidden().is_empty() {
+            return Ok((true, Vec::new(), HashMap::new(), Vec::new()));
+        }
+        let mut found = Vec::new();
+        let mut known = true;
+        for &id in ids {
+            let one = Ask { id: Some(id.to_owned()), ..ask.clone() };
+            match threads_on(db, &unit.path, &one, part)? {
+                Some(rows) => found.extend(rows),
+                None => known = false,
+            }
+        }
+        let mut titles: HashMap<String, Vec<String>> = HashMap::new();
+        if ask.old_titles {
+            for &id in ids {
+                let one = Ask { id: Some(id.to_owned()), ..ask.clone() };
+                for (k, v) in old_titles_on(db, &one)? {
+                    titles.entry(k).or_default().extend(v);
+                }
+            }
+        }
+        if !known {
+            return Ok((false, Vec::new(), titles, Vec::new()));
+        }
+        let found_ids: Vec<&str> = found.iter().map(|c| c.id.as_str()).collect();
+        let (texts, not_typed) = messages_on(db, part, &found_ids, "")?;
+        let mut all = Vec::new();
+        for (mut c, texts) in found.into_iter().zip(texts) {
+            c.gone |= texts.is_empty();
+            let damaged = texts.iter().filter(|m| m.is_none()).count() as u64;
+            if damaged > 0 {
+                part.lose(c.key());
+                part.note(ID, "messages are damaged or have no text and were skipped", Some(&unit.path), damaged);
+            }
+            c.messages = texts.into_iter().flatten().collect();
+            all.extend(Some(c).filter(|c| part.is_ruled || !c.gone));
+        }
+        let links = if want_links { links_on(db, &unit.path, ids, &not_typed, part)? } else { Vec::new() };
+        Ok((true, all, titles, links))
+    });
+    let (result, mut all, mut titles, links) = match res {
+        Ok((known, all, titles, links)) => (Ok(known), all, titles, links),
+        Err(why) => (Err(why), Vec::new(), HashMap::new(), Vec::new()),
+    };
+    if let Some(out) = fresh_links {
+        out.extend(links);
+    }
+    match result {
+        Ok(true) => {}
+        Ok(false) => {
+            ctx.warn(ID, "the database has an unknown layout, probably from another version", Some(&unit.path))
+        }
+        Err(why) => ctx.warn(ID, format!("the database {why}"), Some(&unit.path)),
+    }
+    for c in &mut all {
+        c.titles.extend(titles.remove(&c.id).unwrap_or_default());
+    }
+    if ctx.is_ruled {
+        all.extend(titles.into_iter().map(|(id, titles)| Conversation {
+            titles,
+            gone: true,
+            ..Conversation::new(ID, id)
+        }));
+    }
+    for mut c in all {
+        if let Some(e) = &environment {
+            c.vars.insert("environment", e.clone());
+        }
+        sink(c);
+    }
+}
+
+fn links_on(
+    db: &rusqlite::Connection,
+    path: &Path,
+    ids: &[&str],
+    not_typed: &HashMap<String, Arc<HashSet<u64>>>,
+    part: &Ctx,
+) -> rusqlite::Result<Vec<Link>> {
+    if !db::has_columns(db, &[(NATIVE, &["thread_id", "driver", "payload_json"])])? {
+        return Ok(vec![]);
+    }
+    let number = db::row_number(db, NATIVE)?;
+    let order_col = number.map_or("0".to_owned(), |n| format!("n.{n}"));
+    let query = format!(
+        "select n.driver, case when json_valid(n.payload_json) then json_extract(n.payload_json,'$.nativeThreadRef.nativeId') end, \
+            coalesce(t.thread_id, n.thread_id), t.title, case when json_valid(t.payload_json) then {SUBAGENT} end, \
+            t.archived_at is not null, case when json_valid(t.payload_json) then {} end, \
+            t.thread_id is null or t.deleted_at is not null, json_valid(n.payload_json) is 1, \
+            t.thread_id is null or json_valid(t.payload_json) is 1, \
+            case when json_valid(n.payload_json) then json_extract(n.payload_json,'$.providerInstanceId') end, \
+            {order_col} \
+         from {NATIVE} n left join {THREADS} t on t.thread_id = n.thread_id where n.thread_id = ?1",
+        folder(db)?
+    );
+    let mut stmt = db.prepare_cached(&query)?;
+    let mut out: Vec<(i64, Link)> = Vec::new();
+    for &id in ids {
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            let (driver, native): (Option<String>, Option<String>) = (row.get(0)?, row.get(1)?);
+            let thread: String = row.get(2)?;
+            let (link_valid, thread_valid): (bool, bool) = (row.get(8)?, row.get(9)?);
+            let source = driver.as_deref().and_then(ours);
+            if !link_valid || !thread_valid {
+                part.lose(format!("{ID}:{thread}"));
+                match (source, &native) {
+                    (Some(source), Some(native)) => part.lose(format!("{source}:{native}")),
+                    (Some(source), None) if !link_valid => part.lose_source(source),
+                    (None, _) if driver.is_none() => DRIVERS.iter().for_each(|(_, ours)| part.lose_source(ours)),
+                    _ => {}
+                }
+                part.note(ID, "links to other tools are damaged and were skipped", Some(path), 1);
+                continue;
+            }
+            if let (Some(source), Some(native)) = (source, native) {
+                let outer = format!("{ID}:{thread}");
+                let rowid: i64 = row.get(11).unwrap_or(0);
+                out.push((
+                    rowid,
+                    Link {
+                        inner: format!("{source}:{native}"),
+                        not_typed: not_typed.get(&outer).cloned().unwrap_or_default(),
+                        outer,
+                        title: row.get(3)?,
+                        subagent: row.get::<_, Option<bool>>(4)?.unwrap_or_default(),
+                        archived: row.get(5)?,
+                        folder: row.get(6).unwrap_or_default(),
+                        deleted: row.get(7)?,
+                        login: row.get::<_, Option<String>>(10).unwrap_or_default().unwrap_or_default(),
+                    },
+                ));
+            }
+        }
+    }
+    if number.is_some() {
+        out.sort_by_key(|(rowid, _)| *rowid);
+    }
+    Ok(out.into_iter().map(|(_, l)| l).collect())
+}
+
 const OWNERS: db::Owners = db::Owners {
     main: &[
         (THREADS, "thread_id"),
@@ -299,44 +467,46 @@ const OWNERS: db::Owners = db::Owners {
 
 /// The titles that a thread had before are only in the log of events.
 fn old_titles(unit: &Unit, ask: &Ask, ctx: &Ctx) -> HashMap<String, Vec<String>> {
-    let read = db::read(&unit.path, ctx.deadline, |db| {
-        let mut out: HashMap<String, Vec<String>> = HashMap::new();
-        let mut places = Vec::new();
-        for table in ["orchestration_events", "orchestration_v2_events"] {
-            if db::has_columns(db, &[(table, &["payload_json"])])? {
-                places.extend(db::owner_columns(db, &OWNERS, table)?.into_iter().map(|column| (table, column)));
-            }
-        }
-        for (table, thread) in &places {
-            let (about, ids) = match &ask.id {
-                Some(id) => (
-                    db::is_about(db, table, thread)?,
-                    db::stored_forms(db, table, thread, id)?.into_iter().map(Some).collect(),
-                ),
-                None => (vec!["?1 is null".to_owned()], vec![None]),
-            };
-            for (about, stored) in about.iter().flat_map(|about| ids.iter().map(move |id| (about, id))) {
-                let query = format!(
-                    "select distinct t.{thread}, case when json_valid(t.payload_json) then json_extract(t.payload_json,'$.title') end \
-                 from {table} t where {about} and t.payload_json like '%\"title\"%'"
-                );
-                let mut stmt = db.prepare_cached(&query)?;
-                let mut rows = stmt.query([stored])?;
-                while let Some(row) = rows.next()? {
-                    // SQLite has compared the id, and it can be equal in another form.
-                    let id = ask.id.clone().map_or_else(|| row.get(0), Ok);
-                    if let (Ok(id), Ok(title)) = (id, lossy(row, 1)) {
-                        out.entry(id).or_default().push(title);
-                    }
-                }
-            }
-        }
-        Ok(out)
-    });
+    let read = db::read(&unit.path, ctx.deadline, |db| old_titles_on(db, ask));
     read.unwrap_or_else(|why| {
         ctx.warn(ID, format!("the database {why}"), Some(&unit.path));
         HashMap::new()
     })
+}
+
+fn old_titles_on(db: &rusqlite::Connection, ask: &Ask) -> rusqlite::Result<HashMap<String, Vec<String>>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let mut places = Vec::new();
+    for table in ["orchestration_events", "orchestration_v2_events"] {
+        if db::has_columns(db, &[(table, &["payload_json"])])? {
+            places.extend(db::owner_columns(db, &OWNERS, table)?.into_iter().map(|column| (table, column)));
+        }
+    }
+    for (table, thread) in &places {
+        let (about, ids) = match &ask.id {
+            Some(id) => (
+                db::is_about(db, table, thread)?,
+                db::stored_forms(db, table, thread, id)?.into_iter().map(Some).collect(),
+            ),
+            None => (vec!["?1 is null".to_owned()], vec![None]),
+        };
+        for (about, stored) in about.iter().flat_map(|about| ids.iter().map(move |id| (about, id))) {
+            let query = format!(
+                "select distinct t.{thread}, case when json_valid(t.payload_json) then json_extract(t.payload_json,'$.title') end \
+                 from {table} t where {about} and t.payload_json like '%\"title\"%'"
+            );
+            let mut stmt = db.prepare_cached(&query)?;
+            let mut rows = stmt.query([stored])?;
+            while let Some(row) = rows.next()? {
+                // SQLite has compared the id, and it can be equal in another form.
+                let id = ask.id.clone().map_or_else(|| row.get(0), Ok);
+                if let (Ok(id), Ok(title)) = (id, lossy(row, 1)) {
+                    out.entry(id).or_default().push(title);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Half an emoji in the JSON makes a text that is not valid UTF-8.
@@ -349,95 +519,102 @@ fn lossy(row: &rusqlite::Row, i: usize) -> rusqlite::Result<String> {
 
 /// The threads without their messages. `None` when the layout is not known.
 fn threads(path: &Path, ask: &Ask, ctx: &Ctx) -> Result<Option<Vec<Conversation>>, String> {
+    db::read(path, ctx.deadline, |db| threads_on(db, path, ask, ctx))
+}
+
+fn threads_on(
+    db: &rusqlite::Connection,
+    path: &Path,
+    ask: &Ask,
+    ctx: &Ctx,
+) -> rusqlite::Result<Option<Vec<Conversation>>> {
     let wanted: [(&str, &[&str]); 2] = [
         (THREADS, &["thread_id", "project_id", "title", "archived_at", "deleted_at", "payload_json"]),
         (MESSAGES, &["thread_id", "message_id", "role", "created_at", "payload_json"]),
     ];
-    db::read(path, ctx.deadline, |db| {
-        if !db::has_columns(db, &wanted)? {
-            return Ok(None);
+    if !db::has_columns(db, &wanted)? {
+        return Ok(None);
+    }
+    // The title of the project is never shown, but it can hold a name.
+    let project = if db::has_columns(db, &[("projection_projects", &["project_id", "title"])])? {
+        "(select p.title from projection_projects p where p.project_id = t.project_id)"
+    } else {
+        "null"
+    };
+    // `?2 is null or` would keep SQLite from using its index.
+    let own = if ask.id.is_some() { "t.thread_id = ?2" } else { "?2 is null" };
+    let query = format!(
+        "select t.thread_id, t.title, t.archived_at is not null, {SUBAGENT}, {}, \
+                json_extract(t.payload_json,'$.lineage.parentThreadId'), \
+                json_extract(t.payload_json,'$.lineage.rootThreadId'), \
+                json_extract(t.payload_json,'$.forkedFrom.threadId'), \
+                json_extract(t.payload_json,'$.delegatedFrom.threadId'), \
+                t.deleted_at is not null, json_extract(t.payload_json,'$.providerInstanceId'), {project} \
+         from {THREADS} t where (?3 or t.deleted_at is null) and json_valid(t.payload_json) \
+           and (?1 or not {SUBAGENT}) and {own} order by t.rowid",
+        folder(db)?
+    );
+    let mut stmt = db.prepare_cached(&query)?;
+    let mut rows = stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id, ctx.is_ruled])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut c = Conversation::new(ID, row.get::<_, String>(0)?);
+        c.title = row.get(1).unwrap_or_default();
+        c.archived = row.get(2)?;
+        c.subagent = row.get(3)?;
+        if let Some(folder) = row.get::<_, Option<String>>(4).unwrap_or_default() {
+            c.add_folder(&folder);
         }
-        // The title of the project is never shown, but it can hold a name.
-        let project = if db::has_columns(db, &[("projection_projects", &["project_id", "title"])])? {
-            "(select p.title from projection_projects p where p.project_id = t.project_id)"
-        } else {
-            "null"
+        let key = c.key();
+        let origin = |i| db::origin(row, i, &key, ctx);
+        c.parent = origin(5).map(|p| format!("{ID}:{p}"));
+        for i in 6..9 {
+            origin(i).iter().for_each(|other| c.relate(other));
+        }
+        // A delegated thread can name the one that started it only there.
+        let delegated = origin(8);
+        c.parent = c.parent.or(delegated.filter(|_| c.subagent).map(|p| format!("{ID}:{p}")));
+        c.gone = row.get(9)?;
+        c.logins.extend(row.get::<_, Option<String>>(10).unwrap_or_default());
+        c.titles.extend(row.get::<_, Option<String>>(11).unwrap_or_default());
+        out.push(c);
+    }
+    if ctx.is_ruled && db::has_columns(db, &[(NATIVE, &["thread_id", "payload_json"])])? {
+        // A thread can have moved from one account to another.
+        let own = if ask.id.is_some() { "thread_id = ?1" } else { "?1 is null" };
+        let query = format!(
+            "select distinct thread_id, coalesce(json_extract(payload_json,'$.providerInstanceId'),'') \
+             from {NATIVE} where json_valid(payload_json) and thread_id is not null and {own}"
+        );
+        let mut logins: HashMap<String, Vec<String>> = HashMap::new();
+        let mut stmt = db.prepare_cached(&query)?;
+        // The id can be stored with its accents in another form.
+        let one = |id: &str| id.nfc().collect::<String>();
+        let ids: Vec<Option<String>> = match &ask.id {
+            Some(id) => db::stored_forms(db, NATIVE, "thread_id", id)?.into_iter().map(Some).collect(),
+            None => vec![None],
         };
-        // `?2 is null or` would keep SQLite from using its index.
-        let own = if ask.id.is_some() { "t.thread_id = ?2" } else { "?2 is null" };
-        let query = format!(
-            "select t.thread_id, t.title, t.archived_at is not null, {SUBAGENT}, {}, \
-                    json_extract(t.payload_json,'$.lineage.parentThreadId'), \
-                    json_extract(t.payload_json,'$.lineage.rootThreadId'), \
-                    json_extract(t.payload_json,'$.forkedFrom.threadId'), \
-                    json_extract(t.payload_json,'$.delegatedFrom.threadId'), \
-                    t.deleted_at is not null, json_extract(t.payload_json,'$.providerInstanceId'), {project} \
-             from {THREADS} t where (?3 or t.deleted_at is null) and json_valid(t.payload_json) \
-               and (?1 or not {SUBAGENT}) and {own} order by t.rowid",
-            folder(db)?
-        );
-        let mut stmt = db.prepare_cached(&query)?;
-        let mut rows = stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id, ctx.is_ruled])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            let mut c = Conversation::new(ID, row.get::<_, String>(0)?);
-            c.title = row.get(1).unwrap_or_default();
-            c.archived = row.get(2)?;
-            c.subagent = row.get(3)?;
-            if let Some(folder) = row.get::<_, Option<String>>(4).unwrap_or_default() {
-                c.add_folder(&folder);
+        for stored in &ids {
+            let mut rows = stmt.query([stored])?;
+            while let Some(row) = rows.next()? {
+                let id = ask.id.clone().map_or_else(|| row.get(0), Ok)?;
+                logins.entry(one(&id)).or_default().push(row.get(1).unwrap_or_default());
             }
-            let key = c.key();
-            let origin = |i| db::origin(row, i, &key, ctx);
-            c.parent = origin(5).map(|p| format!("{ID}:{p}"));
-            for i in 6..9 {
-                origin(i).iter().for_each(|other| c.relate(other));
-            }
-            // A delegated thread can name the one that started it only there.
-            let delegated = origin(8);
-            c.parent = c.parent.or(delegated.filter(|_| c.subagent).map(|p| format!("{ID}:{p}")));
-            c.gone = row.get(9)?;
-            c.logins.extend(row.get::<_, Option<String>>(10).unwrap_or_default());
-            c.titles.extend(row.get::<_, Option<String>>(11).unwrap_or_default());
-            out.push(c);
         }
-        if ctx.is_ruled && db::has_columns(db, &[(NATIVE, &["thread_id", "payload_json"])])? {
-            // A thread can have moved from one account to another.
-            let own = if ask.id.is_some() { "thread_id = ?1" } else { "?1 is null" };
-            let query = format!(
-                "select distinct thread_id, coalesce(json_extract(payload_json,'$.providerInstanceId'),'') \
-                 from {NATIVE} where json_valid(payload_json) and thread_id is not null and {own}"
-            );
-            let mut logins: HashMap<String, Vec<String>> = HashMap::new();
-            let mut stmt = db.prepare_cached(&query)?;
-            // The id can be stored with its accents in another form.
-            let one = |id: &str| id.nfc().collect::<String>();
-            let ids: Vec<Option<String>> = match &ask.id {
-                Some(id) => db::stored_forms(db, NATIVE, "thread_id", id)?.into_iter().map(Some).collect(),
-                None => vec![None],
-            };
-            for stored in &ids {
-                let mut rows = stmt.query([stored])?;
-                while let Some(row) = rows.next()? {
-                    let id = ask.id.clone().map_or_else(|| row.get(0), Ok)?;
-                    logins.entry(one(&id)).or_default().push(row.get(1).unwrap_or_default());
-                }
-            }
-            out.iter_mut().for_each(|c| c.logins.extend(logins.get(&one(&c.id)).into_iter().flatten().cloned()));
-        }
-        let shown = if ctx.is_ruled { "" } else { "deleted_at is null and" };
-        let query = format!(
-            "select t.thread_id from {THREADS} t where {shown} json_valid(t.payload_json) is not 1 and {}",
-            own.replace("?2", "?1")
-        );
-        let mut stmt = db.prepare_cached(&query)?;
-        let mut rows = stmt.query([&ask.id])?;
-        while let Some(row) = rows.next()? {
-            ctx.lose(format!("{ID}:{}", row.get::<_, String>(0)?));
-            ctx.note(ID, "threads have damaged records and were skipped", Some(path), 1);
-        }
-        Ok(Some(out))
-    })
+        out.iter_mut().for_each(|c| c.logins.extend(logins.get(&one(&c.id)).into_iter().flatten().cloned()));
+    }
+    let shown = if ctx.is_ruled { "" } else { "deleted_at is null and" };
+    let query = format!(
+        "select t.thread_id from {THREADS} t where {shown} json_valid(t.payload_json) is not 1 and {}",
+        own.replace("?2", "?1")
+    );
+    let mut stmt = db.prepare_cached(&query)?;
+    let mut rows = stmt.query([&ask.id])?;
+    while let Some(row) = rows.next()? {
+        ctx.lose(format!("{ID}:{}", row.get::<_, String>(0)?));
+        ctx.note(ID, "threads have damaged records and were skipped", Some(path), 1);
+    }
+    Ok(Some(out))
 }
 
 #[derive(serde::Deserialize)]
@@ -701,6 +878,51 @@ fn messages_by_scan(path: &Path, ctx: &Ctx, threads: &[&str]) -> Result<Vec<Vec<
     let mut grouped: Vec<Vec<OrderedMsg>> = vec![Vec::new(); threads.len()];
     parts.into_iter().flatten().for_each(|(slot, row)| grouped[slot].push(row));
     Ok(grouped.into_iter().map(in_order).collect())
+}
+
+type MessagesWithMarks = (Vec<Vec<Option<Message>>>, HashMap<String, Arc<HashSet<u64>>>);
+
+fn messages_on(
+    db: &rusqlite::Connection,
+    ctx: &Ctx,
+    threads: &[&str],
+    only: &str,
+) -> rusqlite::Result<MessagesWithMarks> {
+    let number = db::row_number(db, MESSAGES)?;
+    let then = number.map_or(String::new(), |n| format!(", {n}"));
+    let query = format!(
+        "select message_id, role, created_at, payload_json from {MESSAGES} where thread_id = ?1 {only} \
+         order by created_at{then}"
+    );
+    let mut stmt = db.prepare_cached(&query)?;
+    let mut all = Vec::with_capacity(threads.len());
+    let mut not_typed: HashMap<String, Arc<HashSet<u64>>> = HashMap::new();
+    for thread in threads {
+        let mut out = Vec::new();
+        let mut marks = HashSet::new();
+        let mut rows = stmt.query([thread])?;
+        while !ctx.expired() {
+            match rows.next() {
+                Ok(Some(row)) => {
+                    let msg = parse_message_row(row, 0);
+                    if row.get::<_, String>(1).is_ok_and(|r| r == "user")
+                        && let Some(m) = msg.as_ref().filter(|m| m.hidden)
+                    {
+                        marks.insert(super::mark(&m.text));
+                    }
+                    out.push(msg);
+                }
+                Ok(None) => break,
+                Err(_) if ctx.expired() => break,
+                Err(why) => return Err(why),
+            }
+        }
+        if !marks.is_empty() {
+            not_typed.insert(format!("{ID}:{thread}"), Arc::new(marks));
+        }
+        all.push(out);
+    }
+    Ok((all, not_typed))
 }
 
 /// The messages of each of these threads, with `None` for a damaged one. When the

@@ -2,22 +2,25 @@
 
 use crate::context::Ctx;
 use crate::exclude::{Spot, is_folder};
+use crate::handles::{self, Counted, uses_wal};
 use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
-use std::io::Read;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 
-/// A table is read in about this many pieces, several at the same time.
-const PIECES: i64 = 128;
+/// Bounded queue limits between the single SQLite reader thread and the
+/// parallel exclusion/JSON worker threads during full-table scans.
+const SCAN_QUEUE_ROWS: usize = 64;
+const SCAN_QUEUE_BYTES: usize = 32 << 20;
+
 /// Maximum number of ids bound in a single `IN (?1, ..., ?N)` indexed lookup.
 const INDEX_CHUNK: usize = 256;
 /// Maximum distinct values of the leading column in a 2-column index before falling back to scan.
@@ -29,14 +32,28 @@ fn side_file(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-/// The database keeps its changes in a write-ahead log (byte 18 of the header).
-fn uses_wal(path: &Path) -> std::io::Result<bool> {
-    let mut head = [0u8; 20];
-    File::open(path)?.read_exact(&mut head)?;
-    Ok(head[18] == 2)
+type InodeKey = (u64, u64);
+
+/// A connection that is counted. The order of the fields closes it before the count goes down.
+pub(crate) struct GuardedConn {
+    conn: Connection,
+    _counted: Counted,
 }
 
-fn uri(path: &Path, immutable: bool) -> Option<String> {
+impl Deref for GuardedConn {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl DerefMut for GuardedConn {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+}
+
+fn uri(path: &Path, options: &str) -> Option<String> {
     let mut out = String::from("file:");
     for b in path.to_str()?.bytes() {
         if b.is_ascii_alphanumeric() || b"/._-~".contains(&b) {
@@ -45,26 +62,28 @@ fn uri(path: &Path, immutable: bool) -> Option<String> {
             out.push_str(&format!("%{b:02X}"));
         }
     }
-    out.push_str(if immutable { "?mode=ro&immutable=1" } else { "?mode=ro" });
+    out.push('?');
+    out.push_str(options);
     Some(out)
 }
 
-fn open(path: &Path, immutable: bool) -> Result<Connection, String> {
-    let uri = uri(path, immutable).ok_or("the path is not UTF-8")?;
+pub(crate) fn open(path: &Path, immutable: bool) -> Result<GuardedConn, String> {
+    let uri = uri(path, if immutable { "mode=ro&immutable=1" } else { "mode=ro" }).ok_or("the path is not UTF-8")?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let db = Connection::open_with_flags(uri, flags).map_err(explain)?;
-    db.busy_timeout(Duration::from_secs(5)).map_err(explain)?;
-    db.pragma_update(None, "query_only", true).map_err(explain)?;
+    let (conn, _counted) = handles::connect(&uri, flags).map_err(explain)?;
+    let conn = GuardedConn { conn, _counted };
+    conn.busy_timeout(Duration::from_secs(5)).map_err(explain)?;
+    conn.pragma_update(None, "query_only", true).map_err(explain)?;
     // Sorting must not write to a folder that a variable names.
-    db.pragma_update(None, "temp_store", "memory").map_err(explain)?;
-    db.set_prepared_statement_cache_capacity(200);
-    Ok(db)
+    conn.pragma_update(None, "temp_store", "memory").map_err(explain)?;
+    conn.set_prepared_statement_cache_capacity(200);
+    Ok(conn)
 }
 
 thread_local! {
-    /// The last connection of this thread. A database with a large schema takes
-    /// longer to open than to ask about one conversation.
-    static LAST: RefCell<Option<(PathBuf, Connection)>> = const { RefCell::new(None) };
+    /// The last connection of this thread, keyed by path and inode so a database
+    /// replaced by rename never reuses a connection on the unlinked inode.
+    static LAST: RefCell<Option<(PathBuf, InodeKey, GuardedConn)>> = const { RefCell::new(None) };
 }
 
 /// Runs `read` on a read-only connection. It may be used again, so `read` leaves
@@ -81,25 +100,30 @@ pub fn read<T>(
     mut read: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
 ) -> Result<T, String> {
     let wal = uses_wal(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::UnexpectedEof => "not a SQLite database".to_owned(),
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData => "is not a SQLite database".to_owned(),
         _ => format!("cannot be read: {}", e.kind()),
     })?;
     let log = side_file(path, "-wal");
     let mut run = |immutable: bool| -> Result<T, String> {
+        let key = path.metadata().ok().map(|m| (m.dev(), m.ino()));
         // One that takes the file for unchanging must not outlive this call.
-        let kept = LAST.take().filter(|(of, _)| !immutable && of == path);
-        let mut db = kept.map_or_else(|| open(path, immutable), |(_, db)| Ok(db))?;
+        let kept = LAST.take().filter(|(of, k, _)| !immutable && of == path && Some(*k) == key);
+        let mut db = kept.map_or_else(|| open(path, immutable), |(_, _, db)| Ok(db))?;
         let late = deadline.map(|deadline| move || Instant::now() >= deadline);
         db.progress_handler(10_000, late).map_err(explain)?;
         let out = read(&mut db).map_err(explain)?;
-        if !immutable {
-            LAST.set(Some((path.to_owned(), db)));
+        if !immutable
+            && let Some(k) = key
+            && path.metadata().ok().map(|m| (m.dev(), m.ino())) == Some(k)
+        {
+            LAST.set(Some((path.to_owned(), k, db)));
         }
         Ok(out)
     };
     if wal && !log.exists() {
+        let before = stamps(path);
         let result = run(true);
-        if !log.exists() {
+        if stamps(path) == before {
             return result;
         }
     }
@@ -163,29 +187,28 @@ fn explain(e: rusqlite::Error) -> String {
     }
 }
 
-/// Runs a query that the user wrote in the config. SQLite itself refuses
-/// everything except reading: no writes, no `attach`, no `pragma`, no loading
-/// of extensions. `each` gets every row and returns false to stop.
-pub fn read_guarded(
+/// Runs a query that the user wrote in the config inside one pinned transaction.
+/// SQLite itself refuses everything except reading: no writes, no `attach`,
+/// no `pragma`, no loading of extensions. `read_rows` may run again if the file
+/// is replaced or a writer opens a closed WAL database mid-read, so it returns
+/// the full result of one attempt and discards any earlier one.
+pub fn read_guarded<T>(
     path: &Path,
     query: &str,
     deadline: Option<Instant>,
-    mut each: impl FnMut(&rusqlite::Row) -> rusqlite::Result<bool>,
-) -> Result<(), String> {
-    let result = read(path, deadline, |db| {
+    mut read_rows: impl FnMut(rusqlite::Rows<'_>) -> rusqlite::Result<T>,
+) -> Result<T, String> {
+    use rusqlite::hooks::{AuthContext, Authorization};
+    in_one_transaction(path, deadline, |db, _, _| {
         guard(db)?;
-        let mut stmt = single(db, query)?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            if !each(row)? {
-                break;
-            }
-        }
-        Ok(())
-    });
-    // Its rules would hold for the next one too.
-    LAST.set(None);
-    result
+        let out = (|| {
+            let mut stmt = single(db, query)?;
+            let rows = stmt.query([])?;
+            read_rows(rows)
+        })();
+        let _ = db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        out
+    })
 }
 
 /// Prepares a query that must be one reading statement and nothing after it.
@@ -297,15 +320,163 @@ pub struct Owners<'a> {
     pub through: &'a [(&'a str, &'a str, &'a str)],
 }
 
+fn same_inode(path: &Path, stamp: Option<FileStamp>) -> bool {
+    matches!((stamp, file_stamp(path)), (Some((d0, i0, ..)), Some((d1, i1, ..))) if d0 == d1 && i0 == i1)
+}
+
+/// Runs `work` on one read-only connection pinned to one SQLite snapshot
+/// (`BEGIN DEFERRED` + read mark, or `immutable=1` for a closed WAL database).
+/// Retries if the file inode is replaced or if an `immutable` attempt sees the
+/// stamps change (including when `open` or `work` fails because the file changed).
+fn in_one_transaction<T>(
+    path: &Path,
+    deadline: Option<Instant>,
+    mut work: impl FnMut(&mut Connection, (Option<FileStamp>, Option<FileStamp>), bool) -> rusqlite::Result<T>,
+) -> Result<T, String> {
+    const MAX_ATTEMPTS: usize = 4;
+    for attempt in 0..MAX_ATTEMPTS {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("was not read to the end: the time limit passed".to_owned());
+        }
+        let before = stamps(path);
+        #[cfg(test)]
+        tests::another_program_writes();
+        let wal = uses_wal(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData => {
+                "is not a SQLite database".to_owned()
+            }
+            _ => format!("cannot be read: {}", e.kind()),
+        })?;
+        let immutable = attempt == 0 && wal && before.1.is_none();
+        let mut db = match open(path, immutable) {
+            Ok(db) => db,
+            Err(why) => {
+                if immutable && stamps(path) != before && deadline.is_none_or(|d| Instant::now() < d) {
+                    continue;
+                }
+                return Err(why);
+            }
+        };
+        let late = deadline.map(|d| move || Instant::now() >= d);
+        db.progress_handler(10_000, late).map_err(explain)?;
+        if !immutable {
+            db.execute_batch("BEGIN DEFERRED;").map_err(explain)?;
+        }
+        // Also in immutable mode: if the file was truncated to empty between
+        // `uses_wal` and `open`, SQLite treats it as a new empty database with
+        // no rows in `sqlite_master`. Treat that as a changed file and retry.
+        let has_schema: Option<i64> =
+            match db.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |r| r.get(0)).optional() {
+                Ok(row) => row,
+                Err(why) => {
+                    if !immutable {
+                        let _ = db.execute_batch("ROLLBACK;");
+                    }
+                    if immutable && stamps(path) != before && deadline.is_none_or(|d| Instant::now() < d) {
+                        continue;
+                    }
+                    return Err(explain(why));
+                }
+            };
+        if has_schema.is_none() {
+            if !immutable {
+                let _ = db.execute_batch("ROLLBACK;");
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err("was not read to the end: the time limit passed".to_owned());
+            }
+            continue;
+        }
+        let out = work(&mut db, before, immutable);
+        if !immutable {
+            let _ = db.execute_batch("ROLLBACK;");
+        }
+        match out {
+            Ok(val) => {
+                let changed = if immutable { stamps(path) != before } else { !same_inode(path, before.0) };
+                if !changed {
+                    return Ok(val);
+                }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err("was not read to the end: the time limit passed".to_owned());
+                }
+            }
+            Err(why) => {
+                if immutable && stamps(path) != before && deadline.is_none_or(|d| Instant::now() < d) {
+                    continue;
+                }
+                return Err(explain(why));
+            }
+        }
+    }
+    Err("changed while it was being checked".to_owned())
+}
+
+/// Checks every conversation in `ids` and runs `read(db, &part)` inside ONE
+/// single SQLite transaction on ONE connection, so every member's exclusion
+/// check and every read conversation/link comes from the exact same snapshot.
+pub fn listen_and_read_many<T>(
+    source: &str,
+    path: &Path,
+    owners: &Owners,
+    ids: &[&str],
+    ctx: &Ctx,
+    mut read: impl FnMut(&mut Connection, &Ctx) -> rusqlite::Result<T>,
+) -> Result<T, String> {
+    let check = !ids.is_empty() && ctx.checks() && !ctx.is_told && !ctx.is_cancelled();
+    let id_set: HashSet<String> =
+        if check && ids.len() > 1 { ids.iter().map(|s| (*s).to_owned()).collect() } else { HashSet::new() };
+    let mut heard = ctx.one();
+    let res = in_one_transaction(path, ctx.deadline, |db, before_stamp, _| {
+        let part = ctx.attempt();
+        let check_res: rusqlite::Result<()> = if !check {
+            Ok(())
+        } else if ids.len() == 1 {
+            let id = ids[0];
+            rows_about(db, owners, id)
+                .and_then(|all| all.iter().try_for_each(|about| hear(db, about, id, source, &part)))
+        } else {
+            let keep_going = |p: &Ctx| usize::from(p.surely_hidden().is_empty());
+            match listen_many_on(db, before_stamp, source, path, owners, &id_set, ctx, &part, &keep_going)? {
+                Some(_) => Ok(()),
+                None => ids.iter().try_for_each(|id| {
+                    rows_about(db, owners, id)
+                        .and_then(|all| all.iter().try_for_each(|about| hear(db, about, id, source, &part)))
+                }),
+            }
+        };
+        let out = check_res.and_then(|()| read(db, &part));
+        heard = part;
+        out
+    });
+    ctx.accept(&heard);
+    res
+}
+
+/// Lets the exclusion list hear every text that is stored about one conversation,
+/// in any table and column, and runs `read` inside the same single SQLite
+/// transaction on one connection. Every text read by `read` comes from the exact
+/// snapshot that passed the exclusion check.
+pub fn listen_and_read<T>(
+    source: &str,
+    path: &Path,
+    owners: &Owners,
+    id: Option<&str>,
+    ctx: &Ctx,
+    read: impl FnMut(&mut Connection, &Ctx) -> rusqlite::Result<T>,
+) -> Result<T, String> {
+    match id {
+        Some(id) => listen_and_read_many(source, path, owners, &[id], ctx, read),
+        None => listen_and_read_many(source, path, owners, &[], ctx, read),
+    }
+}
+
 /// Lets the exclusion list hear every text that is stored about one conversation,
 /// in any table and column. It does not depend on what an adapter knows. Without
 /// a list, or without an id, it does nothing.
 pub fn listen(source: &str, path: &Path, owners: &Owners, id: Option<&str>, ctx: &Ctx) {
     let Some(id) = id.filter(|_| ctx.checks() && !ctx.is_told && !ctx.is_cancelled()) else { return };
-    let result = read(path, ctx.deadline, |db| {
-        rows_about(db, owners, id)?.iter().try_for_each(|about| hear(db, about, id, source, ctx))
-    });
-    if let Err(why) = result {
+    if let Err(why) = listen_and_read(source, path, owners, Some(id), ctx, |_, _| Ok(())) {
         ctx.warn(source, format!("the database {why}"), Some(path));
     }
 }
@@ -478,9 +649,16 @@ enum TablePlan {
 pub type FileStamp = (u64, u64, u64, i128, i128);
 type BoundsKey = (PathBuf, Option<FileStamp>, Option<FileStamp>);
 type TablePlans = Vec<(String, String, TablePlan)>;
-type BoundsCache = HashMap<BoundsKey, Option<TablePlans>>;
+/// Beside each plan is the `schema_version` of the tables that it was made for.
+type BoundsCache = HashMap<BoundsKey, (i64, Option<TablePlans>)>;
 
 static BOUNDS_CACHE: LazyLock<Mutex<BoundsCache>> = LazyLock::new(Mutex::default);
+
+/// SQLite changes this number with each change of a table. Inside a transaction it is
+/// that of the snapshot.
+fn schema_version(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("pragma schema_version", [], |r| r.get(0))
+}
 
 pub fn stamps(path: &Path) -> (Option<FileStamp>, Option<FileStamp>) {
     (file_stamp(path), file_stamp(&side_file(path, "-wal")))
@@ -601,7 +779,7 @@ fn classify_table(db: &Connection, table: &str, column: &str) -> rusqlite::Resul
     Ok(TablePlan::Scan(row_numbers(db, table)))
 }
 
-/// The first and the last row number of a piece. `None` is the whole table.
+const PIECES: i64 = 64;
 type Work = Option<(i64, i64)>;
 
 fn build_pieces(numbers: Option<RowNumbers>) -> [Vec<Work>; 2] {
@@ -640,10 +818,10 @@ fn placeholders(n: usize) -> String {
     s
 }
 
-/// The same for many conversations at once. Tables with a safe BINARY index on a
-/// TEXT/NONE column are queried only for `ids`; unindexed or unsafe-index tables
-/// are scanned in parallel and cached per request in `ctx.db_cache` so each
-/// unindexed table is scanned at most once per request.
+/// The same for many conversations at once, using several connections in parallel
+/// for the first-pass filter. Every family touched by this path is re-checked and
+/// re-read in one single transaction via `check_family_fresh` (`listen_and_read_many`)
+/// before anything is returned to the caller.
 ///
 /// `left` gets what each part told and says how many conversations still matter.
 /// Returns false when `ids` is empty, when a table does not name conversations
@@ -659,28 +837,51 @@ pub fn listen_to_many(
     if !ctx.checks() || ids.is_empty() {
         return false;
     }
-    if ids.iter().any(|id| !id.is_ascii()) {
-        // A row can store such an id in another form, and only `listen` looks for these.
-        let (plain, others): (HashSet<String>, HashSet<String>) = ids.iter().cloned().partition(|id| id.is_ascii());
-        for id in &others {
-            let part = ctx.one();
-            listen(source, path, owners, Some(id), &part);
-            ctx.absorb(&part, None);
-            if left(&part) == 0 {
-                return false;
-            }
+    let (plain, non_ascii): (HashSet<String>, HashSet<String>) = ids.iter().cloned().partition(|id| id.is_ascii());
+    let is_over = AtomicBool::new(false);
+
+    // 0. Non-ASCII ids may be stored in another Unicode form.
+    for id in &non_ascii {
+        if is_over.load(Ordering::Relaxed) || ctx.expired() {
+            break;
         }
-        return plain.is_empty() || listen_to_many(source, path, owners, &plain, ctx, left);
+        let done = read(path, ctx.deadline, |db| {
+            let part = ctx.one();
+            for about in rows_about(db, owners, id)? {
+                hear(db, &about, id, source, &part)?;
+            }
+            Ok(part)
+        });
+        match done {
+            Ok(part) => {
+                ctx.absorb(&part, None);
+                if left(&part) == 0 {
+                    is_over.store(true, Ordering::Relaxed);
+                }
+            }
+            Err(why) => ctx.warn(source, format!("the database {why}"), Some(path)),
+        }
     }
-    let cache_key = (path.to_path_buf(), file_stamp(path), file_stamp(&side_file(path, "-wal")));
+    if plain.is_empty() || is_over.load(Ordering::Relaxed) || ctx.expired() {
+        return !is_over.into_inner();
+    }
+
+    let (m_db, m_wal) = stamps(path);
+    let cache_key = (path.to_path_buf(), m_db, m_wal);
     let cached = BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).cloned();
     let plan = match cached {
-        Some(plans) => Ok(plans),
+        Some((_, plans)) => Ok(plans),
         None => read(path, ctx.deadline, |db| {
+            let version = schema_version(db)?;
             let mut plans: TablePlans = Vec::new();
             for Table { name, columns, through, .. } in tables_about(db, owners)? {
                 if through.is_some() {
-                    BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key.clone(), None);
+                    if stamps(path) == (cache_key.1, cache_key.2) {
+                        BOUNDS_CACHE
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(cache_key.clone(), (version, None));
+                    }
                     return Ok(None);
                 }
                 for column in columns {
@@ -689,7 +890,10 @@ pub fn listen_to_many(
                 }
             }
             if !ctx.expired() && stamps(path) == (cache_key.1, cache_key.2) {
-                BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key.clone(), Some(plans.clone()));
+                BOUNDS_CACHE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key.clone(), (version, Some(plans.clone())));
             }
             Ok(Some(plans))
         }),
@@ -704,10 +908,9 @@ pub fn listen_to_many(
     };
     let messages = |table: &str| owners.messages.iter().find(|(t, _)| *t == table).map(|(_, column)| *column);
     let is_main = |table: &str| owners.main.iter().any(|(t, _)| *t == table);
-    let is_over = AtomicBool::new(false);
 
     // 1. Query indexed tables only for the current batch's ids, in parallel chunks.
-    let mut id_list: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut id_list: Vec<&str> = plain.iter().map(String::as_str).collect();
     id_list.sort_unstable();
     let indexed_jobs: Vec<(&str, &str, &TablePlan, &[&str])> = plans
         .iter()
@@ -726,8 +929,7 @@ pub fn listen_to_many(
                         let done = read(path, ctx.deadline, |db| {
                             let part = ctx.one();
                             let ph = placeholders(chunk.len());
-                            let q_table = name(table);
-                            let q_col = name(column);
+                            let (q_table, q_col) = (name(table), name(column));
                             let queries: Vec<String> = match plan {
                                 TablePlan::Indexed => vec![format!(
                                     "select t.* from {q_table} t where t.{q_col} collate binary in ({ph})"
@@ -761,7 +963,7 @@ pub fn listen_to_many(
                                     let Some(ValueRef::Text(id)) = own.map(|i| row.get_ref(i)).transpose()? else {
                                         continue;
                                     };
-                                    if let Some(id) = std::str::from_utf8(id).ok().filter(|id| ids.contains(*id)) {
+                                    if let Some(id) = std::str::from_utf8(id).ok().filter(|id| plain.contains(*id)) {
                                         hearer.hear(row, id, source, &part)?;
                                     }
                                 }
@@ -782,30 +984,28 @@ pub fn listen_to_many(
             }
         });
     }
-
-    if is_over.load(Ordering::Relaxed) {
-        return false;
+    if is_over.load(Ordering::Relaxed) || ctx.expired() {
+        return !is_over.into_inner();
     }
 
-    // 2. For unindexed (or unsafe-index) tables: reuse a completed per-request scan
-    // when available for every id in `ids`; otherwise scan once for all wanted ids.
-    // One scan compares all such columns of a table.
-    let mut scans: BTreeMap<&str, (Vec<String>, Option<RowNumbers>)> = BTreeMap::new();
+    // 2. Unindexed tables: reuse a completed per-request scan when stamps match;
+    // otherwise scan in parallel row-number pieces and cache per request.
+    let mut scans: BTreeMap<&str, (Option<RowNumbers>, Vec<String>)> = BTreeMap::new();
     let mut per_id_tables: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (table, column, plan) in &plans {
         match plan {
             TablePlan::PerId => per_id_tables.entry(table).or_default().push(column.clone()),
             TablePlan::Scan(numbers) => {
-                scans.entry(table).or_insert_with(|| (vec![], *numbers)).0.push(column.clone());
+                scans.entry(table).or_insert_with(|| (*numbers, Vec::new())).1.push(column.clone());
             }
             TablePlan::Indexed | TablePlan::IndexedTwoCol { .. } => {}
         }
     }
     let mut to_scan: Vec<(ScanKey, Option<RowNumbers>)> = Vec::new();
-    for (table, (columns, numbers)) in scans {
+    for (table, (numbers, columns)) in scans {
         let key = (path.to_path_buf(), table.to_owned(), columns);
-        if let Some(cached) = ctx.db_cache.as_ref().and_then(|c| c.get_scanned(&key, ids)) {
-            for id in ids {
+        if let Some(cached) = ctx.db_cache.as_ref().and_then(|c| c.get_scanned(&key, &plain)) {
+            for id in &plain {
                 ctx.absorb(&cached, Some(id));
             }
             if left(&cached) == 0 {
@@ -819,20 +1019,17 @@ pub fn listen_to_many(
     }
 
     if !to_scan.is_empty() {
-        // Only read-ahead the whole database file when most tables are being scanned.
         let tables = plans.iter().map(|(table, ..)| table).collect::<HashSet<_>>().len();
         if to_scan.len() * 2 >= tables && ctx.db_cache.as_ref().is_none_or(|c| c.mark_read_ahead(path)) {
             read_ahead(path, ctx);
         }
-
         let scan_ids: Arc<HashSet<String>> = match &ctx.db_cache {
-            Some(cache) => cache.scan_ids(source, ids),
-            None => Arc::new(ids.clone()),
+            Some(cache) => cache.scan_ids(source, &plain),
+            None => Arc::new(plain.clone()),
         };
-
         for (key, numbers) in to_scan {
             let (_, table, columns) = &key;
-            if is_over.load(Ordering::Relaxed) {
+            if is_over.load(Ordering::Relaxed) || ctx.expired() {
                 break;
             }
             let before_stamp = stamps(path);
@@ -910,7 +1107,6 @@ pub fn listen_to_many(
                 });
             }
             if saw_non_text.load(Ordering::Relaxed) {
-                // One of these columns holds a non-text id: fall back to SQLite's own `=` per-id query.
                 let table = plans.iter().map(|(t, ..)| t.as_str()).find(|t| t == table);
                 table.into_iter().for_each(|t| per_id_tables.entry(t).or_default().extend(columns.iter().cloned()));
             } else if !is_over.load(Ordering::Relaxed)
@@ -967,14 +1163,304 @@ pub fn listen_to_many(
     !is_over.into_inner()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn listen_many_on(
+    db: &mut Connection,
+    before_stamp: (Option<FileStamp>, Option<FileStamp>),
+    source: &str,
+    path: &Path,
+    owners: &Owners,
+    ids: &HashSet<String>,
+    ctx: &Ctx,
+    attempt: &Ctx,
+    left: &(dyn Fn(&Ctx) -> usize + Sync),
+) -> rusqlite::Result<Option<bool>> {
+    let (plain, non_ascii): (HashSet<String>, HashSet<String>) = ids.iter().cloned().partition(|id| id.is_ascii());
+    let mut id_list: Vec<&str> = plain.iter().map(String::as_str).collect();
+    id_list.sort_unstable();
+    let messages = |table: &str| owners.messages.iter().find(|(t, _)| *t == table).map(|(_, column)| *column);
+    let is_main = |table: &str| owners.main.iter().any(|(t, _)| *t == table);
+    let mut is_over = false;
+
+    // 0. Non-ASCII ids may be stored in another Unicode form.
+    for id in &non_ascii {
+        if is_over || ctx.expired() {
+            break;
+        }
+        let part = attempt.one();
+        let r = rows_about(db, owners, id)
+            .and_then(|all| all.iter().try_for_each(|about| hear(db, about, id, source, &part)));
+        attempt.absorb(&part, None);
+        r?;
+        if left(&part) == 0 {
+            is_over = true;
+        }
+    }
+    if id_list.is_empty() || is_over || ctx.expired() {
+        return Ok(Some(!is_over));
+    }
+
+    let cache_key = (path.to_path_buf(), before_stamp.0, before_stamp.1);
+    let cached = BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&cache_key).cloned();
+    // The stamps are older than the snapshot. A plan of older tables would miss a new one.
+    let version = schema_version(db)?;
+    let cached = cached.filter(|(of, _)| *of == version && stamps(path) == before_stamp);
+    let plans = match cached {
+        Some((_, Some(plans))) => plans,
+        Some((_, None)) => return Ok(None),
+        None => {
+            let mut plans: TablePlans = Vec::new();
+            for Table { name, columns, through, .. } in tables_about(db, owners)? {
+                if through.is_some() {
+                    if stamps(path) == before_stamp {
+                        BOUNDS_CACHE
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(cache_key.clone(), (version, None));
+                    }
+                    return Ok(None);
+                }
+                for column in columns {
+                    let plan = classify_table(db, &name, &column)?;
+                    plans.push((name.clone(), column, plan));
+                }
+            }
+            if !ctx.expired() && stamps(path) == before_stamp {
+                BOUNDS_CACHE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key.clone(), (version, Some(plans.clone())));
+            }
+            plans
+        }
+    };
+
+    // 1. Indexed tables: query only the current batch's ids in chunks.
+    for (table, column, plan) in
+        plans.iter().filter(|(_, _, p)| matches!(p, TablePlan::Indexed | TablePlan::IndexedTwoCol { .. }))
+    {
+        for chunk in id_list.chunks(INDEX_CHUNK) {
+            if is_over || ctx.expired() {
+                break;
+            }
+            let part = attempt.one();
+            let ph = placeholders(chunk.len());
+            let (q_table, q_col) = (name(table), name(column));
+            let queries: Vec<String> = match plan {
+                TablePlan::Indexed => {
+                    vec![format!("select t.* from {q_table} t where t.{q_col} collate binary in ({ph})")]
+                }
+                TablePlan::IndexedTwoCol { first, can_be_null } => {
+                    let q_first = name(first);
+                    let mut qs = vec![format!(
+                        "select t.* from {q_table} t where t.{q_first} in (\
+                                 with recursive k(x) as (select min({q_first}) from {q_table} union all \
+                                 select (select min({q_first}) from {q_table} where {q_first} > k.x) from k where k.x is not null) \
+                                 select x from k where x is not null) and t.{q_col} collate binary in ({ph})"
+                    )];
+                    if *can_be_null {
+                        qs.push(format!(
+                                    "select t.* from {q_table} t where t.{q_first} is null and t.{q_col} collate binary in ({ph})"
+                                ));
+                    }
+                    qs
+                }
+                TablePlan::Scan(_) | TablePlan::PerId => unreachable!(),
+            };
+            let chunk_res: rusqlite::Result<()> = (|| {
+                for query in &queries {
+                    let mut stmt = db.prepare_cached(query)?;
+                    let hearer = Hearer::new(&stmt, messages(table), is_main(table));
+                    let own = hearer.columns.iter().position(|c| c == column);
+                    let mut found = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+                    while let Some(row) = found.next()? {
+                        if part.expired() {
+                            break;
+                        }
+                        let Some(ValueRef::Text(id)) = own.map(|i| row.get_ref(i)).transpose()? else {
+                            continue;
+                        };
+                        if let Some(id) = std::str::from_utf8(id).ok().filter(|id| plain.contains(*id)) {
+                            hearer.hear(row, id, source, &part)?;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            attempt.absorb(&part, None);
+            chunk_res?;
+            if left(&part) == 0 {
+                is_over = true;
+            }
+        }
+    }
+    if is_over || ctx.expired() {
+        return Ok(Some(!is_over));
+    }
+
+    // 2. Unindexed tables: scan sequentially on the same pinned transaction,
+    // strictly for this family's own ids (`plain`), without consulting `db_cache`.
+    let mut scans: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut per_id_tables: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (table, column, plan) in &plans {
+        match plan {
+            TablePlan::PerId => per_id_tables.entry(table).or_default().push(column.clone()),
+            TablePlan::Scan(_) => scans.entry(table).or_default().push(column.clone()),
+            TablePlan::Indexed | TablePlan::IndexedTwoCol { .. } => {}
+        }
+    }
+    let to_scan: Vec<(&str, Vec<String>)> = scans.into_iter().collect();
+
+    if !to_scan.is_empty() {
+        for (table, columns) in to_scan {
+            if is_over || ctx.expired() {
+                break;
+            }
+            let saw_non_text = AtomicBool::new(false);
+            let mut stmt = db.prepare_cached(&format!("select t.* from {} t", name(table)))?;
+            let hearer = Hearer::new(&stmt, messages(table), is_main(table));
+            let own: Vec<usize> =
+                columns.iter().filter_map(|col| hearer.columns.iter().position(|c| c == col)).collect();
+            let mut found = stmt.query([])?;
+            if ctx.threads <= 1 {
+                while let Some(row) = found.next()? {
+                    if ctx.expired() || is_over || saw_non_text.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let part = attempt.one();
+                    for (n, i) in own.iter().enumerate() {
+                        match row.get_ref(*i)? {
+                            ValueRef::Text(id) => {
+                                let mut before = own[..n].iter().filter_map(|b| row.get_ref(*b).ok());
+                                if let Some(id) = std::str::from_utf8(id).ok().filter(|id| plain.contains(*id))
+                                    && !before.any(|b| b == ValueRef::Text(id.as_bytes()))
+                                {
+                                    hearer.hear(row, id, source, &part)?;
+                                }
+                            }
+                            ValueRef::Null => {}
+                            _ => saw_non_text.store(true, Ordering::Relaxed),
+                        }
+                    }
+                    if !saw_non_text.load(Ordering::Relaxed) {
+                        attempt.absorb(&part, None);
+                        if left(&part) == 0 {
+                            is_over = true;
+                        }
+                    }
+                }
+            } else {
+                let over_flag = AtomicBool::new(false);
+                let workers = ctx.threads.clamp(1, 8);
+                let queue = ScanQueue::new(workers, SCAN_QUEUE_ROWS, SCAN_QUEUE_BYTES);
+                let read_err = std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let (queue, hearer, attempt, over_flag, saw_non_text) =
+                            (&queue, &hearer, &attempt, &over_flag, &saw_non_text);
+                        scope.spawn(move || {
+                            let _worker_guard = queue.worker_guard();
+                            while let Some(captured) = queue.pop() {
+                                let row_bytes = captured.bytes;
+                                if !ctx.expired()
+                                    && !over_flag.load(Ordering::Relaxed)
+                                    && !saw_non_text.load(Ordering::Relaxed)
+                                {
+                                    let part = attempt.one();
+                                    hearer.hear_captured(&captured, source, &part);
+                                    if !saw_non_text.load(Ordering::Relaxed) {
+                                        attempt.absorb(&part, None);
+                                        if left(&part) == 0 {
+                                            over_flag.store(true, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                                drop(captured);
+                                queue.release(row_bytes);
+                            }
+                        });
+                    }
+                    let mut matched = Vec::new();
+                    let res: rusqlite::Result<()> = (|| {
+                        while let Some(row) = found.next()? {
+                            if ctx.expired()
+                                || over_flag.load(Ordering::Relaxed)
+                                || saw_non_text.load(Ordering::Relaxed)
+                            {
+                                break;
+                            }
+                            matched.clear();
+                            for (n, i) in own.iter().enumerate() {
+                                match row.get_ref(*i)? {
+                                    ValueRef::Text(id) => {
+                                        let mut before = own[..n].iter().filter_map(|b| row.get_ref(*b).ok());
+                                        if let Some(id) = std::str::from_utf8(id).ok().filter(|id| plain.contains(*id))
+                                            && !before.any(|b| b == ValueRef::Text(id.as_bytes()))
+                                        {
+                                            matched.push(id.to_owned());
+                                        }
+                                    }
+                                    ValueRef::Null => {}
+                                    _ => saw_non_text.store(true, Ordering::Relaxed),
+                                }
+                            }
+                            if !matched.is_empty() && !saw_non_text.load(Ordering::Relaxed) {
+                                let captured = hearer.capture(row, std::mem::take(&mut matched))?;
+                                if !queue.push(captured) {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
+                    queue.close();
+                    res
+                });
+                read_err?;
+                is_over = over_flag.load(Ordering::Relaxed);
+            }
+            if saw_non_text.load(Ordering::Relaxed) {
+                per_id_tables.entry(table).or_default().extend(columns);
+            }
+        }
+    }
+
+    // 3. Non-TEXT affinity or non-text id tables: SQLite's own `=` per-id query.
+    for (table, columns) in &per_id_tables {
+        for id in &id_list {
+            if is_over || ctx.expired() {
+                break;
+            }
+            let part = attempt.one();
+            let r: rusqlite::Result<()> = (|| {
+                for condition in conditions(db, table, columns)? {
+                    let about = About {
+                        query: format!("select t.* from {} t where {condition}", name(table)),
+                        ids: vec![(*id).to_owned()],
+                        message: messages(table).map(str::to_owned),
+                        is_main: is_main(table),
+                    };
+                    hear(db, &about, id, source, &part)?;
+                }
+                Ok(())
+            })();
+            attempt.absorb(&part, None);
+            r?;
+            if left(&part) == 0 {
+                is_over = true;
+            }
+        }
+    }
+
+    Ok(Some(!is_over))
+}
+
 /// SQLite asks for a page of a few KB at a time, and the pages of a table lie all over
 /// the file. Read before in large pieces, they are in the memory of the system. This
 /// is only for speed, so an error here is none.
-fn read_ahead(path: &Path, ctx: &Ctx) {
+pub(crate) fn read_ahead(path: &Path, ctx: &Ctx) {
     const PIECE: usize = 4 << 20;
-    let Ok(file) = File::open(path) else { return };
-    // Closing it would end the locks that SQLite holds on the same file.
-    let file = std::mem::ManuallyDrop::new(file);
+    let Ok(direct) = handles::Direct::open(path) else { return };
+    let Ok(file) = direct.file() else { return };
     let next = AtomicU64::new(0);
     std::thread::scope(|scope| {
         for _ in 0..ctx.threads.max(1) {
@@ -1181,6 +1667,118 @@ fn hear(db: &Connection, about: &About, id: &str, source: &str, ctx: &Ctx) -> ru
     Ok(())
 }
 
+/// Owned text/blob columns of one matching row, handed to a worker thread.
+struct CapturedRow {
+    ids: Vec<String>,
+    key: Option<String>,
+    cells: Vec<(usize, bool, Vec<u8>)>,
+    bytes: usize,
+}
+
+struct ScanQueueState {
+    rows: VecDeque<CapturedRow>,
+    bytes: usize,
+    closed: bool,
+    aborted: bool,
+    workers: usize,
+}
+
+/// Bounded queue (by both row count and byte size) between the SQLite reader
+/// thread and worker threads. Tracks live workers via [`ScanWorkerGuard`] so
+/// any panicking worker immediately wakes a blocked producer and other workers
+/// instead of hanging.
+struct ScanQueue {
+    state: Mutex<ScanQueueState>,
+    not_full: Condvar,
+    not_empty: Condvar,
+    max_rows: usize,
+    max_bytes: usize,
+}
+
+struct ScanWorkerGuard<'a>(&'a ScanQueue);
+
+impl Drop for ScanWorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.workers = s.workers.saturating_sub(1);
+        if std::thread::panicking() {
+            s.aborted = true;
+            self.0.not_full.notify_all();
+            self.0.not_empty.notify_all();
+        } else if s.workers == 0 {
+            self.0.not_full.notify_all();
+        }
+    }
+}
+
+impl ScanQueue {
+    fn new(workers: usize, max_rows: usize, max_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(ScanQueueState {
+                rows: VecDeque::new(),
+                bytes: 0,
+                closed: false,
+                aborted: false,
+                workers,
+            }),
+            not_full: Condvar::new(),
+            not_empty: Condvar::new(),
+            max_rows,
+            max_bytes,
+        }
+    }
+
+    fn worker_guard(&self) -> ScanWorkerGuard<'_> {
+        ScanWorkerGuard(self)
+    }
+
+    /// Enqueues `row`, waiting while over the row count limit or while any row
+    /// is queued/in-flight and adding `row` would exceed the byte budget.
+    /// Returns `false` if any worker panicked or all workers have exited.
+    fn push(&self, row: CapturedRow) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !s.aborted
+            && s.workers > 0
+            && (s.rows.len() >= self.max_rows || (s.bytes > 0 && s.bytes.saturating_add(row.bytes) > self.max_bytes))
+        {
+            s = self.not_full.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        if s.aborted || s.workers == 0 {
+            return false;
+        }
+        s.bytes = s.bytes.saturating_add(row.bytes);
+        s.rows.push_back(row);
+        self.not_empty.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<CapturedRow> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while s.rows.is_empty() && !s.closed && !s.aborted {
+            s = self.not_empty.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        if s.aborted {
+            return None;
+        }
+        let row = s.rows.pop_front()?;
+        self.not_full.notify_one();
+        Some(row)
+    }
+
+    /// Releases the byte budget for a row after the worker has dropped it.
+    fn release(&self, bytes: usize) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.bytes = s.bytes.saturating_sub(bytes);
+        self.not_full.notify_one();
+    }
+
+    fn close(&self) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.closed = true;
+        self.not_empty.notify_all();
+    }
+}
+
 /// Passes on the texts in the rows of one table.
 struct Hearer {
     columns: Vec<String>,
@@ -1196,39 +1794,83 @@ impl Hearer {
         Self { columns, key, is_main }
     }
 
+    fn hear_cell(
+        &self,
+        (i, is_value_text, raw): (usize, bool, &[u8]),
+        key: Option<&str>,
+        id: &str,
+        source: &str,
+        ctx: &Ctx,
+    ) {
+        if std::str::from_utf8(raw).is_ok_and(|text| is_same_id(text, id)) {
+            return;
+        }
+        // A text can hold a NUL. Only a blob can be a picture or compressed.
+        let is_text = is_value_text || std::str::from_utf8(raw).is_ok();
+        let (is_binary, text) = (!is_text && raw.contains(&0), String::from_utf8_lossy(raw));
+        let column = &self.columns[i];
+        // Nobody knows what the missing part of a damaged record said.
+        if column.ends_with("_json") && !text.is_empty() && !crate::json::is_whole(&text) {
+            ctx.lose(format!("{source}:{id}"));
+        }
+        if is_binary {
+            return;
+        }
+        let named;
+        let spot = match key {
+            Some(key) => Spot::Message(key),
+            None if self.is_main && is_folder(column) => Spot::Folder,
+            None if self.is_main => Spot::About,
+            None => {
+                named = crate::json::message_id(&text);
+                named.as_deref().map_or(Spot::Aside, Spot::Message)
+            }
+        };
+        ctx.hear_about(id, &text, spot);
+    }
+
+    fn capture(&self, row: &rusqlite::Row, ids: Vec<String>) -> rusqlite::Result<CapturedRow> {
+        let key = match self.key.map(|i| row.get_ref(i)).transpose()? {
+            Some(ValueRef::Text(t)) => Some(String::from_utf8_lossy(t).into_owned()),
+            Some(ValueRef::Integer(i)) => Some(i.to_string()),
+            _ => None,
+        };
+        let mut bytes = ids.iter().map(String::len).sum::<usize>() + key.as_ref().map_or(0, String::len);
+        let mut cells = Vec::new();
+        for i in 0..self.columns.len() {
+            match row.get_ref(i)? {
+                ValueRef::Text(t) => {
+                    bytes = bytes.saturating_add(t.len());
+                    cells.push((i, true, t.to_vec()));
+                }
+                ValueRef::Blob(b) => {
+                    bytes = bytes.saturating_add(b.len());
+                    cells.push((i, false, b.to_vec()));
+                }
+                _ => {}
+            }
+        }
+        Ok(CapturedRow { ids, key, cells, bytes })
+    }
+
+    fn hear_captured(&self, captured: &CapturedRow, source: &str, ctx: &Ctx) {
+        for id in &captured.ids {
+            for (i, is_value_text, raw) in &captured.cells {
+                self.hear_cell((*i, *is_value_text, raw), captured.key.as_deref(), id, source, ctx);
+            }
+        }
+    }
+
     fn hear(&self, row: &rusqlite::Row, id: &str, source: &str, ctx: &Ctx) -> rusqlite::Result<()> {
         let key = match self.key.map(|i| row.get_ref(i)).transpose()? {
             Some(ValueRef::Text(t)) => Some(String::from_utf8_lossy(t).into_owned()),
             Some(ValueRef::Integer(i)) => Some(i.to_string()),
             _ => None,
         };
-        for (i, column) in self.columns.iter().enumerate() {
+        for i in 0..self.columns.len() {
             let value = row.get_ref(i)?;
-            let (ValueRef::Text(text) | ValueRef::Blob(text)) = value else { continue };
-            if std::str::from_utf8(text).is_ok_and(|text| is_same_id(text, id)) {
-                continue;
-            }
-            // A text can hold a NUL. Only a blob can be a picture or compressed.
-            let is_text = matches!(value, ValueRef::Text(_)) || std::str::from_utf8(text).is_ok();
-            let (is_binary, text) = (!is_text && text.contains(&0), String::from_utf8_lossy(text));
-            // Nobody knows what the missing part of a damaged record said.
-            if column.ends_with("_json") && !text.is_empty() && !crate::json::is_whole(&text) {
-                ctx.lose(format!("{source}:{id}"));
-            }
-            if is_binary {
-                continue;
-            }
-            let named;
-            let spot = match &key {
-                Some(key) => Spot::Message(key),
-                None if self.is_main && is_folder(column) => Spot::Folder,
-                None if self.is_main => Spot::About,
-                None => {
-                    named = crate::json::message_id(&text);
-                    named.as_deref().map_or(Spot::Aside, Spot::Message)
-                }
-            };
-            ctx.hear_about(id, &text, spot);
+            let (ValueRef::Text(raw) | ValueRef::Blob(raw)) = value else { continue };
+            self.hear_cell((i, matches!(value, ValueRef::Text(_)), raw), key.as_deref(), id, source, ctx);
         }
         Ok(())
     }
@@ -1264,6 +1906,17 @@ mod tests {
     use super::*;
     use crate::context::Env;
     use std::sync::Arc;
+
+    thread_local! {
+        static WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::default();
+    }
+
+    /// Does once what a test wants between the stamps of a file and its snapshot.
+    pub(super) fn another_program_writes() {
+        if let Some(write) = WRITE.take() {
+            write();
+        }
+    }
 
     fn count(path: &Path) -> Result<i64, String> {
         read(path, None, |db| db.query_row("select count(*) from t", [], |r| r.get(0)))
@@ -1576,14 +2229,17 @@ mod tests {
         let stale_key = (path.clone(), file_stamp(&path), file_stamp(&side_file(&path, "-wal")));
         BOUNDS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(
             stale_key,
-            Some(vec![
-                (
-                    "unidx".into(),
-                    "thread".into(),
-                    TablePlan::Scan(Some(RowNumbers { name: "_rowid_", first: Some(1), last: Some(2) })),
-                ),
-                ("idxed".into(), "thread".into(), TablePlan::Indexed),
-            ]),
+            (
+                schema_version(&db).unwrap(),
+                Some(vec![
+                    (
+                        "unidx".into(),
+                        "thread".into(),
+                        TablePlan::Scan(Some(RowNumbers { name: "_rowid_", first: Some(1), last: Some(2) })),
+                    ),
+                    ("idxed".into(), "thread".into(), TablePlan::Indexed),
+                ]),
+            ),
         );
 
         let second = ctx.one();
@@ -1793,7 +2449,7 @@ mod tests {
         let path = dir.path().join("a.sqlite");
         assert!(count(&path).is_err());
         std::fs::write(&path, "short").unwrap();
-        assert_eq!(count(&path), Err("not a SQLite database".into()));
+        assert_eq!(count(&path), Err("is not a SQLite database".into()));
         std::fs::write(&path, "long enough but still not a database at all").unwrap();
         assert_eq!(count(&path), Err("is not a SQLite database".into()));
     }
@@ -1806,12 +2462,13 @@ mod tests {
         Connection::open(&path).unwrap().execute_batch("create table t(x); insert into t values(1)").unwrap();
         let before = listing(dir.path());
         let run = |q: &str| {
-            let mut n = 0;
-            read_guarded(&path, q, None, |_| {
-                n += 1;
-                Ok(true)
+            read_guarded(&path, q, None, |mut rows| {
+                let mut n = 0;
+                while rows.next()?.is_some() {
+                    n += 1;
+                }
+                Ok(n)
             })
-            .map(|()| n)
         };
         assert_eq!(run("with r as (select x from t) select upper(x) from r"), Ok(1));
         for bad in [
@@ -1853,7 +2510,11 @@ mod tests {
         Connection::open(&path).unwrap().execute_batch("create table t(x)").unwrap();
         let endless = "with recursive r(n) as (select 1 union all select n + 1 from r) select max(n) from r";
         let soon = Instant::now() + Duration::from_millis(50);
-        let error = read_guarded(&path, endless, Some(soon), |_| Ok(true)).unwrap_err();
+        let error = read_guarded(&path, endless, Some(soon), |mut rows| {
+            while rows.next()?.is_some() {}
+            Ok(())
+        })
+        .unwrap_err();
         assert!(error.contains("time limit"), "{error}");
     }
 
@@ -1904,5 +2565,322 @@ mod tests {
             old_plan.iter().any(|p| p.starts_with("SCAN t")),
             "expected old query to trigger full table SCAN, got: {old_plan:?}"
         );
+    }
+
+    #[test]
+    fn error_mid_check_still_keeps_words_heard_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("damaged.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "create table aa_good(id integer primary key, thread text, body text);
+             create index idx_aa on aa_good(thread);
+             create table zz_bad(id integer primary key, thread text, body text);
+             insert into aa_good values (1, 'c1', 'secret at Juniper Bay');
+             insert into zz_bad values (1, 'c1', 'CORRUPT_MARKER_PAGE');",
+        )
+        .unwrap();
+        let page_size = db.query_row("pragma page_size", [], |r| r.get::<_, i64>(0)).unwrap() as usize;
+        drop(db);
+        // Corrupt the page holding zz_bad while keeping aa_good intact.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let pos = bytes.windows(19).rposition(|w| w == b"CORRUPT_MARKER_PAGE").unwrap();
+        let page = (pos / page_size) * page_size;
+        bytes[page..page + 128].fill(0xff);
+        std::fs::write(&path, bytes).unwrap();
+
+        let owners = Owners { main: &[], columns: &["thread"], messages: &[], through: &[] };
+        let list = Arc::new(
+            crate::exclude::Exclusions::load(None, Some("[[terms]]\nwords = [\"Juniper Bay\"]\n"), &Env::default())
+                .unwrap(),
+        );
+
+        let ctx_one = Ctx::new(Env::default(), None).quiet(Some(list.clone()));
+        listen("t", &path, &owners, Some("c1"), &ctx_one);
+        assert!(
+            ctx_one.surely_hidden().iter().any(|id| id == "c1"),
+            "listen must keep words heard in healthy tables even when a later table errors"
+        );
+
+        let ctx_many = Ctx::new(Env::default(), None).quiet(Some(list));
+        let _ = listen_to_many("t", &path, &owners, &HashSet::from(["c1".to_owned()]), &ctx_many, &|_| 1);
+        assert!(
+            ctx_many.surely_hidden().iter().any(|id| id == "c1"),
+            "listen_to_many must keep words heard in healthy tables even when a later table errors"
+        );
+    }
+
+    #[test]
+    fn immutable_error_retries_when_file_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.sqlite");
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("pragma journal_mode = wal; create table t(x int); insert into t values(1);").unwrap();
+        }
+        assert!(!side_file(&path, "-wal").exists());
+
+        let mut tries = 0usize;
+        let res = in_one_transaction(&path, None, |db, _, immutable| {
+            tries += 1;
+            if tries == 1 {
+                assert!(immutable, "closed WAL db must start in immutable mode");
+                // Simulate a writer appearing mid-read and causing SQLITE_CORRUPT in immutable mode.
+                let w = Connection::open(&path).unwrap();
+                w.execute("insert into t values(2)", []).unwrap();
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                    None,
+                ));
+            }
+            let n: i64 = db.query_row("select count(*) from t", [], |r| r.get(0))?;
+            Ok(n)
+        });
+        assert_eq!(tries, 2, "immutable error after file change must retry");
+        assert_eq!(res, Ok(2));
+
+        // Also verify db::read retries an immutable error when the file changed.
+        let path2 = dir.path().join("wal2.sqlite");
+        {
+            let db = Connection::open(&path2).unwrap();
+            db.execute_batch("pragma journal_mode = wal; create table t(x int); insert into t values(1);").unwrap();
+        }
+        assert!(!side_file(&path2, "-wal").exists());
+        let mut r_tries = 0usize;
+        let res2 = read(&path2, None, |db| {
+            r_tries += 1;
+            if r_tries == 1 {
+                let w = Connection::open(&path2).unwrap();
+                w.execute("insert into t values(2)", []).unwrap();
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                    None,
+                ));
+            }
+            db.query_row("select count(*) from t", [], |r| r.get::<_, i64>(0))
+        });
+        assert_eq!(r_tries, 2);
+        assert_eq!(res2, Ok(2));
+    }
+
+    #[test]
+    fn scan_queue_wakes_producer_when_workers_panic_and_enforces_byte_budget() {
+        let make = |n: usize| CapturedRow { ids: vec!["c1".into()], key: None, cells: vec![], bytes: n };
+
+        // 1. Worker panic must wake a producer blocked on a full queue instead of hanging.
+        let q = ScanQueue::new(1, 2, 1024);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _g = q.worker_guard();
+                    let _ = q.pop();
+                    panic!("simulated worker panic");
+                });
+                let mut stopped = false;
+                for _ in 0..100 {
+                    if !q.push(make(16)) {
+                        stopped = true;
+                        break;
+                    }
+                }
+                q.close();
+                assert!(stopped, "producer must observe worker death instead of hanging");
+            });
+        }));
+        assert!(panicked.is_err(), "worker panic must propagate out of thread::scope");
+
+        // 2. Byte budget: with 32 MiB limit, pushing a second 20 MiB row blocks until popped.
+        let q2 = ScanQueue::new(1, 64, 32 << 20);
+        let popped = Arc::new(AtomicBool::new(false));
+        let popped_w = popped.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _g = q2.worker_guard();
+                std::thread::sleep(Duration::from_millis(30));
+                let first = q2.pop().unwrap();
+                popped_w.store(true, Ordering::SeqCst);
+                q2.release(first.bytes);
+                let second = q2.pop().unwrap();
+                q2.release(second.bytes);
+            });
+            assert!(q2.push(make(20 << 20)));
+            assert!(q2.push(make(20 << 20)));
+            assert!(popped.load(Ordering::SeqCst), "second 20 MiB row must wait until first is popped");
+            q2.close();
+        });
+
+        // 3. Two workers + two 20 MiB rows: worker 1 pops row 1 and panics without calling
+        // `release` while worker 2 is still alive; producer pushing row 2 must return false
+        // immediately instead of hanging on the unreleased byte budget.
+        let q3 = ScanQueue::new(2, 64, 32 << 20);
+        let first_taken = AtomicBool::new(false);
+        let panicked2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _g = q3.worker_guard();
+                    let _row = q3.pop().unwrap();
+                    first_taken.store(true, Ordering::SeqCst);
+                    panic!("worker 1 panics before calling release");
+                });
+                scope.spawn(|| {
+                    let _g = q3.worker_guard();
+                    while !first_taken.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
+                    // Healthy worker stays alive waiting on pop; must exit cleanly on abort.
+                    let _ = q3.pop();
+                });
+                assert!(q3.push(make(20 << 20)));
+                assert!(!q3.push(make(20 << 20)), "push must return false as soon as one worker panics");
+                q3.close();
+            });
+        }));
+        assert!(panicked2.is_err(), "worker 1 panic must propagate out of thread::scope");
+    }
+
+    #[test]
+    fn empty_schema_retries_and_errors_instead_of_returning_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty_schema.sqlite");
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("create table t(x); drop table t; vacuum;").unwrap();
+        }
+        assert!(uses_wal(&path).is_ok(), "file must have a valid SQLite header");
+        let res = in_one_transaction(&path, None, |_, _, _| Ok(1));
+        assert!(res.is_err(), "empty sqlite_master must fail closed, got {res:?}");
+    }
+
+    #[test]
+    fn inode_change_during_read_retries_and_reads_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.sqlite");
+        let next = dir.path().join("next.sqlite");
+        Connection::open(&path).unwrap().execute_batch("create table t(v int); insert into t values(1);").unwrap();
+        Connection::open(&next).unwrap().execute_batch("create table t(v int); insert into t values(2);").unwrap();
+
+        let mut swapped = false;
+        let val: i64 = in_one_transaction(&path, None, |db, _, _| {
+            let v: i64 = db.query_row("select v from t", [], |r| r.get(0))?;
+            if !swapped {
+                swapped = true;
+                std::fs::rename(&next, &path).unwrap();
+            }
+            Ok(v)
+        })
+        .unwrap();
+        assert_eq!(val, 2, "must retry after inode replacement and return the new file's value");
+    }
+
+    /// The file is replaced while it is read, so only the second read counts.
+    #[test]
+    fn only_the_accepted_read_can_cancel_the_check() {
+        let list =
+            crate::exclude::Exclusions::load(None, Some("[[terms]]\nwords = [\"Juniper Bay\"]\n"), &Env::default());
+        let list = Arc::new(list.unwrap());
+        let owners = Owners { main: &[("main", "id")], columns: &[], messages: &[], through: &[] };
+        for ids in [&["c1"][..], &["c1", "c2"]] {
+            for [first, second] in [["at Juniper Bay", "wool"], ["wool", "at Juniper Bay"], ["wool", "wool"]] {
+                let dir = tempfile::tempdir().unwrap();
+                let (path, next) = (dir.path().join("live.sqlite"), dir.path().join("next.sqlite"));
+                for (path, title) in [(&path, first), (&next, second)] {
+                    let db = Connection::open(path).unwrap();
+                    db.execute_batch("create table main(id text primary key, title)").unwrap();
+                    db.execute("insert into main values('c1', ?1), ('c2', 'cart')", [title]).unwrap();
+                }
+                let mut ctx = Ctx::new(Env::default(), None).quiet(Some(list.clone()));
+                ctx.cancel = Some(Arc::default());
+                let mut reads = 0;
+                let read = listen_and_read_many("t", &path, &owners, ids, &ctx, |_, _| {
+                    reads += 1;
+                    if reads == 1 {
+                        std::fs::rename(&next, &path).unwrap();
+                    }
+                    Ok(())
+                });
+                assert_eq!((read, reads), (Ok(()), 2));
+                let is_hidden = second != "wool";
+                let told = ctx.surely_hidden() == ["c1"];
+                assert_eq!(
+                    (told, ctx.is_cancelled()),
+                    (is_hidden, is_hidden && ids.len() == 1),
+                    "{first}, {second}, {ids:?}"
+                );
+            }
+        }
+    }
+
+    /// A plan of older tables does not name a table that came later.
+    #[test]
+    fn a_plan_from_before_the_snapshot_does_not_count() {
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        let list = Arc::new(crate::exclude::Exclusions::load(None, Some(rules), &Env::default()).unwrap());
+        let owners = Owners { main: &[("main", "id")], columns: &["thread"], messages: &[], through: &[] };
+        let more = "create table more(thread text, body text); insert into more values('c1', 'Juniper Bay');";
+        let new = |path: &Path, sql: &str| {
+            let db = Connection::open(path).unwrap();
+            db.execute_batch("create table main(id text primary key); insert into main values('c1'), ('c2');").unwrap();
+            db.execute_batch(sql).unwrap();
+        };
+        for case in ["another table", "the same stamps", "the same schema version"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, next) = (dir.path().join("live.sqlite"), dir.path().join("next.sqlite"));
+            new(&path, "create table wool(body text);");
+            new(&next, more);
+            let hidden = || {
+                let ctx = Ctx::new(Env::default(), None).quiet(Some(list.clone()));
+                listen_and_read_many("t", &path, &owners, &["c1", "c2"], &ctx, |_, _| Ok(())).unwrap();
+                ctx.surely_hidden()
+            };
+            assert!(hidden().is_empty());
+            let key = |(db, wal)| (path.clone(), db, wal);
+            let old = BOUNDS_CACHE.lock().unwrap()[&key(stamps(&path))].clone();
+            let at = path.clone();
+            match case {
+                "another table" => WRITE.set(Some(Box::new(move || {
+                    Connection::open(at).unwrap().execute_batch(more).unwrap();
+                }))),
+                // The clock of the file system did not move between two changes.
+                "the same stamps" => {
+                    Connection::open(at).unwrap().execute_batch(more).unwrap();
+                    BOUNDS_CACHE.lock().unwrap().insert(key(stamps(&path)), old);
+                }
+                // A copy is written over the file.
+                _ => WRITE.set(Some(Box::new(move || {
+                    let version = |path| schema_version(&Connection::open(path).unwrap()).unwrap();
+                    assert_eq!(version(&at), version(&next));
+                    std::fs::write(at, std::fs::read(next).unwrap()).unwrap();
+                }))),
+            }
+            assert_eq!(hidden(), ["c1"], "{case}");
+            assert!(WRITE.take().is_none());
+        }
+    }
+
+    #[test]
+    fn immutable_stamp_change_during_read_retries_and_reads_updated_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.sqlite");
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("pragma journal_mode = wal; create table t(v int); insert into t values(1);").unwrap();
+        }
+        assert!(!side_file(&path, "-wal").exists(), "closed WAL db should have no -wal side file");
+
+        let mut mutated = false;
+        let mut saw_immutable = false;
+        let val: i64 = in_one_transaction(&path, None, |db, _, immutable| {
+            let v: i64 = db.query_row("select v from t", [], |r| r.get(0))?;
+            if immutable && !mutated {
+                saw_immutable = true;
+                mutated = true;
+                let w = Connection::open(&path).unwrap();
+                w.execute("update t set v = 2", []).unwrap();
+            }
+            Ok(v)
+        })
+        .unwrap();
+        assert!(saw_immutable, "first attempt on closed WAL db must be immutable");
+        assert_eq!(val, 2, "must retry after stamp change in immutable mode and read updated row");
     }
 }
