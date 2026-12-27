@@ -281,3 +281,23 @@ fn every_project_of_a_data_folder_of_crush_counts() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Gemini CLI gives a project a short name, and a session also has the hash of the folder
+/// it ran in. When they lead to two folders, both count.
+#[test]
+fn the_folder_of_a_session_counts_beside_that_of_its_project() {
+    // SHA-256 of `/w/shut`.
+    let hash = "438605c040090f27bfd9a07dbe1ec7030cb2bc37a8cfab6b09e0ad571d608b55";
+    let home = Home::new();
+    home.write(".gemini/projects.json", json!({"projects": {"/w/open": "g"}}).to_string());
+    let text = lines(&[
+        json!({"sessionId": "11111111-aaaa-4bbb-8ccc-000000000001", "projectHash": hash}),
+        json!({"id": "u1", "type": "user", "content": "a lantern"}),
+    ]);
+    home.write(".gemini/tmp/g/chats/session-2030-01-02T10-00-11111111.jsonl", text);
+    let file = home.write("list.toml", "folders = [\"/w/shut\"]\n").display().to_string();
+    let args = ["--exclude-file", file.as_str()];
+    assert_eq!(answer(&home, &args).0.len(), 1, "no list has the other folder");
+    home.write(".gemini/trustedFolders.json", json!({"/w/shut": "TRUST_FOLDER"}).to_string());
+    assert!(answer(&home, &args).0.is_empty());
+}
