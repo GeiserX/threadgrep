@@ -165,9 +165,18 @@ struct Talk<'a> {
     hidden: bool,
     /// Every reply repeats the system prompt. It is kept once.
     system: String,
+    /// Folders that no shown message names first, such as those of a copy.
+    more: Vec<String>,
 }
 
 impl Talk<'_> {
+    /// They can hide the conversation. They do not make its folder known.
+    fn add_more(self) {
+        if !self.c.folders.is_empty() {
+            self.more.iter().for_each(|f| self.c.add_folder(f));
+        }
+    }
+
     fn say(&mut self, key: &str, when: Option<i64>, role: Role, text: String) {
         if !text.trim().is_empty() {
             self.c.messages.push(Message::new(key, when, role, text));
@@ -284,22 +293,23 @@ impl Info<'_> {
         json::value_time(time.as_ref())
     }
 
-    fn folder(&self) -> Option<String> {
-        inner_text(self.path, "/cwd").or_else(|| inner_text(self.metadata, "/assistant/path/cwd"))
+    fn folders(&self) -> impl Iterator<Item = String> {
+        [inner_text(self.path, "/cwd"), inner_text(self.metadata, "/assistant/path/cwd")].into_iter().flatten()
     }
 }
 
 /// Adds what a message of version 1 says about the conversation, and returns
 /// how to read its parts. `None` when it has no role.
 fn info(talk: &mut Talk, key: &str, when: Option<i64>, m: &Info) -> Option<Reader> {
-    let user = match &*json::cow(m.role)? {
-        "user" => true,
-        "assistant" => false,
-        _ => return None,
-    };
-    if let Some(cwd) = m.folder() {
-        talk.c.add_folder(&cwd);
+    let role = json::cow(m.role);
+    let user = role.as_deref() == Some("user");
+    let mut folders = m.folders();
+    if !user && role.as_deref() != Some("assistant") {
+        talk.more.extend(folders);
+        return None;
     }
+    folders.next().iter().for_each(|f| talk.c.add_folder(f));
+    talk.more.extend(folders);
     if talk.hidden {
         let old = inner(m.metadata, "/assistant/system")
             .map(|v| v.as_array().into_iter().flatten().filter_map(|t| t.as_str()).collect::<Vec<_>>().join("\n"));
@@ -494,7 +504,7 @@ impl Run<'_> {
         let mut stmt = self.db.prepare_cached(query)?;
         let mut parts = self.db.prepare_cached("select data from part where message_id = ?1 order by id")?;
         let mut rows = stmt.query([&id])?;
-        let mut talk = Talk { c, hidden: self.ask.hidden, system: String::new() };
+        let mut talk = Talk { c, hidden: self.ask.hidden, system: String::new(), more: vec![] };
         let mut any = false;
         while let Some(row) = rows.next()? {
             any = true;
@@ -518,6 +528,7 @@ impl Run<'_> {
                 }
             }
         }
+        talk.add_more();
         Ok(any)
     }
 
@@ -533,7 +544,7 @@ impl Run<'_> {
         let query = "select data from session_part where message_id = ?1 order by ordinal";
         let mut parts = if parts { Some(self.db.prepare_cached(query)?) } else { None };
         let mut rows = stmt.query([&id])?;
-        let mut talk = Talk { c, hidden: self.ask.hidden, system: String::new() };
+        let mut talk = Talk { c, hidden: self.ask.hidden, system: String::new(), more: vec![] };
         let mut any = false;
         while let Some(row) = rows.next()? {
             any = true;
@@ -657,7 +668,7 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     }
     let mut all: Vec<(Option<i64>, String, PathBuf, String)> = Vec::new();
     let mut older: Vec<String> = Vec::new();
-    let mut hear = |copy: &str| older.extend(serde_json::from_str::<Info>(copy).ok().and_then(|m| m.folder()));
+    let mut hear = |copy: &str| older.extend(serde_json::from_str::<Info>(copy).iter().flat_map(Info::folders));
     for path in listing(&messages, ctx, &mut hear) {
         if ctx.expired() {
             break;
@@ -672,7 +683,7 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
         return None;
     }
     all.sort();
-    let mut talk = Talk { c: &mut c, hidden: ask.hidden, system: String::new() };
+    let mut talk = Talk { c: &mut c, hidden: ask.hidden, system: String::new(), more: older };
     for (when, key, path, text) in &all {
         let Ok(m) = serde_json::from_str::<Info>(text) else { continue };
         let Some(reader) = info(&mut talk, key, *when, &m) else {
@@ -694,10 +705,7 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
             }
         }
     }
-    // A copy that is not shown can name one more folder. It does not make a folder known.
-    if !c.folders.is_empty() {
-        older.iter().for_each(|f| c.add_folder(f));
-    }
+    talk.add_more();
     Some(c)
 }
 

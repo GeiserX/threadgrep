@@ -850,6 +850,90 @@ fn a_folder_that_only_a_compressed_copy_has_allows_nothing() {
     assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join("\n"));
 }
 
+/// A message of OpenCode can name a second folder, or have a role that threadgrep does not
+/// know. Such a folder can hide the conversation too, and it allows nothing.
+#[test]
+fn every_folder_in_a_message_of_opencode_can_hide() {
+    let mut wrong = vec![];
+    for store in ["files", "first files", "database"] {
+        for what in ["second folder", "unknown role"] {
+            let home = Home::new();
+            let folder = |name: &str| {
+                home.write(&format!("{name}/a"), "");
+                home.path(name).canonicalize().unwrap().display().to_string()
+            };
+            let (open, more, shut) = (folder("open"), folder("open/more"), folder("shut"));
+            // The folder of the session, the first one of the message, and the one in question.
+            for (own, first, last, is_shown) in [
+                (Some(&open), None, &shut, false),
+                (Some(&open), None, &more, true),
+                (Some(&open), Some(&open), &shut, false),
+                (Some(&open), Some(&open), &more, true),
+                (None, Some(&open), &shut, false),
+                (None, Some(&open), &more, true),
+                (None, Some(&shut), &open, false),
+                (None, None, &open, false),
+            ] {
+                // Alone in its message, such a folder is the first one.
+                if what == "second folder" && first.is_none() {
+                    continue;
+                }
+                let mut files = opencode_files(&open, SAID, store == "first files");
+                let mut message: Value = serde_json::from_slice(&files[1].1).unwrap();
+                first.into_iter().for_each(|f| message["path"] = json!({"cwd": f}));
+                let mut other = message.clone();
+                (other["id"], other["role"]) = (json!("m0"), json!("narrator"));
+                other["path"] = json!({"cwd": last});
+                if what == "second folder" {
+                    message["metadata"] = json!({"assistant": {"path": {"cwd": last}}});
+                }
+                if store == "database" {
+                    let (own, part) =
+                        (own.map_or("null".into(), |f| format!("'{f}'")), String::from_utf8_lossy(&files[2].1));
+                    let mut sql = format!(
+                        "create table session(id text primary key, parent_id text, directory text, title text,
+                           time_created integer, time_updated integer, time_archived integer);
+                         create table message(id text, session_id text, time_created integer, data text);
+                         create table part(id text, message_id text, session_id text, data text);
+                         insert into session values('s1', null, {own}, 'Cart', 1, 1, null);
+                         insert into message values('m1', 's1', 2, '{message}');
+                         insert into part values('p1', 'm1', 's1', '{part}');"
+                    );
+                    if what == "unknown role" {
+                        sql += &format!("insert into message values('m0', 's1', 1, '{other}');");
+                    }
+                    files = database(&format!("{OPENCODE}/opencode.db"), &sql);
+                } else {
+                    let mut session: Value = serde_json::from_slice(&files[0].1).unwrap();
+                    session["directory"] = json!(own);
+                    files[0].1 = session.to_string().into_bytes();
+                    files[1].1 = message.to_string().into_bytes();
+                    if what == "unknown role" {
+                        files.push((files[1].0.replace("m1.json", "m0.json"), other.to_string().into_bytes()));
+                    }
+                }
+                files.iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+                let case = format!("{store}, {what}: {own:?} {first:?} {last}");
+                let found = home.json(&["lantern"]);
+                if found["conversations"][0]["folder"].as_str() != own.or(first).map(String::as_str) {
+                    wrong.push(format!("{case}: {found}"));
+                }
+                for ask in [
+                    json!({"version": 1, "search": {"queries": ["lantern"]}}),
+                    json!({"version": 1, "show": {"ref": "opencode:s1"}}),
+                ] {
+                    let (v, _) = home.serve(&["--only-under", &open], ask.to_string().as_bytes());
+                    if v.to_string().contains(SAID) != is_shown {
+                        wrong.push(format!("{case} {is_shown} {ask}"));
+                    }
+                }
+                std::fs::remove_dir_all(home.path(OPENCODE)).unwrap();
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join("\n"));
+}
+
 /// Somebody compressed the session file, or all files, and removed the plain ones or not.
 /// A row in the database without messages neither hides the conversation nor stands beside it.
 #[test]
