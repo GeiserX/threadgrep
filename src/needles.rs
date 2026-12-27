@@ -114,6 +114,8 @@ mod tests {
         for c in '\0'..=char::MAX {
             let c = c.to_string();
             assert_eq!(squeeze(&normalize(&plain_letters(&c), true)), squeeze(&c), "{:x?}", c.chars().next());
+            // Needles and words are joined to one pattern as they are.
+            assert_eq!(regex::escape(&squeeze(&c)), squeeze(&c), "{:x?}", c.chars().next());
         }
     }
 
@@ -123,6 +125,7 @@ mod tests {
             parts in proptest::collection::vec(prop_oneof![
                 Just("ab"), Just("k"), Just("S"), Just("é"), Just("[-_ ]?"), Just("(ab|sk)"), Just("(?:k+|é)"), Just("s{2}"),
                 Just(r"\b"), Just(r"\d*"), Just("(s|ſ)"), Just("[^a]"), Just("ﬁ"), Just("(ab)?"), Just("(?:|k)"), Just("."),
+                Just("(?:s{2})?"), Just("(?:k+)?"), Just("(?:(?:ab)?){2}"), Just("(?:(?:sk){1,2}?)+"), Just("(?:k??){0,2}"),
             ], 1..5),
             text in proptest::collection::vec(prop_oneof![
                 Just("ab"), Just("A"), Just("b"), Just("\u{212a}"), Just("s"), Just("ſ"), Just("é"), Just("e\u{301}"), Just("-"),

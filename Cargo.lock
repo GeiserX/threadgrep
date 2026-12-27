@@ -744,6 +744,7 @@ dependencies = [
  "nix",
  "proptest",
  "regex",
+ "regex-automata",
  "regex-syntax",
  "rusqlite",
  "serde",

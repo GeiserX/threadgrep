@@ -12,11 +12,16 @@ use crate::policy::resolve;
 use crate::squeeze::{entity_end, is_accent, may_have, squeeze, with_marks};
 use crate::{glob, json, text};
 use memchr::memmem::Finder;
-use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
+use regex::{Regex, RegexBuilder};
+use regex_automata::meta;
+use regex_automata::nfa::thompson::WhichCaptures;
+use regex_automata::{Input, MatchKind, PatternID, PatternSet};
+use regex_syntax::hir::{Hir, HirKind, Look, Repetition};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{ErrorKind, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use unicode_normalization::UnicodeNormalization;
@@ -640,7 +645,7 @@ fn main_of_worktree(folder: &Path) -> Option<PathBuf> {
 struct TermRule {
     terms: Vec<Term>,
     /// Numbers of the patterns in [`Exclusions::patterns`].
-    patterns: std::ops::Range<usize>,
+    patterns: Range<usize>,
     hide: Hide,
     /// Only in these folders.
     only: Option<Folders>,
@@ -746,10 +751,8 @@ fn as_folder(line: &str) -> Option<Forms> {
     Some(Forms { own: vec![comparable(Path::new(&path), squeeze)], read: unescaped_forms(&path)?, exact: vec![] })
 }
 
-/// Replaces Unicode word-boundary look-arounds with empty matches so the fast
-/// lazy DFA can prefilter non-ASCII text before falling back to PikeVM.
-fn strip_unicode_word_bounds(hir: &regex_syntax::hir::Hir, stripped: &mut bool) -> regex_syntax::hir::Hir {
-    use regex_syntax::hir::{Capture, Hir, HirKind, Look, Repetition};
+/// The pattern without the word boundaries of Unicode, and without its captures.
+fn strip_unicode_word_bounds(hir: &Hir, stripped: &mut bool) -> Hir {
     match hir.kind() {
         HirKind::Look(
             Look::WordUnicode
@@ -763,17 +766,10 @@ fn strip_unicode_word_bounds(hir: &regex_syntax::hir::Hir, stripped: &mut bool) 
             Hir::empty()
         }
         HirKind::Empty | HirKind::Literal(_) | HirKind::Class(_) | HirKind::Look(_) => hir.clone(),
-        HirKind::Repetition(r) => Hir::repetition(Repetition {
-            min: r.min,
-            max: r.max,
-            greedy: r.greedy,
-            sub: Box::new(strip_unicode_word_bounds(&r.sub, stripped)),
-        }),
-        HirKind::Capture(c) => Hir::capture(Capture {
-            index: c.index,
-            name: c.name.clone(),
-            sub: Box::new(strip_unicode_word_bounds(&c.sub, stripped)),
-        }),
+        HirKind::Repetition(r) => {
+            Hir::repetition(Repetition { sub: Box::new(strip_unicode_word_bounds(&r.sub, stripped)), ..r.clone() })
+        }
+        HirKind::Capture(c) => strip_unicode_word_bounds(&c.sub, stripped),
         HirKind::Concat(all) => Hir::concat(all.iter().map(|h| strip_unicode_word_bounds(h, stripped)).collect()),
         HirKind::Alternation(all) => {
             Hir::alternation(all.iter().map(|h| strip_unicode_word_bounds(h, stripped)).collect())
@@ -781,22 +777,83 @@ fn strip_unicode_word_bounds(hir: &regex_syntax::hir::Hir, stripped: &mut bool) 
     }
 }
 
-/// Builds a strictly looser RegexSet without Unicode word boundaries for fast
-/// prefiltering of non-ASCII text. `None` if no pattern has Unicode word
-/// boundaries or if stripping them could match empty text.
-fn fast_patterns(patterns: &[String], size: usize) -> Option<RegexSet> {
-    let mut had_word = false;
-    let mut fast = Vec::with_capacity(patterns.len());
-    for p in patterns {
-        let parsed = regex_syntax::ParserBuilder::new().case_insensitive(true).build().parse(p).ok()?;
-        let looser = strip_unicode_word_bounds(&parsed, &mut had_word);
-        fast.push(looser.to_string());
+/// An engine for patterns that are parsed already. `None` when they are too large. Never print
+/// one to parse it again: the text of `(?:a{4})?` is `a{4}?`, which matches something else.
+fn engine(hirs: &[Hir], size: usize, kind: MatchKind) -> Option<meta::Regex> {
+    let config = meta::Config::new().match_kind(kind).nfa_size_limit(Some(size));
+    // Only the place of a match is asked for, and in a set not even that.
+    let captures = if kind == MatchKind::All { WhichCaptures::None } else { WhichCaptures::Implicit };
+    meta::Builder::new().configure(config.which_captures(captures)).build_many_from_hir(hirs).ok()
+}
+
+/// The patterns of all rules in one set, so that a text is read once for all of them.
+struct Patterns {
+    set: meta::Regex,
+    /// For each pattern that is in the set without its word boundaries.
+    checks: Vec<Option<Check>>,
+}
+
+/// The engine is slow at the word boundaries of Unicode in a text that is not ASCII. Without
+/// them, a pattern finds the same places and more, and then the whole one looks only there.
+struct Check {
+    loose: meta::Regex,
+    whole: meta::Regex,
+    /// The bytes of the longest text that the pattern can match.
+    longest: usize,
+}
+
+impl Patterns {
+    fn new(patterns: &[String]) -> Result<Self, String> {
+        let (mut hirs, mut checks) = (Vec::new(), Vec::new());
+        for pattern in patterns {
+            let parsed = regex_syntax::ParserBuilder::new().case_insensitive(true).build().parse(pattern);
+            let whole = parsed.map_err(|_| "a pattern is not valid")?;
+            let (loose, check) = Check::new(&whole).unzip();
+            hirs.push(loose.unwrap_or(whole));
+            checks.push(check);
+        }
+        let set = engine(&hirs, PATTERN_SIZE.saturating_mul(patterns.len().max(1)), MatchKind::All);
+        Ok(Self { set: set.ok_or("the patterns are too large together")?, checks })
     }
-    if !had_word {
-        return None;
+
+    /// Which of the patterns are in the text.
+    fn find(&self, text: &str) -> impl Fn(usize) -> bool {
+        let mut hits = PatternSet::new(self.checks.len());
+        self.set.which_overlapping_matches(&Input::new(text), &mut hits);
+        move |i| hits.contains(PatternID::must(i)) && self.checks[i].as_ref().is_none_or(|c| c.is_in(text))
     }
-    let set = RegexSetBuilder::new(&fast).case_insensitive(true).size_limit(size).build().ok()?;
-    (!set.is_match("")).then_some(set)
+}
+
+impl Check {
+    /// Also gives the pattern without its boundaries. `None` for a pattern that has none, that
+    /// has nothing else, or that is too large.
+    fn new(whole: &Hir) -> Option<(Hir, Self)> {
+        let mut has_bounds = false;
+        let hir = strip_unicode_word_bounds(whole, &mut has_bounds);
+        let build = |hir: &Hir| engine(std::slice::from_ref(hir), PATTERN_SIZE, MatchKind::LeftmostFirst);
+        let loose = has_bounds.then(|| build(&hir)).flatten().filter(|loose| !loose.is_match(""))?;
+        let longest = whole.properties().maximum_len().unwrap_or(usize::MAX);
+        Some((hir, Self { loose, whole: build(whole)?, longest }))
+    }
+
+    /// Every match of the whole pattern is one of the loose one too. So it starts in one of
+    /// the hits below or at its end, and ends at most `longest` after it. The engine sees the
+    /// text around the part where it looks, so that a boundary there is a real one.
+    fn is_in(&self, text: &str) -> bool {
+        let holds = |part: Range<usize>| self.whole.is_match(Input::new(text).span(part));
+        let mut part: Option<Range<usize>> = None;
+        for hit in self.loose.find_iter(text) {
+            let end = text.ceil_char_boundary(hit.end().saturating_add(self.longest));
+            let start = part.as_ref().filter(|p| hit.start() <= p.end).map_or(hit.start(), |p| p.start);
+            if part.replace(start..end).is_some_and(|before| before.start != start && holds(before)) {
+                return true;
+            }
+            if end == text.len() {
+                break;
+            }
+        }
+        part.is_some_and(holds)
+    }
 }
 
 pub struct Exclusions {
@@ -804,11 +861,7 @@ pub struct Exclusions {
     titles: Vec<String>,
     roots: Folders,
     rules: Vec<TermRule>,
-    /// The patterns of all rules, so that a text is read once for all of them.
-    patterns: RegexSet,
-    /// The same patterns without Unicode word boundaries, so non-ASCII text stays
-    /// on the fast DFA unless something actually looks like a match.
-    patterns_fast: Option<RegexSet>,
+    patterns: Patterns,
     /// Without any of these, no pattern can match. `None` when one of the patterns
     /// has none, so that all are always asked.
     needles: Option<Vec<Finder<'static>>>,
@@ -913,9 +966,6 @@ impl Exclusions {
                     .map_err(|e| format!("{}, {e}", at("except_folders")))?,
             });
         }
-        let size = PATTERN_SIZE.saturating_mul(patterns.len().max(1));
-        let set = RegexSetBuilder::new(&patterns).case_insensitive(true).size_limit(size).build();
-        let patterns_fast = fast_patterns(&patterns, size);
         let needles = patterns.iter().map(|p| needles(p)).collect::<Option<Vec<_>>>();
         let needles: Option<Vec<Finder>> =
             needles.map(|all| all.concat().iter().map(|n| Finder::new(n).into_owned()).collect());
@@ -927,8 +977,7 @@ impl Exclusions {
         Ok(Self {
             any: any.map_err(|_| "the list is too large")?,
             needles,
-            patterns: set.map_err(|_| "the patterns are too large together")?,
-            patterns_fast,
+            patterns: Patterns::new(&patterns)?,
             folders: folders("folders", &file.folders)?,
             titles,
             roots: folders("roots", &file.roots)?,
@@ -1017,14 +1066,8 @@ impl Exclusions {
                 let apart: Option<String> = composed.as_ref().map(|c| c.nfd().collect());
                 let forms = [Some(text), composed.as_deref(), apart.as_deref(), plain.as_deref()];
                 for text in forms.into_iter().flatten() {
-                    if self.patterns_fast.as_ref().is_some_and(|fast| !fast.is_match(text)) {
-                        continue;
-                    }
-                    if self.patterns.is_match(text) {
-                        let hits = self.patterns.matches(text);
-                        found
-                            .extend(rules.iter().filter(|i| self.rules[**i].patterns.clone().any(|p| hits.matched(p))));
-                    }
+                    let has = self.patterns.find(text);
+                    found.extend(rules.iter().filter(|i| self.rules[**i].patterns.clone().any(&has)));
                 }
             }
             found.len() < rules.len()
@@ -1941,6 +1984,234 @@ mod tests {
             format!(r"cedar\&#{zeros}9&#50;;x2Fcreek"),
         ] {
             assert!(!ex.listen(&text, Spot::Whole, &Heard::default()).is_empty(), "{text}");
+        }
+    }
+
+    /// Compares many random patterns with the plain engine, in many random texts.
+    #[test]
+    fn a_pattern_with_word_boundaries_finds_what_the_plain_engine_finds() {
+        // Marks after and before a letter, scripts without spaces, signs of several bytes, and
+        // letters with another case of another length.
+        const TEXTS: &[&str] = &[
+            " ",
+            " ",
+            "\n",
+            "-",
+            "_",
+            ".",
+            "—",
+            "😀",
+            "👨‍👩‍👧",
+            "\u{200d}",
+            "a",
+            "b",
+            "ab",
+            "aba",
+            "x",
+            "foo",
+            "FOO",
+            "1",
+            "١",
+            "é",
+            "e\u{301}",
+            "\u{301}",
+            "ß",
+            "İ",
+            "s",
+            "\u{17f}",
+            "k",
+            "\u{212a}",
+            "東",
+            "京",
+            "東京",
+            "語",
+            "שׁ",
+            "\u{5c1}",
+            "\u{5b8}",
+            "ש",
+            "ب",
+            "\u{651}",
+            "\u{64e}",
+            "ป",
+            "\u{e38}",
+            "\u{e48}",
+            "क",
+            "\u{94d}",
+            "\u{93c}",
+            "ế",
+        ];
+        const PARTS: &[&str] = &[
+            "a",
+            "b",
+            "ab",
+            "(a|ab)",
+            "(ab|a)",
+            "(a b|b)",
+            "(aba|b)",
+            "x?",
+            "foo",
+            "[a-z]",
+            "[^a]",
+            "\\w",
+            "\\W",
+            "\\d",
+            "\\s?",
+            ".",
+            "a*",
+            "a+",
+            "[a-z]{1,3}",
+            "(ab){2}",
+            ".{0,4}",
+            ".*?",
+            "é",
+            "e\u{301}",
+            "\u{301}",
+            "ß",
+            "s",
+            "k",
+            "東京",
+            "京",
+            "שׁ",
+            "ש",
+            "ب",
+            "\u{651}",
+            "ป",
+            "क",
+            "\u{94d}",
+            "^",
+            "$",
+            "(?m:^)",
+            "(?m:$)",
+            "(?-u:\\b)",
+            "(?-i:a)",
+        ];
+        const TIMES: &[&str] = &[
+            "", "?", "*", "+", "{2}", "{4}", "{0,2}", "{1,3}", "{2,}", "??", "*?", "+?", "{2}?", "{0,2}?", "{1,3}?",
+            "{2,}?",
+        ];
+        const BOUNDS: &[&str] =
+            &["\\b", "\\b", "\\b", "\\B", "\\b{start}", "\\b{end}", "\\b{start-half}", "\\b{end-half}", ""];
+        let rounds = std::env::var("THREADGREP_REGEX_ROUNDS").map_or(60, |n| n.parse().unwrap());
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut pick = |from: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % from
+        };
+        let (mut hits, mut checked) = (0, 0);
+        for _ in 0..rounds {
+            let mut patterns = Vec::new();
+            while patterns.len() < 12 {
+                let mut made = BOUNDS[pick(BOUNDS.len())].to_owned();
+                for _ in 0..1 + pick(3) {
+                    let mut part = PARTS[pick(PARTS.len())].to_owned();
+                    // Groups without a capture, one in the other.
+                    for _ in 0..pick(4) {
+                        let mut bound = || if pick(6) == 0 { BOUNDS[pick(BOUNDS.len())] } else { "" };
+                        let (before, after) = (bound(), bound());
+                        let more = ["", "", "", "|b", "|", "1"][pick(6)];
+                        part = format!("(?:{before}{part}{after}{more}){}", TIMES[pick(TIMES.len())]);
+                    }
+                    made += &part;
+                    if pick(4) == 0 {
+                        made += BOUNDS[pick(BOUNDS.len())];
+                    }
+                }
+                made += BOUNDS[pick(BOUNDS.len())];
+                if pattern(&made).is_ok() {
+                    patterns.push(made);
+                }
+            }
+            let fast = Patterns::new(&patterns).unwrap();
+            let plain = regex::RegexSetBuilder::new(&patterns).case_insensitive(true).build().unwrap();
+            checked += fast.checks.iter().flatten().count();
+            for _ in 0..150 {
+                let text: String = (0..pick(14)).map(|_| TEXTS[pick(TEXTS.len())]).collect();
+                let (want, has) = (plain.matches(&text), fast.find(&text));
+                for (i, pattern) in patterns.iter().enumerate() {
+                    assert_eq!(has(i), want.matched(i), "{pattern:?} in {text:?}");
+                    hits += usize::from(want.matched(i));
+                }
+            }
+        }
+        assert!(checked > rounds * 5 && hits > rounds * 100, "too few to tell: {checked} {hits}");
+    }
+
+    /// A match can start inside a hit of the loose pattern that is none, and end far behind it.
+    #[test]
+    fn a_pattern_with_word_boundaries_is_looked_for_behind_a_wrong_hit() {
+        for (pattern, text, is_hit) in [
+            (r"(\bqx-v|-vwxyz\b)", "éqx-vwxyz", true),
+            (r"(\bqx-v|-vwxyz\b)", "éqx-vwxyzé", false),
+            (r"(\bqxv|zzzz\b)", "éqxvzzzz", true),
+            // An empty match at the end of an empty hit.
+            (r"(?-u:\b)\B", "aé", true),
+            (r"\b(?:qxv(?:-+)?){2}\b", "é qxvqxv", true),
+            (r"\bqxv\b", "qxv qxvé", true),
+            (r"\bqxv\b", "éqxv qxv", true),
+            (r"\bqxv\b", "éqxv qxvé", false),
+        ] {
+            let found = Patterns::new(&[pattern.to_owned()]).unwrap().find(text)(0);
+            assert_eq!((found, super::pattern(pattern).unwrap().is_match(text)), (is_hit, is_hit), "{pattern} {text}");
+        }
+    }
+
+    #[test]
+    fn exclusions_listen_matches_combining_mark_scripts_in_all_forms() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "hebrew",
+                "\u{05e9}\u{05c1}\u{05b8}\u{05dc}\u{05d5}\u{05b9}\u{05dd}",
+                &[
+                    "note \u{fb2a}\u{05b8}\u{05dc}\u{05d5}\u{05b9}\u{05dd} end",
+                    "note \u{05e9}\u{05c1}\u{05b8}\u{05dc}\u{05d5}\u{05b9}\u{05dd} end",
+                    "note \u{05e9}\u{05b8}\u{05c1}\u{05dc}\u{05d5}\u{05b9}\u{05dd} end",
+                ],
+            ),
+            (
+                "arabic",
+                "\u{0628}\u{064e}\u{0651}\u{0627}\u{0628}",
+                &[
+                    "note \u{0628}\u{064e}\u{0651}\u{0627}\u{0628} end",
+                    "note \u{0628}\u{0651}\u{064e}\u{0627}\u{0628} end",
+                ],
+            ),
+            (
+                "thai",
+                "\u{0e1b}\u{0e38}\u{0e48}\u{0e19}\u{0e21}",
+                &[
+                    "note \u{0e1b}\u{0e38}\u{0e48}\u{0e19}\u{0e21} end",
+                    "note \u{0e1b}\u{0e48}\u{0e38}\u{0e19}\u{0e21} end",
+                ],
+            ),
+            (
+                "vietnamese",
+                "vie\u{0302}\u{0323}t",
+                &["note vi\u{1ec7}t end", "note vie\u{0302}\u{0323}t end", "note vie\u{0323}\u{0302}t end"],
+            ),
+            (
+                "devanagari",
+                "\u{0915}\u{093c}\u{094d}\u{0937}\u{092e}",
+                &[
+                    "note \u{0958}\u{094d}\u{0937}\u{092e} end",
+                    "note \u{0915}\u{093c}\u{094d}\u{0937}\u{092e} end",
+                    "note \u{0915}\u{094d}\u{093c}\u{0937}\u{092e} end",
+                ],
+            ),
+        ];
+
+        for (label, token, texts) in cases {
+            let word_ex = list(&format!("[[terms]]\nwords = [\"{token}\"]"));
+            let pat_ex = list(&format!("[[terms]]\npatterns = ['\\b{token}\\b']"));
+            for text in *texts {
+                assert!(
+                    !word_ex.listen(text, Spot::Whole, &Heard::default()).is_empty(),
+                    "{label} word rule missed {text:?}"
+                );
+                assert!(
+                    !pat_ex.listen(text, Spot::Whole, &Heard::default()).is_empty(),
+                    "{label} pattern rule missed {text:?}"
+                );
+            }
         }
     }
 }

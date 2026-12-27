@@ -340,6 +340,25 @@ fn a_mark_that_ends_a_word_still_ends_it() {
     }
 }
 
+/// The part that repeats has a number of its own.
+#[test]
+fn a_pattern_can_repeat_a_part_that_repeats() {
+    for (pattern, text, is_hidden) in [
+        (r"\bjuniper(?:\d{4})?\b", "juniper bay", true),
+        (r"\bjuniper(?:\d{4})?\b", "juniper2030 bay", true),
+        (r"\bjuniper(?:\d{4})?\b", "juniper203 bay", false),
+        (r"\bjuniper(?:\d+)?\b", "juniper bay", true),
+        (r"\bjuniper(?:\s+)?bay\b", "juniperbay", true),
+        (r"\bjuniper(?:\s+)?bay\b", "juniperbays", false),
+    ] {
+        let home = Home::new();
+        home.claude("s1", "/w/shop", &[&format!("a lantern for {text}")]);
+        let list = home.write("list.toml", format!("[[terms]]\npatterns = ['{pattern}']\n"));
+        let got = refs(&home.serve(&["--exclude-file", &list.display().to_string()], &search(json!({}))).0);
+        assert_eq!(got.is_empty(), is_hidden, "{pattern} in {text}");
+    }
+}
+
 /// An accent can be a part of its letter or a character of its own.
 #[test]
 fn it_does_not_matter_how_an_accent_is_stored() {
