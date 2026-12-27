@@ -232,10 +232,32 @@ fn with_default_command(args: Vec<String>) -> Vec<String> {
     args
 }
 
+/// Every value of this flag, in the order of the command line. When some are before a command
+/// and some after it, clap gives only the last ones. It has accepted the command line already,
+/// so each of these words in front of a `--` is the flag.
+fn every(flag: &str, args: &[String]) -> Vec<String> {
+    let mut args = args.iter().take_while(|arg| *arg != "--");
+    let mut all = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.strip_prefix(flag) {
+            Some("") => all.extend(args.next().cloned()),
+            Some(rest) => all.extend(rest.strip_prefix('=').map(str::to_owned)),
+            None => {}
+        }
+    }
+    all
+}
+
 pub fn main() -> ExitCode {
-    let args = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
-    let cli = match Cli::try_parse_from(with_default_command(args)) {
-        Ok(cli) => cli,
+    let args = with_default_command(std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect());
+    let (set, configs) = (every("--set", &args), every("--config", &args));
+    let cli = match Cli::try_parse_from(args) {
+        // One of them would be ignored, with every rule in it.
+        Ok(_) if configs.len() > 1 => {
+            eprintln!("threadgrep: --config can be given only once, before or after the command");
+            return ExitCode::from(USAGE);
+        }
+        Ok(cli) => Cli { global: Global { set, ..cli.global }, ..cli },
         Err(e) => {
             let _ = e.print();
             return ExitCode::from(if e.use_stderr() { USAGE } else { 0 });
