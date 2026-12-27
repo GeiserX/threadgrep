@@ -3,7 +3,7 @@
 //! for the rules. All names are invented.
 
 mod common;
-use common::{Home, claude, pack};
+use common::{Home, claude, gzip, pack};
 use serde_json::{Value, json};
 
 /// What the older copy says, and the same without the word. The word is written as
@@ -494,7 +494,10 @@ fn a_row_without_messages_counts_and_the_files_have_the_messages() {
                         // The title is in the row and in the file.
                         let ask = json!({"version": 1, "search": {"queries": ["cart"]}}).to_string();
                         let titled = home.serve(flags, ask.as_bytes()).0;
-                        assert!(titled["search"]["conversations"].as_array().unwrap().len() <= 1, "{titled:#}");
+                        let titled = titled["search"]["conversations"].as_array().unwrap();
+                        assert!(titled.len() <= 1, "{titled:#?}");
+                        // Two states of one session would have a longer name.
+                        assert!(titled.iter().all(|c| c["ref"] == "opencode:s1"), "{titled:#?}");
                         (count, v.to_string().matches("a lantern").count())
                     };
                     let word = ["--exclude-file", &word];
@@ -523,6 +526,184 @@ fn a_row_without_messages_counts_and_the_files_have_the_messages() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A compressed copy beside a plain file can be opened, and what is in it is no record.
+#[test]
+fn a_damaged_copy_of_a_file_of_opencode_hides() {
+    let mut wrong = vec![];
+    for is_first in [false, true] {
+        for kind in ["/message/", "/part/"] {
+            for (text, is_shown) in
+                [("{}", true), ("{\"text\": \"a lan", false), ("", false), ("[]", false), ("7", false)]
+            {
+                let home = Home::new();
+                for (path, bytes) in opencode_files("/w/shop", SAID, is_first) {
+                    home.write(&path, bytes);
+                    if path.contains(kind) {
+                        home.write(&format!("{path}.gz"), gzip(text.as_bytes()));
+                    }
+                }
+                let word = home.write("word.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+                let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+                for (flags, want) in [(&[][..], true), (&["--exclude-file", &word], is_shown)] {
+                    let v = home.serve(flags, ask.as_bytes()).0;
+                    if v["search"]["conversations"].as_array().unwrap().len() != usize::from(want) {
+                        wrong.push(format!("{is_first} {kind} {text:?} {flags:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The config leaves out the JSON files, so the row in the database is all there is.
+#[test]
+fn a_row_of_opencode_is_shown_when_the_files_are_left_out() {
+    for is_first in [false, true] {
+        for (config, has_messages) in [
+            ("", true),
+            ("exclude_files = [\"other/**\"]", true),
+            ("exclude_files = [\"storage/session/*/*.json\", \"project/**\"]", false),
+            ("exclude_files = [\"storage\", \"project\"]", false),
+            ("exclude_files = [\"**/s1.json\"]", false),
+            ("files = [\"opencode*.db\"]", false),
+        ] {
+            let home = Home::new();
+            home.config(&format!("[sources.opencode]\n{config}\n"));
+            opencode_files("/w/shop", SAID, is_first).iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+            let sql = "create table session(id text primary key, parent_id text, directory text, title text,
+                         time_created integer, time_updated integer, time_archived integer);
+                       create table session_message(id text primary key, session_id text, type text, time_created integer, data text);
+                       insert into session values('s1', null, '/w/shop', 'Cart', 1, 1, null);";
+            let (path, bytes) = &database(&format!("{OPENCODE}/opencode.db"), sql)[0];
+            home.write(path, bytes);
+            let run = home.run(&["show", "opencode:s1"]);
+            assert_eq!((run.code, run.out.contains(SAID)), (0, has_messages), "{is_first} {config}: {run:?}");
+        }
+    }
+}
+
+/// The patterns count from the root in the config, which can lie above the data folder.
+#[test]
+fn the_patterns_for_opencode_count_from_the_root() {
+    const DB: &str = "\"work/opencode*.db\"";
+    const JSON: &str = "\"work/storage/session/*/*.json\", \"work/project/*/storage/session/info/*.json\"";
+    let row = |folder: &str| {
+        let sql = format!(
+            "create table session(id text primary key, parent_id text, directory text, title text,
+               time_created integer, time_updated integer, time_archived integer);
+             create table session_message(id text primary key, session_id text, type text, time_created integer, data text);
+             insert into session values('s1', null, '{folder}', 'Cart', 1, 1, null);"
+        );
+        database("opencode.db", &sql).remove(0).1
+    };
+    let mut wrong = Vec::new();
+    for is_first in [false, true] {
+        for (config, has_messages) in [
+            (format!("roots = [\"~/stores\"]\nfiles = [{DB}, {JSON}]"), true),
+            ("roots = [\"~/stores\"]\nfiles = [\"**/opencode*.db\", \"**/*1.json\"]".to_owned(), true),
+            ("roots = [\"~/stores/work\"]".to_owned(), true),
+            ("roots = [\"~/stores/*\"]".to_owned(), true),
+            (format!("roots = [\"~/stores\"]\nfiles = [{DB}]"), false),
+            // This names nothing below the root.
+            (
+                format!("roots = [\"~/stores\"]\nfiles = [{DB}, {JSON}]\nexclude_files = [\"storage\", \"project\"]"),
+                true,
+            ),
+            (
+                format!(
+                    "roots = [\"~/stores\"]\nfiles = [{DB}, {JSON}]\nexclude_files = [\"work/storage\", \"work/project\"]"
+                ),
+                false,
+            ),
+        ] {
+            for (own, other) in [("shop", "shop"), ("shop", "bank")] {
+                let home = Home::new();
+                home.config(&format!("[sources.t3code]\nenabled = false\n[sources.opencode]\n{config}\n"));
+                for name in ["shop/readme", "bank/readme"] {
+                    home.write(name, "");
+                }
+                let at = |name: &str| home.path(name).canonicalize().unwrap().display().to_string();
+                for (path, bytes) in opencode_files(&at(own), SAID, is_first) {
+                    home.write(&path.replace(OPENCODE, "stores/work"), bytes);
+                }
+                // Only the row names the second folder.
+                home.write("stores/work/opencode.db", row(&at(other)));
+                let mut judge = |what: &str, got: usize, want: usize| {
+                    if got != want {
+                        wrong.push(format!("{is_first} {other} {what}: {got}, not {want}: {config}"));
+                    }
+                };
+                let run = home.run(&["show", "opencode:s1"]);
+                judge("show fails", usize::from(run.code != 0), 0);
+                judge("show", run.out.matches(SAID).count(), usize::from(has_messages));
+                let found = &home.json(&["lantern"])["conversations"];
+                judge("search", found.as_array().unwrap().len(), usize::from(has_messages));
+                judge("name", usize::from(!has_messages || found[0]["ref"] == "opencode:s1"), 1);
+                let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+                let list = home.write("bank.toml", format!("folders = [\"{}\"]\n", at("bank"))).display().to_string();
+                let is_shown = usize::from(has_messages && other == "shop");
+                for flags in [&["--exclude-file", &list][..], &["--only-under", &at("shop")]] {
+                    for strict in [&[][..], &["--strict"]] {
+                        let v = home.serve(&[flags, strict].concat(), ask.as_bytes()).0;
+                        let got = v["search"]["conversations"].as_array().map_or(9, Vec::len);
+                        judge(&format!("{} {strict:?}", flags[0]), got, is_shown);
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A variable can name the database, which is then a root of its own beside the files.
+#[test]
+fn a_database_of_opencode_with_another_name_leaves_the_messages_to_the_files() {
+    let sql = "create table session(id text primary key, parent_id text, directory text, title text,
+                 time_created integer, time_updated integer, time_archived integer);
+               create table session_message(id text primary key, session_id text, type text, time_created integer, data text);
+               insert into session values('s1', null, '/w/shop', 'Cart', 1, 1, null);";
+    for (config, has_messages) in [("", true), ("exclude_files = [\"storage\", \"project\"]", false)] {
+        for is_first in [false, true] {
+            let home = Home::new();
+            home.config(&format!("[sources.opencode]\n{config}\n"));
+            opencode_files("/w/shop", SAID, is_first).iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+            home.write(&format!("{OPENCODE}/own.db"), &database("own.db", sql)[0].1);
+            let run = home.command(&["show", "opencode:s1"]).env("OPENCODE_DB", "own.db").output().unwrap();
+            let out = String::from_utf8_lossy(&run.stdout);
+            let got = (run.status.code(), out.matches(SAID).count());
+            assert_eq!(got, (Some(0), usize::from(has_messages)), "{is_first} {config}: {out}");
+        }
+    }
+}
+
+/// Only the row of a session tells that it is a subagent. Its messages are only in the files.
+#[test]
+fn a_subagent_that_only_the_database_knows_is_left_out() {
+    for table in ["session", "session_v2"] {
+        for is_first in [false, true] {
+            let home = Home::new();
+            opencode_files("/w/shop", SAID, is_first).iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+            let ask = json!({"version": 1, "search": {"queries": ["lantern"], "subagents": true}}).to_string();
+            let count = |flags: &[&str]| {
+                let v = home.serve(flags, ask.as_bytes()).0;
+                v["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{v:#}")).len()
+            };
+            for (parent, left) in [("null", 1), ("'s0'", 0)] {
+                let sql = format!(
+                    "create table {table}(id text primary key, parent_id text, directory text, title text,
+                       time_created integer, time_updated integer, time_archived integer);
+                     create table session_message(id text primary key, session_id text, type text, time_created integer, data text);
+                     insert into {table} values('s1', {parent}, '/w/shop', 'Cart', 1, 1, null);"
+                );
+                let (path, bytes) = &database(&format!("{OPENCODE}/opencode.db"), &sql)[0];
+                home.write(path, bytes);
+                assert_eq!((count(&[]), count(&["--no-subagents"])), (1, left), "{table} {is_first} {parent}");
+            }
+        }
+    }
 }
 
 /// The database knows that a conversation was archived, or moved to another folder. The
@@ -577,4 +758,353 @@ fn an_older_copy_of_opencode_does_not_come_back() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The plain file of a session names an open folder, and only a compressed one beside it
+/// has the word, the title, the folder or the other session.
+#[test]
+fn a_compressed_session_file_of_opencode_beside_the_plain_one_counts() {
+    let session = |more: Value| {
+        let mut v = json!({"id": "ses_1", "projectID": "p1", "directory": "/w/open", "title": "Cart",
+            "version": "1.1.30", "time": {"created": 1893456000000i64, "updated": 1893456000000i64}});
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        v.to_string()
+    };
+    let word = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+    let cases = [
+        (json!({"note": "at Juniper Bay"}), word),
+        (json!({"title": "At Juniper Bay"}), word),
+        (json!({"directory": "/w/Juniper Bay"}), word),
+        (json!({"directory": "/w/shut"}), "folders = [\"/w/shut\"]\n"),
+        (json!({"title": "Cedar plan"}), "titles = [\"*Cedar*\"]\n"),
+        (json!({"parentID": "ses_2"}), "folders = [\"/w/other\"]\n"),
+    ];
+    let first = (
+        "project/w/storage/session/info",
+        "project/w/storage/session/message/ses_1",
+        "project/w/storage/session/part/ses_1/msg_1",
+    );
+    let later = ("storage/session/p1", "storage/message/ses_1", "storage/part/msg_1");
+    for (own, messages, parts) in [first, later] {
+        for (says, rules) in &cases {
+            for (end, is_bad) in [(".zst", true), (".gz", true), (".zst", false), (".gz", false)] {
+                let home = Home::new();
+                let data = ".local/share/opencode";
+                let message =
+                    json!({"id": "msg_1", "sessionID": "ses_1", "role": "user", "time": {"created": 1893456000000i64}});
+                let part = json!({"id": "prt_1", "messageID": "msg_1", "sessionID": "ses_1", "type": "text", "text": "a lantern"});
+                home.write(&format!("{data}/{messages}/msg_1.json"), message.to_string());
+                home.write(&format!("{data}/{parts}/prt_1.json"), part.to_string());
+                home.write(&format!("{data}/{own}/ses_1.json"), session(json!({})));
+                let other = session(json!({"id": "ses_2", "directory": "/w/other"}));
+                home.write(&format!("{data}/{own}/ses_2.json"), other);
+                let copy = session(if is_bad { says.clone() } else { json!({}) });
+                let packed =
+                    if end == ".gz" { gzip(copy.as_bytes()) } else { zstd::encode_all(copy.as_bytes(), 3).unwrap() };
+                home.write(&format!("{data}/{own}/ses_1.json{end}"), packed);
+                let list = home.write("list.toml", rules).display().to_string();
+                let args = ["--exclude-file", &list];
+                for ask in [
+                    json!({"version": 1, "search": {"queries": ["lantern"]}}),
+                    json!({"version": 1, "show": {"ref": "opencode:ses_1"}}),
+                ] {
+                    let (v, _) = home.serve(&args, ask.to_string().as_bytes());
+                    assert_ne!(v.to_string().contains("a lantern"), is_bad, "{own} {says} {end} {ask}: {v:#}");
+                }
+            }
+        }
+    }
+}
+
+/// Each message of OpenCode names the folder that it ran in, and so does a compressed copy
+/// beside it.
+#[test]
+fn a_folder_in_a_compressed_copy_of_a_message_counts() {
+    let mut wrong = vec![];
+    for is_first in [false, true] {
+        for end in [".zst", ".gz"] {
+            for has_metadata in [false, true] {
+                let home = Home::new();
+                let folder = |name: &str| {
+                    home.write(&format!("{name}/a"), "");
+                    home.path(name).canonicalize().unwrap().display().to_string()
+                };
+                let (open, shut) = (folder("open"), folder("shut"));
+                home.config("[sources.t3code]\nenabled = false\n");
+                let files = opencode_files(&open, SAID, is_first);
+                files.iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+                let (path, bytes) = files.iter().find(|(path, _)| path.contains("/message/")).unwrap();
+                let copy = |folder: &str| {
+                    let mut v: Value = serde_json::from_slice(bytes).unwrap();
+                    if has_metadata {
+                        v["metadata"] = json!({"assistant": {"path": {"cwd": folder}}});
+                    } else {
+                        v["path"] = json!({"cwd": folder});
+                    }
+                    let text = v.to_string();
+                    let packed = if end == ".gz" {
+                        gzip(text.as_bytes())
+                    } else {
+                        zstd::encode_all(text.as_bytes(), 3).unwrap()
+                    };
+                    home.write(&format!("{path}{end}"), packed);
+                };
+                let list = home.write("list.toml", format!("folders = [\"{shut}\"]\n")).display().to_string();
+                let word = home.write("word.toml", "[[terms]]\nwords = [\"Maple Bay\"]\n").display().to_string();
+                for (named, is_shown) in [(&open, true), (&shut, false)] {
+                    copy(named);
+                    for args in [
+                        &["--exclude-file", &list][..],
+                        &["--only-under", &open, "--exclude-file", &word],
+                        &["--only-under", &open, "--strict"],
+                        &["--only-under", &open, "--hide-parents"],
+                    ] {
+                        for ask in [
+                            json!({"version": 1, "search": {"queries": ["lantern"]}}),
+                            json!({"version": 1, "show": {"ref": "opencode:s1"}}),
+                        ] {
+                            let (v, _) = home.serve(args, ask.to_string().as_bytes());
+                            if v.to_string().contains(SAID) != is_shown {
+                                wrong.push(format!("{is_first} {end} {has_metadata} {is_shown} {args:?} {ask}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join("\n"));
+}
+
+/// What only a compressed copy of a message says about the folder can hide a conversation. It
+/// allows nothing, and it is not the folder that is shown.
+#[test]
+fn a_folder_that_only_a_compressed_copy_has_allows_nothing() {
+    let mut wrong = vec![];
+    for is_first in [false, true] {
+        for end in [".zst", ".gz"] {
+            let home = Home::new();
+            let folder = |name: &str| {
+                home.write(&format!("{name}/a"), "");
+                home.path(name).canonicalize().unwrap().display().to_string()
+            };
+            let (open, more, shut) = (folder("open"), folder("open/more"), folder("shut"));
+            home.config("[sources.t3code]\nenabled = false\n");
+            let list = home.write("list.toml", format!("folders = [\"{shut}\"]\n")).display().to_string();
+            for (path, bytes) in opencode_files(&open, SAID, is_first) {
+                let mut v: Value = serde_json::from_slice(&bytes).unwrap();
+                v.as_object_mut().unwrap().remove("directory");
+                home.write(&path, v.to_string());
+            }
+            let files = opencode_files(&open, SAID, is_first);
+            let (path, bytes) = files.iter().find(|(path, _)| path.contains("/message/")).unwrap();
+            let message = |folder: Option<&String>| {
+                let mut v: Value = serde_json::from_slice(bytes).unwrap();
+                folder.into_iter().for_each(|f| v["path"] = json!({"cwd": f}));
+                v.to_string().into_bytes()
+            };
+            for (plain, copy, is_shown) in [
+                (None, &open, false),
+                (None, &shut, false),
+                (Some(&open), &open, true),
+                (Some(&open), &more, true),
+                (Some(&open), &shut, false),
+                (Some(&shut), &open, false),
+            ] {
+                home.write(path, message(plain));
+                let copy = message(Some(copy));
+                let packed = if end == ".gz" { gzip(&copy) } else { zstd::encode_all(&copy[..], 3).unwrap() };
+                home.write(&format!("{path}{end}"), packed);
+                let all = home.json(&["lantern"]);
+                let own = &all["conversations"][0];
+                if own["ref"] != "opencode:s1" || own["folder"].as_str() != plain.map(String::as_str) {
+                    wrong.push(format!("{is_first} {end} {plain:?}: {own}"));
+                }
+                for args in [
+                    &["--exclude-file", &list][..],
+                    &["--only-under", &open],
+                    &["--strict"],
+                    &["--only-under", &open, "--strict"],
+                ] {
+                    // Strict mode alone forbids no folder. It only wants to know it.
+                    let is_shown = is_shown || args == ["--strict"] && plain.is_some();
+                    for ask in [
+                        json!({"version": 1, "search": {"queries": ["lantern"]}}),
+                        json!({"version": 1, "show": {"ref": "opencode:s1"}}),
+                    ] {
+                        let (v, _) = home.serve(args, ask.to_string().as_bytes());
+                        if v.to_string().contains(SAID) != is_shown {
+                            wrong.push(format!("{is_first} {end} {plain:?} {is_shown} {args:?} {ask}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join("\n"));
+}
+
+/// A message of OpenCode can name a second folder, or have a role that threadgrep does not
+/// know. Such a folder can hide the conversation too, and it allows nothing.
+#[test]
+fn every_folder_in_a_message_of_opencode_can_hide() {
+    let mut wrong = vec![];
+    for store in ["files", "first files", "database"] {
+        for what in ["second folder", "unknown role"] {
+            let home = Home::new();
+            let folder = |name: &str| {
+                home.write(&format!("{name}/a"), "");
+                home.path(name).canonicalize().unwrap().display().to_string()
+            };
+            let (open, more, shut) = (folder("open"), folder("open/more"), folder("shut"));
+            // The folder of the session, the first one of the message, and the one in question.
+            for (own, first, last, is_shown) in [
+                (Some(&open), None, &shut, false),
+                (Some(&open), None, &more, true),
+                (Some(&open), Some(&open), &shut, false),
+                (Some(&open), Some(&open), &more, true),
+                (None, Some(&open), &shut, false),
+                (None, Some(&open), &more, true),
+                (None, Some(&shut), &open, false),
+                (None, None, &open, false),
+            ] {
+                // Alone in its message, such a folder is the first one.
+                if what == "second folder" && first.is_none() {
+                    continue;
+                }
+                let mut files = opencode_files(&open, SAID, store == "first files");
+                let mut message: Value = serde_json::from_slice(&files[1].1).unwrap();
+                first.into_iter().for_each(|f| message["path"] = json!({"cwd": f}));
+                let mut other = message.clone();
+                (other["id"], other["role"]) = (json!("m0"), json!("narrator"));
+                other["path"] = json!({"cwd": last});
+                if what == "second folder" {
+                    message["metadata"] = json!({"assistant": {"path": {"cwd": last}}});
+                }
+                if store == "database" {
+                    let (own, part) =
+                        (own.map_or("null".into(), |f| format!("'{f}'")), String::from_utf8_lossy(&files[2].1));
+                    let mut sql = format!(
+                        "create table session(id text primary key, parent_id text, directory text, title text,
+                           time_created integer, time_updated integer, time_archived integer);
+                         create table message(id text, session_id text, time_created integer, data text);
+                         create table part(id text, message_id text, session_id text, data text);
+                         insert into session values('s1', null, {own}, 'Cart', 1, 1, null);
+                         insert into message values('m1', 's1', 2, '{message}');
+                         insert into part values('p1', 'm1', 's1', '{part}');"
+                    );
+                    if what == "unknown role" {
+                        sql += &format!("insert into message values('m0', 's1', 1, '{other}');");
+                    }
+                    files = database(&format!("{OPENCODE}/opencode.db"), &sql);
+                } else {
+                    let mut session: Value = serde_json::from_slice(&files[0].1).unwrap();
+                    session["directory"] = json!(own);
+                    files[0].1 = session.to_string().into_bytes();
+                    files[1].1 = message.to_string().into_bytes();
+                    if what == "unknown role" {
+                        files.push((files[1].0.replace("m1.json", "m0.json"), other.to_string().into_bytes()));
+                    }
+                }
+                files.iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+                let case = format!("{store}, {what}: {own:?} {first:?} {last}");
+                let found = home.json(&["lantern"]);
+                if found["conversations"][0]["folder"].as_str() != own.or(first).map(String::as_str) {
+                    wrong.push(format!("{case}: {found}"));
+                }
+                for ask in [
+                    json!({"version": 1, "search": {"queries": ["lantern"]}}),
+                    json!({"version": 1, "show": {"ref": "opencode:s1"}}),
+                ] {
+                    let (v, _) = home.serve(&["--only-under", &open], ask.to_string().as_bytes());
+                    if v.to_string().contains(SAID) != is_shown {
+                        wrong.push(format!("{case} {is_shown} {ask}"));
+                    }
+                }
+                std::fs::remove_dir_all(home.path(OPENCODE)).unwrap();
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join("\n"));
+}
+
+/// Somebody compressed the session file, or all files, and removed the plain ones or not.
+/// A row in the database without messages neither hides the conversation nor stands beside it.
+#[test]
+fn compressed_files_of_opencode_are_read_like_plain_ones() {
+    let mut wrong = vec![];
+    for is_first in [false, true] {
+        for end in [".zst", ".gz"] {
+            for what in ["session", "message", "part", "all"] {
+                for (has_plain, has_row) in [(false, false), (false, true), (true, false), (true, true)] {
+                    for text in [SAID, "a lantern for Juniper Bay"] {
+                        let home = Home::new();
+                        // The word is in the compressed files only.
+                        for ((path, bytes), (_, clean)) in opencode_files("/w/shop", text, is_first)
+                            .into_iter()
+                            .zip(opencode_files("/w/shop", SAID, is_first))
+                        {
+                            let kind = if path.contains("/part/") {
+                                "part"
+                            } else if path.contains("/message/") {
+                                "message"
+                            } else {
+                                "session"
+                            };
+                            let is_packed = what == "all" || what == kind;
+                            if is_packed {
+                                home.write(
+                                    &format!("{path}{end}"),
+                                    if end == ".gz" { gzip(&bytes) } else { zstd::encode_all(&bytes[..], 3).unwrap() },
+                                );
+                            }
+                            if !is_packed || has_plain {
+                                home.write(&path, clean);
+                            }
+                        }
+                        if has_row {
+                            let sql =
+                                "create table session(id text primary key, parent_id text, directory text, title text,
+                                         time_created integer, time_updated integer, time_archived integer);
+                                       create table message(id text, session_id text, time_created integer, data text);
+                                       create table part(id text, message_id text, session_id text, data text);
+                                       insert into session values('s1', null, '/w/shop', 'Cart', 1, 1, null);";
+                            let (path, bytes) = &database(&format!("{OPENCODE}/opencode.db"), sql)[0];
+                            home.write(path, bytes);
+                        }
+                        let word =
+                            home.write("word.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+                        let has_word = text != SAID && matches!(what, "part" | "all");
+                        for (flags, is_shown) in [(&[][..], true), (&["--exclude-file", &word], !has_word)] {
+                            for query in ["lantern", "cart"] {
+                                let ask = json!({"version": 1, "search": {"queries": [query]}}).to_string();
+                                let v = home.serve(flags, ask.as_bytes()).0;
+                                let all = v["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{v:#}"));
+                                // The title is no text, so not every tool finds it.
+                                let is_right = if query == "lantern" {
+                                    all.len() == usize::from(is_shown)
+                                } else {
+                                    all.len() <= usize::from(is_shown)
+                                };
+                                if !is_right {
+                                    wrong.push(format!(
+                                        "{is_first} {end} {what} plain {has_plain} row {has_row} {text}, {flags:?}: {}",
+                                        all.len()
+                                    ));
+                                }
+                            }
+                            let show = json!({"version": 1, "show": {"ref": "opencode:s1"}}).to_string();
+                            let v = home.serve(flags, show.as_bytes()).0.to_string();
+                            if v.matches("a lantern").count() != usize::from(is_shown)
+                                || has_plain && v.contains("Juniper")
+                            {
+                                wrong.push(format!("show {is_first} {end} {what} plain {has_plain} row {has_row} {text}, {flags:?}: {v}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join("\n"));
 }

@@ -26,7 +26,7 @@ If you only search on your own computer, or let nobody else use `serve`, the lea
 - `serve --no-subagents` never answers about subagents and runs without a person.
 - `patterns` in the exclusion list: regular expressions beside words.
 - [Packed conversations](https://github.com/GeiserX/threadgrep/blob/v0.2.0/docs/archives.md#packed-conversations): an archive folder can hold a `.tar.gz` for each conversation of Claude Code, Codex and Pi, with the files beside its transcript.
-- A transcript that somebody compressed with zstd or gzip is found in the folder of its tool, for every tool that writes `.jsonl` or `.json` files except OpenCode. Until now this worked only for Codex with zstd. The command that continues the conversation says how to unpack the file first. 0.1.0 does not know that, and shows the command alone when it asks a newer computer.
+- A transcript that somebody compressed with zstd or gzip is found in the folder of its tool, for every tool that writes `.jsonl` or `.json` files. Until now this worked only for Codex with zstd. The command that continues the conversation says how to unpack the file first. For OpenCode it says this only for the session file, and not for a compressed file with a message or a part. 0.1.0 does not know that, and shows the command alone when it asks a newer computer.
 - A caller can send an exclusion list with one request, when `serve` runs with `--allow-caller-rules`. `rules` under `[[hosts]]` names the file. The list only hides more, and the serving side does not store it. See [the security page](https://github.com/GeiserX/threadgrep/blob/v0.2.0/docs/security.md#rules-that-come-with-a-request).
 - `serve.cache` names a folder where `serve` remembers which transcripts belong together, so that it reads only new and changed ones. It is off by default.
 - A deleted worktree of T3 Code can count as part of its project. It must have been in the worktree folder of T3 Code, and the records there must prove which project it was. `serve.worktrees` names further folders.
@@ -45,9 +45,18 @@ If you only search on your own computer, or let nobody else use `serve`, the lea
 - With `hidden_text = false`, a word that is only in tool text hides a conversation only from a caller who gets hidden messages.
 - Settings of Pi and Qwen Code that cannot be read are reported. Comments in them are allowed, and a compressed copy counts too. The same goes for a compressed list of projects of Crush.
 - A folder that is reached by a link and also in the usual way is read for both. Until now, some of its conversations could be missing. A circle of links no longer makes `serve` slow.
+- `--include-hidden` finds a reminder that a tool put into a typed message. A typed message that begins with `<system-reminder>`, without the closing tag, is no longer hidden.
 - A pipe with the name of a transcript is reported. Until now it was skipped without a word.
 - A session of Cline that continues an old task shows the messages from before, also when the folder of that task is there but empty.
 - A search in a large T3 Code database reads several threads at the same time.
+- A root such as `~//data`, or one that starts with a pattern, such as `chat-*`, is searched.
+- `show` finds a session of Pi whose file name has another id than the session in it.
+- An escape such as `\ud83d` that somebody typed in Aider is shown as it is.
+- Messages of Goose from the same second are shown in the right order.
+- A pipe with the name of a list, such as `session_index.jsonl` of Codex, no longer blocks a search.
+- The excerpt of a long message shows the match when the word there is misspelled or crosses an inner border of the text. A hit always has an excerpt, also with `user_boost = 0.0`.
+- `--since` and `--until` refuse an impossible time zone such as `+00:99`.
+- A wording without a letter or digit is a usage error with `--host` too, and ends with 2. The time limit of a computer also holds when its connection stays open after the answer.
 
 #### Leaks of `serve` in 0.1.0
 
@@ -70,6 +79,8 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - When a link and the usual path both led to a folder, it was sometimes read in only one of the two ways. A word in a conversation that only the other way finds was not seen, so a copy of that conversation stayed visible.
 - An older copy of a conversation of OpenCode 2 stayed visible after the conversation was archived or moved to another folder, although `--no-archive` or `--only-under` hides the newer copy.
 - A session of OpenCode that was archived or moved to another folder came back from its older JSON files, although `--no-archive` or `--only-under` hides it, when the database did not have its messages.
+- A subagent of OpenCode was returned to a caller who did not ask for subagents, when only the database knew that it is one, and its messages were only in the older JSON files.
+- A second folder in one message of OpenCode was not checked, and neither was the folder of a message whose role threadgrep did not know.
 - What a list or a database says that many conversations share was not checked, except for a few fields. This was so for the lists of Cline, Codex and Continue, and for the sidebar of Zed. A title there was not checked either in Zed.
 - A session of Cline that continues an old task was judged without the folder of that task.
 - A subagent of Cline without the usual header counted as a conversation of its own, and stayed visible when its session was hidden.

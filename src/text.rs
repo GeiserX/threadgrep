@@ -292,6 +292,20 @@ impl Finder {
         self.next(low, 0).map(|(at, _)| at)
     }
 
+    /// The place of the term in a text that is not normalized, when it goes over this border.
+    fn over(&self, text: &str, border: usize, fold: bool) -> Option<std::ops::Range<usize>> {
+        // A letter can have its marks after it, each as a character.
+        let most = self.term.chars().count() * 4;
+        let ends = || text[border..].char_indices().take(most).map(|(i, c)| border + i + c.len_utf8());
+        let far = ends().last()?;
+        let mut starts = text[..border].char_indices().rev().take(most).map(|(i, _)| i);
+        let start = starts.find(|i| normalize(&text[*i..far], fold).starts_with(&self.term))?;
+        // A term that ends before the border does not go over it.
+        let ends_before = normalize(&text[start..border], fold).starts_with(&self.term);
+        let end = ends().find(|end| normalize(&text[start..*end], fold).starts_with(&self.term));
+        end.filter(|_| !ends_before).map(|end| start..end)
+    }
+
     /// Whether the text has the term as written, or else only another form.
     pub fn seen(&self, low: &str) -> Option<Seen> {
         let mut from = 0;
@@ -386,7 +400,7 @@ const WINDOW: usize = 200;
 /// The part of a message where most of the terms are close together, on one
 /// line and without control characters.
 pub fn snippet(text: &str, finders: &[&Finder], slips: Option<&Slips>, fold: bool, shown: usize) -> String {
-    let piece = best_piece(text, finders, fold);
+    let piece = best_piece(text, finders, slips, fold);
     let cut = piece.as_ptr() != text.as_ptr();
     let flat = compose(&clean_line(piece)).into_owned();
     // Normalizing can change the length, so every byte remembers its character.
@@ -422,22 +436,51 @@ pub fn snippet(text: &str, finders: &[&Finder], slips: Option<&Slips>, fold: boo
 
 /// A message can be a pasted log of many megabytes. Only the piece with the
 /// most terms is worth the work of finding the exact place.
-fn best_piece<'a>(text: &'a str, finders: &[&Finder], fold: bool) -> &'a str {
+fn best_piece<'a>(text: &'a str, finders: &[&Finder], slips: Option<&Slips>, fold: bool) -> &'a str {
     const PIECE: usize = 32 << 10;
+    // The pieces overlap, so that a word on a border is whole in one of them.
+    const MORE: usize = 1 << 10;
     if text.len() <= PIECE * 2 {
         return text;
     }
     let mut best = (0, text);
     let mut rest = text;
     while !rest.is_empty() {
-        let (piece, after) = rest.split_at(rest.floor_char_boundary(PIECE.min(rest.len())));
-        rest = after;
+        let start = text.len() - rest.len();
+        let end = start + rest.floor_char_boundary(PIECE + MORE);
+        rest = &rest[rest.floor_char_boundary(PIECE)..];
+        // A word that a border cuts is not the whole word. A longer run has no spaces, and a
+        // term can be anywhere in it.
+        let cut = |word: Option<usize>| word.filter(|len| *len < MORE).unwrap_or(0);
+        let is_inside = |at: usize| {
+            text[..at].chars().next_back().is_some_and(word_char) && text[at..].chars().next().is_some_and(word_char)
+        };
+        let piece = &text[start..end];
+        let mut first = cut(piece.find(|c| !word_char(c)).filter(|_| is_inside(start)));
+        let last =
+            cut(piece.char_indices().rfind(|(_, c)| !word_char(*c)).map(|(i, c)| piece.len() - i - c.len_utf8()));
+        let mut stop = piece.len() - if is_inside(end) { last } else { 0 };
+        // The other piece has the whole word, but not always the rest of a term such as "x/cat".
+        // An accent that is stored as its own character ends a word here too.
+        for finder in finders.iter().filter(|f| !f.whole) {
+            if first > 0 {
+                first = finder.over(piece, first, fold).map_or(first, |term| term.start);
+            }
+            if stop < piece.len() {
+                stop = finder.over(piece, stop, fold).map_or(stop, |term| term.end);
+            }
+        }
+        let piece = &piece[first..stop];
         let low = normalize(piece, fold);
-        let found = finders.iter().filter(|f| f.find(&low).is_some()).count();
+        // A misspelled word counts only where nothing else is found.
+        let mut found = 2 * finders.iter().filter(|f| f.find(&low).is_some()).count();
+        if let Some(slips) = slips.filter(|_| found == 0 && best.0 == 0) {
+            slips.scan(&low, |_, _| found = 1);
+        }
         if found > best.0 || best.1.len() == text.len() {
             best = (found, piece);
         }
-        if found == finders.len() {
+        if found == 2 * finders.len() {
             break;
         }
     }
@@ -669,6 +712,58 @@ mod tests {
     }
 
     #[test]
+    fn a_word_that_a_border_cuts_is_not_the_end_of_a_word() {
+        let cat = Finder::new("cat", 4, true);
+        let shown = |text: &str| snippet(text, &[&cat], None, true, 60);
+        let tail = format!(" {}cat yes {}", "z ".repeat(20_000), "y ".repeat(20_000));
+        for at in (32_745..32_785).chain(33_770..33_810) {
+            // The word ends after the border of a piece, or begins before it.
+            for word in ["catfish", "tomcat", "tomcatfish"] {
+                for fill in ["x", "x "] {
+                    let mut text = fill.repeat(at / fill.len() - 1);
+                    text = format!("{text} {word}{tail}");
+                    assert!(shown(&text).contains("cat yes"), "{word} at {at}: {}", shown(&text));
+                }
+            }
+        }
+        // A term inside a long run without spaces is still found.
+        let run = "\u{4e2d}".repeat(9_000);
+        let text = format!("{}{run}lantern{run} {}", "x ".repeat(1_000), "y ".repeat(20_000));
+        let shown = snippet(&text, &[&Finder::new("lantern", 4, true)], None, true, 60);
+        assert!(shown.contains("lantern"), "{shown}");
+    }
+
+    #[test]
+    fn a_joined_term_on_a_border_is_shown() {
+        const PIECE: usize = 32 << 10;
+        let tail = " y".repeat(20_000);
+        for (term, before, after) in [
+            ("x/cat", "x", "/cat"),
+            ("cat/x", "cat/", "x"),
+            ("\u{e9}t\u{e9}/cat", "\u{e9}t\u{e9}", "/cat"),
+            ("\u{e9}lan", "e", "\u{301}lan"),
+        ] {
+            let finder = Finder::new(&normalize(term, true), 4, true);
+            for run in [900, 1_020, 1_021, 1_022, 1_023, 1_024, 3_000] {
+                for at in (PIECE - 10..PIECE + 10).chain(PIECE + 1_014..PIECE + 1_034).step_by(2) {
+                    let letters = "x".repeat(run);
+                    // The run without spaces is before the term, or after it, and one of its ends is on the border.
+                    let word = if term == "cat/x" {
+                        format!("{before}{after}{letters}")
+                    } else {
+                        format!("{letters}{before}{after}")
+                    };
+                    for from in [at, at.saturating_sub(word.len())] {
+                        let text = format!("{} {word}{tail}", " z".repeat(from / 2));
+                        let shown = snippet(&text, &[&finder], None, true, 1_200);
+                        assert!(shown.contains(term), "{term} {run} {at}: {}", shorten(&shown, 80));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn clean_removes_what_a_terminal_would_obey() {
         assert_eq!(clean("a\u{1b}[31mred\u{1b}[0m b"), "ared b");
         assert_eq!(clean("a\u{1b}]0;title\u{7}b"), "ab");
@@ -684,6 +779,21 @@ mod tests {
         assert_eq!(shell_quote("a-b_c.1"), "a-b_c.1");
         assert_eq!(shell_quote("it's $(x)"), "'it'\\''s $(x)'");
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn the_match_in_a_long_message_is_shown() {
+        const PIECE: usize = 32 << 10;
+        let slips = Slips::new(&["lantern".into()], &Scoring::default());
+        let finder = Finder::new("lantern", 4, true);
+        let shown = |text: &str| snippet(text, &[&finder], Some(&slips), true, 260);
+        let misspelled = format!("{} a lantren here {}", "word ".repeat(20_000), "word ".repeat(20_000));
+        assert!(shown(&misspelled).contains("lantren"), "{}", shown(&misspelled));
+        // The word begins in one piece and ends in the next one.
+        for word in ["lantern", "lantren"] {
+            let border = format!("{} {word} here {}", "w".repeat(PIECE - 4), "word ".repeat(20_000));
+            assert!(shown(&border).contains(word), "{}", shown(&border));
+        }
     }
 
     proptest! {
@@ -706,6 +816,8 @@ mod tests {
 
         #[test]
         fn snippets_never_panic_and_stay_short(s in any::<String>(), q in "\\PC{1,8}") {
+            // Such as a lone accent. `terms` gives no empty one.
+            prop_assume!(!normalize(&q, true).is_empty());
             let finder = Finder::new(&normalize(&q, true), 4, true);
             let slips = Slips::new(&["abcde".into()], &Scoring::default());
             prop_assert!(snippet(&s, &[&finder], Some(&slips), true, 80).chars().count() <= 82);

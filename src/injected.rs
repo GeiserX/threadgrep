@@ -71,6 +71,10 @@ fn tag_name(text: &str) -> Option<&str> {
 pub fn is_injected(text: &str) -> bool {
     let text = text.trim_start();
     if let Some(name) = tag_name(text) {
+        // Without its end, the tag is something the person wrote about.
+        if name == "system-reminder" && !text.contains(CLOSE) {
+            return false;
+        }
         // These two are also names in other people's XML.
         return TAGS.contains(&name)
             || text.starts_with("<permissions instructions>")
@@ -87,47 +91,77 @@ pub fn is_injected(text: &str) -> bool {
         })
 }
 
-fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
-    let start = text.find(open)? + open.len();
-    let end = text[start..].find(close)? + start;
-    Some(text[start..end].trim())
+/// A command that the person typed, and the text around it.
+fn command(text: &str) -> Option<(String, String)> {
+    let start = text.trim_start();
+    let between = |open: &str, close: &str| {
+        let from = start.find(open)? + open.len();
+        Some(from..from + start[from..].find(close)?)
+    };
+    let is_slash = start.starts_with("<command-name>") || start.starts_with("<command-message>");
+    let mut own: Vec<_> = if is_slash && start.contains("</command-name>") {
+        let name = between("<command-name>", "</command-name>");
+        match (name, between("<command-args>", "</command-args>")) {
+            // One is inside the other, so they are one text.
+            (Some(n), Some(a)) if n.start < a.end && a.start < n.end => {
+                let both = n.start.min(a.start)..n.end.max(a.end);
+                vec![both]
+            }
+            (name, args) => name.into_iter().chain(args).collect(),
+        }
+    } else if start.starts_with("<bash-input>") {
+        vec![between("<bash-input>", "</bash-input>")?]
+    } else {
+        return None;
+    };
+    let line: Vec<&str> = own.iter().map(|at| start[at.clone()].trim()).collect();
+    let line = line.join(" ").trim().to_owned();
+    own.sort_by_key(|at| at.start);
+    let (mut rest, mut after) = (String::new(), 0);
+    for at in own {
+        rest.push_str(start.get(after..at.start).unwrap_or(""));
+        after = after.max(at.end);
+    }
+    rest.push_str(&start[after..]);
+    Some((line, rest))
 }
 
 /// What the person typed in a user message, or `None` when a tool wrote it all.
 /// Reminder blocks inside a typed message are cut out, and a slash command is
 /// reduced to its name and arguments.
 pub fn typed(text: &str) -> Option<Cow<'_, str>> {
-    let start = text.trim_start();
-    if (start.starts_with("<command-name>") || start.starts_with("<command-message>"))
-        && start.contains("</command-name>")
-    {
-        let name = between(start, "<command-name>", "</command-name>").unwrap_or("");
-        let args = between(start, "<command-args>", "</command-args>").unwrap_or("");
-        let line = format!("{name} {args}").trim().to_owned();
+    if let Some((line, _)) = command(text) {
         return (!line.is_empty()).then_some(Cow::Owned(line));
     }
-    if let Some(command) = between(start, "<bash-input>", "</bash-input>")
-        && start.starts_with("<bash-input>")
-    {
-        return Some(Cow::Owned(command.to_owned()));
-    }
-    const OPEN: &str = "<system-reminder>";
-    const CLOSE: &str = "</system-reminder>";
-    let text = if text.contains(OPEN) {
-        let mut out = String::with_capacity(text.len());
-        let mut rest = text;
-        while let Some(at) = rest.find(OPEN) {
-            // Without its end, the tag is something the person wrote about.
-            let Some(end) = rest[at..].find(CLOSE) else { break };
-            out.push_str(&rest[..at]);
-            rest = &rest[at + end + CLOSE.len()..];
-        }
-        out.push_str(rest);
-        Cow::Owned(out)
-    } else {
-        Cow::Borrowed(text)
-    };
+    let text = if text.contains(OPEN) { Cow::Owned(reminders(text).0) } else { Cow::Borrowed(text) };
     (!text.trim().is_empty() && !is_injected(&text)).then_some(text)
+}
+
+/// The reminder blocks that [`typed`] cuts out of what a person typed. Empty when there
+/// are none.
+pub fn added(text: &str) -> String {
+    if !text.contains(OPEN) {
+        return String::new();
+    }
+    reminders(&command(text).map_or_else(|| text.to_owned(), |(_, rest)| rest)).1
+}
+
+const OPEN: &str = "<system-reminder>";
+const CLOSE: &str = "</system-reminder>";
+
+/// The text without its reminder blocks, and these blocks.
+fn reminders(text: &str) -> (String, String) {
+    let (mut own, mut added) = (String::with_capacity(text.len()), String::new());
+    let mut rest = text;
+    while let Some(at) = rest.find(OPEN) {
+        // Without its end, the tag is something the person wrote about.
+        let Some(end) = rest[at..].find(CLOSE).map(|end| at + end + CLOSE.len()) else { break };
+        own.push_str(&rest[..at]);
+        added.push_str(&rest[at..end]);
+        rest = &rest[end..];
+    }
+    own.push_str(rest);
+    (own, added)
 }
 
 #[cfg(test)]
@@ -155,6 +189,7 @@ mod tests {
     fn what_a_person_wrote_stays() {
         for text in [
             "why does <system-reminder> show up",
+            "<system-reminder> why this lantern?",
             "<div>centre this</div>",
             "[T3 Code] is slow today",
             "[T3 Code: a title] fix this",
@@ -167,7 +202,10 @@ mod tests {
         ] {
             assert_eq!(typed(text).as_deref(), Some(text));
         }
-        assert_eq!(typed("a<system-reminder>x</system-reminder>b").as_deref(), Some("ab"));
+        let mixed = "a<system-reminder>x</system-reminder>b<system-reminder>y</system-reminder><system-reminder>";
+        assert_eq!(typed(mixed).as_deref(), Some("ab<system-reminder>"));
+        assert_eq!(added(mixed), "<system-reminder>x</system-reminder><system-reminder>y</system-reminder>");
+        assert_eq!(added("a<system-reminder>x"), "");
         assert_eq!(
             typed("<command-message>go</command-message>\n<command-name>/go</command-name>\n<command-args>fast</command-args>").as_deref(),
             Some("/go fast")
@@ -175,10 +213,68 @@ mod tests {
         assert_eq!(typed("<bash-input>ls -l</bash-input>").as_deref(), Some("ls -l"));
     }
 
+    #[test]
+    fn a_reminder_that_stays_in_a_command_is_not_added_to_it() {
+        const NOTE: &str = "<system-reminder>x</system-reminder>";
+        for (text, line, more) in [
+            (format!("<bash-input>echo '{NOTE}'</bash-input>"), format!("echo '{NOTE}'"), ""),
+            (format!("<bash-input>ls</bash-input>{NOTE}"), "ls".into(), NOTE),
+            (format!("<bash-input>echo {NOTE}</bash-input>{NOTE}"), format!("echo {NOTE}"), NOTE),
+            (
+                format!("<command-name>/go</command-name>\n<command-args>why {NOTE}</command-args>"),
+                format!("/go why {NOTE}"),
+                "",
+            ),
+            (
+                format!(
+                    "<command-message>{NOTE}</command-message><command-name>/go</command-name><command-args>a</command-args>"
+                ),
+                "/go a".into(),
+                NOTE,
+            ),
+            (format!("<command-name>/go</command-name>{NOTE}"), "/go".into(), NOTE),
+            // The arguments can come first.
+            (
+                format!(
+                    "<command-message>go</command-message><command-args>{NOTE}</command-args>{NOTE}<command-name>/go</command-name>"
+                ),
+                format!("/go {NOTE}"),
+                NOTE,
+            ),
+            // The arguments inside the name, the name inside the arguments, and
+            // the two overlapping: all of the text stays, once.
+            (
+                format!("<command-name>/go <command-args>a {NOTE}</command-args> b</command-name>"),
+                format!("/go <command-args>a {NOTE}</command-args> b"),
+                "",
+            ),
+            (
+                format!(
+                    "<command-message>go</command-message><command-args>a <command-name>/go</command-name> {NOTE} b</command-args>"
+                ),
+                format!("a <command-name>/go</command-name> {NOTE} b"),
+                "",
+            ),
+            (
+                "<command-name><command-args></system-reminder></command-name></command-args>".into(),
+                "<command-args></system-reminder></command-name>".into(),
+                "",
+            ),
+        ] {
+            assert_eq!((typed(&text).as_deref(), added(&text).as_str()), (Some(line.as_str()), more), "{text}");
+        }
+    }
+
     proptest! {
         #[test]
-        fn never_panics(s in "(<|>|/|system-reminder|command-name|command-args|[a-zé \\]\\[]|\\[T3 Code: ){0,30}") {
+        fn never_panics(s in "(<|>|/|system-reminder|<system-reminder>|</system-reminder>|<bash-input>|</bash-input>|<command-name>|</command-name>|<command-args>|</command-args>|command-name|command-args|[a-zé \\]\\[]|\\[T3 Code: ){0,30}") {
             let _ = typed(&s);
+            // Nothing comes out twice. Each reminder tag has one "y" and the other tags have none.
+            // A count of whole tags would be wrong: a cut can join two pieces to a new tag.
+            if let Some(typed) = typed(&s) {
+                let count = |text: &str| text.matches('y').count();
+                prop_assert!(count(&typed) + count(&added(&s)) <= count(&s));
+            }
         }
     }
 }

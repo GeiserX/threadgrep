@@ -609,6 +609,122 @@ fn a_compressed_file_of_a_custom_source_can_have_other_conversations() {
     }
 }
 
+/// With an id in each record, each conversation has one state: the plain file, or else the
+/// copy that was compressed last. What only an older state says is not found, and hides.
+#[test]
+fn an_older_state_of_a_conversation_of_a_custom_source_is_not_found() {
+    let said = |id: &str, text: &str| json!({"id": id, "who": "me", "text": text});
+    let old = lines(&[said("a", "a kettle"), said("b", "a kettle"), said("c", "a kettle")]);
+    let new = lines(&[said("a", "a teapot"), said("b", "a teapot and a kettle")]);
+    let word = "[[terms]]\nwords = [\"kettle\"]\n";
+    let messages = "[[terms]]\nwords = [\"kettle\"]\nhide = \"messages\"\n";
+    for (newer, older, more) in [
+        ("", ".gz", ""),
+        ("", ".zst", ""),
+        (".gz", ".zst", ""),
+        (".zst", ".gz", ""),
+        ("", ".gz", "files = [\"*.jsonl\", \"*.gz\"]\n"),
+        // The newer file is not read, so the other one is the only state.
+        (".zst", ".gz", "exclude_files = [\"*.jsonl.zst\"]\n"),
+        ("", ".gz", "files = [\"*.jsonl.gz\"]\n"),
+    ] {
+        let home = Home::new();
+        home.config(&format!(
+            "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nroles = {{ user = [\"me\"] }}\nfields = {{ id = \"id\", role = \"who\", text = \"text\" }}\n{more}"
+        ));
+        let write = |end: &str, text: &str| {
+            let packed = match end {
+                ".gz" => gzip(text.as_bytes()),
+                ".zst" => zstd::encode_all(text.as_bytes(), 3).unwrap(),
+                _ => text.as_bytes().to_vec(),
+            };
+            home.write(&format!("notes/talk.jsonl{end}"), packed)
+        };
+        let file = std::fs::File::options().append(true).open(write(older, &old)).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+        write(newer, &new);
+        let refs = |word: &str| -> Vec<String> {
+            let v = home.json(&[word]);
+            let mut all: Vec<String> =
+                v["conversations"].as_array().unwrap().iter().map(|c| c["ref"].as_str().unwrap().to_owned()).collect();
+            all.sort();
+            all
+        };
+        let is_alone = more.contains("exclude") || more.contains("[\"*.jsonl.gz\"]");
+        let all: &[&str] = if is_alone { &["notes:a", "notes:b", "notes:c"] } else { &["notes:b", "notes:c"] };
+        assert_eq!(refs("kettle"), all, "{newer:?} {older:?} {more}");
+        if !is_alone {
+            assert_eq!(refs("teapot"), ["notes:a", "notes:b"], "{newer:?} {older:?} {more}");
+            for rules in [word, messages] {
+                home.write("list.toml", rules);
+                let list = home.path("list.toml").display().to_string();
+                let ask = json!({"version": 1, "search": {"queries": ["teapot"]}}).to_string();
+                let (v, _) = home.serve(&["--exclude-file", &list], ask.as_bytes());
+                assert_eq!(v["search"]["conversations"], json!([]), "{newer:?} {older:?} {more} {rules}: {v:#}");
+            }
+        }
+    }
+}
+
+/// An archive folder can read other files than the source. A newer copy that it does not read
+/// takes nothing away.
+#[test]
+fn a_copy_that_an_archive_does_not_read_takes_nothing_from_it() {
+    let said = |id: &str| json!({"id": id, "who": "me", "text": "a kettle"});
+    for (own, files, all) in [
+        ("", "files = [\"*.jsonl.gz\"]\n", &["notes:a", "notes:b"][..]),
+        ("", "files = [\"*.jsonl\", \"*.jsonl.gz\"]\n", &["notes:b"]),
+        ("", "", &["notes:b"]),
+        // The source itself reads only the compressed files, and the archive both.
+        ("files = [\"*.jsonl.gz\"]\n", "files = [\"*.jsonl*\"]\n", &["notes:b"]),
+    ] {
+        let home = Home::new();
+        home.config(&format!(
+            "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nroles = {{ user = [\"me\"] }}\nfields = {{ id = \"id\", role = \"who\", text = \"text\" }}\n{own}[[archives]]\npath = \"~/old\"\nsource = \"notes\"\n{files}"
+        ));
+        home.write("notes/other.txt", "");
+        home.write("old/f.jsonl.gz", gzip(lines(&[said("a"), said("b")]).as_bytes()));
+        // The newer state of the first one has another text.
+        home.write("old/f.jsonl", lines(&[json!({"id": "a", "who": "me", "text": "a teapot"})]));
+        let v = home.json(&["kettle"]);
+        let mut found: Vec<&str> =
+            v["conversations"].as_array().unwrap().iter().map(|c| c["ref"].as_str().unwrap()).collect();
+        found.sort();
+        assert_eq!(found, all, "{own}{files}: {v:#}");
+    }
+}
+
+/// A link leads to a compressed file in another folder. The newer copy there counts only when
+/// the source reads it too.
+#[test]
+fn a_copy_beside_the_target_of_a_link_counts_only_when_it_is_read() {
+    use std::os::unix::fs::symlink;
+    let said = |id: &str, text: &str| json!({"id": id, "who": "me", "text": text});
+    for (what, links, all) in [
+        ("only the compressed file", &["f.jsonl.gz"][..], &["notes:a", "notes:b"][..]),
+        ("both files", &["f.jsonl.gz", "f.jsonl"], &["notes:b"]),
+        ("the folder", &["."], &["notes:b"]),
+    ] {
+        let home = Home::new();
+        home.config(
+            "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nroles = { user = [\"me\"] }\nfields = { id = \"id\", role = \"who\", text = \"text\" }\n",
+        );
+        home.write("notes/other.txt", "");
+        home.write("place/f.jsonl.gz", gzip(lines(&[said("a", "a kettle"), said("b", "a kettle")]).as_bytes()));
+        // The newer state of the first one has another text.
+        home.write("place/f.jsonl", lines(&[said("a", "a teapot")]));
+        for name in links {
+            let link = if *name == "." { "notes/all" } else { &format!("notes/{name}") };
+            symlink(home.path("place").join(name), home.path(link)).unwrap();
+        }
+        let v = home.json(&["kettle"]);
+        let mut found: Vec<&str> =
+            v["conversations"].as_array().unwrap().iter().map(|c| c["ref"].as_str().unwrap()).collect();
+        found.sort();
+        assert_eq!(found, all, "{what}: {v:#}");
+    }
+}
+
 /// The command must name the file that was found.
 #[test]
 fn two_spaces_in_a_path_stay_in_the_command() {
@@ -621,4 +737,73 @@ fn two_spaces_in_a_path_stay_in_the_command() {
         let command = format!("gzip -dk -- '{}' && cd '/w/my  shop'", file.canonicalize().unwrap().display());
         assert!(run.out.contains(&command), "{args:?}: {}", run.out);
     }
+}
+
+/// A tool puts a reminder into what the person typed. The two are told apart in every tool,
+/// and hidden text has the reminder. Without its end, the tag is the person's own text.
+#[test]
+fn a_reminder_inside_a_typed_message_is_hidden_text() {
+    const MIXED: &str = "a cart<system-reminder>a lantern</system-reminder>";
+    const OPEN: &str = "<system-reminder> why this lantern?";
+    let mut wrong = Vec::new();
+    let mut judge = |home: &Home, name: &str, text: &str, has_reminders: bool| {
+        let (plain, all) = (home.run(&["lantern"]).out, home.run(&["--include-hidden", "lantern"]).out);
+        let (plain, all) = (plain.contains("lantern"), all.contains("a lantern"));
+        let good = if text == OPEN { plain } else { !plain && all == has_reminders };
+        if !good || !home.run(&["cart"]).out.contains("a cart") && text != OPEN {
+            wrong.push(format!("{name} {text}: {plain} {all}"));
+        }
+    };
+    for text in [MIXED, OPEN] {
+        for tool in TOOLS {
+            let home = Home::new();
+            home.write(tool.path, (tool.text)(text));
+            // These lists have only what a person typed.
+            judge(&home, tool.path, text, !tool.path.ends_with("logs.json"));
+        }
+        let home = Home::new();
+        home.config("[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nroles = { user = [\"me\"] }\nfields = { role = \"who\", text = \"text\" }\n");
+        home.write("notes/a.jsonl", lines(&[json!({"who": "me", "text": text})]));
+        judge(&home, "custom", text, true);
+
+        let home = Home::new();
+        let db = rusqlite::Connection::open(home.write(".local/share/crush/crush.db", "")).unwrap();
+        db.execute_batch(
+            "create table sessions(id text, parent_session_id text, title text, summary_message_id text);
+             create table messages(id text, session_id text, role text, parts text, created_at integer);
+             insert into sessions values('s1', null, 'Cart', null);",
+        )
+        .unwrap();
+        let parts = json!([{"type": "text", "data": {"text": text}}]).to_string();
+        db.execute("insert into messages values('m1', 's1', 'user', ?1, 1893578400)", [parts]).unwrap();
+        judge(&home, "crush", text, true);
+
+        let home = Home::new();
+        let at = ".local/share/opencode/storage";
+        home.write(
+            &format!("{at}/session/p/s1.json"),
+            json!({"id": "s1", "directory": "/w", "title": "x"}).to_string(),
+        );
+        home.write(&format!("{at}/message/s1/m1.json"), json!({"id": "m1", "role": "user"}).to_string());
+        home.write(&format!("{at}/part/m1/p1.json"), json!({"id": "p1", "type": "text", "text": text}).to_string());
+        judge(&home, "opencode", text, true);
+
+        let home = Home::new();
+        let thread = json!({"title": "x", "messages": [{"User": {"id": "u1", "content": [{"Text": text}]}}],
+            "updated_at": "2030-01-02T10:00:00Z", "version": "0.3.0"});
+        let file = home.write(".local/share/zed/threads/threads.db", "");
+        let db = rusqlite::Connection::open(file).unwrap();
+        db.execute_batch(
+            "create table threads(id text primary key, summary text not null, updated_at text not null,
+               data_type text not null, data blob not null);",
+        )
+        .unwrap();
+        db.execute(
+            "insert into threads values('z1', 'x', '2030-01-02T10:00:00+00:00', 'json', ?1)",
+            [thread.to_string()],
+        )
+        .unwrap();
+        judge(&home, "zed", text, true);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

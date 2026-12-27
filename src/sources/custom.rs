@@ -1,7 +1,7 @@
 //! A source that exists only in the config: JSON lines with field paths, or a
 //! SQLite database with one read-only query.
 
-use super::{Adapter, Ask, Unit, records_of_many, stem};
+use super::{Adapter, Ask, Unit, copies, is_compressed, plain, records_of_many, stem};
 use crate::config::{Custom, Kind};
 use crate::context::{Ctx, Env};
 use crate::db;
@@ -10,8 +10,8 @@ use crate::injected;
 use crate::json;
 use crate::model::{Conversation, Message, Role};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 pub struct CustomSource {
     id: String,
@@ -104,17 +104,22 @@ impl CustomSource {
         Self { id: id.to_owned(), config: config.clone() }
     }
 
-    fn message(&self, key: String, when: Option<i64>, role: &str, text: String) -> Message {
+    /// The message, and after it what a tool put into the person's text.
+    fn messages(&self, key: String, when: Option<i64>, role: &str, text: String) -> Vec<Message> {
         let has = |names: &[String]| names.iter().any(|n| n == role);
+        let hidden = |text: String| Message::new(&key, when, Role::System, text).hidden();
         if has(&self.config.roles.user) {
             match injected::typed(&text) {
-                Some(typed) => Message::new(key, when, Role::User, typed),
-                None => Message::new(key, when, Role::System, text).hidden(),
+                Some(typed) => {
+                    let added = Some(injected::added(&text)).filter(|t| !t.is_empty());
+                    [Message::new(&key, when, Role::User, typed)].into_iter().chain(added.map(hidden)).collect()
+                }
+                None => vec![hidden(text)],
             }
         } else if has(&self.config.roles.assistant) {
-            Message::new(key, when, Role::Assistant, text)
+            vec![Message::new(key, when, Role::Assistant, text)]
         } else {
-            Message::new(key, when, Role::System, text).hidden()
+            vec![hidden(text)]
         }
     }
 
@@ -146,7 +151,7 @@ impl CustomSource {
                     return Some(());
                 };
                 let when = f.time.as_ref().and_then(|p| json::value_time(at(&v, p).first().copied()));
-                c.messages.push(self.message(number.to_string(), when, &role, text));
+                c.messages.extend(self.messages(number.to_string(), when, &role, text));
             }
             Some(())
         });
@@ -155,7 +160,31 @@ impl CustomSource {
             // A line that cannot be read does not say to which one it belongs.
             ctx.lose_source(&self.id);
         }
-        all.list.into_iter().for_each(sink);
+        let newer = self.in_newer_copies(unit, ctx);
+        for mut c in all.list {
+            c.gone = newer.contains(&c.id);
+            if !c.gone || !ctx.may_skip_copies() {
+                sink(c);
+            }
+        }
+    }
+
+    /// The conversations that a newer copy of a compressed file has: the plain file, or one
+    /// that was compressed later. It counts only when the source reads it too. A file with one
+    /// conversation has no need of this.
+    fn in_newer_copies(&self, unit: &Unit, ctx: &Ctx) -> HashSet<String> {
+        let mut out = HashSet::new();
+        if !self.looks_beside() || !is_compressed(&unit.path) {
+            return out;
+        }
+        let is_read = |path: &Path| path.canonicalize().is_ok_and(|p| p.is_file() && unit.listed.contains(&p));
+        let rank = |path: &Path| (!is_compressed(path), path.metadata().and_then(|m| m.modified()).ok());
+        for path in copies(&plain(&unit.path)) {
+            if path != unit.path && is_read(&path) && (rank(&path), &path) > (rank(&unit.path), &unit.path) {
+                self.read_jsonl(&Unit { path, ..unit.clone() }, &ctx.survey(), &mut |c| _ = out.insert(c.id));
+            }
+        }
+        out
     }
 
     fn read_sqlite(&self, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
@@ -213,7 +242,7 @@ impl CustomSource {
                 Err(_) => crate::time::parse(&t),
             });
             if !text.trim().is_empty() {
-                c.messages.push(self.message(key, when, &role, text));
+                c.messages.extend(self.messages(key, when, &role, text));
             }
             Ok(!ctx.expired())
         });
@@ -275,6 +304,11 @@ impl Adapter for CustomSource {
         }
     }
 
+    /// A newer copy of a file with several conversations.
+    fn looks_beside(&self) -> bool {
+        self.config.kind == Kind::Jsonl && self.config.fields.id.is_some()
+    }
+
     /// With an id in each record, one file can hold several conversations.
     fn is_one_state(&self, _unit: &Unit) -> bool {
         self.config.fields.id.is_none()
@@ -294,7 +328,11 @@ impl Adapter for CustomSource {
         out
     }
 
-    fn read(&self, unit: &Unit, _ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+    fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+        let sink = &mut |mut c: Conversation| {
+            c.messages.retain(|m| ask.hidden || !m.hidden);
+            sink(c);
+        };
         match self.config.kind {
             Kind::Jsonl => self.read_jsonl(unit, ctx, sink),
             Kind::Sqlite => self.read_sqlite(unit, ctx, sink),

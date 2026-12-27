@@ -465,6 +465,7 @@ fn search(a: &SearchArgs, settings: &Settings, env: &Env, config: Option<&str>) 
         archives: vec![],
     };
     let (here, hosts) = places(settings, &a.host, s.local)?;
+    crate::engine::check(&request)?;
     let wire = Request { version: VERSION, rules: None, search: Some(request.clone()), show: None };
     // Another computer can have a source of its own, and judges the name itself.
     let (known, unknown): (Vec<_>, Vec<_>) = s.only_sources.iter().cloned().partition(|id| settings.is_source(id));
@@ -505,7 +506,7 @@ fn search(a: &SearchArgs, settings: &Settings, env: &Env, config: Option<&str>) 
                     coverage: Some(answer.searched),
                 });
             }
-            // A bad wording is wrong everywhere. Say so once, as a usage error.
+            // A bad request is wrong everywhere. Say so once, as a usage error.
             Err(e) if e.code == Code::BadRequest && !remote => return Err(e.message),
             Err(e) => reports.push(HostReport {
                 host: host.into(),

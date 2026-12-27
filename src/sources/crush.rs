@@ -334,7 +334,11 @@ fn read_part(part: &str, role: &str, summary: bool, hidden: bool) -> Read {
             match role {
                 "assistant" if !summary => out.push((Role::Assistant, false, text)),
                 "user" if !summary && !own => match injected::typed(&text) {
-                    Some(typed) => out.push((Role::User, false, typed.into_owned())),
+                    Some(typed) => {
+                        out.push((Role::User, false, typed.into_owned()));
+                        let added = injected::added(&text);
+                        out.extend(Some((Role::System, true, added)).filter(|m| hidden && !m.2.is_empty()));
+                    }
                     None => hide(Role::System, d.text),
                 },
                 "tool" => hide(Role::Tool, d.text),

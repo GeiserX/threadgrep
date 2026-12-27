@@ -331,3 +331,22 @@ fn an_older_computer_still_answers() {
     let v = me.json(&["--set", "scoring.context_weight=0.25", "cart"]);
     assert_eq!(host(&v, "desktop")["ok"], false, "a setting that it does not have is not dropped in silence");
 }
+
+/// A wording without a word is a mistake in the command, wherever it is asked.
+#[test]
+fn a_wording_without_a_word_is_a_usage_error_for_another_computer() {
+    let (me, _desktop) = fleet(DESKTOP);
+    let (here, there) = (me.run(&["!!!"]), me.run(&["--host", "desktop", "!!!"]));
+    assert_eq!((here.code, there.code), (2, 2), "{there:?}");
+    assert_eq!(here.err, there.err);
+}
+
+/// The other end closes its output and stays. The time limit of the host still holds.
+#[test]
+fn a_host_that_stays_after_its_answer_is_not_waited_for_longer_than_allowed() {
+    let (me, _desktop) = fleet("[[hosts]]\nname = \"desktop\"\ntimeout_seconds = 1\n");
+    ssh(&me, "exec >&-\nexec sleep 20");
+    let start = std::time::Instant::now();
+    let run = me.run(&["--host", "desktop", "cart"]);
+    assert!(start.elapsed().as_secs_f32() < 2.8, "{:?} {run:?}", start.elapsed());
+}

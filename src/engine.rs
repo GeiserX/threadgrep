@@ -61,6 +61,11 @@ struct Matcher {
     snippet_chars: usize,
 }
 
+/// A bad wording is wrong on every computer, so it is a mistake in the command.
+pub fn check(request: &SearchRequest) -> Result<(), String> {
+    Matcher::new(request).map(|_| ())
+}
+
 impl Matcher {
     fn new(request: &SearchRequest) -> Result<Self, String> {
         let s = &request.scoring;
@@ -835,7 +840,9 @@ impl Engine<'_> {
         } else {
             let ask = Ask { hidden, subagents: true, id: Some(id.to_owned()), ..Ask::default() };
             let jobs = self.jobs(all, &[source.to_owned()], Archived::Include, &request.archives);
-            for job in jobs.iter().filter(|(i, u)| all[*i].adapter.may_hold(u, id)) {
+            // Some adapters look into the file for it.
+            let in_time = jobs.iter().take_while(|_| !self.ctx.expired());
+            for job in in_time.filter(|(i, u)| all[*i].adapter.may_hold(u, id)) {
                 sources::read(&*all[job.0].adapter, &job.1, &ask, self.ctx, &mut |c| {
                     // Half a conversation does not name all of its folders.
                     if !restricted || !self.ctx.expired() {
@@ -1341,7 +1348,9 @@ fn score_talk(talk: &Talk, matcher: &Matcher, weights: &[(f64, f64)], s: &Scorin
         }
         hits.extend(best.map(|(score, wording)| (score, at, wording)));
     }
-    hits.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    // Of equal ones, those come first whose text was kept.
+    let has_text = |at: usize| !talk.matches[at].snippets.is_empty();
+    hits.sort_by(|a, b| b.0.total_cmp(&a.0).then(has_text(b.1).cmp(&has_text(a.1))).then(a.1.cmp(&b.1)));
     Some(Scored { score: hits.first()?.0, hits })
 }
 
@@ -1567,8 +1576,15 @@ mod tests {
 
     #[test]
     fn a_file_is_skipped_only_when_its_messages_are_certainly_older() {
-        let unit =
-            |changed| Unit { path: "/x".into(), root: "/".into(), place: Place::Default, size: 1, changed, pack: None };
+        let unit = |changed| Unit {
+            path: "/x".into(),
+            root: "/".into(),
+            place: Place::Default,
+            size: 1,
+            changed,
+            pack: None,
+            listed: Default::default(),
+        };
         let since = 100 * time::DAY_MS;
         for adapter in sources::builtin() {
             let own = matches!(adapter.id(), "claude" | "codex" | "pi");

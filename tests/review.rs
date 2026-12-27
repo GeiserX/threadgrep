@@ -116,6 +116,39 @@ fn text_that_does_not_count_hides_nothing() {
     assert_eq!(answer("Juniper"), answer("Hemlock"));
 }
 
+/// The same for a source from the config, with a reminder in a typed message and with a tool.
+#[test]
+fn text_that_does_not_count_hides_nothing_in_a_custom_source() {
+    let word = "Juniper Bay";
+    let off = format!("hidden_text = false\n[[terms]]\nwords = [\"{word}\"]\n");
+    for (role, text) in [("me", format!("q <system-reminder>{word}</system-reminder>")), ("tool", word.to_owned())] {
+        for kind in ["jsonl", "sqlite"] {
+            let home = Home::new();
+            let roles = "roles = { user = [\"me\"], assistant = [] }";
+            let how = if kind == "jsonl" {
+                home.write(
+                    "notes/n1",
+                    format!("{}\n{}\n", json!({"who": "me", "text": "a lantern"}), json!({"who": role, "text": text})),
+                );
+                "fields = { role = \"who\", text = \"text\" }"
+            } else {
+                let db = rusqlite::Connection::open(home.write("notes/n1", "")).unwrap();
+                db.execute_batch("create table n(who text, text text); insert into n values('me', 'a lantern');")
+                    .unwrap();
+                db.execute("insert into n values(?1, ?2)", [role, &text]).unwrap();
+                "query = \"select 'n1' id, who role, text from n order by rowid\""
+            };
+            home.config(&format!(
+                "[custom.notes]\nkind = \"{kind}\"\nroots = [\"~/notes\"]\nfiles = [\"n1\"]\n{roles}\n{how}\n"
+            ));
+            assert_eq!(found(&home, &off, "lantern"), ["notes:n1"], "{kind} {role}");
+            assert_eq!(found(&home, &off.replace("false", "true"), "lantern"), [""; 0], "{kind} {role}");
+            let answer = search(&home, &off, "lantern", true).to_string();
+            assert!(!answer.contains(word), "{kind} {role}: {answer}");
+        }
+    }
+}
+
 /// Qwen Code can keep a message in a file of its own.
 #[test]
 fn a_stored_message_is_hidden_alone() {

@@ -435,7 +435,7 @@ const VARIABLES: &[(&str, &str, &str)] = &[
     ("kimi", "name n", "transcripts of one session"),
     (
         "opencode",
-        "f n below name &name key id &id stem(Path::new(name",
+        "f below name &name key id &id stem(Path::new(name",
         "a record of its own, or the folder of one conversation",
     ),
     (
@@ -773,4 +773,74 @@ fn the_last_entry_of_a_list_is_shown_and_all_count() {
     assert_eq!(of("continue:s1")["hits"][0]["time"], "2030-01-04T10:00:00.000Z");
     assert!(!is_shown(&home, "folders = [\"/w/shut\"]\n", &[], "cline:1893578400000"));
     assert!(!is_shown(&home, "titles = [\"*Cedar*\"]\n", &[], "continue:s1"));
+}
+
+/// Part of a shared list has a shape that no version is known to write. Nobody can tell
+/// which conversation it is about, so with a rule it hides. Without one it says nothing.
+#[test]
+fn an_unknown_shape_in_a_shared_list_hides_only_with_a_rule() {
+    let odd = json!({"key": "x", "at": "/w/shut"});
+    let cases = [
+        ("cline taskHistory.json", json!([item(GOOD), odd])),
+        ("continue sessions.json", json!([{"sessionId": "s1", "title": "Cart"}, odd])),
+        ("gemini projects.json", json!({"projects": {"/w/open": "g", "/w/shut": {"name": "g"}}})),
+        ("gemini projects.json", json!({"projects": [odd]})),
+        ("gemini projects.json", json!({"folders": {"/w/shut": "g"}})),
+        ("qwen projects.json", json!({"folders": {"/w/shut": "g"}})),
+        ("kimi kimi.json", json!({"work_dirs": [odd]})),
+        ("kimi kimi.json", json!({"work_dirs": {"/w/shut": "local"}})),
+        ("kimi kimi.json", json!({"folders": [odd]})),
+    ];
+    let mut wrong = Vec::new();
+    for (name, list) in cases {
+        let row = ROWS.iter().find(|r| r.name == name).unwrap();
+        for end in ["", ".gz"] {
+            let home = store(row, &[], GOOD);
+            home.write(&format!("{}{end}", (row.path)(GOOD)), pack(end, &list.to_string()));
+            if is_shown(&home, NOBODY, &[], row.id) {
+                wrong.push(format!("{name}{end} {list}: SHOWN"));
+            }
+            let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+            let (v, _) = home.serve(&[], ask.as_bytes());
+            assert!(v.to_string().contains(row.id), "{name}{end} {list}: {v:#}");
+            assert!(!v.to_string().contains("shape") && !v.to_string().contains("damaged"), "{name}{end}: {v:#}");
+        }
+        // A list without an entry is not one of another version.
+        for list in ["{}", "[]"] {
+            let home = store(row, &[], GOOD);
+            let is_object = !matches!(name, "cline taskHistory.json" | "continue sessions.json");
+            if is_object == (list == "{}") {
+                home.write(&(row.path)(GOOD), list);
+                assert!(is_shown(&home, NOBODY, &[], row.id), "{name} {list}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The oldest layout names a folder by the hash of its path. When a list that can be read
+/// has a folder with that hash, no damaged list can name another one.
+#[test]
+fn a_folder_with_a_known_hash_is_not_in_doubt() {
+    const ID: &str = "11111111-aaaa-4bbb-8ccc-000000000001";
+    for tool in ["gemini", "qwen"] {
+        for (project, trusted, shown) in [
+            (SHA[0].1, "/w/open", true),
+            // The hash is of a folder that no list names.
+            (SHA[0].1, "/w/else", false),
+            // A short name comes from the damaged list.
+            ("g", "/w/open", false),
+        ] {
+            for harm in ["{\"projects\": {\"/w/op", "[]"] {
+                let home = Home::new();
+                let folder = format!(".{tool}");
+                home.write(&format!("{folder}/tmp/{project}/logs.json"), gemini_like(&folder).remove(0).1);
+                home.write(&format!("{folder}/trustedFolders.json"), json!({trusted: "TRUST_FOLDER"}).to_string());
+                home.write(&format!("{folder}/projects.json"), harm);
+                let id = format!("{tool}:{ID}");
+                assert_eq!(is_shown(&home, NOBODY, &[], &id), shown, "{tool} {project} {trusted} {harm}");
+                assert!(!is_shown(&home, "folders = [\"/w/open\"]\n", &[], &id), "{tool} {project} {trusted} {harm}");
+            }
+        }
+    }
 }

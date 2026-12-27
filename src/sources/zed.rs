@@ -398,6 +398,7 @@ impl Out<'_> {
             self.messages.push(Message::new(self.key, self.when, role, text));
         } else if let Some(typed) = injected::typed(text) {
             self.messages.push(Message::new(self.key, self.when, role, typed));
+            self.hide(Role::System, &injected::added(text));
         } else {
             self.hide(Role::System, text);
         }

@@ -13,7 +13,7 @@
 //! and `packages/opencode/src/session/message.ts` at the tags v0.1.40 to v1.1.30, and
 //! `packages/opencode/src/storage/json-migration.ts` at v1.2.24.
 
-use super::{Adapter, Ask, Unit, names_in, side_file, stem};
+use super::{Adapter, Ask, Unit, copies, names_in, side_file, stem};
 use crate::context::{Ctx, Env};
 use crate::db;
 use crate::exclude::Spot;
@@ -22,6 +22,8 @@ use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub struct OpenCode;
@@ -49,11 +51,6 @@ impl Adapter for OpenCode {
         ["opencode*.db", "storage/session/*/*.json", "project/*/storage/session/info/*.json"].map(String::from).to_vec()
     }
 
-    /// A conversation is in many small files, and they are looked up by their names.
-    fn reads_compressed(&self) -> bool {
-        false
-    }
-
     fn archive_files(&self) -> Option<Vec<String>> {
         None
     }
@@ -64,6 +61,10 @@ impl Adapter for OpenCode {
 
     fn id_in_name(&self, unit: &Unit) -> Option<String> {
         is_json(&unit.path).then(|| stem(&unit.path))
+    }
+
+    fn looks_beside(&self) -> bool {
+        true
     }
 
     /// Every message has a folder for its parts.
@@ -94,7 +95,9 @@ impl Adapter for OpenCode {
         let result = db::read(&unit.path, ctx.deadline, |db| {
             found = Found::default();
             database(db, ask, ctx, &mut found)?;
-            unit.path.parent().map_or(Ok(()), |data| leave_to_files(db, data, ctx, &mut found.all))
+            unit.path
+                .parent()
+                .map_or(Ok(()), |data| leave_to_files(db, data, ask, ctx, &mut found.all, |f| unit.listed.contains(f)))
         });
         if let Err(why) = result {
             ctx.warn(ID, format!("the database {why}"), path);
@@ -108,8 +111,9 @@ impl Adapter for OpenCode {
     }
 }
 
+/// Somebody can have compressed the file.
 fn is_json(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "json")
+    super::plain(path).extension().is_some_and(|e| e == "json")
 }
 
 /// The title that a session has until it gets a real one.
@@ -144,9 +148,18 @@ struct Talk<'a> {
     hidden: bool,
     /// Every reply repeats the system prompt. It is kept once.
     system: String,
+    /// Folders that no shown message names first, such as those of a copy.
+    more: Vec<String>,
 }
 
 impl Talk<'_> {
+    /// They can hide the conversation. They do not make its folder known.
+    fn add_more(self) {
+        if !self.c.folders.is_empty() {
+            self.more.iter().for_each(|f| self.c.add_folder(f));
+        }
+    }
+
     fn say(&mut self, key: &str, when: Option<i64>, role: Role, text: String) {
         if !text.trim().is_empty() {
             self.c.messages.push(Message::new(key, when, role, text));
@@ -161,7 +174,10 @@ impl Talk<'_> {
 
     fn user(&mut self, key: &str, when: Option<i64>, text: String) {
         match injected::typed(&text).map(|t| t.into_owned()) {
-            Some(typed) => self.say(key, when, Role::User, typed),
+            Some(typed) => {
+                self.say(key, when, Role::User, typed);
+                self.hide(key, when, Role::System, Some(injected::added(&text)));
+            }
             None => self.hide(key, when, Role::System, Some(text)),
         }
     }
@@ -259,20 +275,24 @@ impl Info<'_> {
         let time = inner(self.time, "/created").or_else(|| inner(self.metadata, "/time/created"));
         json::value_time(time.as_ref())
     }
+
+    fn folders(&self) -> impl Iterator<Item = String> {
+        [inner_text(self.path, "/cwd"), inner_text(self.metadata, "/assistant/path/cwd")].into_iter().flatten()
+    }
 }
 
 /// Adds what a message of version 1 says about the conversation, and returns
 /// how to read its parts. `None` when it has no role.
 fn info(talk: &mut Talk, key: &str, when: Option<i64>, m: &Info) -> Option<Reader> {
-    let user = match &*json::cow(m.role)? {
-        "user" => true,
-        "assistant" => false,
-        _ => return None,
-    };
-    let cwd = inner_text(m.path, "/cwd").or_else(|| inner_text(m.metadata, "/assistant/path/cwd"));
-    if let Some(cwd) = cwd {
-        talk.c.add_folder(&cwd);
+    let role = json::cow(m.role);
+    let user = role.as_deref() == Some("user");
+    let mut folders = m.folders();
+    if !user && role.as_deref() != Some("assistant") {
+        talk.more.extend(folders);
+        return None;
     }
+    folders.next().iter().for_each(|f| talk.c.add_folder(f));
+    talk.more.extend(folders);
     if talk.hidden {
         let old = inner(m.metadata, "/assistant/system")
             .map(|v| v.as_array().into_iter().flatten().filter_map(|t| t.as_str()).collect::<Vec<_>>().join("\n"));
@@ -467,7 +487,7 @@ impl Run<'_> {
         let mut stmt = self.db.prepare_cached(query)?;
         let mut parts = self.db.prepare_cached("select data from part where message_id = ?1 order by id")?;
         let mut rows = stmt.query([&id])?;
-        let mut talk = Talk { c, hidden: self.ask.hidden, system: String::new() };
+        let mut talk = Talk { c, hidden: self.ask.hidden, system: String::new(), more: vec![] };
         let mut any = false;
         while let Some(row) = rows.next()? {
             any = true;
@@ -491,6 +511,7 @@ impl Run<'_> {
                 }
             }
         }
+        talk.add_more();
         Ok(any)
     }
 
@@ -506,7 +527,7 @@ impl Run<'_> {
         let query = "select data from session_part where message_id = ?1 order by ordinal";
         let mut parts = if parts { Some(self.db.prepare_cached(query)?) } else { None };
         let mut rows = stmt.query([&id])?;
-        let mut talk = Talk { c, hidden: self.ask.hidden, system: String::new() };
+        let mut talk = Talk { c, hidden: self.ask.hidden, system: String::new(), more: vec![] };
         let mut any = false;
         while let Some(row) = rows.next()? {
             any = true;
@@ -620,14 +641,18 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
         rows => rows.iter().any(|row| row.is_archived),
     };
     let folder = json::string(s.directory).unwrap_or_default();
-    let mut c = session(id, json::string(s.parent), &folder, json::string(s.title), archived);
+    let parent =
+        json::string(s.parent).filter(|p| !p.is_empty()).or_else(|| rows.iter().find_map(|row| row.parent.clone()));
+    let mut c = session(id, parent, &folder, json::string(s.title), archived);
     c.gone = is_older;
     rows.iter().filter_map(|row| row.folder.as_ref()).for_each(|f| c.add_folder(f));
     if c.subagent && !ask.subagents && ask.id.is_none() {
         return None;
     }
     let mut all: Vec<(Option<i64>, String, PathBuf, String)> = Vec::new();
-    for path in listing(&messages, ctx) {
+    let mut older: Vec<String> = Vec::new();
+    let mut hear = |copy: &str| older.extend(serde_json::from_str::<Info>(copy).iter().flat_map(Info::folders));
+    for path in listing(&messages, ctx, &mut hear) {
         if ctx.expired() {
             break;
         }
@@ -641,7 +666,7 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
         return None;
     }
     all.sort();
-    let mut talk = Talk { c: &mut c, hidden: ask.hidden, system: String::new() };
+    let mut talk = Talk { c: &mut c, hidden: ask.hidden, system: String::new(), more: older };
     for (when, key, path, text) in &all {
         let Ok(m) = serde_json::from_str::<Info>(text) else { continue };
         let Some(reader) = info(&mut talk, key, *when, &m) else {
@@ -653,7 +678,7 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
                 not_json(path, ctx);
             }
         }
-        for path in listing(&parts.join(key), ctx) {
+        for path in listing(&parts.join(key), ctx, &mut |_| ()) {
             if ctx.expired() {
                 break;
             }
@@ -663,6 +688,7 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
             }
         }
     }
+    talk.add_more();
     Some(c)
 }
 
@@ -677,18 +703,29 @@ fn file(path: &Path, ctx: &Ctx) -> Option<String> {
     Some(text)
 }
 
-/// The JSON files in a folder, oldest first: the names begin with the time.
-fn listing(folder: &Path, ctx: &Ctx) -> Vec<PathBuf> {
+/// The JSON files in a folder, oldest first: the names begin with the time. `older` gets the
+/// text of each compressed copy beside a file that is shown.
+fn listing(folder: &Path, ctx: &Ctx, older: &mut dyn FnMut(&str)) -> Vec<PathBuf> {
     // A message without parts has no folder for them.
     let names = names_in(ID, folder, ctx).into_iter().map(|name| folder.join(name));
     let mut out: Vec<PathBuf> = names.filter(|p| is_json(p)).collect();
     out.sort();
+    // The rules hear a compressed copy, and the plain file comes first and is shown.
+    out.dedup_by(|copy, first| {
+        let text = if stem(copy) == stem(first) { file(copy, ctx) } else { None };
+        if text.as_ref().is_some_and(|t| serde_json::from_str::<HashMap<String, IgnoredAny>>(t).is_err()) {
+            not_json(copy, ctx);
+        }
+        text.iter().for_each(|t| older(t));
+        text.is_some()
+    });
     out
 }
 
 /// The row of a session in a database beside the files.
 struct Row {
     folder: Option<String>,
+    parent: Option<String>,
     is_archived: bool,
     /// Otherwise only the files have them.
     has_messages: bool,
@@ -698,33 +735,57 @@ struct Row {
 /// read is reported when it is read as a unit.
 fn in_databases(data: &Path, id: &str, ctx: &Ctx) -> Vec<Row> {
     let names = names_in(ID, data, ctx).into_iter().filter(|n| n.starts_with("opencode") && n.ends_with(".db"));
-    names.filter_map(|name| db::read(&data.join(&name), ctx.deadline, |db| row(db, id)).ok().flatten()).collect()
+    names.filter_map(|name| db::read(&data.join(&name), ctx.deadline, |db| row(db, id, ctx)).ok().flatten()).collect()
 }
 
 /// A session whose messages are only in the files comes from there. The rules still hear its row.
-fn leave_to_files(db: &Connection, data: &Path, ctx: &Ctx, all: &mut Vec<Conversation>) -> rusqlite::Result<()> {
-    let has_file = |id: &str| {
-        let is_in = |folder: PathBuf, below: &str| {
-            let names = names_in(ID, &folder, ctx).into_iter();
-            names.map(|n| folder.join(n).join(below)).any(|f| f.join(format!("{id}.json")).is_file())
-        };
-        is_in(data.join("storage/session"), "") || is_in(data.join("project"), "storage/session/info")
-    };
+fn leave_to_files(
+    db: &Connection,
+    data: &Path,
+    ask: &Ask,
+    ctx: &Ctx,
+    all: &mut Vec<Conversation>,
+    reads: impl Fn(&Path) -> bool,
+) -> rusqlite::Result<()> {
+    // One look at the folders is enough for all sessions.
+    let mut in_files: Option<HashSet<String>> = None;
     for c in all.iter_mut().filter(|c| c.messages.is_empty() && !c.gone) {
-        c.gone = row(db, &c.id)?.is_some_and(|row| !row.has_messages) && has_file(&c.id);
+        if row(db, &c.id, ctx)?.is_some_and(|row| !row.has_messages) {
+            c.gone = in_files.get_or_insert_with(|| sessions_in_files(data, ask, ctx, &reads)).contains(&c.id);
+        }
     }
     all.retain(|c| !c.gone || !ctx.may_skip_copies());
     Ok(())
 }
 
-fn row(db: &Connection, id: &str) -> rusqlite::Result<Option<Row>> {
+/// The ids of the sessions that have a JSON file, or only the one that is asked for.
+fn sessions_in_files(data: &Path, ask: &Ask, ctx: &Ctx, reads: impl Fn(&Path) -> bool) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for (folder, below) in [(data.join("storage/session"), ""), (data.join("project"), "storage/session/info")] {
+        for name in names_in(ID, &folder, ctx) {
+            let folder = folder.join(name).join(below);
+            let files: Vec<PathBuf> = match &ask.id {
+                Some(id) => copies(&folder.join(format!("{id}.json"))).into(),
+                None => names_in(ID, &folder, ctx).iter().map(|name| folder.join(name)).collect(),
+            };
+            let is_read = |f: &&PathBuf| is_json(f) && f.canonicalize().is_ok_and(|f| f.is_file() && reads(&f));
+            out.extend(files.iter().filter(is_read).map(|f| stem(f)));
+        }
+    }
+    out
+}
+
+fn row(db: &Connection, id: &str, ctx: &Ctx) -> rusqlite::Result<Option<Row>> {
     let new: &[(&str, &[&str])] = &[("session_message", PROJECTED)];
     let first = &[("message", &["session_id", "data"][..]), ("part", &["message_id", "data"])];
     // Version 2 keeps the old row, which does not know what happened since. The messages
     // are looked for in the same tables as in `database`.
     for (table, stores) in [("session_v2", &[new][..]), ("session", &[new, &[(PARKED, PROJECTED)], first])] {
-        let sql = format!("select directory, time_archived is not null from {table} where id = ?1");
-        let read = |r: &rusqlite::Row| Ok(Row { folder: r.get(0).ok(), is_archived: r.get(1)?, has_messages: false });
+        let sql = format!("select directory, time_archived is not null, parent_id from {table} where id = ?1");
+        let read = |r: &rusqlite::Row| {
+            let parent = db::origin(r, 2, &format!("{ID}:{id}"), ctx);
+            Ok(Row { folder: r.get(0).ok(), parent, is_archived: r.get(1)?, has_messages: false })
+        };
         if !db::has_columns(db, &[(table, SESSION)])? {
             continue;
         }

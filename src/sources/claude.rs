@@ -460,6 +460,10 @@ fn messages(kind: &str, r: &Record, number: u64, ask: &Ask, out: &mut Vec<Messag
             }
         } else if let Some(typed) = injected::typed(text) {
             out.push(Message::new(number, when, Role::User, typed));
+            let added = if ask.hidden { injected::added(text) } else { String::new() };
+            out.extend(
+                Some(added).filter(|t| !t.is_empty()).map(|t| Message::new(number, when, Role::System, t).hidden()),
+            );
         } else if ask.hidden && !text.trim().is_empty() {
             out.push(Message::new(number, when, Role::System, text).hidden());
         }

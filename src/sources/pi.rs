@@ -13,8 +13,10 @@ use super::{Adapter, Ask, Unit, folder_in, records, settings, stem};
 use crate::context::{Ctx, Env};
 use crate::injected;
 use crate::json::{self, Raw};
+use crate::lines::{self, Guard, Line, Lines};
 use crate::model::{Conversation, Message, Role};
 use serde::Deserialize;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub struct Pi;
@@ -147,7 +149,17 @@ impl Adapter for Pi {
     }
 
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
-        id_in(&stem(&unit.path)).is_none_or(|own| own == id)
+        // A copy can keep the old name with a new id inside. A pack goes by its name. The
+        // first line has the id. When a short look does not find it, nobody knows.
+        const HEAD: u64 = 1 << 20;
+        let may_be_inside = || {
+            let Ok(file) = lines::open(&unit.path, Guard { deadline: None, max_unpacked: HEAD }) else { return false };
+            let mut lines = Lines::new(Box::new(file.take(HEAD)), HEAD as usize);
+            let Ok(Some(Line::Text { bytes, .. })) = lines.next_line() else { return true };
+            json::with_record(bytes, |text| json::string(serde_json::from_str::<Record>(text).ok()?.id))
+                .is_none_or(|inside| inside == id)
+        };
+        id_in(&stem(&unit.path)).is_none_or(|own| own == id || unit.pack.is_none() && may_be_inside())
     }
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
@@ -302,7 +314,10 @@ fn split(text: &str) -> (Option<String>, Vec<String>) {
         return (Some(format!("/skill:{name} {}", rest[end..].trim()).trim().to_owned()), added);
     }
     match injected::typed(rest) {
-        Some(typed) => (Some(typed.into_owned()), added),
+        Some(typed) => {
+            added.extend(Some(injected::added(rest)).filter(|t| !t.is_empty()));
+            (Some(typed.into_owned()), added)
+        }
         None => {
             added.push(rest.to_owned());
             (None, added)
@@ -463,6 +478,7 @@ mod tests {
             size: 0,
             changed: 0,
             pack: None,
+            listed: Default::default(),
         };
         assert!(Pi.may_hold(&unit("/r/mine.jsonl"), "own-id"));
         assert!(Pi.may_hold(&unit(NAME), "s1") && !Pi.may_hold(&unit(NAME), "s2"));

@@ -178,4 +178,4 @@ The answer has `version`, `tool` and one of these three:
 
 `serve` reads its settings and folders without the environment variables of the session. [The security page](security.md#what-the-caller-controls) says how to name another folder.
 
-`serve` exits with 0 when it handled the request, with 2 when the answer is an `error`, and with 3 when it could not write the answer.
+`serve` exits with 0 when it handled the request, with 2 when the answer is an `error`, and with 3 when it could not write the answer or its last time limit passed.

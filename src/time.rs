@@ -90,6 +90,9 @@ pub fn parse(text: &str) -> Option<i64> {
                 2 => (digits(tz)?, 0),
                 _ => return None,
             };
+            if oh > 23 || om > 59 {
+                return None;
+            }
             let offset = (oh * 60 + om) * 60_000;
             Some(if *sign == b'+' { ms - offset } else { ms + offset })
         }
@@ -135,6 +138,16 @@ pub fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_impossible_offset_is_no_time() {
+        for bad in ["+00:99", "+24:00", "-0060", "+99"] {
+            assert_eq!(parse(&format!("2030-01-01T00:00{bad}")), None, "{bad}");
+        }
+        for good in ["+14:00", "-1130", "+05"] {
+            assert!(parse(&format!("2030-01-01T00:00{good}")).is_some(), "{good}");
+        }
+    }
     use proptest::prelude::*;
 
     #[test]

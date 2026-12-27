@@ -153,6 +153,18 @@ fn settings_that_cannot_be_read_hide_the_conversations_of_their_tool() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The settings have a text where an object with the folder belongs.
+#[test]
+fn a_text_in_the_place_of_an_object_is_no_folder() {
+    let (home, _) = store(&TOOLS[1]);
+    let other = home.path("other").display().to_string();
+    home.write(TOOLS[1].settings, json!({"advanced": other}).to_string());
+    let list = home.path("list.toml").display().to_string();
+    assert!(answer(&home, &["--exclude-file", &list]).0.is_empty(), "nobody knows which folder it is");
+    let (found, warnings) = answer(&home, &[]);
+    assert!(found.len() == 1 && warnings.contains("the settings name no valid folder"), "{found:?} {warnings}");
+}
+
 /// Crush keeps the folders of all projects in one list.
 #[test]
 fn every_copy_of_the_registry_of_crush_leads_to_a_store() {
@@ -335,6 +347,17 @@ fn the_folder_of_a_session_counts_beside_that_of_its_project() {
     assert_eq!(answer(&home, &args).0.len(), 1, "no list has the other folder");
     home.write(".gemini/trustedFolders.json", json!({"/w/shut": "TRUST_FOLDER"}).to_string());
     assert!(answer(&home, &args).0.is_empty());
+    // Something that could tell the folder of the hash cannot be read.
+    let list = home.path(".gemini/trustedFolders.json");
+    std::fs::write(&list, "{\"/w/shut\": ").unwrap();
+    assert!(answer(&home, &args).0.is_empty());
+    std::fs::remove_file(&list).unwrap();
+    for place in ["tmp", "history"] {
+        let root = home.write(&format!(".gemini/{place}/other/.project_root.gz"), &pack(".gz", "/w/shut")[..12]);
+        assert!(answer(&home, &args).0.is_empty(), "{place}");
+        std::fs::remove_file(root).unwrap();
+        assert_eq!(answer(&home, &args).0.len(), 1, "control: {place}");
+    }
 }
 
 /// Qwen Code writes `-` for each sign of a path that is no letter or digit, so two projects
@@ -384,6 +407,19 @@ fn a_folder_of_qwen_that_two_projects_share_names_both() {
         }
     }
     assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join(""));
+
+    // A session that does not tell its folder can be the one with the name.
+    let home = Home::new();
+    home.write(&format!(".qwen/tmp/{hash}/chats/session-2030-01-02T10-00-11111111.json"), old.to_string());
+    let good = session(&ids[0], open);
+    home.write(&format!(".qwen/projects/-w------/chats/{}.jsonl", ids[0]), &*good);
+    let file = home.write("list.toml", "[[terms]]\nwords = [\"秘密花园小\"]\n").display().to_string();
+    let count = || answer(&home, &["--exclude-file", &file]).0.len();
+    assert_eq!(count(), 1, "control: every session tells its folder");
+    for text in ["", "\n", "{}\n", &format!("{{\"cwd\":\n{good}")] {
+        home.write(&format!(".qwen/projects/-w------/chats/{}.jsonl", ids[1]), text);
+        assert_eq!(count(), 0, "{text:?}");
+    }
 }
 
 fn crush(home: &Home, place: &str) {
@@ -477,4 +513,148 @@ fn a_word_is_allowed_only_when_every_project_of_crush_is() {
             assert_eq!(found.contains("crush:s1"), is_shown, "{place} {except:?}");
         }
     }
+}
+
+/// A root in the config can have two slashes, start with a pattern, or be one of two
+/// links to one folder, each with a pattern of its own.
+#[test]
+fn unusual_roots_are_searched() {
+    let home = Home::new();
+    let talk = |id: &str| {
+        lines(&[
+            json!({"type": "session", "version": 3, "id": id, "cwd": "/w/shop"}),
+            json!({"type": "message", "id": "a", "timestamp": "2030-01-02T10:00:00Z", "message": {"role": "user", "content": "a lantern"}}),
+        ])
+    };
+    home.write("chat-one/foo.jsonl", talk("foo"));
+    home.write("chat-one/bar.jsonl", talk("bar"));
+    symlink(home.path("chat-one"), home.path("a")).unwrap();
+    symlink(home.path("chat-one"), home.path("b")).unwrap();
+    let mut wrong = vec![];
+    for (roots, files) in [
+        ("\"~//chat-one\"", ""),
+        ("\"~///chat-*\"", ""),
+        ("\"chat-*\"", ""),
+        ("\"./chat-*\"", ""),
+        ("\"~/a\", \"~/b\"", ""),
+        ("\"~\"", "files = [\"a/foo.jsonl\", \"b/bar.jsonl\"]"),
+    ] {
+        home.config(&format!("[sources.pi]\ndefault_roots = false\nroots = [{roots}]\n{files}\n"));
+        let run = home.run(&["--json", "lantern"]);
+        let v: Value = serde_json::from_str(&run.out).unwrap_or_else(|_| panic!("{run:?}"));
+        let mut found: Vec<&str> =
+            v["conversations"].as_array().unwrap().iter().map(|c| c["ref"].as_str().unwrap()).collect();
+        found.sort();
+        if found != ["pi:bar", "pi:foo"] {
+            wrong.push(format!("{roots} {files}: {found:?} {}", run.err));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The name of a Pi file can have another id than the session in it.
+#[test]
+fn pi_shows_a_session_by_the_id_in_its_file() {
+    let home = Home::new();
+    let talk = lines(&[
+        json!({"type": "session", "version": 3, "id": "inside", "cwd": "/w/shop"}),
+        json!({"type": "message", "id": "a", "timestamp": "2030-01-02T10:00:00Z", "message": {"role": "user", "content": "a lantern"}}),
+    ]);
+    home.write(".pi/agent/sessions/--w-shop--/2030-01-02T10-00-00-000Z_outside.jsonl", talk);
+    assert!(home.run(&["lantern"]).out.contains("pi:inside"));
+    let run = home.run(&["show", "pi:inside"]);
+    assert!(run.code == 0 && run.out.contains("a lantern"), "{run:?}");
+    assert_ne!(home.run(&["show", "pi:outside"]).code, 0);
+}
+
+/// `show` looks into the files of Pi whose names have another id. That is a short look, and
+/// it ends with the time limit.
+#[test]
+fn a_look_into_the_files_of_pi_has_an_end() {
+    const FOLDER: &str = ".pi/agent/sessions/--w-shop--";
+    let home = Home::new();
+    let show = |id: &str| home.run(&["--set", "search.timeout_seconds=1", "show", id]);
+    // Nobody can know from the start of this file which session it has.
+    let talk = lines(&[
+        json!({"type": "session", "version": 3, "id": "inside", "cwd": "/w/shop"}),
+        json!({"type": "message", "id": "a", "timestamp": "2030-01-02T10:00:00Z", "message": {"role": "user", "content": "a lantern"}}),
+    ]);
+    home.write(&format!("{FOLDER}/2030-01-02T10-00-00-000Z_blank.jsonl"), "\n".repeat(3 << 20) + &talk);
+    let run = home.run(&["show", "pi:inside"]);
+    assert!(run.code == 0 && run.out.contains("a lantern"), "{run:?}");
+    // One line without an end. The files take no room on the disk.
+    for n in 0..3 {
+        let path = home.write(&format!("{FOLDER}/2030-01-02T10-00-0{n}-000Z_long{n}.jsonl"), "");
+        std::fs::File::options().write(true).open(path).unwrap().set_len(1 << 36).unwrap();
+    }
+    let start = std::time::Instant::now();
+    let run = show("pi:nobody");
+    assert!(run.err.contains("the time limit passed"), "{run:?}");
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+/// Aider writes no JSON, so what looks like half an emoji there is what somebody typed.
+#[test]
+fn an_escape_in_the_history_of_aider_stays() {
+    let home = Home::new();
+    home.write(
+        "w/.aider.chat.history.md",
+        "\n# aider chat started at 2030-01-02 10:00:00\n\n#### a lantern \\ud83d here  \n",
+    );
+    home.config("[sources.aider]\nroots = [\"~/w\"]\n");
+    let run = home.run(&["lantern"]);
+    assert!(run.out.contains("lantern \\ud83d here"), "{run:?}");
+}
+
+/// Nobody writes into a pipe with the name of a list, so to open it would take forever.
+#[test]
+fn a_pipe_with_the_name_of_a_list_does_not_block() {
+    let home = Home::new();
+    let talk = lines(&[
+        json!({"type": "session_meta", "payload": {"id": ID, "cwd": "/w/shop"}}),
+        json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "a lantern"}]}}),
+    ]);
+    home.write(&format!(".codex/sessions/2030/01/02/rollout-2030-01-02T10-00-00-{ID}.jsonl"), talk);
+    home.claude("s1", "/w/shop", &["a lantern"]);
+    let pipe = home.path(".codex/session_index.jsonl");
+    assert!(std::process::Command::new("mkfifo").arg(pipe).status().unwrap().success());
+    let start = std::time::Instant::now();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_threadgrep"))
+        .arg("lantern")
+        .env_clear()
+        .env("HOME", home.path(""))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if start.elapsed().as_secs() > 20 {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(status.and_then(|s| s.code()), Some(0));
+}
+
+/// Goose has the time of a message in milliseconds, and its ids can be in another order.
+#[test]
+fn messages_of_goose_in_one_second_keep_their_order() {
+    let home = Home::new();
+    let sql = "create table sessions(id text primary key, name text, description text, working_dir text);
+        create table messages(id integer primary key, session_id text, role text, content_json text, created_timestamp integer);
+        insert into sessions values('s1', 'Cart', '', '/w/shop');
+        insert into messages values(1, 's1', 'user', '[{\"type\":\"text\",\"text\":\"second lantern\"}]', 1893578400900);
+        insert into messages values(2, 's1', 'user', '[{\"type\":\"text\",\"text\":\"first lantern\"}]', 1893578400100);";
+    rusqlite::Connection::open(home.write(".local/share/goose/sessions/sessions.db", ""))
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+    let run = home.run(&["show", "goose:s1"]);
+    let at = |text: &str| run.out.find(text).unwrap_or_else(|| panic!("{run:?}"));
+    assert!(at("first lantern") < at("second lantern"), "{run:?}");
 }

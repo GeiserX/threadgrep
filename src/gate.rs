@@ -601,7 +601,8 @@ impl<'a> Gate<'a> {
         let mut left =
             if check_text { self.list.as_ref().map_or(Left::All, |l| l.apply(c, &titles, files)) } else { Left::All };
         // Nobody sees which message it is, so it counts for the whole conversation.
-        if left != Left::All && (older.is_some() || unit.pack.is_some() && c.gone) {
+        let is_packed = unit.pack.is_some() || sources::is_compressed(&unit.path);
+        if left != Left::All && (older.is_some() || is_packed && c.gone) {
             left = Left::Nothing;
         }
         let messages =

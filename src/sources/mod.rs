@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 mod aider;
 mod claude;
@@ -61,6 +62,9 @@ pub struct Unit {
     pub changed: i64,
     /// Set when it lies in a `.tar.gz`. `path` then goes on inside of it.
     pub pack: Option<Packed>,
+    /// The real path of each file that was found together with it, for an adapter that
+    /// [looks beside](Adapter::looks_beside) the file. What is not here is not read.
+    pub listed: Arc<HashSet<PathBuf>>,
 }
 
 impl Unit {
@@ -107,7 +111,7 @@ pub struct Link {
     pub login: String,
     /// Marks of the user turns that no person typed. The inner tool cannot
     /// know this: to it, they came from the user.
-    pub not_typed: std::sync::Arc<HashSet<u64>>,
+    pub not_typed: Arc<HashSet<u64>>,
 }
 
 /// A mark for comparing one message in two records, which can differ in
@@ -273,6 +277,11 @@ pub trait Adapter: Send + Sync {
     /// knows what is missing then, so each is reported like a folder that cannot be read.
     fn lost_settings(&self, _env: &Env) -> Vec<(PathBuf, String)> {
         vec![]
+    }
+
+    /// True when the reader asks whether a file beside its own is read too. See [`Unit::listed`].
+    fn looks_beside(&self) -> bool {
+        false
     }
 
     /// Something found on this computer that cannot be read, for `sources`.
@@ -639,7 +648,9 @@ impl Configured {
             let pattern = part.as_os_str().to_string_lossy();
             let mut next = Vec::new();
             for folder in &out {
-                let names = std::fs::read_dir(folder)
+                // A relative root counts from the folder where the command runs.
+                let from = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+                let names = std::fs::read_dir(from)
                     .and_then(|entries| entries.map(|e| Ok(e?.file_name())).collect::<std::io::Result<Vec<_>>>());
                 match names {
                     Ok(names) => next.extend(
@@ -674,7 +685,15 @@ impl Configured {
         // Not the time of modification: a copy or a restored file can have an
         // old one, and any program can set it. Nobody can set this one.
         let changed = meta.ctime().saturating_mul(1000);
-        let unit = Unit { path: path.to_owned(), root: root.to_owned(), place, size: meta.len(), changed, pack: None };
+        let unit = Unit {
+            path: path.to_owned(),
+            root: root.to_owned(),
+            place,
+            size: meta.len(),
+            changed,
+            pack: None,
+            listed: Default::default(),
+        };
         if !meta.is_file() && !meta.is_dir() {
             self.missed(path, root, place, "a file cannot be read: it is not a regular file", ctx);
         }
@@ -684,7 +703,15 @@ impl Configured {
     /// Reports a file that cannot be opened at all. Its name can still tell to
     /// which conversations it belongs.
     fn missed(&self, path: &Path, root: &Path, place: Place, what: &str, ctx: &Ctx) {
-        let unit = Unit { path: path.to_owned(), root: root.to_owned(), place, size: 0, changed: 0, pack: None };
+        let unit = Unit {
+            path: path.to_owned(),
+            root: root.to_owned(),
+            place,
+            size: 0,
+            changed: 0,
+            pack: None,
+            listed: Default::default(),
+        };
         self.lost(&unit, path, what, ctx);
     }
 
@@ -735,7 +762,7 @@ impl Configured {
 
     /// The files of all roots, each once, however many roots lead to it.
     pub fn units(&self, ctx: &Ctx, seen: &mut HashSet<PathBuf>) -> Vec<Unit> {
-        let mut out = Vec::new();
+        let mut out = Walked::default();
         if self.roots.iter().any(|(_, place)| *place == Place::Default) {
             for (path, why) in self.adapter.lost_settings(&ctx.env) {
                 ctx.warn(self.adapter.id(), why, Some(&path));
@@ -744,18 +771,18 @@ impl Configured {
         for (root, place) in self.roots(ctx) {
             self.walk(&root, place, &self.files, ctx, seen, &mut out);
         }
-        out
+        out.done()
     }
 
     /// The files of one archive folder.
     pub fn archive(&self, root: &Path, files: &[String], ctx: &Ctx, seen: &mut HashSet<PathBuf>) -> Vec<Unit> {
         let own = self.adapter.archive_files().unwrap_or_default();
         let files = if files.is_empty() { &own } else { files };
-        let mut out = Vec::new();
+        let mut out = Walked::default();
         for root in self.expanded(root, ctx) {
             self.walk(&root, Place::Archive, files, ctx, seen, &mut out);
         }
-        out
+        out.done()
     }
 
     fn walk(
@@ -765,7 +792,7 @@ impl Configured {
         files: &[String],
         ctx: &Ctx,
         seen: &mut HashSet<PathBuf>,
-        out: &mut Vec<Unit>,
+        out: &mut Walked,
     ) {
         let can_pack = place == Place::Archive && self.adapter.packs();
         let packs: Vec<&String> = files.iter().filter(|f| can_pack && is_pack(f)).collect();
@@ -777,6 +804,7 @@ impl Configured {
             Some(path.join(format!("{name}.jsonl")))
         };
         let id = self.adapter.id();
+        let looks_beside = self.adapter.looks_beside();
         let top = match root.canonicalize() {
             Ok(top) => top,
             // Most people do not have most tools. A root from the config is
@@ -789,8 +817,9 @@ impl Configured {
         }
         if top.is_file() {
             // A root may name one file.
+            out.listed.extend(looks_beside.then(|| top.clone()));
             let unit = self.unit(&top, root, place, ctx);
-            return out.extend(unit.filter(|_| seen.insert(top)));
+            return out.units.extend(unit.filter(|_| seen.insert(top)));
         }
         // A link can lead to a folder that is also reached in another way, and each way can
         // find other files there. What is left of the patterns also ends a circle of links.
@@ -850,9 +879,10 @@ impl Configured {
                     }
                     Ok(_) if !is_file => {}
                     Ok(_) => {
+                        out.listed.extend(looks_beside.then(|| path.clone()));
                         if seen.insert(path.clone()) {
                             let unit = self.unit(&path, root, place, ctx);
-                            out.extend(unit.map(|unit| match in_pack(&path, &rel) {
+                            out.units.extend(unit.map(|unit| match in_pack(&path, &rel) {
                                 Some(inner) => {
                                     Unit { path: inner, pack: Some(Packed { file: path, open: None }), ..unit }
                                 }
@@ -874,6 +904,21 @@ impl Configured {
                 }
             }
         }
+    }
+}
+
+/// What the walks through the folders of one source found.
+#[derive(Default)]
+struct Walked {
+    units: Vec<Unit>,
+    listed: HashSet<PathBuf>,
+}
+
+impl Walked {
+    fn done(mut self) -> Vec<Unit> {
+        let listed = Arc::new(self.listed);
+        self.units.iter_mut().for_each(|unit| unit.listed = listed.clone());
+        self.units
     }
 }
 
@@ -988,18 +1033,19 @@ pub fn settings(path: &Path) -> Vec<(PathBuf, Result<serde_json::Value, String>)
 
 /// The folder that the settings name with these keys, one below the other.
 pub fn folder_in(settings: &serde_json::Value, keys: &[&str]) -> Result<Option<String>, String> {
+    const INVALID: &str = "the settings name no valid folder";
     let mut value = settings;
     for key in keys {
         value = match value.get(key) {
             Some(value) => value,
             None if value.is_object() => return Ok(None),
-            None => break,
+            None => return Err(INVALID.into()),
         };
         if value.is_null() {
             return Ok(None);
         }
     }
-    value.as_str().map(|text| Some(text.to_owned())).ok_or_else(|| "the settings name no valid folder".into())
+    value.as_str().map(|text| Some(text.to_owned())).ok_or_else(|| INVALID.into())
 }
 
 /// JSON without `//` and `/* */`, which some tools allow in their settings.
@@ -1172,6 +1218,8 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
             return ctx.warn(source, format!("a file cannot be read: {}", lines::why(&e)), path);
         }
     };
+    // Aider writes plain text, and there an escape is what somebody typed.
+    let is_json = plain(&unit.path).extension().is_none_or(|end| end != "md");
     let (mut bad, mut long, mut half) = (0, 0, 0);
     let mut is_empty = true;
     loop {
@@ -1192,7 +1240,12 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
             Ok(Some(Line::TooLong { .. })) => long += 1,
             Ok(Some(Line::Text { number, bytes, ended })) => {
                 is_empty &= bytes.trim_ascii().is_empty();
-                match crate::json::with_record(bytes, |text| each(number, text)) {
+                let read = if is_json {
+                    crate::json::with_record(bytes, |text| each(number, text))
+                } else {
+                    each(number, &String::from_utf8_lossy(bytes))
+                };
+                match read {
                     Some(true) => {}
                     Some(false) => break,
                     None if ended => bad += 1,
@@ -1240,7 +1293,15 @@ pub mod testing {
 
     pub fn unit_at(path: &Path, root: &Path) -> Unit {
         let size = path.metadata().unwrap().len();
-        Unit { path: path.to_owned(), root: root.to_owned(), place: Place::Extra, size, changed: 0, pack: None }
+        Unit {
+            path: path.to_owned(),
+            root: root.to_owned(),
+            place: Place::Extra,
+            size,
+            changed: 0,
+            pack: None,
+            listed: Default::default(),
+        }
     }
 
     /// Reads one root with one adapter. The conversations are sorted by id.
