@@ -633,6 +633,7 @@ impl<'a> Gate<'a> {
     pub fn live_links(&self) -> HashMap<String, Link> {
         let live = |links: &Vec<Link>| {
             let mut link = links.iter().rfind(|l| !l.deleted)?.clone();
+            link.not_typed = sources::all_not_typed(links);
             link.folder = link.folder.map(|f| self.project(&f).cloned().unwrap_or(f));
             Some((link.inner.clone(), link))
         };
@@ -866,7 +867,11 @@ impl<'a> Gate<'a> {
         let live: HashMap<String, Link> = by_inner
             .into_iter()
             .filter_map(|(k, ls)| {
+                // Also what the survey found, because a record can be gone since then.
+                let before = self.links.get(&k).into_iter().flatten();
+                let not_typed = sources::all_not_typed(ls.iter().chain(before));
                 let mut link = ls.into_iter().rfind(|l| !l.deleted)?;
+                link.not_typed = not_typed;
                 if let Some(left) = outer_left.get(&link.outer) {
                     if matches!(left, Left::Some { title: false, .. }) {
                         link.title = None;

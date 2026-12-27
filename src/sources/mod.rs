@@ -114,6 +114,12 @@ pub struct Link {
     pub not_typed: Arc<HashSet<u64>>,
 }
 
+/// What any of these links says that no person typed. Two databases can have a thread
+/// for the same conversation, and only one of them can know it.
+pub fn all_not_typed<'a>(links: impl IntoIterator<Item = &'a Link>) -> Arc<HashSet<u64>> {
+    Arc::new(links.into_iter().flat_map(|l| l.not_typed.iter().copied()).collect())
+}
+
 /// A mark for comparing one message in two records, which can differ in
 /// spacing and in what follows a long text.
 pub fn mark(text: &str) -> u64 {

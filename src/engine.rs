@@ -354,11 +354,13 @@ impl Engine<'_> {
     fn all_links(&self) -> HashMap<String, Link> {
         let all = sources::configured(self.settings, &self.ctx.env);
         let quiet = self.ctx.quiet(None);
-        let mut out = HashMap::new();
+        let mut out: HashMap<String, Link> = HashMap::new();
         for s in all.iter().filter(|s| s.enabled && s.adapter.drives_others()) {
             for unit in s.units(&quiet, &mut HashSet::new()) {
-                let links = s.adapter.links(&unit, self.ctx).into_iter().filter(|l| !l.deleted);
-                out.extend(links.map(|l| (l.inner.clone(), l)));
+                for mut link in s.adapter.links(&unit, self.ctx).into_iter().filter(|l| !l.deleted) {
+                    link.not_typed = sources::all_not_typed(out.get(&link.inner).into_iter().chain([&link]));
+                    out.insert(link.inner.clone(), link);
+                }
             }
         }
         out
@@ -1737,6 +1739,7 @@ mod tests {
             ..Default::default()
         };
         settings.sources.insert("t3code".into(), more);
+        settings.serve.hidden = false;
         let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
         let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
         WRITE.set(Some(Box::new(write)));
@@ -1829,6 +1832,64 @@ mod tests {
         assert_eq!(get(&[with("/b", "2", &[])]), None);
         // Its own file goes first.
         assert_eq!(get(&[with("/b", "2", &["opencode:s0"]), with("/a", "3", &[])]).as_deref(), Some("3"));
+    }
+
+    /// Another agent writes this turn in the thread `root`.
+    fn inject(db: &Connection, text: &str) {
+        let sql = "insert into orchestration_v2_projection_messages values('m', 'root', 'user', '2030-01-02', ?1)";
+        db.execute(sql, [json!({"text": text, "createdBy": "agent"}).to_string()]).unwrap();
+    }
+
+    /// Two databases run the same session. One of them learns or forgets during the
+    /// request that another agent wrote a turn.
+    #[test]
+    fn a_turn_is_hidden_when_any_link_said_during_the_request_that_nobody_typed_it() {
+        for (knows, is_new, is_show) in (0..8).map(|i| (i & 1, i >> 1 & 1 == 1, i >> 2 == 1)) {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let mut both = [t3(home, ".t3", &[["root", "wool"]]), t3(home, "second", &[["root", "wool"]])];
+            let db = std::mem::replace(&mut both[knows], Connection::open_in_memory().unwrap());
+            // The other turn is typed, so there is always something for the last check.
+            claude(home, SESSION, "a lantern");
+            let path = home.join(".claude/projects/p").join(SESSION).with_extension("jsonl");
+            let first = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("{first}\n{}\n", first.replace("a lantern", "typed lantern"))).unwrap();
+            if !is_new {
+                inject(&db, "a lantern");
+            }
+            let write = move || {
+                if is_new {
+                    inject(&db, "a lantern");
+                } else {
+                    db.execute("delete from orchestration_v2_projection_messages where message_id = 'm'", []).unwrap();
+                }
+            };
+            let ask = if is_show {
+                json!({"version": 1, "show": {"ref": format!("claude:{SESSION}")}})
+            } else {
+                json!({"version": 1, "search": {"queries": ["lantern"]}})
+            };
+            let got = format!("{:?}", answer(home, ask, write));
+            assert!(got.contains("typed lantern"), "{got}");
+            assert!(!got.contains("a lantern"), "database {knows}, new: {is_new}, show: {is_show}: {got}");
+        }
+    }
+
+    /// The injected turn must not take the only place in the answer.
+    #[test]
+    fn a_turn_that_nobody_typed_does_not_push_out_another_conversation() {
+        for knows in [0, 1] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let threads = [["root", "wool"], ["other", "wool"]];
+            let both = [t3(home, ".t3", &threads), t3(home, "second", &threads)];
+            inject(&both[knows], "a lantern");
+            claude(home, SESSION, "a lantern");
+            let typed = "a lantern with many more words after it, so that it counts for less";
+            claude(home, &SESSION.replace("001", "002"), typed);
+            let ask = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 1}});
+            assert_eq!(texts(answer(home, ask, || ())), [typed], "database {knows}");
+        }
     }
 
     #[test]
