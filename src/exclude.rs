@@ -2136,6 +2136,25 @@ mod tests {
         assert!(checked > rounds * 5 && hits > rounds * 100, "too few to tell: {checked} {hits}");
     }
 
+    /// A match can start inside a hit of the loose pattern that is none, and end far behind it.
+    #[test]
+    fn a_pattern_with_word_boundaries_is_looked_for_behind_a_wrong_hit() {
+        for (pattern, text, is_hit) in [
+            (r"(\bqx-v|-vwxyz\b)", "éqx-vwxyz", true),
+            (r"(\bqx-v|-vwxyz\b)", "éqx-vwxyzé", false),
+            (r"(\bqxv|zzzz\b)", "éqxvzzzz", true),
+            // An empty match at the end of an empty hit.
+            (r"(?-u:\b)\B", "aé", true),
+            (r"\b(?:qxv(?:-+)?){2}\b", "é qxvqxv", true),
+            (r"\bqxv\b", "qxv qxvé", true),
+            (r"\bqxv\b", "éqxv qxv", true),
+            (r"\bqxv\b", "éqxv qxvé", false),
+        ] {
+            let found = Patterns::new(&[pattern.to_owned()]).unwrap().find(text)(0);
+            assert_eq!((found, super::pattern(pattern).unwrap().is_match(text)), (is_hit, is_hit), "{pattern} {text}");
+        }
+    }
+
     #[test]
     fn exclusions_listen_matches_combining_mark_scripts_in_all_forms() {
         let cases: &[(&str, &str, &[&str])] = &[
