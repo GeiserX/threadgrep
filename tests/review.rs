@@ -142,7 +142,13 @@ fn the_address_of_a_single_worktree_counts() {
         let mut c = Command::new("git");
         c.args(["-c", "user.name=a", "-c", "user.email=a@example.com"]).args(args).current_dir(home.path("shop"));
         assert!(
-            c.env("HOME", home.dir.path()).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap().status.success(),
+            c.env_remove("XDG_CONFIG_HOME")
+                .env("HOME", home.dir.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap()
+                .status
+                .success(),
             "{args:?}"
         );
     };
