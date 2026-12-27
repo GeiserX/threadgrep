@@ -329,7 +329,11 @@ impl Adapter for CustomSource {
         out
     }
 
-    fn read(&self, unit: &Unit, _ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+    fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+        let sink = &mut |mut c: Conversation| {
+            c.messages.retain(|m| ask.hidden || !m.hidden);
+            sink(c);
+        };
         match self.config.kind {
             Kind::Jsonl => self.read_jsonl(unit, ctx, sink),
             Kind::Sqlite => self.read_sqlite(unit, ctx, sink),

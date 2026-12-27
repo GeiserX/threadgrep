@@ -928,7 +928,7 @@ fn known(family: &Family, home: &Path) -> Rc<Folders> {
     for mut map in objects("projects.json", false) {
         match map.remove("projects") {
             Some(Value::Object(map)) => {
-                is_strange |= map.values().any(|name| !name.is_string());
+                is_strange |= map.iter().any(|(folder, name)| !folder.starts_with('/') || !name.is_string());
                 found.extend(map.into_iter().map(|(folder, name)| (name.as_str().map(str::to_owned), folder)));
             }
             None if map.is_empty() => {}

@@ -784,6 +784,7 @@ fn an_unknown_shape_in_a_shared_list_hides_only_with_a_rule() {
         ("cline taskHistory.json", json!([item(GOOD), odd])),
         ("continue sessions.json", json!([{"sessionId": "s1", "title": "Cart"}, odd])),
         ("gemini projects.json", json!({"projects": {"/w/open": "g", "/w/shut": {"name": "g"}}})),
+        ("gemini projects.json", json!({"projects": {"/w/open": "g", "g": "/w/shut"}})),
         ("gemini projects.json", json!({"projects": [odd]})),
         ("gemini projects.json", json!({"folders": {"/w/shut": "g"}})),
         ("qwen projects.json", json!({"folders": {"/w/shut": "g"}})),
