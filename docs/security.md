@@ -360,6 +360,7 @@ A conversation records the folders that it ran in. threadgrep follows symlinks a
 - The rule is about where a conversation ran. An agent that worked in an allowed folder can have read files elsewhere, and the conversation then contains their text.
 - The caller can see everything that the rules allow, passwords in those conversations included.
 - A caller can keep the computer busy for `max_seconds` per request, and can send many requests.
+- While threadgrep reads a database, the tool that writes to it cannot empty its write-ahead log, so that file can grow. A request to `serve` stops after about `max_seconds`, so a higher value makes this time longer. A long search on your own computer does the same. `timeout_seconds` in `[search]` limits that one, and it has no limit by default.
 - The files that hold the conversations belong to the user who runs `serve`. Whoever can change those files can also change the folders that they record.
 - With `--no-hidden`, only the record of T3 Code tells that T3 Code or another agent wrote a turn. Later answers can show the text of the turn from the session file of the tool when the thread was deleted, when T3 Code no longer has that record, or when the database with the record is missing or damaged.
 

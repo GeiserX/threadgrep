@@ -107,6 +107,7 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - While a program wrote to its database, one check could read two states of it. A word that moved from one table to another at that moment was not seen, and the conversation could be shown.
 - While a program wrote to its database, a session that T3 Code runs could be shown with the old title of a thread that was hidden at that moment.
 - While a program wrote to its database, a session could be shown although a thread of T3 Code that had just started to run it was hidden.
+- The title of a T3 Code thread without messages could be shown for its session although a rule hides that title.
 - While a program wrote to its database, a subagent could be shown although the conversation that started it was hidden at that moment.
 - With `hide = "messages"`, a message stayed visible when the word was only in an attachment, a reminder, a linked pull request or a tool result that belongs to the message.
 - A damaged record of a tool call in T3 Code was skipped, so a word in it did not hide the conversation.
