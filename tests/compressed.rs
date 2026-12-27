@@ -725,6 +725,25 @@ fn a_copy_beside_the_target_of_a_link_counts_only_when_it_is_read() {
     }
 }
 
+/// A link that leads back to the compressed file itself is no newer copy of it.
+#[test]
+fn a_link_to_the_same_file_takes_nothing_from_a_custom_source() {
+    use std::os::unix::fs::symlink;
+    let said = |id: &str| json!({"id": id, "who": "me", "text": "a kettle"});
+    for (end, other) in [(".gz", ""), (".gz", ".zst"), (".zst", ""), (".zst", ".gz")] {
+        let home = Home::new();
+        home.config(
+            "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nroles = { user = [\"me\"] }\nfields = { id = \"id\", role = \"who\", text = \"text\" }\n",
+        );
+        let text = lines(&[said("a"), said("b")]);
+        let packed = if end == ".gz" { gzip(text.as_bytes()) } else { zstd::encode_all(text.as_bytes(), 3).unwrap() };
+        home.write(&format!("notes/f.jsonl{end}"), packed);
+        symlink(format!("f.jsonl{end}"), home.path(&format!("notes/f.jsonl{other}"))).unwrap();
+        let v = home.json(&["kettle"]);
+        assert_eq!(v["conversations"].as_array().unwrap().len(), 2, "{end} {other}: {v:#}");
+    }
+}
+
 /// The command must name the file that was found.
 #[test]
 fn two_spaces_in_a_path_stay_in_the_command() {
