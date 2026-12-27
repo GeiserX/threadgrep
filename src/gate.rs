@@ -83,7 +83,7 @@ pub struct Gate<'a> {
     /// By the conversation of the other tool.
     pub links: HashMap<String, Vec<Link>>,
     /// For each source, where links lead to, with the places of these links.
-    aliases: Vec<HashMap<PathBuf, Vec<PathBuf>>>,
+    aliases: Vec<Aliases>,
     /// Deleted worktrees that a tool made, with the folder of their project.
     worktrees: BTreeMap<PathBuf, String>,
     lost: Lost,
@@ -283,7 +283,7 @@ impl<'a> Gate<'a> {
             for (from, to) in ctx.followed() {
                 led.entry(to).or_default().push(from);
             }
-            gate.aliases.push(led);
+            gate.aliases.push(Aliases::new(led));
             gate.jobs.extend(units.into_iter().map(|u| (i, u)));
         }
         gate.jobs.sort_by_key(|(_, u)| std::cmp::Reverse(u.size));
@@ -988,20 +988,37 @@ fn other_forms<'a>(names: impl Iterator<Item = &'a String>) -> Vec<[String; 2]> 
     out
 }
 
+/// Where links lead to, with the places of these links.
+struct Aliases {
+    led: HashMap<PathBuf, Vec<PathBuf>>,
+    /// The parts of the longest path in `led`.
+    deepest: usize,
+}
+
+impl Aliases {
+    fn new(led: HashMap<PathBuf, Vec<PathBuf>>) -> Self {
+        let deepest = led.keys().map(|to| to.components().count()).max().unwrap_or(0);
+        Self { led, deepest }
+    }
+}
+
 /// Every path that leads to a file, with the links on the way.
-fn ways_to(file: &Path, led: &HashMap<PathBuf, Vec<PathBuf>>) -> Vec<PathBuf> {
+fn ways_to(file: &Path, Aliases { led, deepest }: &Aliases) -> Vec<PathBuf> {
     let mut out = vec![file.to_owned()];
+    let mut seen: HashSet<PathBuf> = out.iter().cloned().collect();
     let mut at = 0;
     // A loop of links ends, because each path is taken once. The limits are for
     // links that contain each other. No system opens a longer path.
     const LONGEST: usize = 4096;
     while at < out.len() && out.len() < 1000 {
         let path = out[at].clone();
-        for to in path.ancestors() {
+        // A loop makes long paths, and no link leads to the long ones.
+        let too_deep = path.components().count().saturating_sub(*deepest);
+        for to in path.ancestors().skip(too_deep) {
             for from in led.get(to).into_iter().flatten() {
                 let way = path.strip_prefix(to).ok().filter(|r| !r.as_os_str().is_empty());
                 let way = way.map_or_else(|| from.clone(), |rest| from.join(rest));
-                if way.as_os_str().len() <= LONGEST && !out.contains(&way) {
+                if way.as_os_str().len() <= LONGEST && seen.insert(way.clone()) {
                     out.push(way);
                 }
             }
@@ -1084,6 +1101,55 @@ mod tests {
     use super::*;
     use crate::config::{LoginOf, Serve};
     use crate::context::Env;
+
+    /// The plain way to find them: every folder above every path.
+    fn plain_ways_to(file: &Path, led: &HashMap<PathBuf, Vec<PathBuf>>) -> Vec<PathBuf> {
+        let mut out = vec![file.to_owned()];
+        let mut at = 0;
+        while at < out.len() && out.len() < 1000 {
+            let path = out[at].clone();
+            for to in path.ancestors() {
+                for from in led.get(to).into_iter().flatten() {
+                    let rest = path.strip_prefix(to).unwrap();
+                    let way = if rest.as_os_str().is_empty() { from.clone() } else { from.join(rest) };
+                    if way.as_os_str().len() <= 4096 && !out.contains(&way) {
+                        out.push(way);
+                    }
+                }
+            }
+            at += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn no_way_to_a_file_is_missed() {
+        // Long names, so that a loop reaches the limit after a few rounds.
+        let name = |first: &str| format!("{first}{}", "n".repeat(200));
+        let [back, juniper] = ["back", "Juniper"].map(|n| format!("/s/p/{}", name(n)));
+        let bay = format!("/s/{}", name("Bay"));
+        let odd = format!("/s//p/{}/", name("odd"));
+        let deep = format!("/s/{}/{}", name("a"), name("b"));
+        // From, and where it leads to.
+        let cases: [&[(&str, &str)]; 8] = [
+            &[],
+            &[("/link", "/s/p/a")],
+            &[("/link", "/s"), ("/other", "/s/p"), ("/third", "/link/p")],
+            &[(&back, "/s")],
+            &[(&juniper, "/s"), (&bay, "/s/p")],
+            &[(&odd, "/s"), ("/x/./y", "/s/p")],
+            &[(&back, "/s"), (&deep, "/s/p"), (&bay, "/")],
+            &[("/a", "/b"), ("/b", "/a"), ("/b", "/s")],
+        ];
+        for links in cases {
+            let mut led: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+            links.iter().for_each(|(from, to)| led.entry(to.into()).or_default().push(from.into()));
+            for file in ["/s/p/a", "/s/a", "/s/p/q/r/a", "/elsewhere/a", "/s//p/a"] {
+                let want = plain_ways_to(Path::new(file), &led);
+                assert_eq!(ways_to(Path::new(file), &Aliases::new(led.clone())), want, "{links:?} {file}");
+            }
+        }
+    }
 
     /// A reader that skips one of its files and says nothing.
     struct Silent;
@@ -1199,7 +1265,7 @@ mod tests {
             assert!(gate.is_open(&key), "{what}");
             match what {
                 "the folder" => std::fs::remove_dir(&first).unwrap(),
-                "the login" => gate.aliases.iter_mut().for_each(HashMap::clear),
+                "the login" => gate.aliases.iter_mut().for_each(|a| a.led.clear()),
                 _ => {}
             }
             if what == "the login" {
