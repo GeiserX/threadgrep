@@ -494,7 +494,10 @@ fn a_row_without_messages_counts_and_the_files_have_the_messages() {
                         // The title is in the row and in the file.
                         let ask = json!({"version": 1, "search": {"queries": ["cart"]}}).to_string();
                         let titled = home.serve(flags, ask.as_bytes()).0;
-                        assert!(titled["search"]["conversations"].as_array().unwrap().len() <= 1, "{titled:#}");
+                        let titled = titled["search"]["conversations"].as_array().unwrap();
+                        assert!(titled.len() <= 1, "{titled:#?}");
+                        // Two states of one session would have a longer name.
+                        assert!(titled.iter().all(|c| c["ref"] == "opencode:s1"), "{titled:#?}");
                         (count, v.to_string().matches("a lantern").count())
                     };
                     let word = ["--exclude-file", &word];
@@ -523,6 +526,33 @@ fn a_row_without_messages_counts_and_the_files_have_the_messages() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Only the row of a session tells that it is a subagent. Its messages are only in the files.
+#[test]
+fn a_subagent_that_only_the_database_knows_is_left_out() {
+    for table in ["session", "session_v2"] {
+        for is_first in [false, true] {
+            let home = Home::new();
+            opencode_files("/w/shop", SAID, is_first).iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+            let ask = json!({"version": 1, "search": {"queries": ["lantern"], "subagents": true}}).to_string();
+            let count = |flags: &[&str]| {
+                let v = home.serve(flags, ask.as_bytes()).0;
+                v["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{v:#}")).len()
+            };
+            for (parent, left) in [("null", 1), ("'s0'", 0)] {
+                let sql = format!(
+                    "create table {table}(id text primary key, parent_id text, directory text, title text,
+                       time_created integer, time_updated integer, time_archived integer);
+                     create table session_message(id text primary key, session_id text, type text, time_created integer, data text);
+                     insert into {table} values('s1', {parent}, '/w/shop', 'Cart', 1, 1, null);"
+                );
+                let (path, bytes) = &database(&format!("{OPENCODE}/opencode.db"), &sql)[0];
+                home.write(path, bytes);
+                assert_eq!((count(&[]), count(&["--no-subagents"])), (1, left), "{table} {is_first} {parent}");
+            }
+        }
+    }
 }
 
 /// The database knows that a conversation was archived, or moved to another folder. The

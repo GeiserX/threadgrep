@@ -335,6 +335,17 @@ fn the_folder_of_a_session_counts_beside_that_of_its_project() {
     assert_eq!(answer(&home, &args).0.len(), 1, "no list has the other folder");
     home.write(".gemini/trustedFolders.json", json!({"/w/shut": "TRUST_FOLDER"}).to_string());
     assert!(answer(&home, &args).0.is_empty());
+    // Something that could tell the folder of the hash cannot be read.
+    let list = home.path(".gemini/trustedFolders.json");
+    std::fs::write(&list, "{\"/w/shut\": ").unwrap();
+    assert!(answer(&home, &args).0.is_empty());
+    std::fs::remove_file(&list).unwrap();
+    for place in ["tmp", "history"] {
+        let root = home.write(&format!(".gemini/{place}/other/.project_root.gz"), &pack(".gz", "/w/shut")[..12]);
+        assert!(answer(&home, &args).0.is_empty(), "{place}");
+        std::fs::remove_file(root).unwrap();
+        assert_eq!(answer(&home, &args).0.len(), 1, "control: {place}");
+    }
 }
 
 /// Qwen Code writes `-` for each sign of a path that is no letter or digit, so two projects
@@ -384,6 +395,19 @@ fn a_folder_of_qwen_that_two_projects_share_names_both() {
         }
     }
     assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join(""));
+
+    // A session that does not tell its folder can be the one with the name.
+    let home = Home::new();
+    home.write(&format!(".qwen/tmp/{hash}/chats/session-2030-01-02T10-00-11111111.json"), old.to_string());
+    let good = session(&ids[0], open);
+    home.write(&format!(".qwen/projects/-w------/chats/{}.jsonl", ids[0]), &*good);
+    let file = home.write("list.toml", "[[terms]]\nwords = [\"秘密花园小\"]\n").display().to_string();
+    let count = || answer(&home, &["--exclude-file", &file]).0.len();
+    assert_eq!(count(), 1, "control: every session tells its folder");
+    for text in ["", "\n", "{}\n", &format!("{{\"cwd\":\n{good}")] {
+        home.write(&format!(".qwen/projects/-w------/chats/{}.jsonl", ids[1]), text);
+        assert_eq!(count(), 0, "{text:?}");
+    }
 }
 
 fn crush(home: &Home, place: &str) {

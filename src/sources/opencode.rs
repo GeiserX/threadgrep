@@ -22,6 +22,7 @@ use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub struct OpenCode;
@@ -89,7 +90,7 @@ impl Adapter for OpenCode {
         let result = db::read(&unit.path, ctx.deadline, |db| {
             found = Found::default();
             database(db, ask, ctx, &mut found)?;
-            unit.path.parent().map_or(Ok(()), |data| leave_to_files(db, data, ctx, &mut found.all))
+            unit.path.parent().map_or(Ok(()), |data| leave_to_files(db, data, ask, ctx, &mut found.all))
         });
         if let Err(why) = result {
             ctx.warn(ID, format!("the database {why}"), path);
@@ -619,7 +620,9 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
         rows => rows.iter().any(|row| row.is_archived),
     };
     let folder = json::string(s.directory).unwrap_or_default();
-    let mut c = session(id, json::string(s.parent), &folder, json::string(s.title), archived);
+    let parent =
+        json::string(s.parent).filter(|p| !p.is_empty()).or_else(|| rows.iter().find_map(|row| row.parent.clone()));
+    let mut c = session(id, parent, &folder, json::string(s.title), archived);
     c.gone = is_older;
     rows.iter().filter_map(|row| row.folder.as_ref()).for_each(|f| c.add_folder(f));
     if c.subagent && !ask.subagents && ask.id.is_none() {
@@ -690,6 +693,7 @@ fn listing(folder: &Path, ctx: &Ctx) -> Vec<PathBuf> {
 /// The row of a session in a database beside the files.
 struct Row {
     folder: Option<String>,
+    parent: Option<String>,
     is_archived: bool,
     /// Otherwise only the files have them.
     has_messages: bool,
@@ -699,35 +703,56 @@ struct Row {
 /// read is reported when it is read as a unit.
 fn in_databases(data: &Path, id: &str, ctx: &Ctx) -> Vec<Row> {
     let names = names_in(ID, data, ctx).into_iter().filter(|n| n.starts_with("opencode") && n.ends_with(".db"));
-    names.filter_map(|name| db::read(&data.join(&name), ctx.deadline, |db| row(db, id)).ok().flatten()).collect()
+    names.filter_map(|name| db::read(&data.join(&name), ctx.deadline, |db| row(db, id, ctx)).ok().flatten()).collect()
 }
 
 /// A session whose messages are only in the files comes from there. The rules still hear its row.
-fn leave_to_files(db: &Connection, data: &Path, ctx: &Ctx, all: &mut Vec<Conversation>) -> rusqlite::Result<()> {
-    let has_file = |id: &str| {
-        let is_in = |folder: PathBuf, below: &str| {
-            let names = names_in(ID, &folder, ctx).into_iter();
-            names
-                .map(|n| folder.join(n).join(below))
-                .any(|f| copies(&f.join(format!("{id}.json"))).iter().any(|f| f.is_file()))
-        };
-        is_in(data.join("storage/session"), "") || is_in(data.join("project"), "storage/session/info")
-    };
+fn leave_to_files(
+    db: &Connection,
+    data: &Path,
+    ask: &Ask,
+    ctx: &Ctx,
+    all: &mut Vec<Conversation>,
+) -> rusqlite::Result<()> {
+    // One look at the folders is enough for all sessions.
+    let mut in_files: Option<HashSet<String>> = None;
     for c in all.iter_mut().filter(|c| c.messages.is_empty() && !c.gone) {
-        c.gone = row(db, &c.id)?.is_some_and(|row| !row.has_messages) && has_file(&c.id);
+        if row(db, &c.id, ctx)?.is_some_and(|row| !row.has_messages) {
+            c.gone = in_files.get_or_insert_with(|| sessions_in_files(data, ask, ctx)).contains(&c.id);
+        }
     }
     all.retain(|c| !c.gone || !ctx.may_skip_copies());
     Ok(())
 }
 
-fn row(db: &Connection, id: &str) -> rusqlite::Result<Option<Row>> {
+/// The ids of the sessions that have a JSON file, or only the one that is asked for.
+fn sessions_in_files(data: &Path, ask: &Ask, ctx: &Ctx) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for (folder, below) in [("storage/session", ""), ("project", "storage/session/info")] {
+        let folder = data.join(folder);
+        for name in names_in(ID, &folder, ctx) {
+            let folder = folder.join(name).join(below);
+            let files: Vec<PathBuf> = match &ask.id {
+                Some(id) => copies(&folder.join(format!("{id}.json"))).into(),
+                None => names_in(ID, &folder, ctx).iter().map(|name| folder.join(name)).collect(),
+            };
+            out.extend(files.iter().filter(|f| is_json(f) && f.is_file()).map(|f| stem(f)));
+        }
+    }
+    out
+}
+
+fn row(db: &Connection, id: &str, ctx: &Ctx) -> rusqlite::Result<Option<Row>> {
     let new: &[(&str, &[&str])] = &[("session_message", PROJECTED)];
     let first = &[("message", &["session_id", "data"][..]), ("part", &["message_id", "data"])];
     // Version 2 keeps the old row, which does not know what happened since. The messages
     // are looked for in the same tables as in `database`.
     for (table, stores) in [("session_v2", &[new][..]), ("session", &[new, &[(PARKED, PROJECTED)], first])] {
-        let sql = format!("select directory, time_archived is not null from {table} where id = ?1");
-        let read = |r: &rusqlite::Row| Ok(Row { folder: r.get(0).ok(), is_archived: r.get(1)?, has_messages: false });
+        let sql = format!("select directory, time_archived is not null, parent_id from {table} where id = ?1");
+        let read = |r: &rusqlite::Row| {
+            let parent = db::origin(r, 2, &format!("{ID}:{id}"), ctx);
+            Ok(Row { folder: r.get(0).ok(), parent, is_archived: r.get(1)?, has_messages: false })
+        };
         if !db::has_columns(db, &[(table, SESSION)])? {
             continue;
         }

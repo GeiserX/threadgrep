@@ -251,7 +251,7 @@ Tools and backups can leave more than one copy of a conversation. The rules read
 
 threadgrep does not know a copy in a folder that is not in its config. It does not read the history of Aider when somebody compressed it in the folder of the tool. It also does not unpack a compressed file inside a `.tar.gz`.
 
-Some tools can name another folder for conversations in a file: Crush in `projects.json`, Pi and Qwen Code in `settings.json`. threadgrep reads the plain file and its compressed copies, and searches each folder that one of them names. It cannot find a folder that is written as a relative path or with a variable, such as `$HOME/talks`. Add that folder to the config.
+Some tools can name another folder for conversations in a file: Crush in `projects.json`, Pi and Qwen Code in `settings.json`. threadgrep reads the plain file and its compressed copies, and searches each folder that one of them names. It cannot find a folder that is written as a relative path or with a variable, such as `$HOME/talks`. In `projects.json` of Crush, it does not find one that begins with `~/` either. Add that folder to the config.
 
 ### When something cannot be read
 
@@ -301,6 +301,7 @@ Where the answer is no, a fork is judged by its own text, title and folder. The 
 - It does not look at field names of only letters, digits and `_`, at ids, or at encoded data of 200 characters or more, such as a picture. A long path is not encoded data. In a database, it does not look into a binary value that is not text.
 - It does not check sources that are switched off, or files that `exclude_files` skips. The caller gets nothing from them either, but a title or a word that is only there hides no copy elsewhere.
 - When a Crush database is outside the folder of its project, and no list names that project, a word in the name of the project folder is not seen.
+- An old session of Qwen Code has only a hash of its folder. threadgrep looks for that folder in the first line of the newer sessions. When only a later line names it, the folder is not known, and a rule about it or a word in its name hides nothing.
 - It cannot know that a damaged line said which other conversation started this one. That other conversation stays visible.
 - A conversation that a hidden one only mentions stays visible. So does text that somebody copied from a hidden conversation, unless it contains one of the words.
 - What belongs together is decided at the start of a request, and the text is read once more just before it is returned. A new subagent or fork that arrives in between, usually within seconds, can be missed for one answer. Just before the answer, `serve` reads the side tables of each changed database again for the conversations that it is about to return. A word that arrives there after that second look is missed for one answer.
