@@ -87,6 +87,7 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - A session of OpenCode that was archived or moved to another folder came back from its older JSON files, although `--no-archive` or `--only-under` hides it, when the database did not have its messages.
 - A subagent of OpenCode was returned to a caller who did not ask for subagents, when only the database knew that it is one, and its messages were only in the older JSON files.
 - A second folder in one message of OpenCode was not checked, and neither was the folder of a message whose role threadgrep did not know.
+- When the config leaves out the database of OpenCode, what it says about the folder and the archive mark of a session was not checked. The session came back from its older JSON files, although a rule about folders, `--no-archive` or `--only-under` hides it.
 - What a list or a database says that many conversations share was not checked, except for a few fields. This was so for the lists of Cline, Codex and Continue, and for the sidebar of Zed. A title there was not checked either in Zed.
 - A session of Cline that continues an old task was judged without the folder of that task.
 - A subagent of Cline without the usual header counted as a conversation of its own, and stayed visible when its session was hidden.
