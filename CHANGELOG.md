@@ -64,9 +64,12 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - When the list of projects of Crush gave the same data folder to two projects, neither of them was checked. A word in the folder of one of them was not seen.
 - The list of projects of Crush can give the `.crush` folder of one project to another project. That other project was not checked, so a rule about its folder, or a word in it, did not hide the conversation.
 - When the config and the list of projects of Crush gave the same data folder by two different paths, the project was not known. A word in its folder was not seen.
+- When the list of projects of Crush was damaged, or did not name the project of a data folder from the config, the folder was not known. A word in it was not seen.
 - A session of Gemini CLI or Qwen Code can have the hash of another folder than its project. That folder was not checked, so a rule about it, or a word in it, did not hide the conversation.
+- Two projects of Qwen Code can share one folder in its store. The folder of an old session was then not always known, and a word in it was not seen.
 - When a link and the usual path both led to a folder, it was sometimes read in only one of the two ways. A word in a conversation that only the other way finds was not seen, so a copy of that conversation stayed visible.
 - An older copy of a conversation of OpenCode 2 stayed visible after the conversation was archived or moved to another folder, although `--no-archive` or `--only-under` hides the newer copy.
+- A session of OpenCode that was archived came back from its older JSON files with `--no-archive`, when the database did not have its messages.
 - What a list or a database says that many conversations share was not checked, except for a few fields. This was so for the lists of Cline, Codex and Continue, and for the sidebar of Zed. A title there was not checked either in Zed.
 - A session of Cline that continues an old task was judged without the folder of that task.
 - A subagent of Cline without the usual header counted as a conversation of its own, and stayed visible when its session was hidden.
