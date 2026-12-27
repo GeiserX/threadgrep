@@ -7,7 +7,7 @@
 
 use rusqlite::{Connection, OpenFlags};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{Error, ErrorKind, Read, Result};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -18,16 +18,23 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 /// may have only 256 files open on a Mac.
 const ENOUGH: usize = 8;
 
+/// The device and the inode of a file.
+type Key = (u64, u64);
+
+fn key_of(meta: &Metadata) -> Key {
+    (meta.dev(), meta.ino())
+}
+
 /// A path can name another file at any moment, so nobody can say for sure which file a
 /// connection has open. Therefore the connections are counted for all files together.
 #[derive(Default)]
 struct Waiting {
     connections: usize,
-    by_inode: HashMap<(u64, u64), Arc<File>>,
+    by_inode: HashMap<Key, Arc<File>>,
     /// Opened at the same moment as the one in `by_inode`.
     others: Vec<Arc<File>>,
     /// The databases of the shared memories in `by_inode`.
-    databases: HashMap<u64, PathBuf>,
+    databases: HashMap<Key, PathBuf>,
 }
 
 impl Waiting {
@@ -37,34 +44,39 @@ impl Waiting {
         // No connection gets a database file from here to the end.
         let _still = OPENING.write().unwrap_or_else(|e| e.into_inner());
         let own: HashSet<i32> = self.by_inode.values().chain(&self.others).map(|f| f.as_raw_fd()).collect();
-        let Ok(needed) = open_inodes(&own) else { return };
+        let Ok(needed) = open_files(&own) else { return };
         let databases = &self.databases;
         // SQLite opens the shared memory later than the database, so the database counts too.
-        let is_needed = |inode: &u64| {
-            needed.contains(inode)
-                || databases.get(inode).is_some_and(|db| db.metadata().is_ok_and(|m| needed.contains(&m.ino())))
+        let is_needed = |key: &Key| {
+            needed.contains(key)
+                || databases.get(key).is_some_and(|db| db.metadata().is_ok_and(|m| needed.contains(&key_of(&m))))
         };
-        self.others.retain(|f| f.metadata().map_or(true, |m| is_needed(&m.ino())));
-        self.by_inode.retain(|(_, inode), _| is_needed(inode));
-        let left: HashSet<u64> = self.by_inode.keys().map(|(_, inode)| *inode).collect();
-        self.databases.retain(|inode, _| left.contains(inode));
+        self.others.retain(|f| f.metadata().map_or(true, |m| is_needed(&key_of(&m))));
+        self.by_inode.retain(|key, _| is_needed(key));
+        let left: HashSet<Key> = self.by_inode.keys().copied().collect();
+        self.databases.retain(|key, _| left.contains(key));
     }
 }
 
-/// The inodes of all open files of this process, without the handles in `own`. The number
-/// of the device is not the real one on a Mac. An inode alone can only keep too much.
-fn open_inodes(own: &HashSet<i32>) -> Result<HashSet<u64>> {
+/// All open files of this process, without the handles in `own`.
+///
+/// Only the numbers come from `/dev/fd`. On a Mac, a look at `/dev/fd/N` can fail for an
+/// open file while another program looks at its own N. And to open it makes a second
+/// handle, whose close drops the locks.
+fn open_files(own: &HashSet<i32>) -> Result<HashSet<Key>> {
     let mut out = HashSet::new();
     for entry in std::fs::read_dir("/dev/fd")? {
-        let entry = entry?;
-        if entry.file_name().to_str().and_then(|n| n.parse().ok()).is_some_and(|n| own.contains(&n)) {
+        let number = entry?.file_name().to_str().and_then(|n| n.parse().ok()).ok_or(ErrorKind::InvalidData)?;
+        if own.contains(&number) {
             continue;
         }
-        match std::fs::metadata(entry.path()) {
-            Ok(meta) => _ = out.insert(meta.ino()),
+        // The type of the device number is another one on a Mac.
+        #[allow(clippy::unnecessary_cast)]
+        match nix::sys::stat::fstat(number) {
+            Ok(stat) => _ = out.insert((stat.st_dev as u64, stat.st_ino)),
             // Another thread has just closed it.
-            Err(e) if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(nix::errno::Errno::EBADF as i32) => {}
-            Err(e) => return Err(e),
+            Err(nix::errno::Errno::EBADF) => {}
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(out)
@@ -114,8 +126,7 @@ pub struct Direct {
 
 impl Direct {
     pub fn open(path: &Path) -> Result<Self> {
-        let meta = path.metadata()?;
-        let known = waiting().by_inode.get(&(meta.dev(), meta.ino())).cloned();
+        let known = waiting().by_inode.get(&key_of(&path.metadata()?)).cloned();
         #[cfg(test)]
         tests::another_program_writes();
         let file = known.map_or_else(|| File::open(path).map(Arc::new), Ok)?;
@@ -152,13 +163,13 @@ impl Drop for Direct {
             drop(file);
             return;
         }
-        let key = file.metadata().map(|m| (m.dev(), m.ino())).ok();
+        let key = file.metadata().map(|m| key_of(&m)).ok();
         if self.is_memory
-            && let Some((_, inode)) = key
+            && let Some(key) = key
             && let Ok(real) = self.path.canonicalize()
             && let Some(database) = real.to_str().and_then(|p| p.strip_suffix("-shm"))
         {
-            all.databases.insert(inode, database.into());
+            all.databases.insert(key, database.into());
         }
         match key.map(|key| all.by_inode.entry(key).or_insert_with(|| file.clone()).clone()) {
             // Before the others can close: this must not become the last one later.
@@ -402,13 +413,55 @@ mod tests {
         });
     }
 
+    /// Other programs look at the same numbers in `/dev/fd` all the time, as two requests at
+    /// the same time do. The lock stays, however often the waiting handles are looked through.
+    #[test]
+    fn other_programs_that_list_their_files_do_not_cost_a_lock() {
+        const NAME: &str = "handles::tests::other_programs_that_list_their_files_do_not_cost_a_lock";
+        if std::env::var_os("THREADGREP_LISTS").is_some() {
+            // The fault needs the same numbers to be open in both programs.
+            let _open: Vec<File> = (0..24).map(|_| File::open("/dev/null").unwrap()).collect();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(20) {
+                for number in 0..24 {
+                    let _ = std::fs::metadata(format!("/dev/fd/{number}"));
+                }
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        make(&path("held"), "delete");
+        let many: Vec<_> = (0..3 * ENOUGH).map(|i| path(&i.to_string())).collect();
+        many.iter().for_each(|file| make(file, "delete"));
+        let mut other = Other::new(&path("held"));
+        let db = reading(&path("held"));
+        look_at(&path("held"));
+        let mut programs: Vec<Child> = (0..4)
+            .map(|_| {
+                let mut program = Command::new(std::env::current_exe().unwrap());
+                program.args(["--exact", NAME]).env("THREADGREP_LISTS", "1").stdout(Stdio::null()).spawn().unwrap()
+            })
+            .collect();
+        let (start, mut looks) = (Instant::now(), 0);
+        let mut is_lost = false;
+        while !is_lost && start.elapsed() < Duration::from_secs(3) {
+            many.iter().for_each(|file| look_at(file));
+            looks += many.len();
+            is_lost = other.may_write();
+        }
+        for program in &mut programs {
+            let _ = program.kill();
+            let _ = program.wait();
+        }
+        assert!(!is_lost, "the lock was lost after {looks} looks");
+        drop(db);
+    }
+
     /// Only what SQLite has open stays, however many files are read.
     #[test]
     fn handles_that_sqlite_does_not_need_are_closed() {
-        let is_kept = |path: &Path| {
-            let meta = path.metadata().unwrap();
-            waiting().by_inode.contains_key(&(meta.dev(), meta.ino()))
-        };
+        let is_kept = |path: &Path| waiting().by_inode.contains_key(&key_of(&path.metadata().unwrap()));
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name);
         let open = path("open");
