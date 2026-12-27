@@ -841,3 +841,81 @@ fn messages_of_goose_in_one_second_keep_their_order() {
     let at = |text: &str| run.out.find(text).unwrap_or_else(|| panic!("{run:?}"));
     assert!(at("first lantern") < at("second lantern"), "{run:?}");
 }
+
+/// A pipe in place of `.git/config` or `.git` must not hang `serve`; it hides
+/// that conversation while keeping normal files and links to normal files working.
+#[test]
+fn a_pipe_in_place_of_git_config_hides_without_blocking() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let home = Home::new();
+    let piped_cfg = home.path("repos/piped-cfg");
+    let piped_git = home.path("repos/piped-git");
+    let plain = home.path("repos/plain");
+    let linked = home.path("repos/linked");
+    let linked_hidden = home.path("repos/linked-hidden");
+    let target_clean = home.write("targets/clean.cfg", "[remote \"origin\"]\n\turl = git@example.com:open/app.git\n");
+    let target_hidden =
+        home.write("targets/hidden.cfg", "[remote \"origin\"]\n\turl = git@example.com:secret/juniper-bay.git\n");
+
+    std::fs::create_dir_all(piped_cfg.join(".git")).unwrap();
+    assert!(Command::new("mkfifo").arg(piped_cfg.join(".git/config")).status().unwrap().success());
+    std::fs::create_dir_all(&piped_git).unwrap();
+    assert!(Command::new("mkfifo").arg(piped_git.join(".git")).status().unwrap().success());
+    home.write("repos/plain/.git/config", "[remote \"origin\"]\n\turl = git@example.com:open/app.git\n");
+    std::fs::create_dir_all(linked.join(".git")).unwrap();
+    std::os::unix::fs::symlink(&target_clean, linked.join(".git/config")).unwrap();
+    std::fs::create_dir_all(linked_hidden.join(".git")).unwrap();
+    std::os::unix::fs::symlink(&target_hidden, linked_hidden.join(".git/config")).unwrap();
+
+    home.claude("s-piped-cfg", &piped_cfg.display().to_string(), &["a lantern"]);
+    home.claude("s-piped-git", &piped_git.display().to_string(), &["a lantern"]);
+    home.claude("s-plain", &plain.display().to_string(), &["a lantern"]);
+    home.claude("s-linked", &linked.display().to_string(), &["a lantern"]);
+    home.claude("s-linked-hidden", &linked_hidden.display().to_string(), &["a lantern"]);
+
+    let req = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 20}}).to_string();
+
+    let run_with_rules = |name: &str, rules_text: &str| -> Vec<String> {
+        let rules = home.write(name, rules_text);
+        let start = std::time::Instant::now();
+        let mut child = home
+            .serve_command(&["--exclude-file", &rules.display().to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(req.as_bytes()).unwrap();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if start.elapsed().as_secs() >= 8 {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(status.and_then(|s| s.code()), Some(0), "{name}: serve hung or failed");
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut out).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+        let mut refs: Vec<String> = val["search"]["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["ref"].as_str().unwrap().to_owned())
+            .collect();
+        refs.sort();
+        refs
+    };
+
+    let by_folder = run_with_rules("folder-rules.toml", "folders = [\"secret/juniper-bay\"]\n");
+    assert_eq!(by_folder, ["claude:s-linked", "claude:s-plain"], "folder rule: {by_folder:?}");
+
+    let by_word = run_with_rules("word-rules.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n");
+    assert_eq!(by_word, ["claude:s-linked", "claude:s-plain"], "word rule: {by_word:?}");
+}

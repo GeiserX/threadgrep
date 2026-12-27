@@ -632,7 +632,8 @@ fn unescaped_forms(path: &str) -> Option<Vec<String>> {
 /// The repository that a git worktree belongs to.
 fn main_of_worktree(folder: &Path) -> Option<PathBuf> {
     let git = folder.ancestors().map(|a| a.join(".git")).find(|g| g.exists())?;
-    if git.is_dir() || std::fs::metadata(&git).ok()?.len() > 8192 {
+    let meta = std::fs::metadata(&git).ok()?;
+    if !meta.is_file() || meta.len() > 8192 {
         return None;
     }
     let text = std::fs::read_to_string(&git).ok()?;
@@ -698,6 +699,9 @@ fn remotes_of(folder: &Path) -> Option<Vec<String>> {
     }
     let Some((git, meta)) = found else { return Some(vec![]) };
     let read = |path: &Path| {
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(std::io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
+        }
         let mut text = Vec::new();
         std::fs::File::open(path)?.take(MAX_GIT_CONFIG + 1).read_to_end(&mut text)?;
         if text.len() as u64 > MAX_GIT_CONFIG {
