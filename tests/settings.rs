@@ -336,3 +336,52 @@ fn the_folder_of_a_session_counts_beside_that_of_its_project() {
     home.write(".gemini/trustedFolders.json", json!({"/w/shut": "TRUST_FOLDER"}).to_string());
     assert!(answer(&home, &args).0.is_empty());
 }
+
+/// Qwen Code writes `-` for each sign of a path that is no letter or digit, so two projects
+/// can share one folder. An old session has only the hash of its folder, and any of the
+/// sessions there can tell which folder that is.
+#[test]
+fn a_folder_of_qwen_that_two_projects_share_names_both() {
+    let (open, shut) = ("/w/公开花园小", "/w/秘密花园小");
+    // SHA-256 of the second one.
+    let hash = "2b666830fccfd82231c4ce57e68191161b43604a5811bebc1c4a8043929ab0fe";
+    let ids: Vec<String> = (2..=4).map(|n| format!("{n}{}", &ID[1..])).collect();
+    let session = |id: &str, folder: &str| {
+        let message = json!({"role": "user", "parts": [{"text": "a cart"}]});
+        lines(&[
+            json!({"uuid": "a", "sessionId": id, "timestamp": "2030-01-02T10:00:00Z", "type": "user", "cwd": folder, "message": message}),
+        ])
+    };
+    let old = json!({"sessionId": ID, "projectHash": hash, "messages": [
+        {"id": "m1", "type": "user", "timestamp": "2030-01-02T10:00:00Z", "content": "a lantern"}]});
+    let mut wrong = Vec::new();
+    // Every pair of names, because the disk gives them in any order.
+    for (a, b) in ids.iter().flat_map(|a| ids.iter().map(move |b| (a, b))).filter(|(a, b)| a != b) {
+        for (first, second) in [("chats", "chats"), ("chats", "chats/archive")] {
+            for end in ["", ".gz"] {
+                let home = Home::new();
+                let folder = ".qwen/projects/-w------";
+                home.write(&format!("{folder}/{first}/{a}.jsonl{end}"), pack(end, &session(a, open)));
+                home.write(&format!(".qwen/tmp/{hash}/chats/session-2030-01-02T10-00-11111111.json"), old.to_string());
+                let is_shown = |rules: &str| {
+                    let file = home.write("list.toml", rules).display().to_string();
+                    answer(&home, &["--exclude-file", &file]).0.len() == 1
+                };
+                let word = "[[terms]]\nwords = [\"秘密花园小\"]\n";
+                assert!(is_shown(word), "control: no session names the folder");
+                home.write(&format!("{folder}/{second}/{b}.jsonl"), session(b, shut));
+                for (rules, good) in [
+                    (word, false),
+                    ("folders = [\"/w/秘密花园小\"]\n", false),
+                    ("folders = [\"/w/公开花园小\"]\n", true),
+                    ("[[terms]]\nwords = [\"公开花园小\"]\n", true),
+                ] {
+                    if is_shown(rules) != good {
+                        wrong.push(format!("{a} {b} {second} {end:?} {rules}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {}", wrong.len(), wrong.join(""));
+}

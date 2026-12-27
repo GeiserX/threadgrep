@@ -23,6 +23,7 @@ use crate::lines::{Line, Lines};
 use crate::model::{Conversation, Message, Role};
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub struct Qwen;
@@ -462,29 +463,31 @@ fn homes(env: &Env) -> Vec<PathBuf> {
     homes.into_iter().flatten().chain(env.var("QWEN_RUNTIME_DIR").map(|v| env.expand(v))).collect()
 }
 
-/// The working folder in one session of each project.
+/// The working folders of the sessions of all projects. The tool writes `-` for each sign
+/// of a path that is no letter or digit, so projects can share one folder here.
 fn working_folders(home: &Path, whole: &mut bool) -> Vec<String> {
     let projects = home.join("projects");
-    let mut out = Vec::new();
+    let mut out = HashSet::new();
     for name in gemini::names(&projects, whole) {
         let chats = projects.join(name).join("chats");
-        let Some(file) = gemini::names(&chats, whole)
-            .into_iter()
-            .find(|n| plain(Path::new(n)).extension().is_some_and(|end| end == "jsonl"))
-        else {
-            continue;
-        };
-        let mut lines = Lines::open(&chats.join(file), 1 << 20, gemini::SMALL);
-        let folder = match lines.as_mut().map(Lines::next_line) {
-            Ok(Ok(Some(Line::Text { bytes, .. }))) => {
-                json::with_record(bytes, |text| json::string(serde_json::from_str::<Record>(text).ok()?.cwd))
+        for chats in [chats.join("archive"), chats] {
+            for file in gemini::names(&chats, whole) {
+                if plain(Path::new(&file)).extension().is_none_or(|end| end != "jsonl") {
+                    continue;
+                }
+                let mut lines = Lines::open(&chats.join(file), 1 << 20, gemini::SMALL);
+                let folder = match lines.as_mut().map(Lines::next_line) {
+                    Ok(Ok(Some(Line::Text { bytes, .. }))) => {
+                        json::with_record(bytes, |text| json::string(serde_json::from_str::<Record>(text).ok()?.cwd))
+                    }
+                    _ => None,
+                };
+                *whole &= folder.is_some();
+                out.extend(folder);
             }
-            _ => None,
-        };
-        *whole &= folder.is_some();
-        out.extend(folder);
+        }
     }
-    out
+    out.into_iter().collect()
 }
 
 /// True when a session file holds the same session as the list of typed messages.
