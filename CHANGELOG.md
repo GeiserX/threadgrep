@@ -57,6 +57,7 @@ If you only search on your own computer, or let nobody else use `serve`, the lea
 - The excerpt of a long message shows the match when the word there is misspelled or crosses an inner border of the text. A hit always has an excerpt, also with `user_boost = 0.0`.
 - `--since` and `--until` refuse an impossible time zone such as `+00:99`.
 - A wording without a letter or digit is a usage error with `--host` too, and ends with 2. The time limit of a computer also holds when its connection stays open after the answer.
+- `--since` finds a task of Cline whose first file is old and empty, when the file beside it has newer messages.
 
 #### Leaks of `serve` in 0.1.0
 

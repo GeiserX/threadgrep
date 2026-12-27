@@ -1669,7 +1669,7 @@ mod tests {
             let skipped = !may_be_since(&*adapter, &unit(since - 2 * time::DAY_MS), since);
             assert!(skipped || !own, "{}", adapter.id());
             // The messages of these are in other files, or in the log of a database.
-            assert!(!skipped || !matches!(adapter.id(), "kimi" | "t3code" | "opencode"), "{}", adapter.id());
+            assert!(!skipped || !matches!(adapter.id(), "cline" | "kimi" | "t3code" | "opencode"), "{}", adapter.id());
         }
     }
 
