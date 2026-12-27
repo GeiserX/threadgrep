@@ -2,12 +2,12 @@
 
 use crate::context::Ctx;
 use crate::exclude::{Spot, is_folder};
+use crate::handles::{self, Counted, uses_wal};
 use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs::File;
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -34,41 +34,10 @@ fn side_file(path: &Path, suffix: &str) -> PathBuf {
 
 type InodeKey = (u64, u64);
 
-#[derive(Default)]
-struct InodeLockState {
-    sqlite_conns: usize,
-    cached_file: Option<Arc<File>>,
-    deferred_files: Vec<File>,
-}
-
-/// Tracks open SQLite connections per `(dev, ino)` so direct `File` descriptors
-/// (`uses_wal`, `read_ahead`) are never closed while any SQLite connection in this
-/// process (including `LAST`) is open on that inode, and are closed as soon as the
-/// last SQLite connection on that inode closes.
-static INODE_LOCKS: LazyLock<Mutex<HashMap<InodeKey, InodeLockState>>> = LazyLock::new(Mutex::default);
-
-struct InodeGuard(Option<InodeKey>);
-
-impl Drop for InodeGuard {
-    fn drop(&mut self) {
-        let Some(key) = self.0.take() else { return };
-        let mut map = INODE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = map.get_mut(&key) {
-            state.sqlite_conns = state.sqlite_conns.saturating_sub(1);
-            if state.sqlite_conns == 0 {
-                // Dropping the removed state closes cached/deferred direct files
-                // while holding INODE_LOCKS, before any new SQLite connection can open.
-                map.remove(&key);
-            }
-        }
-    }
-}
-
-/// A SQLite connection paired with its inode-lock guard. Field order ensures `conn`
-/// closes before `_guard` decrements `sqlite_conns` and releases deferred descriptors.
-struct GuardedConn {
+/// A connection that is counted. The order of the fields closes it before the count goes down.
+pub(crate) struct GuardedConn {
     conn: Connection,
-    _guard: InodeGuard,
+    _counted: Counted,
 }
 
 impl Deref for GuardedConn {
@@ -84,66 +53,7 @@ impl DerefMut for GuardedConn {
     }
 }
 
-fn with_direct_file<T>(path: &Path, f: impl FnOnce(&File) -> std::io::Result<T>) -> std::io::Result<T> {
-    let meta = path.metadata()?;
-    let key = (meta.dev(), meta.ino());
-    let (file, fkey) = {
-        let mut map = INODE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = map.get(&key)
-            && let Some(cached) = &state.cached_file
-        {
-            (Arc::clone(cached), key)
-        } else {
-            let opened = File::open(path)?;
-            let fmeta = opened.metadata()?;
-            let fkey = (fmeta.dev(), fmeta.ino());
-            if let Some(state) = map.get_mut(&fkey)
-                && state.sqlite_conns > 0
-            {
-                let arc = state.cached_file.get_or_insert_with(|| Arc::new(opened)).clone();
-                (arc, fkey)
-            } else {
-                (Arc::new(opened), fkey)
-            }
-        }
-    };
-    let out = f(&file);
-    let mut map = INODE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(state) = map.get_mut(&fkey)
-        && state.sqlite_conns > 0
-    {
-        if state.cached_file.is_none() {
-            state.cached_file = Some(file);
-        } else if let Ok(raw) = Arc::try_unwrap(file) {
-            state.deferred_files.push(raw);
-        }
-    } else {
-        // Safe to close now: no SQLite connection is open on `fkey`, and we hold INODE_LOCKS.
-        drop(file);
-    }
-    out
-}
-
-/// The database keeps its changes in a write-ahead log (byte 18 of the header).
-fn uses_wal(path: &Path) -> std::io::Result<bool> {
-    with_direct_file(path, |file| {
-        let mut head = [0u8; 20];
-        let mut off = 0usize;
-        while off < head.len() {
-            let n = file.read_at(&mut head[off..], off as u64)?;
-            if n == 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short SQLite header"));
-            }
-            off += n;
-        }
-        if &head[..16] != b"SQLite format 3\0" {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a SQLite database"));
-        }
-        Ok(head[18] == 2)
-    })
-}
-
-fn uri(path: &Path, immutable: bool) -> Option<String> {
+fn uri(path: &Path, options: &str) -> Option<String> {
     let mut out = String::from("file:");
     for b in path.to_str()?.bytes() {
         if b.is_ascii_alphanumeric() || b"/._-~".contains(&b) {
@@ -152,28 +62,22 @@ fn uri(path: &Path, immutable: bool) -> Option<String> {
             out.push_str(&format!("%{b:02X}"));
         }
     }
-    out.push_str(if immutable { "?mode=ro&immutable=1" } else { "?mode=ro" });
+    out.push('?');
+    out.push_str(options);
     Some(out)
 }
 
-fn open(path: &Path, immutable: bool) -> Result<GuardedConn, String> {
-    let uri = uri(path, immutable).ok_or("the path is not UTF-8")?;
-    let key = path.metadata().ok().map(|m| (m.dev(), m.ino()));
-    let _guard = if let Some(k) = key {
-        let mut map = INODE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(k).or_default().sqlite_conns += 1;
-        InodeGuard(Some(k))
-    } else {
-        InodeGuard(None)
-    };
+pub(crate) fn open(path: &Path, immutable: bool) -> Result<GuardedConn, String> {
+    let uri = uri(path, if immutable { "mode=ro&immutable=1" } else { "mode=ro" }).ok_or("the path is not UTF-8")?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(uri, flags).map_err(explain)?;
+    let (conn, _counted) = handles::connect(&uri, flags).map_err(explain)?;
+    let conn = GuardedConn { conn, _counted };
     conn.busy_timeout(Duration::from_secs(5)).map_err(explain)?;
     conn.pragma_update(None, "query_only", true).map_err(explain)?;
     // Sorting must not write to a folder that a variable names.
     conn.pragma_update(None, "temp_store", "memory").map_err(explain)?;
     conn.set_prepared_statement_cache_capacity(200);
-    Ok(GuardedConn { conn, _guard })
+    Ok(conn)
 }
 
 thread_local! {
@@ -1528,23 +1432,21 @@ fn listen_many_on(
 /// SQLite asks for a page of a few KB at a time, and the pages of a table lie all over
 /// the file. Read before in large pieces, they are in the memory of the system. This
 /// is only for speed, so an error here is none.
-fn read_ahead(path: &Path, ctx: &Ctx) {
+pub(crate) fn read_ahead(path: &Path, ctx: &Ctx) {
     const PIECE: usize = 4 << 20;
-    let _ = with_direct_file(path, |file| {
-        let next = AtomicU64::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..ctx.threads.max(1) {
-                scope.spawn(|| {
-                    let mut piece = vec![0; PIECE];
-                    while !ctx.expired()
-                        && file
-                            .read_at(&mut piece, next.fetch_add(PIECE as u64, Ordering::Relaxed))
-                            .is_ok_and(|n| n > 0)
-                    {}
-                });
-            }
-        });
-        Ok(())
+    let Ok(direct) = handles::Direct::open(path) else { return };
+    let Ok(file) = direct.file() else { return };
+    let next = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..ctx.threads.max(1) {
+            scope.spawn(|| {
+                let mut piece = vec![0; PIECE];
+                while !ctx.expired()
+                    && file.read_at(&mut piece, next.fetch_add(PIECE as u64, Ordering::Relaxed)).is_ok_and(|n| n > 0)
+                {
+                }
+            });
+        }
     });
 }
 
