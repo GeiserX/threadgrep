@@ -7,10 +7,10 @@
 
 use rusqlite::{Connection, OpenFlags};
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, Metadata};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Error, ErrorKind, Read, Result};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 
@@ -124,6 +124,16 @@ pub struct Direct {
     is_memory: bool,
 }
 
+/// Opens `path` without waiting on a pipe and refuses anything that is not a
+/// regular file (following links).
+fn open_regular(path: &Path) -> Result<File> {
+    let file = OpenOptions::new().read(true).custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits()).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(file)
+}
+
 impl Direct {
     pub fn open(path: &Path) -> Result<Self> {
         // Before the lock, or all threads wait for each other at every file.
@@ -136,7 +146,7 @@ impl Direct {
         let known = waiting().by_inode.get(&key).cloned().filter(is_there);
         #[cfg(test)]
         tests::another_program_acts(&tests::WRITE);
-        let file = known.map_or_else(|| File::open(path).map(Arc::new), Ok)?;
+        let file = known.map_or_else(|| open_regular(path).map(Arc::new), Ok)?;
         Ok(Self { file: Some(file), at: 0, may_close: false, path: path.to_owned(), is_memory: false })
     }
 

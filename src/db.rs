@@ -829,6 +829,16 @@ impl<'a> PrefetchSlots<'a> {
         }
         Self { counter, count: got }
     }
+
+    /// Splits one slot off for a single helper thread so it is returned as soon
+    /// as that helper exits or panics.
+    fn take_one(&mut self) -> Option<Self> {
+        if self.count == 0 {
+            return None;
+        }
+        self.count -= 1;
+        Some(Self { counter: self.counter, count: 1 })
+    }
 }
 
 impl Drop for PrefetchSlots<'_> {
@@ -935,6 +945,17 @@ impl PrefetchWindow {
         !self.done.load(Ordering::Relaxed) && !Self::expired(deadline) && idx > st.main_pos
     }
 
+    /// Releases any unconsumed bytes recorded for `idx` (used when a helper
+    /// panics mid-block so its budget is returned immediately).
+    fn release_block(&self, idx: usize) {
+        let mut st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = st.block_bytes.get_mut(idx).map(std::mem::take).unwrap_or(0);
+        if bytes > 0 {
+            st.in_flight_bytes = st.in_flight_bytes.saturating_sub(bytes);
+            self.state.1.notify_all();
+        }
+    }
+
     #[cfg(test)]
     fn peak_in_flight_bytes(&self) -> usize {
         self.state.0.lock().unwrap_or_else(|e| e.into_inner()).peak_in_flight_bytes
@@ -957,6 +978,55 @@ impl Drop for PrefetchDone<'_> {
             let _g = self.0.state.0.lock().unwrap_or_else(|e| e.into_inner());
         }
         self.0.state.1.notify_all();
+    }
+}
+
+/// Runs `main` alongside up to `helpers` scoped prefetch workers. Any panic in
+/// a helper is caught so the main read continues unaffected, and the helper's
+/// slot (and any bytes it releases on unwind) are returned immediately.
+fn run_scoped_prefetch<R>(
+    slots: &mut PrefetchSlots<'_>,
+    helpers: usize,
+    window: &PrefetchWindow,
+    worker: impl Fn(usize) + Sync,
+    main: impl FnOnce() -> R,
+) -> R {
+    std::thread::scope(|scope| {
+        for worker_id in 0..helpers {
+            let slot = slots.take_one();
+            let worker = &worker;
+            scope.spawn(move || {
+                let _slot = slot;
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(worker_id)));
+            });
+        }
+        let _finish = PrefetchDone(window);
+        main()
+    })
+}
+
+/// Releases a helper's recorded bytes for `idx` if the helper unwinds mid-block.
+struct PrefetchBlockGuard<'a> {
+    window: &'a PrefetchWindow,
+    idx: usize,
+    armed: bool,
+}
+
+impl<'a> PrefetchBlockGuard<'a> {
+    fn new(window: &'a PrefetchWindow, idx: usize) -> Self {
+        Self { window, idx, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PrefetchBlockGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.window.release_block(self.idx);
+        }
     }
 }
 
@@ -1471,7 +1541,7 @@ fn listen_many_on(
         } else {
             0
         };
-        let slots = PrefetchSlots::acquire(want_helpers);
+        let mut slots = PrefetchSlots::acquire(want_helpers);
         let chunk_size = if slots.count > 0 { PREFETCH_CHUNK } else { INDEX_CHUNK };
         let plan_queries: Vec<Vec<String>> =
             indexed_plans.iter().map(|&(t, c, p)| indexed_queries(t, c, p, chunk_size)).collect();
@@ -1482,116 +1552,117 @@ fn listen_many_on(
         let window = PrefetchWindow::new(indexed_jobs.len(), PREFETCH_MAX_INFLIGHT_BYTES, PREFETCH_MAX_AHEAD_BLOCKS);
         let helper_next = AtomicUsize::new(1);
 
-        let phase1_res: rusqlite::Result<()> = std::thread::scope(|scope| {
-            for _ in 0..helpers {
-                let (indexed_plans, plan_queries, indexed_jobs, window, helper_next) =
-                    (&indexed_plans, &plan_queries, &indexed_jobs, &window, &helper_next);
-                scope.spawn(move || {
-                    let immutable = uses_wal(path).unwrap_or(false) && !side_file(path, "-wal").exists();
-                    let Ok(mut hdb) = open(path, immutable) else { return };
-                    let stop = Arc::clone(&window.done);
-                    let deadline = ctx.deadline;
-                    let _ = hdb.progress_handler(
-                        10_000,
-                        Some(move || stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d)),
-                    );
-                    while !window.done.load(Ordering::Relaxed) && !ctx.expired() {
-                        let idx = helper_next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(plan_idx, chunk)) = indexed_jobs.get(idx) else { break };
-                        if !window.wait_for_slot(idx, ctx.deadline) {
-                            continue;
+        let phase1_res: rusqlite::Result<()> = run_scoped_prefetch(
+            &mut slots,
+            helpers,
+            &window,
+            |_| {
+                let immutable = uses_wal(path).unwrap_or(false) && !side_file(path, "-wal").exists();
+                let Ok(mut hdb) = open(path, immutable) else { return };
+                let stop = Arc::clone(&window.done);
+                let deadline = ctx.deadline;
+                let _ = hdb.progress_handler(
+                    10_000,
+                    Some(move || stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d)),
+                );
+                while !window.done.load(Ordering::Relaxed) && !ctx.expired() {
+                    let idx = helper_next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(plan_idx, chunk)) = indexed_jobs.get(idx) else { break };
+                    if !window.wait_for_slot(idx, ctx.deadline) {
+                        continue;
+                    }
+                    let mut block_guard = PrefetchBlockGuard::new(&window, idx);
+                    let tail_queries;
+                    let queries: &[String] = if chunk.len() == chunk_size {
+                        &plan_queries[plan_idx]
+                    } else {
+                        let (table, column, plan) = indexed_plans[plan_idx];
+                        tail_queries = indexed_queries(table, column, plan, chunk.len());
+                        &tail_queries
+                    };
+                    let mut pending_bytes = 0usize;
+                    let mut keep_going = true;
+                    // Discard all rows and ignore all errors: helpers only warm OS pages.
+                    for query in queries {
+                        if !keep_going || window.done.load(Ordering::Relaxed) || ctx.expired() {
+                            break;
                         }
-                        let tail_queries;
-                        let queries: &[String] = if chunk.len() == chunk_size {
-                            &plan_queries[plan_idx]
-                        } else {
-                            let (table, column, plan) = indexed_plans[plan_idx];
-                            tail_queries = indexed_queries(table, column, plan, chunk.len());
-                            &tail_queries
+                        let Ok(mut stmt) = hdb.prepare_cached(query) else { continue };
+                        let cols = stmt.column_count();
+                        let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(chunk.iter().copied())) else {
+                            continue;
                         };
-                        let mut pending_bytes = 0usize;
-                        let mut keep_going = true;
-                        // Discard all rows and ignore all errors: helpers only warm OS pages.
-                        for query in queries {
-                            if !keep_going || window.done.load(Ordering::Relaxed) || ctx.expired() {
+                        while let Ok(Some(row)) = rows.next() {
+                            if window.done.load(Ordering::Relaxed) || ctx.expired() {
+                                keep_going = false;
                                 break;
                             }
-                            let Ok(mut stmt) = hdb.prepare_cached(query) else { continue };
-                            let cols = stmt.column_count();
-                            let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(chunk.iter().copied())) else {
-                                continue;
-                            };
-                            while let Ok(Some(row)) = rows.next() {
-                                if window.done.load(Ordering::Relaxed) || ctx.expired() {
+                            pending_bytes = pending_bytes.saturating_add(prefetch_row_bytes(row, cols));
+                            if pending_bytes >= PREFETCH_FLUSH_BYTES {
+                                let batch = std::mem::take(&mut pending_bytes);
+                                if !window.record_bytes(idx, batch, ctx.deadline) {
                                     keep_going = false;
                                     break;
                                 }
-                                pending_bytes = pending_bytes.saturating_add(prefetch_row_bytes(row, cols));
-                                if pending_bytes >= PREFETCH_FLUSH_BYTES {
-                                    let batch = std::mem::take(&mut pending_bytes);
-                                    if !window.record_bytes(idx, batch, ctx.deadline) {
-                                        keep_going = false;
-                                        break;
-                                    }
-                                }
                             }
                         }
-                        if keep_going && pending_bytes > 0 {
-                            let _ = window.record_bytes(idx, pending_bytes, ctx.deadline);
+                    }
+                    if keep_going && pending_bytes > 0 {
+                        let _ = window.record_bytes(idx, pending_bytes, ctx.deadline);
+                    }
+                    block_guard.disarm();
+                }
+            },
+            || {
+                let mut cached_plan: Option<usize> = None;
+                let mut hearers: Vec<(Hearer, Option<usize>)> = Vec::new();
+                for (idx, &(plan_idx, chunk)) in indexed_jobs.iter().enumerate() {
+                    if is_over || ctx.expired() {
+                        break;
+                    }
+                    if helpers > 0 {
+                        window.advance_main(idx);
+                    }
+                    let (table, column, plan) = indexed_plans[plan_idx];
+                    let tail_queries;
+                    let queries: &[String] = if chunk.len() == chunk_size {
+                        &plan_queries[plan_idx]
+                    } else {
+                        tail_queries = indexed_queries(table, column, plan, chunk.len());
+                        &tail_queries
+                    };
+                    if cached_plan != Some(plan_idx) {
+                        hearers.clear();
+                        for query in queries {
+                            let stmt = db.prepare_cached(query)?;
+                            let hearer = Hearer::new(&stmt, messages(table), is_main(table));
+                            let own = hearer.columns.iter().position(|c| c == column);
+                            hearers.push((hearer, own));
+                        }
+                        cached_plan = Some(plan_idx);
+                    }
+                    for (query, (hearer, own)) in queries.iter().zip(hearers.iter()) {
+                        let mut stmt = db.prepare_cached(query)?;
+                        let mut found = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+                        while let Some(row) = found.next()? {
+                            if attempt.expired() {
+                                break;
+                            }
+                            let Some(ValueRef::Text(id)) = own.map(|i| row.get_ref(i)).transpose()? else {
+                                continue;
+                            };
+                            if let Some(id) = std::str::from_utf8(id).ok().filter(|id| plain.contains(*id)) {
+                                hearer.hear(row, id, source, attempt)?;
+                            }
                         }
                     }
-                });
-            }
-
-            let _finish = PrefetchDone(&window);
-            let mut cached_plan: Option<usize> = None;
-            let mut hearers: Vec<(Hearer, Option<usize>)> = Vec::new();
-            for (idx, &(plan_idx, chunk)) in indexed_jobs.iter().enumerate() {
-                if is_over || ctx.expired() {
-                    break;
-                }
-                if helpers > 0 {
-                    window.advance_main(idx);
-                }
-                let (table, column, plan) = indexed_plans[plan_idx];
-                let tail_queries;
-                let queries: &[String] = if chunk.len() == chunk_size {
-                    &plan_queries[plan_idx]
-                } else {
-                    tail_queries = indexed_queries(table, column, plan, chunk.len());
-                    &tail_queries
-                };
-                if cached_plan != Some(plan_idx) {
-                    hearers.clear();
-                    for query in queries {
-                        let stmt = db.prepare_cached(query)?;
-                        let hearer = Hearer::new(&stmt, messages(table), is_main(table));
-                        let own = hearer.columns.iter().position(|c| c == column);
-                        hearers.push((hearer, own));
-                    }
-                    cached_plan = Some(plan_idx);
-                }
-                for (query, (hearer, own)) in queries.iter().zip(hearers.iter()) {
-                    let mut stmt = db.prepare_cached(query)?;
-                    let mut found = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
-                    while let Some(row) = found.next()? {
-                        if attempt.expired() {
-                            break;
-                        }
-                        let Some(ValueRef::Text(id)) = own.map(|i| row.get_ref(i)).transpose()? else {
-                            continue;
-                        };
-                        if let Some(id) = std::str::from_utf8(id).ok().filter(|id| plain.contains(*id)) {
-                            hearer.hear(row, id, source, attempt)?;
-                        }
+                    if left(attempt) == 0 {
+                        is_over = true;
                     }
                 }
-                if left(attempt) == 0 {
-                    is_over = true;
-                }
-            }
-            Ok(())
-        });
+                Ok(())
+            },
+        );
         #[cfg(test)]
         if helpers > 0 {
             PREFETCH_LAST_PEAK_BYTES.store(window.peak_in_flight_bytes(), Ordering::Relaxed);
@@ -3387,5 +3458,94 @@ mod tests {
         assert_eq!(single.surely_hidden(), multi.surely_hidden());
         assert!(multi.surely_hidden().iter().any(|s| s == "t-137"));
         assert_eq!(PREFETCH_ACTIVE.load(Ordering::Relaxed), 0, "all prefetch slots must be released on return");
+    }
+
+    #[test]
+    fn prefetch_helper_panic_does_not_fail_read_and_releases_slot_and_bytes() {
+        let counter = AtomicUsize::new(0);
+        let mut slots = PrefetchSlots::acquire_from(&counter, 2);
+        let window = PrefetchWindow::new(8, 4 << 20, 4);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let answer = run_scoped_prefetch(
+            &mut slots,
+            2,
+            &window,
+            |worker_id| {
+                if worker_id == 0 {
+                    let _guard = PrefetchBlockGuard::new(&window, 3);
+                    assert!(window.record_bytes(3, 1 << 20, None));
+                    let _ = tx.send(());
+                    panic!("simulated prefetch helper panic");
+                }
+            },
+            || {
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                // Wait briefly for helper 0's unwind to drop its slot and block guard
+                // while main is still running.
+                let start = Instant::now();
+                while (counter.load(Ordering::Relaxed) > 0 || window.in_flight_bytes() > 0)
+                    && start.elapsed() < Duration::from_secs(2)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(counter.load(Ordering::Relaxed), 0, "panicked helper must release its slot promptly");
+                assert_eq!(window.in_flight_bytes(), 0, "panicked helper must release its recorded bytes promptly");
+                42usize
+            },
+        );
+        drop(slots);
+        assert_eq!(answer, 42);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        assert_eq!(window.in_flight_bytes(), 0);
+    }
+
+    #[test]
+    fn database_replaced_by_pipe_fails_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.sqlite");
+        let pipe = dir.path().join("pipe.sqlite");
+        let target = dir.path().join("real.sqlite");
+        let link = dir.path().join("link.sqlite");
+        for p in [&path, &target] {
+            let db = Connection::open(p).unwrap();
+            db.execute_batch("pragma journal_mode = wal; create table t(v int); insert into t values(7);").unwrap();
+        }
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // Control: symlink to a regular SQLite database works.
+        assert!(uses_wal(&link).unwrap());
+        let linked_val: i64 = read(&link, None, |db| db.query_row("select v from t", [], |r| r.get(0))).unwrap();
+        assert_eq!(linked_val, 7);
+
+        // Replace live database with a pipe during a read so retry hits with_direct_file / uses_wal.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path_bg = path.clone();
+        let pipe_bg = pipe.clone();
+        let handle = std::thread::spawn(move || {
+            let mut swapped = false;
+            let res: Result<i64, String> = in_one_transaction(&path_bg, None, |db, _, _| {
+                let v: i64 = db.query_row("select v from t", [], |r| r.get(0))?;
+                if !swapped {
+                    swapped = true;
+                    std::fs::rename(&pipe_bg, &path_bg).unwrap();
+                }
+                Ok(v)
+            });
+            let _ = tx.send(res);
+        });
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(res) => {
+                handle.join().unwrap();
+                assert!(res.is_err(), "database replaced by a pipe must fail closed, got {res:?}");
+            }
+            Err(_) => {
+                // Unblock the hung open() on the pipe so the test exits cleanly instead of hanging.
+                let _unblock = std::fs::OpenOptions::new().write(true).open(&path);
+                let _ = handle.join();
+                panic!("reading a database replaced by a pipe blocked for over 3 seconds");
+            }
+        }
     }
 }

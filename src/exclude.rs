@@ -647,11 +647,10 @@ fn git_above(folder: &Path) -> std::io::Result<Option<(PathBuf, std::fs::Metadat
 
 /// A small file of git. Anything else in its place is an error, and a pipe does not block.
 fn read_git(path: &Path) -> std::io::Result<Vec<u8>> {
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(std::io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
-    }
+    let mut file = crate::handles::Direct::open(path)?;
     let mut text = Vec::new();
-    std::fs::File::open(path)?.take(MAX_GIT_FILE + 1).read_to_end(&mut text)?;
+    file.by_ref().take(MAX_GIT_FILE + 1).read_to_end(&mut text)?;
+    file.begins_with(&text);
     if text.len() as u64 > MAX_GIT_FILE {
         return Err(ErrorKind::FileTooLarge.into());
     }
