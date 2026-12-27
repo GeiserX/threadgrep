@@ -623,10 +623,11 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
     });
     if let Some(at) = resumed {
         // The session starts with a shortened copy of the old task.
-        let old = task.as_ref().map(|old| task_messages(old, ask, ctx)).unwrap_or_default();
-        match old.iter().any(|m| !m.hidden) {
-            true => talk.messages = old,
-            false => talk.read(&records[..at], 0, true, &unit.path, ctx),
+        talk.messages = task.as_ref().map(|old| task_messages(old, ask, ctx)).unwrap_or_default();
+        if talk.messages.iter().all(|m| m.hidden) {
+            // The copy numbers its messages from the start too.
+            talk.messages.iter_mut().for_each(|m| m.key.insert_str(0, "old-"));
+            talk.read(&records[..at], 0, true, &unit.path, ctx);
         }
     }
     let start = resumed.unwrap_or(0);
@@ -1286,6 +1287,12 @@ mod tests {
         assert_eq!(visible(&all[0]), ["User: Plan the garden", "User: Add a pond"]);
         let (all, _) = read_files(&Cline, &[new, ("tasks/7/ui_messages.json", b"[]")], &Ask::default());
         assert_eq!(visible(&all[0]), ["User: Plan the garden", "User: Add a pond"], "nothing is left of the old task");
+        let thought = br#"[{"ts":1893578402000,"type":"say","say":"reasoning","text":"secret plan"}]"#;
+        let ask = Ask { hidden: true, ..Ask::default() };
+        let (all, _) = read_files(&Cline, &[new, ("tasks/7/ui_messages.json", thought)], &ask);
+        assert_eq!(visible(&all[0]), ["User: Plan the garden", "User: Add a pond"]);
+        let old = all[0].messages.iter().find(|m| m.hidden && m.text == "secret plan").unwrap();
+        assert_eq!(all[0].messages.iter().filter(|m| m.key == old.key).count(), 1, "it can be opened alone");
         let (all, _) = read_files(&Cline, &[new, ("tasks/7/ui_messages.json", UI_FILE.as_bytes())], &Ask::default());
         assert_eq!(all.len(), 1);
         let seen = visible(&all[0]);

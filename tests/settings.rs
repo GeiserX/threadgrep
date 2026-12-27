@@ -153,6 +153,18 @@ fn settings_that_cannot_be_read_hide_the_conversations_of_their_tool() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The settings have a text where an object with the folder belongs.
+#[test]
+fn a_text_in_the_place_of_an_object_is_no_folder() {
+    let (home, _) = store(&TOOLS[1]);
+    let other = home.path("other").display().to_string();
+    home.write(TOOLS[1].settings, json!({"advanced": other}).to_string());
+    let list = home.path("list.toml").display().to_string();
+    assert!(answer(&home, &["--exclude-file", &list]).0.is_empty(), "nobody knows which folder it is");
+    let (found, warnings) = answer(&home, &[]);
+    assert!(found.len() == 1 && warnings.contains("the settings name no valid folder"), "{found:?} {warnings}");
+}
+
 /// Crush keeps the folders of all projects in one list.
 #[test]
 fn every_copy_of_the_registry_of_crush_leads_to_a_store() {

@@ -275,6 +275,10 @@ pub trait Adapter: Send + Sync {
         vec![]
     }
 
+    /// The files that are read, and those of them that the config leaves out. For a reader
+    /// that looks beside the file that it gets.
+    fn set_files(&mut self, _files: &[String], _exclude: &[String]) {}
+
     /// Something found on this computer that cannot be read, for `sources`.
     fn unreadable(&self, _env: &Env) -> Vec<(PathBuf, String)> {
         vec![]
@@ -287,7 +291,7 @@ pub fn builtin() -> Vec<Box<dyn Adapter>> {
         Box::new(claude::Claude),
         Box::new(codex::Codex),
         Box::new(gemini::Gemini),
-        Box::new(opencode::OpenCode),
+        Box::new(opencode::OpenCode::default()),
         Box::new(qwen::Qwen),
         Box::new(crush::Crush),
         Box::new(goose::Goose),
@@ -560,17 +564,19 @@ fn with_compressed(adapter: &dyn Adapter) -> Vec<String> {
 
 pub fn configured(settings: &Settings, env: &Env) -> Vec<Configured> {
     let mut out = Vec::new();
-    for adapter in builtin() {
+    for mut adapter in builtin() {
         let own = settings.sources.get(adapter.id()).cloned().unwrap_or_default();
         let mut roots = Vec::new();
         if own.default_roots {
             roots.extend(adapter.default_roots(env).into_iter().map(|r| (r, Place::Default)));
         }
         roots.extend(own.roots.iter().map(|r| (env.expand(r), Place::Extra)));
+        let files = if own.files.is_empty() { with_compressed(&*adapter) } else { own.files };
+        adapter.set_files(&files, &own.exclude_files);
         out.push(Configured {
             enabled: own.enabled,
             roots,
-            files: if own.files.is_empty() { with_compressed(&*adapter) } else { own.files },
+            files,
             exclude: own.exclude_files,
             link: own.link.or_else(|| adapter.link().map(str::to_owned)).filter(|t| !t.is_empty()),
             resume: own.resume.or_else(|| adapter.resume().map(str::to_owned)).filter(|t| !t.is_empty()),
@@ -990,18 +996,19 @@ pub fn settings(path: &Path) -> Vec<(PathBuf, Result<serde_json::Value, String>)
 
 /// The folder that the settings name with these keys, one below the other.
 pub fn folder_in(settings: &serde_json::Value, keys: &[&str]) -> Result<Option<String>, String> {
+    const INVALID: &str = "the settings name no valid folder";
     let mut value = settings;
     for key in keys {
         value = match value.get(key) {
             Some(value) => value,
             None if value.is_object() => return Ok(None),
-            None => break,
+            None => return Err(INVALID.into()),
         };
         if value.is_null() {
             return Ok(None);
         }
     }
-    value.as_str().map(|text| Some(text.to_owned())).ok_or_else(|| "the settings name no valid folder".into())
+    value.as_str().map(|text| Some(text.to_owned())).ok_or_else(|| INVALID.into())
 }
 
 /// JSON without `//` and `/* */`, which some tools allow in their settings.

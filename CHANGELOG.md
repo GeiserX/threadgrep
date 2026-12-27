@@ -79,6 +79,7 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - When a link and the usual path both led to a folder, it was sometimes read in only one of the two ways. A word in a conversation that only the other way finds was not seen, so a copy of that conversation stayed visible.
 - An older copy of a conversation of OpenCode 2 stayed visible after the conversation was archived or moved to another folder, although `--no-archive` or `--only-under` hides the newer copy.
 - A session of OpenCode that was archived or moved to another folder came back from its older JSON files, although `--no-archive` or `--only-under` hides it, when the database did not have its messages.
+- A subagent of OpenCode stayed visible with `--no-subagents` when only the database knew that it is one, and its messages were only in the older JSON files.
 - What a list or a database says that many conversations share was not checked, except for a few fields. This was so for the lists of Cline, Codex and Continue, and for the sidebar of Zed. A title there was not checked either in Zed.
 - A session of Cline that continues an old task was judged without the folder of that task.
 - A subagent of Cline without the usual header counted as a conversation of its own, and stayed visible when its session was hidden.

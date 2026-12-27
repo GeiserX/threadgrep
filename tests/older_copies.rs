@@ -528,6 +528,63 @@ fn a_row_without_messages_counts_and_the_files_have_the_messages() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A compressed copy beside a plain file can be opened, and what is in it is no record.
+#[test]
+fn a_damaged_copy_of_a_file_of_opencode_hides() {
+    let mut wrong = vec![];
+    for is_first in [false, true] {
+        for kind in ["/message/", "/part/"] {
+            for (text, is_shown) in
+                [("{}", true), ("{\"text\": \"a lan", false), ("", false), ("[]", false), ("7", false)]
+            {
+                let home = Home::new();
+                for (path, bytes) in opencode_files("/w/shop", SAID, is_first) {
+                    home.write(&path, bytes);
+                    if path.contains(kind) {
+                        home.write(&format!("{path}.gz"), gzip(text.as_bytes()));
+                    }
+                }
+                let word = home.write("word.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+                let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+                for (flags, want) in [(&[][..], true), (&["--exclude-file", &word], is_shown)] {
+                    let v = home.serve(flags, ask.as_bytes()).0;
+                    if v["search"]["conversations"].as_array().unwrap().len() != usize::from(want) {
+                        wrong.push(format!("{is_first} {kind} {text:?} {flags:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The config leaves out the JSON files, so the row in the database is all there is.
+#[test]
+fn a_row_of_opencode_is_shown_when_the_files_are_left_out() {
+    for is_first in [false, true] {
+        for (config, has_messages) in [
+            ("", true),
+            ("exclude_files = [\"other/**\"]", true),
+            ("exclude_files = [\"storage/session/*/*.json\", \"project/**\"]", false),
+            ("exclude_files = [\"storage\", \"project\"]", false),
+            ("exclude_files = [\"**/s1.json\"]", false),
+            ("files = [\"opencode*.db\"]", false),
+        ] {
+            let home = Home::new();
+            home.config(&format!("[sources.opencode]\n{config}\n"));
+            opencode_files("/w/shop", SAID, is_first).iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+            let sql = "create table session(id text primary key, parent_id text, directory text, title text,
+                         time_created integer, time_updated integer, time_archived integer);
+                       create table session_message(id text primary key, session_id text, type text, time_created integer, data text);
+                       insert into session values('s1', null, '/w/shop', 'Cart', 1, 1, null);";
+            let (path, bytes) = &database(&format!("{OPENCODE}/opencode.db"), sql)[0];
+            home.write(path, bytes);
+            let run = home.run(&["show", "opencode:s1"]);
+            assert_eq!((run.code, run.out.contains(SAID)), (0, has_messages), "{is_first} {config}: {run:?}");
+        }
+    }
+}
+
 /// Only the row of a session tells that it is a subagent. Its messages are only in the files.
 #[test]
 fn a_subagent_that_only_the_database_knows_is_left_out() {

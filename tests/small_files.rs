@@ -435,7 +435,7 @@ const VARIABLES: &[(&str, &str, &str)] = &[
     ("kimi", "name n", "transcripts of one session"),
     (
         "opencode",
-        "f n below name &name key id &id stem(Path::new(name",
+        "f below name &name key id &id stem(Path::new(name",
         "a record of its own, or the folder of one conversation",
     ),
     (
