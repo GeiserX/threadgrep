@@ -25,7 +25,9 @@ pub fn run(suite: &Suite, binary: &Path, seed: u64) -> Result<Vec<Cost>, String>
         let name = binary.display();
         return Err(format!("{name} does not exist. Run `cargo build --release` first, or name it with --binary"));
     }
-    SIZES.iter().map(|size| one(suite, binary, *size, seed)).collect()
+    // It runs in the folder of the corpus.
+    let binary = binary.canonicalize().map_err(|e| format!("{}: {e}", binary.display()))?;
+    SIZES.iter().map(|size| one(suite, &binary, *size, seed)).collect()
 }
 
 fn one(suite: &Suite, binary: &Path, size: usize, seed: u64) -> Result<Cost, String> {

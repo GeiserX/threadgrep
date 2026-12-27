@@ -336,12 +336,12 @@ fn a_closed_pipe_is_not_an_error() {
     let exe = env!("CARGO_BIN_EXE_threadgrep");
     let mut sh = std::process::Command::new("sh");
     sh.arg("-c")
-        .arg(format!("'{exe}' cart | true"))
+        .arg(format!("{{ '{exe}' cart; echo \"code $?\" >&2; }} | true"))
         .env_clear()
         .env("HOME", home.dir.path())
         .env("PATH", "/usr/bin:/bin");
     let out = sh.output().unwrap();
-    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "code 0\n");
 }
 
 #[test]
@@ -649,4 +649,16 @@ fn a_command_name_can_be_searched() {
     home.claude("s1", "/w", &["the config is wrong"]);
     assert!(home.run(&["search", "config"]).out.contains("claude:s1"));
     assert!(home.run(&["--help"]).out.contains("threadgrep search config"));
+}
+
+/// Without a weight for what the user typed, all of it scores the same. The hit that is
+/// shown must be one whose text was kept.
+#[test]
+fn the_only_hit_has_a_text_when_all_score_the_same() {
+    let home = Home::new();
+    home.claude("s1", "/w/shop", &[&format!("a lantern {}", "and more words ".repeat(20)), "yes", "a lantern"]);
+    home.config("[search]\nhits = 1\n[scoring]\nuser_boost = 0.0\n");
+    let run = home.run(&["--json", "lantern"]);
+    let v: serde_json::Value = serde_json::from_str(&run.out).unwrap();
+    assert!(v["conversations"][0]["hits"][0]["text"].as_str().unwrap().contains("lantern"), "{v:#}");
 }

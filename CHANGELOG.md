@@ -49,6 +49,14 @@ If you only search on your own computer, or let nobody else use `serve`, the lea
 - A pipe with the name of a transcript is reported. Until now it was skipped without a word.
 - A session of Cline that continues an old task shows the messages from before, also when the folder of that task is there but empty.
 - A search in a large T3 Code database reads several threads at the same time.
+- A root such as `~//data`, or one that starts with a pattern, such as `chat-*`, is searched.
+- `show` finds a session of Pi whose file name has another id than the session in it.
+- An escape such as `\ud83d` that somebody typed in Aider is shown as it is.
+- Messages of Goose from the same second are shown in the right order.
+- A pipe with the name of a list, such as `session_index.jsonl` of Codex, no longer blocks a search.
+- The excerpt of a long message shows the match when the word there is misspelled or crosses an inner border of the text. A hit always has an excerpt, also with `user_boost = 0.0`.
+- `--since` and `--until` refuse an impossible time zone such as `+00:99`.
+- A wording without a letter or digit is a usage error with `--host` too, and ends with 2. The time limit of a computer also holds when its connection stays open after the answer.
 
 #### Leaks of `serve` in 0.1.0
 
