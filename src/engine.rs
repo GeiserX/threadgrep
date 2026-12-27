@@ -2141,6 +2141,64 @@ mod tests {
         }
     }
 
+    /// A title that a thread gets during the last check is not shown yet. Another session of the
+    /// family that has the same title for long keeps it, also when both threads run one session.
+    #[test]
+    fn a_new_title_takes_the_same_title_from_no_other_session() {
+        let other = SESSION.replace("001", "002");
+        for is_one_session in [false, true] {
+            let get = |reading: usize, ask: &serde_json::Value| {
+                let home = tempfile::tempdir().unwrap();
+                let _first = t3(home.path(), ".t3", &[["old", "wool"]]);
+                let db = t3(home.path(), "second", &[["old", "wool"], ["fork", "wool"]]);
+                let threads = "orchestration_v2_projection_threads";
+                db.execute_batch(&format!("update {threads} set title = 'velvet' where thread_id = 'old'")).unwrap();
+                let fork = json!({"forkedFrom": {"type": "thread", "threadId": "old"}}).to_string();
+                db.execute(&format!("update {threads} set payload_json = ?1 where thread_id = 'fork'"), [fork])
+                    .unwrap();
+                if is_one_session {
+                    // The session takes its title from the last link, and this is the one of the old thread.
+                    let links = "orchestration_v2_projection_provider_threads";
+                    db.execute_batch(&format!(
+                        "update {links} set payload_json = replace(payload_json, '{other}', '{SESSION}');
+                         update {links} set rowid = 9 where thread_id = 'old'"
+                    ))
+                    .unwrap();
+                }
+                for session in [SESSION, &other] {
+                    let said = json!({"type": "user", "cwd": "/w/open", "timestamp": "2030-01-02T10:00:01.000Z",
+                        "sessionId": session, "message": {"role": "user", "content": "a lantern"}});
+                    let file = home.path().join(".claude/projects/p").join(session).with_extension("jsonl");
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, format!("{said}\n")).unwrap();
+                }
+                let write = move || {
+                    let sql = format!("update {threads} set title = 'velvet' where thread_id = 'fork'");
+                    db.execute_batch(&sql).unwrap();
+                };
+                Some(serde_json::to_string(&answer_at(reading, home.path(), ask.clone(), write)?).unwrap())
+            };
+            let show = |id: &str| json!({"version": 1, "show": {"ref": format!("claude:{id}")}});
+            let search = json!({"version": 1, "search": {"queries": ["velvet"], "sources": ["claude"]}});
+            let mut readings = 0;
+            while let Some(shown) = get(readings, &show(SESSION)) {
+                let at = format!("one session: {is_one_session}, before reading {readings}");
+                assert!(shown.contains("velvet"), "{at}: {shown}");
+                let found = get(readings, &search).unwrap();
+                assert!(found.contains(SESSION), "{at}: {found}");
+                if !is_one_session {
+                    // Only a title that is in both readings is shown.
+                    let is_early = readings < 2;
+                    assert_eq!(get(readings, &show(&other)).unwrap().contains("velvet"), is_early, "{at}");
+                    // The search was over before the last check.
+                    assert!(!found.contains(&other), "{at}: {found}");
+                }
+                readings += 1;
+            }
+            assert!(readings >= 4, "{readings}");
+        }
+    }
+
     /// The injected turn must not take the only place in the answer.
     #[test]
     fn a_turn_that_nobody_typed_does_not_push_out_another_conversation() {
