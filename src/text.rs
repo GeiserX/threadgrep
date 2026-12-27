@@ -386,7 +386,7 @@ const WINDOW: usize = 200;
 /// The part of a message where most of the terms are close together, on one
 /// line and without control characters.
 pub fn snippet(text: &str, finders: &[&Finder], slips: Option<&Slips>, fold: bool, shown: usize) -> String {
-    let piece = best_piece(text, finders, fold);
+    let piece = best_piece(text, finders, slips, fold);
     let cut = piece.as_ptr() != text.as_ptr();
     let flat = compose(&clean_line(piece)).into_owned();
     // Normalizing can change the length, so every byte remembers its character.
@@ -422,22 +422,28 @@ pub fn snippet(text: &str, finders: &[&Finder], slips: Option<&Slips>, fold: boo
 
 /// A message can be a pasted log of many megabytes. Only the piece with the
 /// most terms is worth the work of finding the exact place.
-fn best_piece<'a>(text: &'a str, finders: &[&Finder], fold: bool) -> &'a str {
+fn best_piece<'a>(text: &'a str, finders: &[&Finder], slips: Option<&Slips>, fold: bool) -> &'a str {
     const PIECE: usize = 32 << 10;
+    // The pieces overlap, so that a word on a border is whole in one of them.
+    const MORE: usize = 1 << 10;
     if text.len() <= PIECE * 2 {
         return text;
     }
     let mut best = (0, text);
     let mut rest = text;
     while !rest.is_empty() {
-        let (piece, after) = rest.split_at(rest.floor_char_boundary(PIECE.min(rest.len())));
-        rest = after;
+        let piece = &rest[..rest.floor_char_boundary(PIECE + MORE)];
+        rest = &rest[rest.floor_char_boundary(PIECE)..];
         let low = normalize(piece, fold);
-        let found = finders.iter().filter(|f| f.find(&low).is_some()).count();
+        // A misspelled word counts only where nothing else is found.
+        let mut found = 2 * finders.iter().filter(|f| f.find(&low).is_some()).count();
+        if let Some(slips) = slips.filter(|_| found == 0 && best.0 == 0) {
+            slips.scan(&low, |_, _| found = 1);
+        }
         if found > best.0 || best.1.len() == text.len() {
             best = (found, piece);
         }
-        if found == finders.len() {
+        if found == 2 * finders.len() {
             break;
         }
     }
@@ -686,6 +692,21 @@ mod tests {
         assert_eq!(shell_quote(""), "''");
     }
 
+    #[test]
+    fn the_match_in_a_long_message_is_shown() {
+        const PIECE: usize = 32 << 10;
+        let slips = Slips::new(&["lantern".into()], &Scoring::default());
+        let finder = Finder::new("lantern", 4, true);
+        let shown = |text: &str| snippet(text, &[&finder], Some(&slips), true, 260);
+        let misspelled = format!("{} a lantren here {}", "word ".repeat(20_000), "word ".repeat(20_000));
+        assert!(shown(&misspelled).contains("lantren"), "{}", shown(&misspelled));
+        // The word begins in one piece and ends in the next one.
+        for word in ["lantern", "lantren"] {
+            let border = format!("{} {word} here {}", "w".repeat(PIECE - 4), "word ".repeat(20_000));
+            assert!(shown(&border).contains(word), "{}", shown(&border));
+        }
+    }
+
     proptest! {
         #[test]
         fn cleaned_text_has_no_control_characters(s in any::<String>()) {
@@ -706,6 +727,8 @@ mod tests {
 
         #[test]
         fn snippets_never_panic_and_stay_short(s in any::<String>(), q in "\\PC{1,8}") {
+            // Such as a lone accent. `terms` gives no empty one.
+            prop_assume!(!normalize(&q, true).is_empty());
             let finder = Finder::new(&normalize(&q, true), 4, true);
             let slips = Slips::new(&["abcde".into()], &Scoring::default());
             prop_assert!(snippet(&s, &[&finder], Some(&slips), true, 80).chars().count() <= 82);

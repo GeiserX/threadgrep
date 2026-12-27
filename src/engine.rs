@@ -1346,7 +1346,9 @@ fn score_talk(talk: &Talk, matcher: &Matcher, weights: &[(f64, f64)], s: &Scorin
         }
         hits.extend(best.map(|(score, wording)| (score, at, wording)));
     }
-    hits.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    // Of equal ones, those come first whose text was kept.
+    let has_text = |at: usize| !talk.matches[at].snippets.is_empty();
+    hits.sort_by(|a, b| b.0.total_cmp(&a.0).then(has_text(b.1).cmp(&has_text(a.1))).then(a.1.cmp(&b.1)));
     Some(Scored { score: hits.first()?.0, hits })
 }
 
