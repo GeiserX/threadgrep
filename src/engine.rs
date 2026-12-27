@@ -4,7 +4,7 @@
 use crate::config::{Archived, Scoring, Settings};
 use crate::context::{Ctx, Warning};
 use crate::exclude::Left;
-use crate::gate::Gate;
+use crate::gate::{FreshFamily, Gate};
 use crate::model::{Conversation, Message, Resume, Role};
 use crate::policy::{Policy, Refusal};
 use crate::protocol::{
@@ -176,6 +176,7 @@ struct Head {
     keys: Vec<String>,
     mark: String,
     latest: i64,
+    file: std::path::PathBuf,
 }
 
 #[derive(Default)]
@@ -704,7 +705,7 @@ impl Engine<'_> {
         // Only what the answer needs is kept. The whole texts of a family are gone before
         // the same thread reads the next one.
         let refresh = |family: usize| -> Option<Vec<Found>> {
-            let (convs, raw_links) = gate.check_family_fresh(family)?;
+            let (convs, raw_links) = read_again(&gate, family)?;
             let fresh_links = self.allowed(raw_links);
             let fresh_filter = self.filter(request, &fresh_links, &all, false);
             let mut part = Part::new(matcher, kept());
@@ -746,17 +747,11 @@ impl Engine<'_> {
                 }
                 continue;
             }
-            if let Some(entries) = fresh.get(&family).and_then(Option::as_ref) {
-                let picked = entries.iter().find(|r| r.reference == f.reference && r.mark == f.mark).or_else(|| {
-                    entries.iter().find(|r| {
-                        r.reference == f.reference || r.also.contains(&f.reference) || f.also.contains(&r.reference)
-                    })
-                });
-                if let Some(g) = picked
-                    && seen.insert((g.reference.clone(), g.mark.clone()))
-                {
-                    verified.push(g.clone());
-                }
+            if let Some(entries) = fresh.get(&family).and_then(Option::as_ref)
+                && let Some(g) = again(entries, &f)
+                && seen.insert((g.reference.clone(), g.mark.clone()))
+            {
+                verified.push(g.clone());
             }
         }
         if gate.was_stopped() || self.ctx.expired() {
@@ -900,7 +895,7 @@ impl Engine<'_> {
             });
             let mut own: Vec<_> = own.into_iter().flatten().flatten().flatten().collect();
             if !own.is_empty() && gate.family_needs_fresh(family) {
-                let Some((convs, raw_links)) = gate.check_family_fresh(family) else {
+                let Some((convs, raw_links)) = read_again(gate, family) else {
                     return Err(missing());
                 };
                 fresh_links = Some(self.allowed(raw_links));
@@ -1351,6 +1346,7 @@ fn head(
         keys,
         mark: String::new(),
         latest: i64::MIN,
+        file: unit.path.clone(),
     }
 }
 
@@ -1486,6 +1482,7 @@ fn score(
         Found {
             also: head.keys.into_iter().skip(1).collect(),
             mark: head.mark,
+            file: head.file,
             reference,
             source: head.source_id,
             title: head.title,
@@ -1535,6 +1532,26 @@ fn mark_of(c: &Conversation) -> u64 {
 fn is_unique(reference: &str) -> bool {
     let id = reference.split_once(':').map_or(reference, |(_, id)| id);
     id.len() == 36 && id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+}
+
+/// The last check, which gives the text that is shown.
+fn read_again(gate: &Gate, family: usize) -> Option<FreshFamily> {
+    #[cfg(test)]
+    tests::another_program_writes();
+    gate.check_family_fresh(family)
+}
+
+/// The record that `old` became when it was read again. Its first message can have
+/// changed, and with it the mark. Another conversation with the same id does not count.
+fn again<'a>(all: &'a [Found], old: &Found) -> Option<&'a Found> {
+    let rank = |new: &Found| match (new.reference == old.reference, new.file == old.file, new.mark == old.mark) {
+        (true, true, true) => Some(0),
+        (true, true, false) => Some(1),
+        (true, false, true) => Some(2),
+        (true, false, false) => is_unique(&new.reference).then_some(3),
+        _ => (new.also.contains(&old.reference) || old.also.contains(&new.reference)).then_some(3),
+    };
+    all.iter().filter_map(|new| Some((rank(new)?, new))).min_by_key(|(rank, _)| *rank).map(|(_, new)| new)
 }
 
 /// Two records with the same reference are the same conversation when they also
@@ -1632,6 +1649,95 @@ pub fn join_hosts<T>(mut all: Vec<T>, found: impl Fn(&T) -> (&Found, bool)) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
+    use serde_json::json;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static WRITE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::default();
+    }
+
+    /// Does once what a test wants between the search and the last check.
+    pub(super) fn another_program_writes() {
+        if let Some(write) = WRITE.take() {
+            write();
+        }
+    }
+
+    const SESSION: &str = "00000000-aaaa-4bbb-8ccc-000000000001";
+
+    /// A database of T3 Code with these threads: id and text. Each one runs a session.
+    fn t3(home: &Path, folder: &str, threads: &[[&str; 2]]) -> Connection {
+        let path = home.join(folder).join("userdata/statev2.sqlite");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(
+            "create table projection_projects(project_id text primary key, workspace_root text);
+             create table orchestration_v2_projection_threads(thread_id text primary key, project_id text,
+                 title text, archived_at text, deleted_at text, payload_json text);
+             create table orchestration_v2_projection_messages(message_id text primary key, thread_id text,
+                 role text, created_at text, payload_json text);
+             create table orchestration_v2_projection_provider_threads(thread_id text, driver text,
+                 payload_json text);
+             insert into projection_projects values('p', '/w/open');",
+        )
+        .unwrap();
+        for (i, [id, text]) in threads.iter().enumerate() {
+            let sql = "insert into orchestration_v2_projection_threads values(?1, 'p', 'cart', null, null, '{}')";
+            db.execute(sql, [id]).unwrap();
+            let sql = "insert into orchestration_v2_projection_messages
+                 values(?1, ?1, 'user', '2030-01-02T10:00:00Z', ?2)";
+            db.execute(sql, [*id, &json!({"text": text}).to_string()]).unwrap();
+            let native = SESSION.replace("001", &format!("{:03}", i + 1));
+            let native = json!({"nativeThreadRef": {"nativeId": native}}).to_string();
+            let sql = "insert into orchestration_v2_projection_provider_threads values(?1, 'claudeAgent', ?2)";
+            db.execute(sql, [*id, &native]).unwrap();
+        }
+        db
+    }
+
+    fn say(db: &Connection, id: &str, text: &str) {
+        let sql = "update orchestration_v2_projection_messages set payload_json = ?2 where thread_id = ?1";
+        assert_eq!(db.execute(sql, [id, &json!({"text": text}).to_string()]).unwrap(), 1);
+    }
+
+    /// The answer when another program writes before the last check.
+    fn answer(home: &Path, ask: serde_json::Value, write: impl FnOnce() + 'static) -> crate::protocol::Response {
+        let mut settings = Settings::default();
+        settings.search.threads = 1;
+        let list = home.join("list.toml");
+        std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+        settings.serve.exclude_file = list.display().to_string();
+        let more = crate::config::Source {
+            enabled: true,
+            roots: vec![home.join("second").display().to_string()],
+            ..Default::default()
+        };
+        settings.sources.insert("t3code".into(), more);
+        let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+        let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+        WRITE.set(Some(Box::new(write)));
+        let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+        assert!(WRITE.take().is_none(), "there was no last check");
+        answer
+    }
+
+    fn texts(answer: crate::protocol::Response) -> Vec<String> {
+        let all = answer.search.unwrap().conversations;
+        assert!(all.is_sorted_by(|a, b| a.score >= b.score), "{all:#?}");
+        all.into_iter().map(|f| f.hits[0].text.clone()).collect()
+    }
+
+    #[test]
+    fn the_last_check_finds_a_thread_with_the_same_id_in_its_own_database() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        t3(home, ".t3", &[["root", "a lantern one"]]);
+        let second = t3(home, "second", &[["root", "a lantern two and more words"]]);
+        let ask = json!({"version": 1, "search": {"queries": ["lantern"]}});
+        let got = texts(answer(home, ask, move || say(&second, "root", "a lantern three and more words")));
+        assert_eq!(got, ["a lantern one", "a lantern three and more words"]);
+    }
 
     fn found(reference: &str, also: &[&str], score: f64) -> Found {
         Found {

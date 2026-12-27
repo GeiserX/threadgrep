@@ -220,6 +220,9 @@ pub struct Found {
     pub hits: Vec<Hit>,
     /// Matching messages that are not listed in `hits`.
     pub more: u64,
+    /// The file or database of this record. It never leaves this computer.
+    #[serde(skip)]
+    pub file: std::path::PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
