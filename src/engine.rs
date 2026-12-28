@@ -3,7 +3,7 @@
 
 use crate::config::{Archived, Scoring, Settings};
 use crate::context::{Ctx, Warning};
-use crate::exclude::Left;
+use crate::exclude::{Helper, Left};
 use crate::gate::{FreshFamily, Gate};
 use crate::model::{Conversation, Message, Resume, Role};
 use crate::policy::{Policy, Refusal};
@@ -706,8 +706,8 @@ impl Engine<'_> {
         }
         // Only what the answer needs is kept. The whole texts of a family are gone before
         // the same thread reads the next one.
-        let refresh = |family: usize| -> Option<Vec<Found>> {
-            let (convs, raw_links) = read_again(&gate, family)?;
+        let refresh = |family: usize, place: &Helper| -> Option<Vec<Found>> {
+            let (convs, raw_links) = read_again(&gate, family, place)?;
             let fresh_links = self.allowed(raw_links);
             let fresh_filter = self.filter(request, &fresh_links, &all, false);
             let mut part = Part::new(matcher, kept());
@@ -723,17 +723,19 @@ impl Engine<'_> {
             entries.retain(|e| wanted.contains(&name_of(e)));
             Some(entries)
         };
-        let fresh: HashMap<usize, Option<Vec<Found>>> = if to_refresh.len() <= 1 || self.threads() <= 1 {
-            to_refresh.into_iter().map(|fam| (fam, refresh(fam))).collect()
+        let places = gate.places(to_refresh.len());
+        let fresh: HashMap<usize, Option<Vec<Found>>> = if let [place] = &places[..] {
+            to_refresh.into_iter().map(|fam| (fam, refresh(fam, place))).collect()
         } else {
             let next = AtomicUsize::new(0);
             let out = Mutex::new(HashMap::with_capacity(to_refresh.len()));
             std::thread::scope(|scope| {
-                for _ in 0..self.threads().min(to_refresh.len()) {
+                for place in places {
                     scope.spawn(|| {
+                        let own = place;
                         while !self.ctx.expired() && !gate.was_stopped() {
                             let Some(&fam) = to_refresh.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                            let res = refresh(fam);
+                            let res = refresh(fam, &own);
                             out.lock().unwrap_or_else(|e| e.into_inner()).insert(fam, res);
                         }
                     });
@@ -910,7 +912,7 @@ impl Engine<'_> {
             });
             let mut own: Vec<_> = own.into_iter().flatten().flatten().flatten().collect();
             if !own.is_empty() && gate.family_needs_fresh(family) {
-                let Some((convs, raw_links)) = read_again(gate, family) else {
+                let Some((convs, raw_links)) = read_again(gate, family, &gate.places(1)[0]) else {
                     return Err(missing());
                 };
                 fresh_links = Some(self.allowed(raw_links));
@@ -1560,10 +1562,10 @@ fn is_unique(reference: &str) -> bool {
 }
 
 /// The last check, which gives the text that is shown.
-fn read_again(gate: &Gate, family: usize) -> Option<FreshFamily> {
+fn read_again(gate: &Gate, family: usize, place: &Helper) -> Option<FreshFamily> {
     #[cfg(test)]
     another_program_writes();
-    gate.check_family_fresh(family)
+    gate.check_family_fresh(family, place)
 }
 
 fn name_of(found: &Found) -> (String, String) {

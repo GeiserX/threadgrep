@@ -135,9 +135,11 @@ impl Spare {
         Self(AtomicIsize::new(threads as isize))
     }
 
-    /// For a thread that works in any case.
+    /// For a thread that works in any case. It is taken before that thread starts, so that no
+    /// helper gets its place. A thread takes one only once.
     pub fn work(&self) -> Helper<'_> {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let left = self.0.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(left > 0, "more threads work than the settings allow");
         Helper(self)
     }
 
@@ -152,9 +154,9 @@ impl Spare {
         self.0.load(Ordering::Relaxed) > 0
     }
 
-    /// Another check has begun since, and needs a thread for itself.
-    fn is_short(&self) -> bool {
-        self.0.load(Ordering::Relaxed) < 0
+    #[cfg(test)]
+    pub fn left(&self) -> isize {
+        self.0.load(Ordering::Relaxed)
     }
 }
 
@@ -1234,9 +1236,7 @@ impl Exclusions {
         let next = || parts.lock().unwrap_or_else(|e| e.into_inner()).recv().ok();
         let helpers = &AtomicUsize::new(0);
         let help = |_own: Helper| {
-            while !spare.is_short()
-                && let Some(part) = next()
-            {
+            while let Some(part) = next() {
                 listen(&part);
             }
             helpers.fetch_sub(1, Ordering::Relaxed);
@@ -1273,7 +1273,7 @@ impl Exclusions {
             });
             listen(&(lines, text));
             drop(send);
-            // The others can have left before the last part.
+            // The others can still be busy with the parts before it.
             while let Some(part) = next() {
                 listen(&part);
             }
@@ -1555,38 +1555,6 @@ mod tests {
             })
         };
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err());
-    }
-
-    /// The helper leaves for another check while a part still waits for it.
-    #[test]
-    fn a_part_that_waits_for_a_helper_that_left_is_heard() {
-        let list = list("[[terms]]\nwords = [\"Juniper Bay\"]\nhide = \"messages\"");
-        let line = format!("Juniper Bay {}", "wool ".repeat(PART / 6));
-        let mut one = Heard::default();
-        (1..=3).for_each(|n| one.add(list.listen(&line, Spot::Line(n), &one)));
-
-        let (spare, heard, reader) = (Spare::new(1), Mutex::new(Heard::default()), std::thread::current().id());
-        let ((begins, begun), (leaves, may_leave)) = (mpsc::channel(), mpsc::channel::<()>());
-        let (begins, may_leave) = (Mutex::new(begins), Mutex::new(may_leave));
-        let add = |h| {
-            heard.lock().unwrap().add(h);
-            if std::thread::current().id() != reader {
-                begins.lock().unwrap().send(()).unwrap();
-                let _ = may_leave.lock().unwrap().recv();
-            }
-        };
-        let another = list.listen_beside(&spare, &add, |hear| {
-            hear(1, &line);
-            hear(2, &line);
-            begun.recv().unwrap();
-            // The second part waits, and the third one is not full.
-            hear(3, &line);
-            let another = spare.work();
-            leaves.send(()).unwrap();
-            another
-        });
-        drop(another);
-        assert_eq!(heard.into_inner().unwrap(), one);
     }
 
     /// Three checks with three threads need no more, and the last one gets the others.

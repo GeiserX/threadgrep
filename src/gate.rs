@@ -8,7 +8,7 @@
 use crate::config::Settings;
 use crate::context::{Ctx, Lost};
 use crate::engine::{Engine, Job};
-use crate::exclude::{Exclusions, Left, Spare};
+use crate::exclude::{Exclusions, Helper, Left, Spare};
 use crate::facts::{Before, Facts};
 use crate::model::{Conversation, Message};
 use crate::policy::Policy;
@@ -722,6 +722,11 @@ impl<'a> Gate<'a> {
         grouped
     }
 
+    /// The places of the threads for so many checks, one for each. The others can help.
+    pub fn places(&self, checks: usize) -> Vec<Helper<'_>> {
+        (0..self.threads.min(checks).max(1)).map(|_| self.spare.work()).collect()
+    }
+
     /// Reads everything that is stored about these families. The result is
     /// `None` for a family with something in it that a rule hides or that
     /// cannot be read. Otherwise `visit` got each of its conversations, with
@@ -740,9 +745,11 @@ impl<'a> Gate<'a> {
         let told = self.told(&flat, &closed);
         let files: Vec<_> = families.iter().map(|family| self.files(*family)).collect();
         let next = AtomicUsize::new(0);
+        let places = self.places(grouped.len());
         std::thread::scope(|scope| {
-            for _ in 0..self.threads.min(grouped.len()).max(1) {
+            for place in places {
                 scope.spawn(|| {
+                    let _place = place;
                     while let Some((at, job, ids)) = grouped.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if closed[*at].load(Ordering::Relaxed) {
                             continue;
@@ -834,7 +841,9 @@ impl<'a> Gate<'a> {
     ///
     /// Returns `None` if any job fails the check, if a previously-live link's
     /// outer thread disappeared or was deleted, or if the deadline passes.
-    pub fn check_family_fresh(&self, family: usize) -> Option<FreshFamily> {
+    ///
+    /// The thread that calls it has its place already: see [`Self::places`].
+    pub fn check_family_fresh(&self, family: usize, _place: &Helper) -> Option<FreshFamily> {
         let grouped = self.family_work(&[family]);
         let files = self.files(family);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1011,7 +1020,6 @@ impl<'a> Gate<'a> {
         }
         #[cfg(test)]
         crate::engine::another_program_writes();
-        let _own = self.spare.work();
         let (source, unit) = &self.jobs[job];
         let mut ctx = self.quiet.quiet(None);
         ctx.checked = files.clone();
@@ -1132,7 +1140,6 @@ impl<'a> Gate<'a> {
         mut visit: Option<&mut dyn FnMut(Conversation, Left, bool)>,
         fresh_links: Option<&mut Vec<Link>>,
     ) -> bool {
-        let _own = self.spare.work();
         let adapter = &self.all[source].adapter;
         let ask = self.ask();
         let wanted: HashSet<&str> = ids.iter().copied().collect();
@@ -1502,6 +1509,92 @@ mod tests {
         assert!(loud.is_err(), "a test names the file");
     }
 
+    /// Says how often it reads a file whose name begins with `long`. A file with `said` in its
+    /// name is short, but its messages are long.
+    struct Talker(Arc<AtomicUsize>);
+
+    impl Adapter for Talker {
+        fn id(&self) -> &str {
+            "claude"
+        }
+        fn label(&self) -> &str {
+            "Talker"
+        }
+        fn default_roots(&self, _: &Env) -> Vec<PathBuf> {
+            vec![]
+        }
+        fn files(&self) -> Vec<String> {
+            vec![]
+        }
+        fn read(&self, unit: &Unit, _: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+            let name = sources::stem(&unit.path);
+            self.0.fetch_add(usize::from(name.starts_with("long")), Ordering::Relaxed);
+            sources::records("claude", unit, ctx, |_, _| Some(()));
+            let mut c = Conversation::new("claude", name.as_str());
+            c.add_folder("/usr");
+            let wool = "wool ".repeat(if name.contains("said") { crate::exclude::LONG / 50 } else { 1 });
+            c.messages.extend((0..20).map(|i| Message::new(i, None, crate::model::Role::User, wool.as_str())));
+            sink(c);
+        }
+    }
+
+    /// Checks these files of [`Talker`], each a family of its own, with a rule for a word that
+    /// was heard before and does not count in their folder. `new` is asked before each check.
+    /// Gives how many were clear, and how often the long one was read.
+    fn talk(files: &[(&str, String)], threads: usize, new: impl Fn(&Gate) + Sync) -> (usize, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let folder = home.join(".claude/projects/p");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, text) in files {
+            std::fs::write(folder.join(format!("{name}.jsonl")), text).unwrap();
+        }
+        let list = home.join("list.toml");
+        std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]\nfolders = [\"/w/elsewhere\"]\n").unwrap();
+        let serve = Serve { exclude_file: list.display().to_string(), ..Serve::default() };
+        let mut settings = Settings { serve, ..Settings::default() };
+        settings.search.threads = threads;
+        settings.sources.insert("t3code".into(), crate::config::Source { enabled: false, ..Default::default() });
+        let env = Env { home, ..Env::default() };
+        let policy = Policy::new(&settings.serve, &env).unwrap();
+        let ctx = Ctx::new(env, None);
+        let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+        let mut gate = Gate::new(&engine, None).unwrap();
+        let read = Arc::new(AtomicUsize::new(0));
+        let all = Arc::get_mut(&mut gate.all).unwrap();
+        all.iter_mut().find(|s| s.adapter.id() == "claude").unwrap().adapter = Box::new(Talker(read.clone()));
+        gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+        let families: Vec<usize> =
+            files.iter().map(|(name, _)| gate.family(&format!("claude:{name}")).unwrap()).collect();
+        read.store(0, Ordering::Relaxed);
+        let clear = gate.check(&families, || new(&gate), |_, _, _, _| ()).into_iter().flatten().count();
+        assert_eq!(gate.spare.left(), threads as isize, "every place was given back");
+        (clear, read.load(Ordering::Relaxed))
+    }
+
+    fn progress(text: &str) -> String {
+        serde_json::json!({"type": "progress", "data": text}).to_string() + "\n"
+    }
+
+    /// A check that has not begun yet has its place already, so a helper cannot take it. Else
+    /// one more thread would work than the settings allow.
+    #[test]
+    fn a_thread_has_its_place_before_it_begins() {
+        let heard = progress(&"wool ".repeat(crate::exclude::LONG / 40)).repeat(9);
+        for long in [("long-heard", heard), ("long-said", progress("wool"))] {
+            let files = [long, ("s1", progress("wool")), ("s2", progress("wool")), ("s3", progress("wool"))];
+            for (threads, free) in [(1, 0), (2, 0), (4, 0), (6, 2)] {
+                // Later, some have given it back, because nothing is left to check.
+                let first = Mutex::new(None);
+                let new = |gate: &Gate| {
+                    first.lock().unwrap().get_or_insert(gate.spare.left());
+                };
+                assert_eq!(talk(&files, threads, new).0, files.len());
+                assert_eq!(first.into_inner().unwrap(), Some(free), "{}, {threads} threads", files[0].0);
+            }
+        }
+    }
+
     /// Something can change between the survey and the check. A conversation that was
     /// judged by its folder or its login then hides what came out of it.
     #[test]
@@ -1647,9 +1740,9 @@ mod tests {
             let family = gate.family("t3code:t1").unwrap();
             let got = gate.check(&[family], || 0, |_, _, _, n| *n += 1);
             assert!(got[0].is_some());
-            assert!(gate.check_family_fresh(family).is_some());
+            assert!(gate.check_family_fresh(family, &gate.places(1)[0]).is_some());
             db.execute("insert into notes values(?1, ?2)", [id, text]).unwrap();
-            assert_eq!(gate.check_family_fresh(family).is_none(), want, "{id} {text}");
+            assert_eq!(gate.check_family_fresh(family, &gate.places(1)[0]).is_none(), want, "{id} {text}");
         }
     }
 
@@ -1765,9 +1858,10 @@ mod tests {
 
         let fam_a = gate.family("t3code:t-a").unwrap();
         let fam_b = gate.family("t3code:t-b").unwrap();
-        let (got_a, _) = gate.check_family_fresh(fam_a).expect("t-a should pass recheck");
-        let (got_b, _) =
-            gate.check_family_fresh(fam_b).expect("t-b should pass recheck even when its db was not in told_jobs");
+        let (got_a, _) = gate.check_family_fresh(fam_a, &gate.places(1)[0]).expect("t-a should pass recheck");
+        let (got_b, _) = gate
+            .check_family_fresh(fam_b, &gate.places(1)[0])
+            .expect("t-b should pass recheck even when its db was not in told_jobs");
         assert!(got_a.iter().any(|(_, c, _)| c.key() == "t3code:t-a"), "missing t-a");
         assert!(got_b.iter().any(|(_, c, _)| c.key() == "t3code:t-b"), "missing t-b");
     }
@@ -1837,7 +1931,7 @@ mod tests {
         let mut gate = Gate::new(&engine, None).unwrap();
         gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
         let fam = gate.family("claude:c-del").unwrap();
-        assert!(gate.check_family_fresh(fam).is_some(), "live outer thread should pass");
+        assert!(gate.check_family_fresh(fam, &gate.places(1)[0]).is_some(), "live outer thread should pass");
 
         // Delete the outer T3 thread between survey and final check: must fail closed.
         let db = rusqlite::Connection::open(&db_path).unwrap();
@@ -1847,7 +1941,7 @@ mod tests {
         )
         .unwrap();
         drop(db);
-        assert!(gate.check_family_fresh(fam).is_none(), "deleted outer thread must fail closed");
+        assert!(gate.check_family_fresh(fam, &gate.places(1)[0]).is_none(), "deleted outer thread must fail closed");
     }
 
     #[test]
@@ -1923,7 +2017,10 @@ mod tests {
         let db = rusqlite::Connection::open(&db_path).unwrap();
         db.execute("update side set body = 'Juniper Bay' where thread_id = 't-000'", []).unwrap();
         drop(db);
-        assert!(gate.check_family_fresh(fam).is_none(), "hidden `also` member must drop the family");
+        assert!(
+            gate.check_family_fresh(fam, &gate.places(1)[0]).is_none(),
+            "hidden `also` member must drop the family"
+        );
     }
 
     #[test]
@@ -2002,7 +2099,7 @@ mod tests {
             "new parent outside family mid-request must fail closed"
         );
         assert!(
-            gate.check_family_fresh(fam).is_none(),
+            gate.check_family_fresh(fam, &gate.places(1)[0]).is_none(),
             "fresh check must also fail closed when parent changes mid-request"
         );
     }
