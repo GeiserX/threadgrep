@@ -33,9 +33,9 @@ Most of a transcript is text of tools, which a search leaves out. For every tran
 
 The index holds no text, title, folder, file name, query or rule, and nothing about what a rule hides. In the place of the path it has a number made from it. Who has the index can learn how many transcripts there are, how large they are, when they changed, and where in them the messages are. Someone who guesses the path of a transcript can check whether it is in the index.
 
-A transcript that was deleted, or whose source you switched off, leaves the index with the next search. With `--days` and other filters too, unless that search runs out of time. One that changed and cannot be remembered any more leaves it too.
+A transcript that was deleted, or whose source you switched off, leaves the index with the next search, also when that search has `--days` or another filter. That does not happen when the search runs out of time. A filter alone removes nothing from the index. A transcript that changed and cannot be remembered any more leaves it too.
 
-The index is written after a search, within the time limit of that search and for at most 5 seconds. If that is not enough, the old one stays and the answer comes without a delay. `threadgrep index build` has no time limit. An index has at most 64 MB, which is enough for about 200 000 transcripts. More than that is not remembered.
+The index is written after a search, within the time limit of that search and for at most 5 seconds. The answer waits for this. If the time is not enough, the old index stays. `threadgrep index build` has no time limit. An index has at most 64 MB, which is enough for about 200 000 transcripts. More than that is not remembered.
 
 ## Where it is
 
@@ -53,9 +53,9 @@ Before each step, threadgrep checks that its folder still has its name, belongs 
 
 Only a normal file of your account with the mode 0600 and without a second name is read, replaced or deleted. Before a new index takes the place of the old one, threadgrep looks once more: the new file must be the one that it wrote, and in its place there must be nothing or an older index. It does not protect against another program of your own account that swaps files in this folder between that look and the replacement, or that puts another empty folder in the place of this one between its creation and the writing of its first file. Both are a few microseconds. Such a program could change or delete them itself.
 
-Each file of an index begins with 24 bytes that have a checksum of their own. A search replaces `lines.index`, or removes a `.part` file that is older than an hour, only when these bytes are whole. If something damages them, or a search is stopped before it has written them, the file stays there. `threadgrep index state` names a `lines.index` that cannot be used and says what to do, and `threadgrep index delete` removes both by their names. `threadgrep index delete` names what it leaves in the folder because threadgrep did not make it.
+Each file of an index begins with 24 bytes that have a checksum of their own. A search replaces `lines.index`, or removes a `.part` file that is older than an hour, only when these bytes are whole. If something damages them, or a search is stopped before it has written them, the file stays there. `threadgrep index state` names a `lines.index` that cannot be used and says what to do, and `threadgrep index delete` removes both by their names. `threadgrep index delete` names what it leaves in the folder because threadgrep did not make it. If threadgrep is stopped while it makes or deletes its folder, an empty folder can stay that no command accepts any more. You can remove such an empty folder by hand.
 
-**No search reads anything in a folder with the name `.threadgrep-index`**, whatever the patterns in your config match, also when the index is off or damaged. A link with this name that leads to a folder is not followed either. Keep no conversations in such a folder. A normal file with this name is a file like all others. A file with the name `lines.index` in any other folder is a file like all others.
+**No search reads anything in a folder with the name `.threadgrep-index`**, whatever the patterns in your config match, also when the index is off or damaged. A link with this name that leads to a folder is not followed either. Upper and lower case do not matter in this name, on any disk. Keep no conversations in such a folder. A normal file with this name is a file like all others. A file with the name `lines.index` in any other folder is a file like all others.
 
 The folder that you name cannot be inside of one that is searched, unless that one is your home folder.
 
