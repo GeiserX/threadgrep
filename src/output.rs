@@ -1,7 +1,7 @@
 //! Prints results for people and as JSON. Everything that came from a
 //! conversation or from another computer is cleaned before it is printed.
 
-use crate::config::{Color, Format, Settings};
+use crate::config::{Archived, Color, Format, Group, RoleFilter, Settings};
 use crate::context::Warning;
 use crate::engine::Inventory;
 use crate::model::{Resume, Role};
@@ -40,10 +40,20 @@ pub struct HostReport {
     pub coverage: Option<Coverage>,
 }
 
+/// Present in `--json` search output only when ordered by `date` or `oldest`.
+#[derive(Clone, Debug, Serialize)]
+pub struct SortedPool {
+    pub by: crate::config::Sort,
+    pub pool: usize,
+    pub full: bool,
+}
+
 #[derive(Serialize)]
 pub struct Results {
     pub version: u32,
     pub queries: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sorted: Option<SortedPool>,
     pub conversations: Vec<Placed>,
     pub hosts: Vec<HostReport>,
 }
@@ -78,6 +88,90 @@ impl Paint {
     fn warn(&self, text: &str) -> String {
         self.with("33", text)
     }
+
+    fn hit(&self, text: &str) -> String {
+        self.with("1;33", text)
+    }
+}
+
+/// Collects normalized query terms for highlighting excerpts.
+fn highlight_terms(queries: &[String], settings: &Settings) -> Vec<String> {
+    let mut terms = Vec::new();
+    for q in queries {
+        for t in crate::text::terms(q, &settings.language, settings.scoring.fold_accents) {
+            if !t.is_empty() && !terms.contains(&t) {
+                terms.push(t);
+            }
+        }
+    }
+    // Longest first so longer terms take precedence when spans overlap.
+    terms.sort_by_key(|t| std::cmp::Reverse(t.len()));
+    terms
+}
+
+/// Highlights occurrences of `terms` inside `text` when colour is enabled.
+fn highlight(text: &str, terms: &[String], whole_below: usize, fold: bool, paint: &Paint) -> String {
+    if !paint.0 || terms.is_empty() || text.is_empty() {
+        return text.to_owned();
+    }
+    // Map each char in `text` to its normalized form and original byte range.
+    let mut norm = String::with_capacity(text.len());
+    let mut byte_map: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (byte_idx, ch) in text.char_indices() {
+        let end = byte_idx + ch.len_utf8();
+        let piece = crate::text::normalize(&ch.to_string(), fold);
+        for _ in 0..piece.len() {
+            byte_map.push((byte_idx, end));
+        }
+        norm.push_str(&piece);
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for term in terms {
+        if term.is_empty() {
+            continue;
+        }
+        let whole = term.chars().count() < whole_below;
+        let mut from = 0;
+        while let Some(pos) = norm[from..].find(term.as_str()) {
+            let start = from + pos;
+            let end = start + term.len();
+            from = end;
+            if whole {
+                let left_ok = !norm[..start].chars().next_back().is_some_and(is_word);
+                let right_ok = !norm[end..].chars().next().is_some_and(is_word);
+                if !left_ok || !right_ok {
+                    continue;
+                }
+            }
+            if let (Some(&(orig_start, _)), Some(&(_, orig_end))) = (byte_map.get(start), byte_map.get(end - 1)) {
+                spans.push((orig_start, orig_end));
+            }
+        }
+    }
+    if spans.is_empty() {
+        return text.to_owned();
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    let mut out = String::with_capacity(text.len() + merged.len() * 12);
+    let mut cur = 0;
+    for (s, e) in merged {
+        out.push_str(&text[cur..s]);
+        out.push_str(&paint.hit(&text[s..e]));
+        cur = e;
+    }
+    out.push_str(&text[cur..]);
+    out
 }
 
 fn who(role: Role) -> &'static str {
@@ -130,6 +224,14 @@ fn argument(word: &str) -> String {
     shell_quote(&clean(word).replace(['\n', '\t'], " "))
 }
 
+/// The name of a conversation, to copy into `show`. Its spaces stay. A character that cannot be
+/// printed or that ends the line becomes one that says so, because without it the name could be
+/// that of another conversation.
+pub fn reference(name: &str) -> String {
+    let can_print = |c: char| !matches!(c, '\n' | '\t') && !clean(c.encode_utf8(&mut [0; 4])).is_empty();
+    name.chars().map(|c| if can_print(c) { c } else { char::REPLACEMENT_CHARACTER }).collect()
+}
+
 /// The command as one line for a POSIX shell.
 pub fn command(resume: &Resume) -> String {
     let mut out = String::new();
@@ -146,12 +248,175 @@ pub fn command(resume: &Resume) -> String {
     out + &resume.argv.iter().map(|a| argument(a)).collect::<Vec<_>>().join(" ")
 }
 
+fn group_key(p: &Placed, group: Group) -> String {
+    match group {
+        Group::None => String::new(),
+        Group::Host => p.host.clone(),
+        Group::Source => p.found.source.clone(),
+        Group::Folder => p.found.folder.as_deref().map(clean_line).unwrap_or_else(|| "(no folder)".into()),
+    }
+}
+
+fn grouped<'a>(items: &'a [Placed], group: Group) -> Vec<(Option<String>, Vec<&'a Placed>)> {
+    if group == Group::None {
+        return vec![(None, items.iter().collect())];
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut buckets: std::collections::HashMap<String, Vec<&'a Placed>> = std::collections::HashMap::new();
+    for item in items {
+        let key = group_key(item, group);
+        if !buckets.contains_key(&key) {
+            order.push(key.clone());
+        }
+        buckets.entry(key).or_default().push(item);
+    }
+    order.into_iter().map(|k| (Some(k.clone()), buckets.remove(&k).unwrap_or_default())).collect()
+}
+
+fn clean_template_literal(text: &str) -> String {
+    crate::text::clean(text).replace(['\r', '\n'], " ")
+}
+
+fn render_template(template: &str, p: &Placed, sort: crate::config::Sort) -> String {
+    let f = &p.found;
+    let first_hit = f.hits.first();
+    let date = crate::engine::hit_date(f, sort).map_or_else(|| "no date".into(), |t| when(Some(t)));
+    let snippet = first_hit.map(|h| clean_line(&h.text)).unwrap_or_default();
+    let resume = f.resume.as_ref().map(command).unwrap_or_default();
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&clean_template_literal(&rest[..open]));
+        rest = &rest[open + 1..];
+        let Some(close) = rest.find('}') else {
+            out.push('{');
+            out.push_str(&clean_template_literal(rest));
+            return out;
+        };
+        let key = &rest[..close];
+        rest = &rest[close + 1..];
+        match key {
+            "score" => {
+                let _ = write!(out, "{:.2}", f.score);
+            }
+            "host" => out.push_str(&clean_line(&p.host)),
+            "ref" => out.push_str(&reference(&f.reference)),
+            "source" => out.push_str(&clean_line(&f.source)),
+            "title" => out.push_str(&clean_line(&f.title)),
+            "folder" => out.push_str(&f.folder.as_deref().map(clean_line).unwrap_or_default()),
+            "date" => out.push_str(&date),
+            "hits" => {
+                let _ = write!(out, "{}", f.hits.len() as u64 + f.more);
+            }
+            "link" => out.push_str(&f.link.as_deref().map(clean_line).unwrap_or_default()),
+            "resume" => out.push_str(&resume),
+            "snippet" => out.push_str(&snippet),
+            _ => {}
+        }
+    }
+    out.push_str(&clean_template_literal(rest));
+    out
+}
+
+fn no_match_message(hosts: &[HostReport], s: &crate::config::Search) -> String {
+    // Never add diagnostics when any host withholds totals under serve rules.
+    let guarded = hosts.iter().any(|h| h.coverage.as_ref().is_some_and(|c| c.totals_withheld));
+    if guarded {
+        return "No match on the computers searched. Try fewer filters or different words.\n".into();
+    }
+    let mut active = Vec::new();
+    let mut hints = Vec::new();
+
+    if !s.folders.is_empty() {
+        active.push(format!("folder {}", clean_line(&s.folders.join(", "))));
+        hints.push("check or drop `--folder` to search other folders");
+    }
+    if !s.exclude_folders.is_empty() {
+        active.push(format!("excluding folder {}", clean_line(&s.exclude_folders.join(", "))));
+        hints.push("drop `--exclude-folder` to include excluded folders");
+    }
+    if !s.exclude_conversations.is_empty() {
+        let n = s.exclude_conversations.len();
+        let noun = if n == 1 { "conversation" } else { "conversations" };
+        active.push(format!("excluding {n} {noun}"));
+    }
+    if !s.only_sources.is_empty() {
+        active.push(format!("source {}", clean_line(&s.only_sources.join(", "))));
+        hints.push("drop `--source` to search all tools");
+    }
+    if s.days > 0 {
+        active.push(format!("last {} days", s.days));
+        hints.push("try a larger `--days` or drop it");
+    }
+    if !s.since.is_empty() {
+        active.push(format!("since {}", clean_line(&s.since)));
+        hints.push("widen or drop `--since`");
+    }
+    if !s.until.is_empty() {
+        active.push(format!("until {}", clean_line(&s.until)));
+        hints.push("widen or drop `--until`");
+    }
+    if s.role != RoleFilter::Any {
+        let side = if s.role == RoleFilter::User { "user" } else { "assistant" };
+        active.push(format!("role {side}"));
+        hints.push("drop `--role` to search both sides");
+    }
+    match s.archived {
+        Archived::Only => {
+            active.push("archived only".into());
+            hints.push("drop `--archived only` to include active conversations");
+        }
+        Archived::Exclude => {
+            active.push("excluding archived".into());
+            hints.push("drop `--archived exclude` to include archived conversations");
+        }
+        Archived::Include => {}
+    }
+    if !s.hidden {
+        hints.push("add `--include-hidden` to search tool output and thinking");
+    }
+    if !s.subagents {
+        hints.push("add `--subagents` to include subagent runs");
+    }
+
+    let mut out = if active.is_empty() {
+        String::from("No match on the computers searched. Try fewer filters or different words.\n")
+    } else {
+        format!("No match with active filters: {}.\n", active.join("; "))
+    };
+    if !hints.is_empty() {
+        let _ = writeln!(out, "Try: {}.", hints.join("; "));
+    }
+    out
+}
+
+/// True when `results` prints the coverage footer on stdout.
+pub fn has_coverage_footer(settings: &Settings) -> bool {
+    settings.output.format != Format::Json
+        && settings.output.template.is_empty()
+        && (settings.output.columns.is_empty() || settings.output.columns.iter().any(|c| c == "coverage"))
+}
+
+/// Note explaining that date sorting ran over a full per-host score pool.
+/// Says only that at least one computer returned `pool` matches, never that more exist.
+pub fn pool_note(r: &Results) -> Option<String> {
+    let s = r.sorted.as_ref()?;
+    if !s.full || r.conversations.is_empty() {
+        return None;
+    }
+    let which = if s.by == crate::config::Sort::Oldest { "oldest" } else { "newest" };
+    Some(format!("NOTE: {which} of the {} best matches (at least one computer returned {} matches).\n", s.pool, s.pool))
+}
+
 pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String {
     if settings.output.format == Format::Json {
         return serde_json::to_string_pretty(r).unwrap_or_default() + "\n";
     }
     let paint = Paint::new(settings);
+    let terms = highlight_terms(&r.queries, settings);
     let mut out = String::new();
+    let cols = &settings.output.columns;
+    let show = |name: &str| cols.is_empty() || cols.iter().any(|c| c == name);
     // Consecutive spaces can be part of a file name or reference.
     let mut read = String::from("read: threadgrep show");
     if let Some(path) = config {
@@ -160,43 +425,133 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
     if settings.search.hidden {
         read.push_str(" --include-hidden");
     }
-    for Placed { host, remote, found } in &r.conversations {
-        let mut marks = String::new();
-        if found.archived {
-            marks.push_str("  (archived)");
+    let groups = grouped(&r.conversations, settings.output.group);
+    let mut first_group = true;
+    for (heading, items) in groups {
+        if let Some(label) = heading {
+            if !first_group {
+                out.push('\n');
+            }
+            let _ = writeln!(out, "{}", paint.bold(&format!("=== {label} ===")));
         }
-        if found.subagent {
-            marks.push_str("  (subagent)");
-        }
-        let _ =
-            writeln!(out, "{:.2}  {host}  {}{marks}", found.score, title(&found.title, found.link.as_deref(), &paint));
-        let folder = found.folder.as_deref().map(|f| format!("  {}", clean_line(f))).unwrap_or_default();
-        let _ = writeln!(out, "      {}", paint.dim(&format!("{}{folder}", clean_line(&found.reference))));
-        for h in &found.hits {
-            let _ = writeln!(out, "      {}  {}: {}", when(h.time.as_deref()), who(h.role), clean_line(&h.text));
-        }
-        if found.more > 0 {
-            let _ = writeln!(out, "      +{} more matching messages", found.more);
-        }
-        if let Some(resume) = &found.resume {
-            let on = if *remote { format!(" on {host}") } else { String::new() };
-            let _ = writeln!(out, "      {}", paint.dim(&continued(resume, found.unpack.as_deref(), &on)));
-        }
-        if let Some(h) = found.hits.first() {
-            let on = if *remote { format!("--host {} ", shell_quote(host)) } else { String::new() };
-            let line = format!("{read} {on}{}", argument(&h.reference));
-            let _ = writeln!(out, "      {}", paint.dim(&line));
+        first_group = false;
+        for placed in items {
+            let Placed { host, remote, found } = placed;
+            if !settings.output.template.is_empty() {
+                let _ = writeln!(out, "{}", render_template(&settings.output.template, placed, settings.output.sort));
+                continue;
+            }
+            if settings.output.format == Format::Compact {
+                let date = crate::engine::hit_date(found, settings.output.sort);
+                let _ = writeln!(
+                    out,
+                    "{:.2}  {host}  {}  {}  {}",
+                    found.score,
+                    paint.dim(&reference(&found.reference)),
+                    when(date),
+                    title(&found.title, None, &paint),
+                );
+                continue;
+            }
+            let mut marks = String::new();
+            if found.archived {
+                marks.push_str("  (archived)");
+            }
+            if found.subagent {
+                marks.push_str("  (subagent)");
+            }
+            let mut head_parts = Vec::new();
+            if show("score") {
+                head_parts.push(format!("{:.2}", found.score));
+            }
+            if show("host") {
+                head_parts.push(host.clone());
+            }
+            if show("title") {
+                head_parts.push(format!("{}{marks}", title(&found.title, found.link.as_deref(), &paint)));
+            }
+            if !head_parts.is_empty() {
+                let _ = writeln!(out, "{}", head_parts.join("  "));
+            }
+            let mut meta_parts = Vec::new();
+            if show("ref") {
+                meta_parts.push(reference(&found.reference));
+            }
+            if show("folder")
+                && let Some(f) = found.folder.as_deref()
+            {
+                meta_parts.push(clean_line(f));
+            }
+            if !meta_parts.is_empty() {
+                let _ = writeln!(out, "      {}", paint.dim(&meta_parts.join("  ")));
+            }
+            if show("hits") {
+                for h in &found.hits {
+                    let excerpt = highlight(
+                        &clean_line(&h.text),
+                        &terms,
+                        settings.scoring.whole_word_below,
+                        settings.scoring.fold_accents,
+                        &paint,
+                    );
+                    let _ = writeln!(out, "      {}  {}: {excerpt}", when(h.time.as_deref()), who(h.role));
+                }
+                if found.more > 0 {
+                    let _ = writeln!(out, "      +{} more matching messages", found.more);
+                }
+            }
+            if show("resume")
+                && let Some(resume) = &found.resume
+            {
+                let on = if *remote { format!(" on {host}") } else { String::new() };
+                let _ = writeln!(out, "      {}", paint.dim(&continued(resume, found.unpack.as_deref(), &on)));
+            }
+            if show("read")
+                && let Some(h) = found.hits.first()
+            {
+                let on = if *remote { format!("--host {} ", shell_quote(host)) } else { String::new() };
+                let line = format!("{read} {on}{}", shell_quote(&reference(&h.reference)));
+                let _ = writeln!(out, "      {}", paint.dim(&line));
+            }
         }
     }
-    if r.conversations.is_empty() && r.hosts.iter().any(|h| h.ok) {
-        out.push_str("No match on the computers searched. Try fewer filters or different words.\n");
+    if has_coverage_footer(settings) {
+        if r.conversations.is_empty() && r.hosts.iter().any(|h| h.ok) {
+            out.push_str(&no_match_message(&r.hosts, &settings.search));
+        }
+        out.push('\n');
+        if let Some(note) = pool_note(r) {
+            out.push_str(&note);
+        }
+        out.push_str(&coverage(&r.hosts, &paint));
+        for h in &r.hosts {
+            if h.code == Some(Code::NothingToSearch) {
+                let place = if settings.is_here(&h.host) { "here".to_owned() } else { format!("on {}", h.host) };
+                let _ = writeln!(out, "Run `threadgrep sources` {place} to check the data folders.");
+            }
+        }
     }
-    out.push('\n');
-    out.push_str(&coverage(&r.hosts, &paint));
-    for h in &r.hosts {
-        if h.code == Some(Code::NothingToSearch) {
-            let place = if h.host == settings.name { "here".to_owned() } else { format!("on {}", h.host) };
-            let _ = writeln!(out, "Run `threadgrep sources` {place} to check the data folders.");
+    out
+}
+
+/// Returns plain-text failure and incomplete-search lines for hosts, to write
+/// to stderr when stdout omits the coverage footer (e.g. template or columns).
+pub fn host_problems(hosts: &[HostReport]) -> String {
+    let mut out = String::new();
+    for h in hosts {
+        if let Some(reason) = &h.reason {
+            let _ = writeln!(out, "NOT SEARCHED: {}: {}", clean_line(&h.host), clean_line(reason));
+        }
+        for w in &h.warnings {
+            let _ = writeln!(out, "{}", warning(&h.host, w));
+        }
+        if let Some(c) = &h.coverage {
+            if c.incomplete {
+                let _ = writeln!(out, "INCOMPLETE: {}: the time limit ended the search early", clean_line(&h.host));
+            }
+            for w in &c.warnings {
+                let _ = writeln!(out, "{}", warning(&h.host, w));
+            }
         }
     }
     out
@@ -267,7 +622,7 @@ pub fn shown(host: &str, remote: bool, s: &ShowAnswer, settings: &Settings) -> S
     let paint = Paint::new(settings);
     let mut out = format!("{host}  {}\n", title(&s.title, s.link.as_deref(), &paint));
     let folder = s.folder.as_deref().map(|f| format!("  {}", clean_line(f))).unwrap_or_default();
-    let _ = writeln!(out, "{}", paint.dim(&format!("{}{folder}", clean_line(&s.reference))));
+    let _ = writeln!(out, "{}", paint.dim(&format!("{}{folder}", reference(&s.reference))));
     if let Some(resume) = &s.resume {
         let on = if remote { format!(" on {host}") } else { String::new() };
         let _ = writeln!(out, "{}", paint.dim(&continued(resume, s.unpack.as_deref(), &on)));
@@ -298,6 +653,9 @@ pub struct Survey {
     pub unreadable: Vec<(String, String, String)>,
     pub warnings: Vec<crate::context::Warning>,
     pub hosts: Vec<String>,
+    /// Informational notes printed in text output only (not part of JSON v1).
+    #[serde(skip)]
+    pub notes: Vec<String>,
 }
 
 fn size(bytes: u64) -> String {
@@ -348,7 +706,10 @@ pub fn survey(s: &Survey, settings: &Settings) -> String {
         let _ = writeln!(out, "{}", paint.warn(&format!("CANNOT READ: {name}: {} {why}", clean_line(path))));
     }
     for w in &s.warnings {
-        let _ = writeln!(out, "{}", paint.warn(&warning(&settings.name, w)));
+        let _ = writeln!(out, "{}", paint.warn(&warning(settings.shown_name(), w)));
+    }
+    for note in &s.notes {
+        let _ = writeln!(out, "\nNOTE: {}", clean_line(note));
     }
     if !s.hosts.is_empty() {
         let _ = writeln!(out, "\nOther computers in the config: {}", s.hosts.join(", "));
@@ -380,5 +741,41 @@ mod tests {
     fn a_title_cannot_break_out_of_its_link() {
         let paint = Paint(false);
         assert_eq!(title("a](http://x) \u{1b}[31mb", Some("t://1) [c](d"), &paint), "[a\\](http://x) b](t://1[c]d)");
+    }
+
+    #[test]
+    fn guarded_host_gets_no_extra_no_match_diagnostics() {
+        let mut settings = Settings::default();
+        settings.search.folders = vec!["secret_proj".into()];
+        let hosts = vec![HostReport {
+            host: "remote".into(),
+            ok: true,
+            reason: None,
+            code: None,
+            warnings: vec![],
+            coverage: Some(Coverage { totals_withheld: true, ..Coverage::default() }),
+        }];
+        let msg = no_match_message(&hosts, &settings.search);
+        assert_eq!(msg, "No match on the computers searched. Try fewer filters or different words.\n");
+    }
+
+    #[test]
+    fn highlight_respects_unicode_case_and_whole_word_threshold() {
+        let on = Paint(true);
+        let off = Paint(false);
+        let terms = vec!["cancion".into(), "mit".into()];
+        assert_eq!(
+            highlight("Una Canción y commit mit", &terms, 4, true, &on),
+            "Una \x1b[1;33mCanción\x1b[0m y commit \x1b[1;33mmit\x1b[0m"
+        );
+        assert_eq!(highlight("Una Canción", &terms, 4, true, &off), "Una Canción");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn highlight_never_panics_on_unicode(text in "\\PC{0,64}", term in "\\PC{0,16}", fold in proptest::prelude::any::<bool>()) {
+            let paint = Paint(true);
+            let _ = highlight(&text, &[term], 4, fold, &paint);
+        }
     }
 }

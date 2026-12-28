@@ -2293,13 +2293,10 @@ fn run_serve_bin(bin: &std::path::Path, home: &std::path::Path, args: &[String],
     (out.status.code().unwrap_or(-1), out.stdout)
 }
 
-/// Byte-for-byte parity test against a reference binary (`THREADGREP_REF_BIN`)
-/// using the full `safety_generator` store builder augmented with `.tar.gz`
-/// packs, older copies, forks, damaged files, `since` filters, `show`, and
-/// cold/warm `serve.cache`.
-#[test]
-fn byte_for_byte_parity_with_reference_binary() {
-    let ref_bin = std::env::var("THREADGREP_REF_BIN").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+/// Runs the generated-store parity harness: compares cold/warm `serve.cache`
+/// against uncached output, and when `ref_bin` is given, compares byte for byte
+/// against that reference binary.
+fn run_byte_for_byte_parity(ref_bin: Option<&std::path::Path>) {
     let cur_bin = PathBuf::from(env!("CARGO_BIN_EXE_threadgrep"));
     let total = env_usize("THREADGREP_PARITY_STORES", if ref_bin.is_some() { 1000 } else { 15 });
     let num_seeds = env_usize("THREADGREP_PARITY_SEEDS", 5).min(total).max(1);
@@ -2633,7 +2630,27 @@ fn byte_for_byte_parity_with_reference_binary() {
     eprintln!(
         "safety_generator parity: {total} stores across {num_seeds} seeds, {reqs} request groups, {} failures, {ref_int_leaks} known ref-only integer-id leaks (ref={})",
         failures.len(),
-        ref_bin.as_ref().map_or("self", |p| p.to_str().unwrap_or("?"))
+        ref_bin.map_or("self", |p| p.to_str().unwrap_or("?"))
     );
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn cache_matches_uncached_in_generated_stores() {
+    run_byte_for_byte_parity(None);
+}
+
+/// Byte-for-byte parity test against a reference binary (`THREADGREP_REF_BIN`)
+/// using the full `safety_generator` store builder augmented with `.tar.gz`
+/// packs, older copies, forks, damaged files, `since` filters, `show`, and
+/// cold/warm `serve.cache`. It is ignored by default, so it also needs `-- --ignored`.
+#[test]
+#[ignore = "needs THREADGREP_REF_BIN"]
+fn byte_for_byte_parity_with_reference_binary() {
+    let ref_bin = std::env::var("THREADGREP_REF_BIN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .expect("THREADGREP_REF_BIN must be set to a reference binary");
+    run_byte_for_byte_parity(Some(&ref_bin));
 }

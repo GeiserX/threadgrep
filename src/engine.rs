@@ -54,6 +54,8 @@ struct Wording {
 }
 
 struct Matcher {
+    browse: bool,
+    browse_oldest: bool,
     wordings: Vec<Wording>,
     finders: Vec<Finder>,
     slips: Slips,
@@ -67,6 +69,18 @@ pub fn check(request: &SearchRequest) -> Result<(), String> {
 }
 
 impl Matcher {
+    fn browse(request: &SearchRequest, oldest: bool) -> Self {
+        Self {
+            browse: true,
+            browse_oldest: oldest,
+            wordings: Vec::new(),
+            finders: Vec::new(),
+            slips: Slips::new(&[], &request.scoring),
+            fold: request.scoring.fold_accents,
+            snippet_chars: request.snippet_chars,
+        }
+    }
+
     fn new(request: &SearchRequest) -> Result<Self, String> {
         let s = &request.scoring;
         if request.queries.is_empty() {
@@ -100,6 +114,8 @@ impl Matcher {
             return Err(format!("the wordings have more than {MAX_TERMS} different words"));
         }
         Ok(Self {
+            browse: false,
+            browse_oldest: false,
             wordings,
             finders: all.iter().map(|t| Finder::new(t, s.whole_word_below, s.word_forms)).collect(),
             slips: Slips::new(&all, s),
@@ -276,14 +292,14 @@ impl Eq for Next {}
 pub type Job = (usize, Unit);
 
 impl Engine<'_> {
-    fn sources(&self) -> Vec<Configured> {
+    pub fn sources(&self) -> Vec<Configured> {
         let mut all = sources::configured(self.settings, &self.ctx.env);
         all.retain(|s| s.enabled && self.policy.source(s.adapter.id()));
         all
     }
 
     /// Everything there is to read, the largest first.
-    fn jobs(&self, all: &[Configured], only: &[String], archived: Archived, extra: &[ArchiveRoot]) -> Vec<Job> {
+    pub fn jobs(&self, all: &[Configured], only: &[String], archived: Archived, extra: &[ArchiveRoot]) -> Vec<Job> {
         self.states(all, only, archived, extra).0
     }
 
@@ -373,6 +389,20 @@ impl Engine<'_> {
     pub fn search(&self, request: &SearchRequest) -> Result<SearchAnswer, Failure> {
         let bad = |why: String| Failure::new(Code::BadRequest, why);
         let matcher = Matcher::new(request).map_err(bad)?;
+        self.search_with_matcher(request, &matcher)
+    }
+
+    /// Browses recent conversations through the same engine pipeline as [`Self::search`],
+    /// without requiring search words. Not available under serving restrictions.
+    pub fn recent(&self, request: &SearchRequest, sort: crate::config::Sort) -> Result<SearchAnswer, Failure> {
+        if self.policy.is_restricted() || self.policy.is_guarded() {
+            return Err(Failure::new(Code::Refused, "recent is not available under serving restrictions"));
+        }
+        let matcher = Matcher::browse(request, sort == crate::config::Sort::Oldest);
+        self.search_with_matcher(request, &matcher)
+    }
+
+    fn search_with_matcher(&self, request: &SearchRequest, matcher: &Matcher) -> Result<SearchAnswer, Failure> {
         let all = self.sources();
         for id in &request.sources {
             if !all.iter().any(|s| s.adapter.id() == id) {
@@ -391,7 +421,7 @@ impl Engine<'_> {
         }
         // Before anything depends on what is there.
         if self.policy.is_guarded() {
-            return self.search_checked(request, &matcher);
+            return self.search_checked(request, matcher);
         }
         let archived = request.archived;
         let mut jobs = self.jobs(&all, &request.sources, archived, &request.archives);
@@ -441,21 +471,21 @@ impl Engine<'_> {
         std::thread::scope(|scope| {
             for _ in 0..self.threads().min(jobs.len()).max(1) {
                 scope.spawn(|| {
-                    let mut part = Part::new(&matcher, kept.clone());
+                    let mut part = Part::new(matcher, kept.clone());
                     while let Some((source, unit)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if self.ctx.expired() {
                             break;
                         }
                         let adapter = &all[*source].adapter;
                         sources::read(&**adapter, unit, &ask, self.ctx, &mut |c| {
-                            filter.take(*source, unit, c, Left::All, &matcher, &mut part);
+                            filter.take(*source, unit, c, Left::All, matcher, &mut part);
                         });
                     }
                     parts.lock().unwrap_or_else(|e| e.into_inner()).push(part);
                 });
             }
         });
-        let mut whole = Part { counts: read, ..Part::new(&matcher, kept.clone()) };
+        let mut whole = Part { counts: read, ..Part::new(matcher, kept.clone()) };
         for part in parts.into_inner().unwrap_or_else(|e| e.into_inner()) {
             whole.talks.extend(part.talks);
             for (source, (c, m)) in part.counts {
@@ -473,10 +503,10 @@ impl Engine<'_> {
         }
         self.ctx.note("search", UNDATED, None, whole.undated);
         let messages: u64 = whole.counts.values().map(|c| c.1).sum();
-        let mut found = score(whole.talks, &matcher, request, messages, &whole.exact, &whole.near, None);
+        let mut found = score(whole.talks, matcher, request, messages, &whole.exact, &whole.near, None);
         name_apart(&mut found, &whole.marks);
         if whole.kept.load(Ordering::Relaxed) > MAX_KEPT {
-            return Err(bad(TOO_MANY.into()));
+            return Err(Failure::new(Code::BadRequest, TOO_MANY));
         }
         let mut warnings = self.warnings();
         warnings.extend(absent);
@@ -774,7 +804,10 @@ impl Engine<'_> {
         }
         found = verified;
         // The text of some can have changed, and their scores with it.
-        found.sort_by(|a, b| best_first((a.score, a.newest, &a.reference), (b.score, b.newest, &b.reference)));
+        fn place(f: &Found) -> Rank<'_> {
+            (f.score, f.newest, &f.reference, (&f.mark, f.archived, &f.file))
+        }
+        found.sort_by(|a, b| best_first(place(a), place(b)));
         name_apart(&mut found, &marks);
         let warnings = self.warnings();
         if !self.policy.totals {
@@ -1102,6 +1135,9 @@ impl Filter<'_> {
     /// on conversations that cannot match the query; `Gate::check` still checks
     /// every member of any candidate family in full.
     fn may_match(&self, c: &Conversation, matcher: &Matcher) -> bool {
+        if matcher.browse {
+            return true;
+        }
         let link = self.links.get(&c.key());
         let dated = self.request.since.is_some() || self.request.until.is_some();
         let title = title_of(c, link, Left::All).map(|t| text::normalize(t, matcher.fold)).filter(|t| !t.is_empty());
@@ -1198,6 +1234,7 @@ impl Filter<'_> {
         // text of a few of them is enough.
         let mut best: HashMap<_, Vec<(usize, usize)>> = HashMap::new();
         let (mut count, mut latest) = (0, i64::MIN);
+        let mut browse_best: Option<&Message> = None;
         for (i, m) in c.messages.iter().filter(|m| said(m)).enumerate() {
             if i % 256 == 255 && self.ctx.expired() {
                 break;
@@ -1213,6 +1250,12 @@ impl Filter<'_> {
             }
             count += 1;
             latest = latest.max(m.time.unwrap_or(i64::MIN));
+            if matcher.browse {
+                if browse_best.is_none_or(|b| m.time.unwrap_or(i64::MIN) >= b.time.unwrap_or(i64::MIN)) {
+                    browse_best = Some(m);
+                }
+                continue;
+            }
             let mut low = title.clone().unwrap_or_default();
             low.push('\n');
             low.push_str(&text::normalize(&m.text, matcher.fold));
@@ -1254,6 +1297,26 @@ impl Filter<'_> {
                 .collect();
             part.kept.fetch_add(snippets.iter().map(|s| s.1.len()).sum(), Ordering::Relaxed);
             matches.push(Match { key: m.key.clone(), time: m.time, role: m.role, chars, terms, phrases, snippets });
+        }
+        if matcher.browse
+            && let Some(m) = browse_best
+        {
+            let snippet = if self.is_first || part.kept.load(Ordering::Relaxed) > MAX_KEPT {
+                String::new()
+            } else {
+                let s = text::shorten(&text::clean_line(&m.text), matcher.snippet_chars);
+                part.kept.fetch_add(s.len(), Ordering::Relaxed);
+                s
+            };
+            matches.push(Match {
+                key: m.key.clone(),
+                time: m.time,
+                role: m.role,
+                chars: 0,
+                terms: Terms::default(),
+                phrases: 0,
+                snippets: vec![(0, snippet)],
+            });
         }
         part.undated += undated;
         if count == 0 {
@@ -1457,10 +1520,21 @@ fn weights(messages: u64, exact: &[u64], near: &[u64], s: &Scoring) -> Vec<(f64,
     both.map(|(&e, &n)| if e == 0 && n > 0 { (weigh(n), weigh(n) * s.typo_weight) } else { (weigh(e), 0.0) }).collect()
 }
 
-/// The order of an answer: by score, then the newest, then by source and by id.
-fn best_first(a: (f64, (i64, usize), &str), b: (f64, (i64, usize), &str)) -> std::cmp::Ordering {
-    let ((x, (latest_a, source_a), id_a), (y, (latest_b, source_b), id_b)) = (a, b);
-    y.total_cmp(&x).then(latest_b.cmp(&latest_a)).then(source_a.cmp(&source_b)).then_with(|| id_a.cmp(id_b))
+/// The order of an answer: by score, then the newest, then by source and by id. Several
+/// records can have the same id. Then their first message decides, and a live one is before its
+/// copy in an archive. The file comes last, so that the order never depends on the threads.
+type Rank<'a> = (f64, (i64, usize), &'a str, (&'a str, bool, &'a std::path::Path));
+
+impl Head {
+    fn place(&self, score: f64, latest: i64) -> Rank<'_> {
+        (score, (latest, self.source), &self.id, (&self.mark, self.archived, &self.file))
+    }
+}
+
+fn best_first(a: Rank, b: Rank) -> std::cmp::Ordering {
+    let ((x, (latest_a, source_a), id_a, record_a), (y, (latest_b, source_b), id_b, record_b)) = (a, b);
+    let by_place = y.total_cmp(&x).then(latest_b.cmp(&latest_a)).then(source_a.cmp(&source_b));
+    by_place.then_with(|| (id_a, record_a).cmp(&(id_b, record_b)))
 }
 
 fn score(
@@ -1472,6 +1546,55 @@ fn score(
     near: &[u64],
     sample: Option<u64>,
 ) -> Vec<Found> {
+    if matcher.browse {
+        let by_time = |a: Option<i64>, b: Option<i64>| {
+            if matcher.browse_oldest { (a.is_none(), a).cmp(&(b.is_none(), b)) } else { b.cmp(&a) }
+        };
+        let mut talks = talks;
+        talks.sort_by(|a, b| {
+            let time = |t: &Talk| t.matches.first().and_then(|m| m.time);
+            by_time(time(a), time(b)).then_with(|| best_first(a.head.place(0.0, 0), b.head.place(0.0, 0)))
+        });
+        let found = talks.into_iter().map(|talk| {
+            let Talk { head, mut matches, messages, .. } = talk;
+            let reference = format!("{}:{}", head.source_id, head.id);
+            let hits: Vec<Hit> = matches
+                .drain(..)
+                .take(1)
+                .map(|mut m| Hit {
+                    reference: format!("{reference}@{}", m.key),
+                    time: m.time.map(time::iso),
+                    role: m.role,
+                    text: m.snippets.pop().map_or_else(String::new, |(_, t)| t),
+                })
+                .collect();
+            Found {
+                also: head.keys.into_iter().skip(1).collect(),
+                mark: head.mark,
+                file: head.file,
+                newest: (head.latest, head.source),
+                reference,
+                source: head.source_id,
+                title: head.title,
+                folder: head.folder,
+                archived: head.archived,
+                subagent: head.subagent,
+                score: 0.0,
+                link: head.link,
+                resume: head.resume,
+                unpack: head.unpack,
+                more: messages.saturating_sub(hits.len() as u64),
+                hits,
+            }
+        });
+        let mut out = join(found);
+        // A copy with more messages gives its own message, which can have another time.
+        out.sort_by_cached_key(|f| (f.newest.1, f.reference.clone(), f.mark.clone(), f.archived, f.file.clone()));
+        let time = |f: &Found| f.hits.first().and_then(|h| time::parse(h.time.as_deref()?));
+        out.sort_by(|a, b| by_time(time(a), time(b)));
+        out.truncate(request.limit);
+        return out;
+    }
     let s = &request.scoring;
     let retry = sample.map(|n| weights(n, exact, near, s));
     let weights = weights(messages, exact, near, s);
@@ -1484,8 +1607,8 @@ fn score(
         })
         .collect();
     scored.sort_by(|(a, x), (b, y)| {
-        let place = |t: &Talk| (t.head.latest, t.head.source);
-        best_first((x.score, place(a), &a.head.id), (y.score, place(b), &b.head.id))
+        let ((a, x), (b, y)) = ((&a.head, x.score), (&b.head, y.score));
+        best_first(a.place(x, a.latest), b.place(y, b.latest))
     });
     let found = scored.into_iter().map(|(talk, scored)| {
         let Talk { head, mut matches, .. } = talk;
@@ -1650,14 +1773,42 @@ pub fn join(sorted: impl IntoIterator<Item = Found>) -> Vec<Found> {
     out.into_iter().flatten().collect()
 }
 
+/// Returns the effective hit timestamp string for `found` under `sort`.
+/// Under `oldest`, picks the oldest timestamp among the returned `hits`;
+/// otherwise picks the newest timestamp among the returned `hits`.
+/// Uses only the returned `hits`, with no other fallback.
+pub fn hit_date(found: &Found, sort: crate::config::Sort) -> Option<&str> {
+    let dated = found.hits.iter().filter_map(|h| {
+        let raw = h.time.as_deref()?;
+        Some((time::parse(raw)?, raw))
+    });
+    let best = match sort {
+        crate::config::Sort::Oldest => dated.min_by_key(|(ms, _)| *ms),
+        crate::config::Sort::Date | crate::config::Sort::Score => dated.max_by_key(|(ms, _)| *ms),
+    };
+    best.map(|(_, raw)| raw)
+}
+
 /// Joins what several computers found, each list already joined. Only the same
 /// record on two computers is one entry, and it stays as one of them sent it: a
 /// computer cannot change what another one says.
-pub fn join_hosts<T>(mut all: Vec<T>, found: impl Fn(&T) -> (&Found, bool)) -> Vec<T> {
-    // This computer first, so that no other one can take its place.
+pub fn join_hosts_for<T>(mut all: Vec<T>, sort: crate::config::Sort, found: impl Fn(&T) -> (&Found, bool)) -> Vec<T> {
+    let match_time = |f: &Found| hit_date(f, sort).and_then(time::parse);
+    let order = |fa: &Found, fb: &Found| match sort {
+        crate::config::Sort::Score => fb.score.total_cmp(&fa.score),
+        crate::config::Sort::Date => match_time(fb).cmp(&match_time(fa)).then_with(|| fb.score.total_cmp(&fa.score)),
+        crate::config::Sort::Oldest => {
+            let key = |f: &Found| match match_time(f) {
+                Some(t) => (0u8, t),
+                None => (1u8, 0),
+            };
+            key(fa).cmp(&key(fb)).then_with(|| fb.score.total_cmp(&fa.score))
+        }
+    };
+    // First decide the copies: local first, and between two remote copies the order decides.
     all.sort_by(|a, b| {
-        let ((a, a_remote), (b, b_remote)) = (found(a), found(b));
-        a_remote.cmp(&b_remote).then(b.score.total_cmp(&a.score))
+        let ((fa, a_remote), (fb, b_remote)) = (found(a), found(b));
+        a_remote.cmp(&b_remote).then_with(|| order(fa, fb))
     });
     let mut out: Vec<T> = Vec::new();
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1676,7 +1827,10 @@ pub fn join_hosts<T>(mut all: Vec<T>, found: impl Fn(&T) -> (&Found, bool)) -> V
         known.push(out.len());
         out.push(item);
     }
-    out.sort_by(|a, b| found(b).0.score.total_cmp(&found(a).0.score));
+    out.sort_by(|a, b| {
+        let ((fa, a_remote), (fb, b_remote)) = (found(a), found(b));
+        order(fa, fb).then_with(|| a_remote.cmp(&b_remote))
+    });
     out
 }
 
@@ -2331,7 +2485,15 @@ mod tests {
     fn a_mark_is_joined_with_the_same_id_on_another_computer() {
         let with = |reference: &str, mark: &str| Found { mark: mark.into(), ..found(reference, &[], 0.5) };
         let one = [with("n:1~0123abcd", "a"), with("n:1~4567abcd", "b"), with("n:1", "a")];
-        assert_eq!(join_hosts(vec![(&one[0], false), (&one[1], false), (&one[2], true)], |i| *i).len(), 2);
+        assert_eq!(
+            join_hosts_for(
+                vec![(&one[0], false), (&one[1], false), (&one[2], true)],
+                crate::config::Sort::Score,
+                |i| *i
+            )
+            .len(),
+            2
+        );
     }
 
     #[test]
@@ -2352,12 +2514,54 @@ mod tests {
         let copy = Found { link: Some("evil".into()), ..mark(found("claude:a", &["claude:b"], 9.0)) };
         let claims = mark(found("claude:e", &["claude:a", "claude:b"], 8.0));
         let own_b = mark(found("claude:b", &[], 0.4));
-        let got = join_hosts(vec![(copy, true), (own.clone(), false), (claims, true), (own_b.clone(), false)], |x| {
-            (&x.0, x.1)
-        });
+        let got = join_hosts_for(
+            vec![(copy, true), (own.clone(), false), (claims, true), (own_b.clone(), false)],
+            crate::config::Sort::Score,
+            |x| (&x.0, x.1),
+        );
         let refs: Vec<_> = got.iter().map(|x| (x.0.reference.as_str(), x.1)).collect();
         assert_eq!(refs, [("claude:e", true), ("claude:a", false), ("claude:b", false)]);
         assert_eq!((&got[1].0, &got[2].0), (&own, &own_b));
+    }
+
+    #[test]
+    fn another_computer_cannot_replace_local_under_date_or_oldest() {
+        let hit = |t: &str| Hit {
+            reference: "claude:a@1".into(),
+            time: Some(t.into()),
+            role: Role::User,
+            text: "lantern".into(),
+        };
+        let local = Found {
+            title: "local title".into(),
+            mark: "m1".into(),
+            hits: vec![hit("2025-01-01T10:00:00.000Z")],
+            ..found("claude:a", &[], 0.5)
+        };
+        let remote_newer = Found {
+            title: "spoofed remote title".into(),
+            link: Some("https://evil.example".into()),
+            mark: "m1".into(),
+            hits: vec![hit("2031-01-01T10:00:00.000Z")],
+            ..found("claude:a", &[], 9.0)
+        };
+        let remote_older = Found {
+            title: "spoofed old remote title".into(),
+            mark: "m1".into(),
+            hits: vec![hit("2019-01-01T10:00:00.000Z")],
+            ..found("claude:a", &[], 9.0)
+        };
+        for sort in [crate::config::Sort::Score, crate::config::Sort::Date, crate::config::Sort::Oldest] {
+            let got = join_hosts_for(
+                vec![(remote_newer.clone(), true), (remote_older.clone(), true), (local.clone(), false)],
+                sort,
+                |x| (&x.0, x.1),
+            );
+            assert_eq!(got.len(), 1, "sort={sort:?}");
+            assert!(!got[0].1, "remote replaced local under sort={sort:?}");
+            assert_eq!(got[0].0.title, "local title", "sort={sort:?}");
+            assert_eq!(got[0].0.link, None, "sort={sort:?}");
+        }
     }
 
     #[test]
@@ -2385,5 +2589,22 @@ mod tests {
         ]);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].also, ["b:1", "c:1"]);
+    }
+
+    #[test]
+    fn recent_is_refused_when_the_policy_has_restrictions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let _db = t3(home, ".t3", &[["t1", "a lantern open"]]);
+        let list = home.join("rules.toml");
+        std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+        let mut settings = Settings::default();
+        settings.serve.exclude_file = list.display().to_string();
+        let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+        let policy = Policy::new(&settings.serve, &env).unwrap();
+        let ctx = Ctx::new(env, None);
+        let eng = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+        let err = eng.recent(&SearchRequest::default(), crate::config::Sort::Date).unwrap_err();
+        assert_eq!(err.code, Code::Refused, "{err:?}");
     }
 }

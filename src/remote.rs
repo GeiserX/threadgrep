@@ -254,16 +254,16 @@ fn only_known_links(mut response: Response, settings: &Settings) -> Response {
     response
 }
 
-/// Asks all hosts at once, at most `ssh.parallel` at a time. Keeps the order.
-pub fn ask_all(settings: &Settings, env: &Env, hosts: &[&Host], request: &Request) -> Vec<Result<Response, Failure>> {
+/// Asks each `(host, request)` pair at most `ssh.parallel` at a time. Keeps the order.
+pub fn ask_each(settings: &Settings, env: &Env, pairs: &[(&Host, &Request)]) -> Vec<Result<Response, Failure>> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        for _ in 0..settings.ssh.parallel.min(hosts.len()) {
+        for _ in 0..settings.ssh.parallel.min(pairs.len()) {
             scope.spawn(|| {
-                while let Some((i, host)) = {
+                while let Some((i, (host, request))) = {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    hosts.get(i).map(|h| (i, h))
+                    pairs.get(i).map(|p| (i, p))
                 } {
                     let got =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask(settings, env, host, request)))
