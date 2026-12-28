@@ -342,6 +342,47 @@ fn show_accepts_bare_and_prefix_ids_and_lists_ambiguous_choices() {
 }
 
 #[test]
+fn an_id_with_an_at_sign_is_found_with_and_without_a_message() {
+    let home = Home::new();
+    home.claude("shop@home", "/work/shop", &["a lantern", "a rose"]);
+    home.claude("plain", "/work/shop", &["a tulip", "a daisy"]);
+    for name in ["shop@home", "shop@h", "shop@home@1", "sho@1"] {
+        let run = home.run(&["show", name]);
+        assert!(run.code == 0 && run.out.contains("a lantern"), "{name}: {run:?}");
+    }
+    let run = home.run(&["show", "plai@2"]);
+    assert!(run.code == 0 && run.out.contains("a daisy"), "{run:?}");
+}
+
+/// Two sources can read the same file.
+#[test]
+fn an_id_is_looked_for_in_each_source_and_in_the_archives() {
+    let home = Home::new();
+    home.claude("abc111", "/work/shop", &["a lantern"]);
+    home.write("old/p/def222.jsonl", common::claude("/work/shop", &["a rose"]));
+    home.config(&format!(
+        "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/.claude/projects/p\"]\nfields = {{ text = \"type\", role = \"type\" }}\n\
+         [[archives]]\nsource = \"claude\"\npath = \"{}\"\n",
+        home.path("old").display()
+    ));
+    let both = home.run(&["show", "abc1"]);
+    assert_eq!(both.code, 2, "{both:?}");
+    assert!(both.err.contains("claude:abc111") && both.err.contains("notes:"), "{both:?}");
+    for name in ["def222", "def", "claude:def"] {
+        let run = home.run(&["show", name]);
+        assert!(run.code == 0 && run.out.contains("a rose"), "{name}: {run:?}");
+    }
+
+    // The settings can leave it out. Its whole name still works.
+    let hidden = home.run(&["--set", "search.archived=exclude", "show", "def222"]);
+    assert_eq!(hidden.code, 2, "{hidden:?}");
+    assert_eq!(home.run(&["show", "claude:nothing"]).code, 1);
+    assert!(hidden.err.contains("no visible conversation") && hidden.err.contains("source:id"), "{hidden:?}");
+    assert_eq!(home.run(&["--set", "search.archived=exclude", "show", "claude:def222"]).code, 0);
+    assert_eq!(home.run(&["--set", "search.archived=only", "show", "def222"]).code, 0);
+}
+
+#[test]
 fn resume_and_output_template_never_pass_transcript_text_to_shell_or_emit_control_chars() {
     let home = Home::new();
     let marker = home.path("pwned");

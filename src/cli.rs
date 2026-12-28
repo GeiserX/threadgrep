@@ -10,6 +10,7 @@ use crate::policy::Policy;
 use crate::protocol::{Code, Failure, Request, SearchRequest, ShowRequest, VERSION};
 use crate::{gate, remote, serve, sources};
 use clap::{Args, Parser, Subcommand};
+use std::collections::BTreeMap;
 use std::fs::{OpenOptions, Permissions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -1072,56 +1073,50 @@ fn empty() -> Failure {
     Failure::new(Code::Broken, "the answer has no result in it")
 }
 
-/// Resolves a bare id or prefix (`abc1` or `claude:abc1`, with optional `@msg`)
-/// against visible local conversations.
-fn resolve_reference(reference: &str, settings: &Settings, env: &Env) -> Result<Option<String>, String> {
-    let (base, msg) = reference.split_once('@').map_or((reference, None), |(b, m)| (b, Some(m)));
-    let (want_source, want_id) = base.split_once(':').map_or((None, base), |(s, id)| (Some(s), id));
-    if want_id.is_empty() {
-        return Ok(None);
+/// Finds the full reference for an id or the start of one (`abc1` or `claude:abc1`, with or
+/// without `@message`) among the conversations here that the settings do not leave out.
+/// The outer error lists the choices, one on each line.
+fn resolve_reference(reference: &str, settings: &Settings, ctx: &Ctx) -> Result<Result<String, Failure>, String> {
+    // An id can contain an @, so both readings are tried, as `Engine::show` does.
+    let split = reference.rsplit_once('@').map(|(name, message)| (name, Some(message)));
+    let readings: Vec<_> = [(reference, None)]
+        .into_iter()
+        .chain(split)
+        .map(|(name, message)| {
+            let (source, id) = name.split_once(':').map_or((None, name), |(source, id)| (Some(source), id));
+            (source, id, message)
+        })
+        .filter(|(_, id, _)| !id.is_empty())
+        .collect();
+    if readings.is_empty() {
+        let why = "write the conversation as source:id or source:id@message";
+        return Ok(Err(Failure::new(Code::BadRequest, why)));
     }
     let s = &settings.search;
-    let ctx = context(settings, env);
     let ask = sources::Ask { hidden: s.hidden, subagents: s.subagents, ..sources::Ask::default() };
-    let mut seen = std::collections::HashSet::new();
-    let mut exact: Vec<(String, String)> = Vec::new();
-    let mut prefix: Vec<(String, String)> = Vec::new();
-    let mut seen_keys = std::collections::HashSet::new();
-
-    for source in &sources::configured(settings, env) {
-        if !source.enabled {
-            continue;
+    let engine = Engine { settings, policy: &Policy::default(), ctx };
+    let all = engine.sources();
+    let (mut exact, mut prefix) = (BTreeMap::new(), BTreeMap::new());
+    // Without a source in one of the readings, all of them count.
+    let only: Option<Vec<String>> = readings.iter().map(|(source, ..)| source.map(str::to_owned)).collect();
+    for (i, unit) in &engine.jobs(&all, &only.unwrap_or_default(), s.archived, &[]) {
+        let adapter = &*all[*i].adapter;
+        if ctx.expired() {
+            break;
         }
-        if let Some(ws) = want_source
-            && source.adapter.id() != ws
-        {
-            continue;
-        }
-        for unit in &source.units(&ctx, &mut seen) {
-            if ctx.expired() {
-                break;
+        sources::read(adapter, unit, &ask, ctx, &mut |conv| {
+            let archived = conv.archived || unit.place == sources::Place::Archive;
+            let is_left_out = match s.archived {
+                Archived::Include => false,
+                Archived::Exclude => archived,
+                Archived::Only => !archived,
+            };
+            if conv.gone || is_left_out || !s.subagents && (conv.subagent || conv.driven) {
+                return;
             }
-            sources::read(&*source.adapter, unit, &ask, &ctx, &mut |conv| {
-                if conv.gone {
-                    return;
-                }
-                match s.archived {
-                    Archived::Include => {}
-                    Archived::Exclude if conv.archived => return,
-                    Archived::Only if !conv.archived => return,
-                    _ => {}
-                }
-                if !s.subagents && (conv.subagent || conv.driven) {
-                    return;
-                }
-                let is_exact = conv.id == want_id;
-                let is_prefix = !is_exact && conv.id.starts_with(want_id);
-                if !is_exact && !is_prefix {
-                    return;
-                }
-                let key = conv.key();
-                if !seen_keys.insert(key.clone()) {
-                    return;
+            for (source, id, message) in &readings {
+                if source.is_some_and(|s| s != adapter.id()) || !conv.id.starts_with(id) {
+                    continue;
                 }
                 let title = conv
                     .title
@@ -1130,44 +1125,34 @@ fn resolve_reference(reference: &str, settings: &Settings, env: &Env) -> Result<
                     .or_else(|| conv.messages.iter().find(|m| !m.hidden).map(|m| m.text.as_str()))
                     .unwrap_or("");
                 let label = crate::text::shorten(&crate::text::clean_line(title), 60);
-                if is_exact {
-                    exact.push((key, label));
-                } else {
-                    prefix.push((key, label));
-                }
-            });
-        }
-    }
-    let with_msg = |k: String| match msg {
-        Some(m) => format!("{k}@{m}"),
-        None => k,
-    };
-    let ambiguous = |list: &[(String, String)]| {
-        let mut lines = vec![format!(
-            "\"{}\" matches {} conversations. Choose one:",
-            crate::text::clean_line(reference),
-            list.len()
-        )];
-        for (k, t) in list.iter().take(20) {
-            if t.is_empty() {
-                lines.push(format!("  {}", crate::text::clean_line(k)));
-            } else {
-                lines.push(format!("  {}  {t}", crate::text::clean_line(k)));
+                let full = conv.key() + &message.map(|m| format!("@{m}")).unwrap_or_default();
+                let list = if conv.id == *id { &mut exact } else { &mut prefix };
+                list.entry(full).or_insert(label);
+                // The start of this id has the @, so what follows it is no message.
+                break;
             }
-        }
-        lines.join("\n")
-    };
-    if exact.len() == 1 {
-        Ok(Some(with_msg(exact.remove(0).0)))
-    } else if exact.len() > 1 {
-        Err(ambiguous(&exact))
-    } else if prefix.len() == 1 {
-        Ok(Some(with_msg(prefix.remove(0).0)))
-    } else if prefix.len() > 1 {
-        Err(ambiguous(&prefix))
-    } else {
-        Ok(None)
+        });
     }
+    // What was not read can hold another one, or a better one.
+    if ctx.was_stopped() {
+        let why = "the time limit passed before every conversation was compared with this id. \
+                   Write the whole source:id, or raise search.timeout_seconds";
+        return Ok(Err(Failure::new(Code::Broken, why)));
+    }
+    let mut found = if exact.is_empty() { prefix } else { exact };
+    if found.len() > 1 {
+        let what = crate::text::clean_line(reference);
+        let mut lines = vec![format!("\"{what}\" matches {} conversations. Choose one:", found.len())];
+        lines.extend(found.iter().take(20).map(|(full, title)| {
+            let line = format!("  {}  {title}", crate::text::clean_line(full));
+            line.trim_end().to_owned()
+        }));
+        return Err(lines.join("\n"));
+    }
+    Ok(found.pop_first().map(|(full, _)| full).ok_or_else(|| {
+        let why = "no visible conversation has this id. Write source:id to read one that your settings leave out";
+        Failure::new(Code::BadRequest, why)
+    }))
 }
 
 fn fetch_show(
@@ -1179,11 +1164,11 @@ fn fetch_show(
 ) -> Result<(String, bool, Result<crate::protocol::ShowAnswer, Failure>), String> {
     let (_, hosts) = places(settings, host, true)?;
     let mut resolved = reference.to_owned();
-    if hosts.is_empty()
-        && !reference.contains(':')
-        && let Some(full) = resolve_reference(reference, settings, env)?
-    {
-        resolved = full;
+    if hosts.is_empty() && !reference.contains(':') {
+        match resolve_reference(reference, settings, &context(settings, env))? {
+            Ok(full) => resolved = full,
+            Err(e) => return Ok((settings.shown_name().to_owned(), false, Err(e))),
+        }
     }
     let make_req = |r: String| ShowRequest {
         reference: r,
@@ -1207,9 +1192,13 @@ fn fetch_show(
                 && e.code == Code::NotFound
                 && resolved == reference
                 && reference.contains(':')
-                && let Some(full) = resolve_reference(reference, settings, env)?
             {
-                answer = engine.show(&make_req(full));
+                match resolve_reference(reference, settings, &context(settings, env))? {
+                    Ok(full) => answer = engine.show(&make_req(full)),
+                    Err(e) if e.code == Code::Broken => answer = Err(e),
+                    // The first answer says it better.
+                    Err(_) => {}
+                }
             }
             Ok((settings.shown_name().to_owned(), false, answer))
         }
@@ -1359,6 +1348,31 @@ fn survey(settings: &Settings, env: &Env) -> (u8, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The conversation that was read until then is not the only one that can be meant.
+    #[test]
+    fn an_id_is_not_resolved_when_the_time_ends_the_scan() {
+        let home = tempfile::tempdir().unwrap();
+        let env = Env { home: home.path().to_owned(), ..Env::default() };
+        let folder = home.path().join(".claude/projects/p");
+        std::fs::create_dir_all(&folder).unwrap();
+        let line = |text: &str| {
+            let message = serde_json::json!({"role": "user", "content": [{"type": "text", "text": text}]});
+            format!("{}\n", serde_json::json!({"type": "user", "cwd": "/w", "message": message}))
+        };
+        std::fs::write(folder.join("abc1.jsonl"), line("lantern").repeat(100_000)).unwrap();
+        std::fs::write(folder.join("abc2.jsonl"), line("roses")).unwrap();
+        let settings = Settings::default();
+        let resolve = |time: Option<Duration>| {
+            let ctx = Ctx::new(env.clone(), time.map(|t| Instant::now() + t));
+            resolve_reference("abc", &settings, &ctx)
+        };
+        assert!(resolve(None).unwrap_err().contains("claude:abc2"));
+        for time in [0, 30] {
+            let failure = resolve(Some(Duration::from_millis(time))).unwrap().unwrap_err();
+            assert!(failure.code == Code::Broken && failure.message.contains("time limit"), "{failure:?}");
+        }
+    }
 
     #[test]
     fn the_command_line_is_consistent() {

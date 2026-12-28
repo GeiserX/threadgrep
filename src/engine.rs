@@ -292,14 +292,14 @@ impl Eq for Next {}
 pub type Job = (usize, Unit);
 
 impl Engine<'_> {
-    fn sources(&self) -> Vec<Configured> {
+    pub fn sources(&self) -> Vec<Configured> {
         let mut all = sources::configured(self.settings, &self.ctx.env);
         all.retain(|s| s.enabled && self.policy.source(s.adapter.id()));
         all
     }
 
     /// Everything there is to read, the largest first.
-    fn jobs(&self, all: &[Configured], only: &[String], archived: Archived, extra: &[ArchiveRoot]) -> Vec<Job> {
+    pub fn jobs(&self, all: &[Configured], only: &[String], archived: Archived, extra: &[ArchiveRoot]) -> Vec<Job> {
         self.states(all, only, archived, extra).0
     }
 
