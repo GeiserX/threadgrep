@@ -51,6 +51,10 @@ impl Adapter for OpenCode {
         ["opencode*.db", "storage/session/*/*.json", "project/*/storage/session/info/*.json"].map(String::from).to_vec()
     }
 
+    fn has_database_beside_files(&self) -> bool {
+        true
+    }
+
     fn archive_files(&self) -> Option<Vec<String>> {
         None
     }
@@ -663,7 +667,7 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     let (messages, parts, data, first) = folders(path, &id)?;
     // The newest copy counts. An older one does not know that the session was
     // archived or went on since.
-    let rows = in_databases(data, &id, ctx);
+    let (rows, is_unsure) = in_databases(data, &id, ctx);
     let is_older = first && data.join("storage/message").join(&id).is_dir() || rows.iter().any(|row| row.has_messages);
     if is_older && ctx.may_skip_copies() {
         return None;
@@ -683,6 +687,10 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
         json::string(s.parent).filter(|p| !p.is_empty()).or_else(|| rows.iter().find_map(|row| row.parent.clone()));
     let mut c = session(id, parent, &folder, json::string(s.title), archived);
     c.gone = is_older;
+    if is_unsure {
+        c.is_unsure = true;
+        ctx.lose(c.key());
+    }
     rows.iter().filter_map(|row| row.folder.as_ref()).for_each(|f| c.add_folder(f));
     if c.subagent && !ask.subagents && ask.id.is_none() {
         return None;
@@ -769,11 +777,15 @@ struct Row {
     has_messages: bool,
 }
 
-/// The row of this session in each database beside the files. A database that cannot be
-/// read is reported when it is read as a unit.
-fn in_databases(data: &Path, id: &str, ctx: &Ctx) -> Vec<Row> {
+/// The row of this session in each database beside the files, and whether one of these
+/// cannot be read. That is reported when it is read as a unit.
+fn in_databases(data: &Path, id: &str, ctx: &Ctx) -> (Vec<Row>, bool) {
     let names = names_in(ID, data, ctx).into_iter().filter(|n| n.starts_with("opencode") && n.ends_with(".db"));
-    names.filter_map(|name| db::read(&data.join(&name), ctx.deadline, |db| row(db, id, ctx)).ok().flatten()).collect()
+    names.for_each(|name| ctx.saw(&data.join(name)));
+    let read = |path: &PathBuf| db::read(path, ctx.deadline, |db| row(db, id, ctx));
+    let all: Vec<Result<Option<Row>, String>> = ctx.seen_in(data).iter().map(read).collect();
+    let is_unsure = all.iter().any(Result::is_err);
+    (all.into_iter().flatten().flatten().collect(), is_unsure)
 }
 
 /// A session whose messages are only in the files comes from there. The rules still hear its row.
@@ -974,6 +986,12 @@ mod tests {
 
     const V1_HIDDEN: [&str; 6] =
         ["Called the Read tool", "look at carts", "thinking hard", r#"{"command":"ls"}"#, "cart.json", "So far: carts"];
+
+    #[test]
+    fn a_database_that_was_seen_once_counts_as_there() {
+        let session = r#"{"id":"a","directory":"/w","title":"Cart","time":{"created":1,"updated":1}}"#;
+        unsure_once_the_database_is_gone(&OpenCode, &[("storage/session/p/a.json", session)], "opencode.db");
+    }
 
     #[test]
     fn reads_the_first_database() {

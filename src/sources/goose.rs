@@ -72,6 +72,10 @@ impl Adapter for Goose {
             .to_vec()
     }
 
+    fn has_database_beside_files(&self) -> bool {
+        true
+    }
+
     fn archive_files(&self) -> Option<Vec<String>> {
         None
     }
@@ -122,29 +126,37 @@ fn is_text(unit: &Unit) -> bool {
     super::plain(&unit.path).extension().is_some_and(|e| e == "jsonl")
 }
 
-/// The database holds this session, with everything that was said since.
-fn imported(unit: &Unit, id: &str, ctx: &Ctx) -> bool {
+/// The database holds this session, with everything that was said since. None when there is
+/// a database that cannot be read. That is reported when it is read as a unit.
+fn imported(unit: &Unit, id: &str, ctx: &Ctx) -> Option<bool> {
     let path = unit.path.with_file_name(DATABASE);
-    path.is_file()
-        && db::read(&path, ctx.deadline, |db| {
-            Ok(db::has_columns(db, &TABLES)?
-                && db.query_row(
-                    "select exists(select 1 from sessions s join messages m on m.session_id = s.id where s.id = ?1)",
-                    [id],
-                    |r| r.get(0),
-                )?)
-        })
-        .unwrap_or(false)
+    if ctx.is_absent(&path) {
+        return Some(false);
+    }
+    db::read(&path, ctx.deadline, |db| {
+        Ok(db::has_columns(db, &TABLES)?
+            && db.query_row(
+                "select exists(select 1 from sessions s join messages m on m.session_id = s.id where s.id = ?1)",
+                [id],
+                |r| r.get(0),
+            )?)
+    })
+    .ok()
 }
 
 fn read_file(unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
     let id = stem(&unit.path);
-    let is_older = imported(unit, &id, ctx);
+    let known = imported(unit, &id, ctx);
+    let is_older = known == Some(true);
     if is_older && ctx.may_skip_copies() {
         return;
     }
     let mut c = Conversation::new(ID, id);
     c.gone = is_older;
+    if known.is_none() {
+        c.is_unsure = true;
+        ctx.lose(c.key());
+    }
     records(ID, unit, ctx, |number, line| {
         let r: Fields = serde_json::from_str(line).ok()?;
         let get = |name: &str| r.get(name).copied();
@@ -510,6 +522,12 @@ mod tests {
 
     fn hidden(c: &Conversation) -> Vec<&str> {
         c.messages.iter().filter(|m| m.hidden).map(|m| m.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_database_that_was_seen_once_counts_as_there() {
+        let said = r#"{"role":"user","created":1,"content":[{"type":"text","text":"a lantern"}]}"#;
+        unsure_once_the_database_is_gone(&Goose, &[("sessions/a.jsonl", said)], "sessions/sessions.db");
     }
 
     #[test]

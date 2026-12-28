@@ -4,7 +4,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-26
+## [0.2.0] - 2026-12-28
 
 ### Update before you use `serve` with restrictions
 
@@ -41,7 +41,7 @@ If you only search on your own computer, or let nobody else use `serve`, the lea
 - A subagent of Claude Code or Qwen Code that names no session belongs to the session whose folder it is in.
 - A broken link below the folder of a tool hides only the conversation that it belongs to. Until now it hid every conversation of that tool. A project folder of Claude Code that cannot be read no longer hides the sessions in other folders, and the answer says that something could not be read.
 - A search no longer reads Codex runs without a person to their end, only to leave them out. A request to `serve` with rules is faster too, and more so with `serve.cache`.
-- An exclusion list no longer reads the tool text of every conversation before each answer. `serve` ranks first and then checks only the conversations that it is about to return, with everything that belongs to them. On a made-up store of 37 GB, a request with a word rule went from 97 to 9 seconds.
+- An exclusion list no longer reads the tool text of every conversation before each answer. `serve` ranks first and then checks only the conversations that it is about to return, with everything that belongs to them. In a large T3 Code database, a search with these rules can take longer than in 0.1.0, because everything is checked once more directly before it is shown.
 - With `hidden_text = false`, a word that is only in tool text hides a conversation only from a caller who gets hidden messages.
 - Settings of Pi and Qwen Code that cannot be read are reported. Comments in them are allowed, and a compressed copy counts too. The same goes for a compressed list of projects of Crush.
 - A folder that is reached by a link and also in the usual way is read for both. Until now, some of its conversations could be missing. A circle of links no longer makes `serve` slow.
@@ -67,6 +67,8 @@ If you only search on your own computer, or let nobody else use `serve`, the lea
 Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not check the files beside a transcript, or older copies in another database or archive. Please update. In 0.1.0, a caller could get or notice something that the list hides in these cases:
 
 - With `--set` before and after the command, as in `threadgrep --set A=1 serve --set B=2`, the first one was ignored without a warning, also when it was a restriction. Now every `--set` counts, with every command. With `--config` on both sides, the first file was ignored in the same way. That is an error now. Check the command in `authorized_keys` if it has one of these options before the word `serve`.
+- When the database of the Zed sidebar was reached through a link, its newest entries were not read, so a hidden name or folder in them did not hide the thread. The same goes for the mark that a thread is archived. With a linked database of Goose, a session that was just imported and archived there came back from its older file, although `--no-archive` hides it.
+- With `--no-archive`, an archived conversation of Zed, OpenCode or Goose was returned when the database that knows about the archive could not be read. Now it is left out, and the answer says that something could not be read.
 - A conversation in an allowed folder was returned although it was a fork or a subagent of one that `--only-under` keeps from the caller. Now it is hidden with an exclusion list, `--strict`, `--only-login` or `--hide-parents`. With `--only-under` alone, each conversation still counts by itself.
 - A name that was escaped four times or more, or with several kinds of escapes inside each other, was not seen. The same goes for a name with an HTML entity such as `&percnt;`, or with one that has no `;`.
 - A word in a path of 200 characters or more without a dot, or in a database text with a zero byte, was not seen.
@@ -106,6 +108,7 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - While a program wrote to its database, one check could read two states of it. A word that moved from one table to another at that moment was not seen, and the conversation could be shown.
 - While a program wrote to its database, a session that T3 Code runs could be shown with the old title of a thread that was hidden at that moment.
 - While a program wrote to its database, a session could be shown although a thread of T3 Code that had just started to run it was hidden.
+- The title of a T3 Code thread without messages could be shown for its session although a rule hides that title.
 - While a program wrote to its database, a subagent could be shown although the conversation that started it was hidden at that moment.
 - With `hide = "messages"`, a message stayed visible when the word was only in an attachment, a reminder, a linked pull request or a tool result that belongs to the message.
 - A damaged record of a tool call in T3 Code was skipped, so a word in it did not hide the conversation.

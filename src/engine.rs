@@ -1153,6 +1153,7 @@ impl Filter<'_> {
             Err(Refusal::Archived) => return,
             Err(Refusal::Outside) => return part.outside += 1,
             Err(Refusal::UnknownFolder) => return part.unknown += 1,
+            Err(Refusal::Unsure) => return self.ctx.note("search", UNCHECKED, None, 1),
         }
         if !self.policy.admits(&c, link) {
             return;

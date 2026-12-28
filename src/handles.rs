@@ -7,9 +7,11 @@
 
 use rusqlite::{Connection, OpenFlags};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Error, ErrorKind, Read, Result};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
@@ -184,9 +186,9 @@ impl Drop for Direct {
         if self.is_memory
             && let Some(key) = key
             && let Ok(real) = self.path.canonicalize()
-            && let Some(database) = real.to_str().and_then(|p| p.strip_suffix("-shm"))
+            && let Some(database) = real.as_os_str().as_bytes().strip_suffix(b"-shm")
         {
-            all.databases.insert(key, database.into());
+            all.databases.insert(key, OsStr::from_bytes(database).into());
         }
         match key.map(|key| all.by_inode.entry(key).or_insert_with(|| file.clone()).clone()) {
             // Before the others can close: this must not become the last one later.

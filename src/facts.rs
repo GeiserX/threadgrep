@@ -77,6 +77,8 @@ impl Fact {
             gone,
             no_folder: _,
             lost_folder,
+            // Such a file has lost something, so it is not remembered.
+            is_unsure: _,
             no_resume: _,
             vars: _,
             messages: _,

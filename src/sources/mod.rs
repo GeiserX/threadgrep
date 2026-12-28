@@ -270,6 +270,13 @@ pub trait Adapter: Send + Sync {
         false
     }
 
+    /// True when the database of this tool also knows more about the conversations in the
+    /// files beside it. Anything else in its place then counts as a database that cannot
+    /// be read.
+    fn has_database_beside_files(&self) -> bool {
+        false
+    }
+
     /// The id of the only conversation in a unit, when the file name tells it.
     /// A file that a filter would drop is then never opened.
     fn id_in_name(&self, _unit: &Unit) -> Option<String> {
@@ -925,6 +932,13 @@ impl Configured {
                     ctx.follow(link, real);
                     Ok(path.metadata()?.file_type())
                 });
+                let is_database = is_file && self.adapter.has_database_beside_files() && rel.ends_with(".db");
+                if is_database {
+                    ctx.saw(&entry.path());
+                }
+                if is_database && ctx.is_ruled && !kind.as_ref().is_ok_and(|kind| kind.is_file()) {
+                    ctx.warn(id, "a database cannot be read: it is not a regular file", Some(&path));
+                }
                 match kind {
                     Ok(kind) if kind.is_dir() => {
                         if may_contain && folders.insert((path.clone(), left(&rel))) {
@@ -1407,6 +1421,38 @@ pub mod testing {
         heard.sort();
         heard.dedup();
         (heard, lost)
+    }
+
+    /// The database is there when the folder is listed, and gone when a file is read.
+    pub fn unsure_once_the_database_is_gone(adapter: &dyn Adapter, files: &[(&str, &str)], database: &str) {
+        for (is_there, is_link) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            for (name, text) in files {
+                std::fs::create_dir_all(dir.path().join(name).parent().unwrap()).unwrap();
+                std::fs::write(dir.path().join(name), text).unwrap();
+            }
+            let database = dir.path().join(database);
+            if is_link {
+                std::fs::write(dir.path().join("elsewhere"), "").unwrap();
+                std::os::unix::fs::symlink(dir.path().join("elsewhere"), &database).unwrap();
+            } else if is_there {
+                std::fs::write(&database, "").unwrap();
+            }
+            let ctx = Ctx::new(Env::default(), None);
+            let source =
+                configured(&Settings::default(), &ctx.env).into_iter().find(|c| c.adapter.id() == adapter.id());
+            let mut source = source.unwrap();
+            source.roots = vec![(dir.path().to_owned(), Place::Default)];
+            let units = source.units(&ctx, &mut HashSet::new());
+            let _ = std::fs::remove_file(&database);
+            let mut unsure = Vec::new();
+            for unit in units.iter().filter(|unit| unit.path.extension().is_some_and(|end| end != "db")) {
+                let ctx = ctx.quiet(None).one();
+                adapter.read(unit, &Ask::default(), &ctx, &mut |c| unsure.push(c.is_unsure));
+                assert_eq!(ctx.lost().names.len(), usize::from(is_there), "a list hides it too");
+            }
+            assert_eq!(unsure, [is_there]);
+        }
     }
 
     /// The visible messages as `role: text`.

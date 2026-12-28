@@ -124,9 +124,9 @@ Time and memory of the program for one search with three wordings, median of thr
 
 | Conversations | Files | Time | Peak memory |
 | --: | --: | --: | --: |
-| 100 | 0.9 MB | 11 ms | 8 MB |
-| 1000 | 10.3 MB | 43 ms | 12 MB |
-| 10000 | 108 MB | 260 ms | 37 MB |
+| 100 | 0.7 MB | 9 ms | 11 MB |
+| 1000 | 8.9 MB | 28 ms | 16 MB |
+| 10000 | 107 MB | 197 ms | 61 MB |
 
 Real stores hold much more tool output for each conversation, so compare the size of the files and not the number of conversations.
 
