@@ -2643,7 +2643,7 @@ fn cache_matches_uncached_in_generated_stores() {
 /// Byte-for-byte parity test against a reference binary (`THREADGREP_REF_BIN`)
 /// using the full `safety_generator` store builder augmented with `.tar.gz`
 /// packs, older copies, forks, damaged files, `since` filters, `show`, and
-/// cold/warm `serve.cache`.
+/// cold/warm `serve.cache`. It is ignored by default, so it also needs `-- --ignored`.
 #[test]
 #[ignore = "needs THREADGREP_REF_BIN"]
 fn byte_for_byte_parity_with_reference_binary() {

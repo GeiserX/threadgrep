@@ -86,7 +86,8 @@ impl Rig {
     fn with(&self, m: &Mode, args: &[&str], ask: &Value) -> String {
         if !m.fill.is_empty() {
             let fill: Vec<&str> = m.fill.iter().map(String::as_str).collect();
-            self.home.run(&fill);
+            let run = self.home.run(&fill);
+            assert_eq!(run.code, 0, "{} could not be filled: {run:?}", m.name);
         }
         let own = m.args.iter().map(String::as_str);
         self.home.serve_raw(&own.chain(args.iter().copied()).collect::<Vec<_>>(), ask.to_string().as_bytes()).out

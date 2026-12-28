@@ -100,10 +100,10 @@ You can also set fixed or relative UTC date bounds in `[search]` with `since` an
 
 ### Picking a conversation with `fzf`
 
-Use `output.template` with `fzf` to preview and resume a conversation without a shell evaluating any transcript text:
+Use `output.template` with `fzf` to preview and resume a conversation without a shell evaluating any transcript text. `show` and `resume` look on this computer unless you give `--host`, so the search does too:
 
 ```sh
-ref=$(threadgrep --set 'output.template={ref}	{date}	{title}' "cart empty" \
+ref=$(threadgrep --local --set 'output.template={ref}	{date}	{title}' "cart empty" \
   | fzf --delimiter=$'\t' --with-nth=2,3 --preview 'threadgrep show {1}' \
   | cut -f1)
 [ -n "$ref" ] && threadgrep resume "$ref"
@@ -114,6 +114,7 @@ ref=$(threadgrep --set 'output.template={ref}	{date}	{title}' "cart empty" \
 Generate completion scripts for bash, zsh or fish:
 
 ```sh
+mkdir -p ~/.local/share/bash-completion/completions ~/.zfunc ~/.config/fish/completions
 threadgrep config completions bash > ~/.local/share/bash-completion/completions/threadgrep
 threadgrep config completions zsh  > ~/.zfunc/_threadgrep
 threadgrep config completions fish > ~/.config/fish/completions/threadgrep.fish

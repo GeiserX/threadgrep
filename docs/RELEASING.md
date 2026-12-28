@@ -51,6 +51,13 @@ A version tag starts [the release workflow](../.github/workflows/release.yml). I
    cargo test --locked --lib listen_and_read_many_bounds_in_flight_bytes_on_large_uneven_store -- --ignored
    ```
 
+   The fifth ones compare the answers with those of another build, byte for byte. Build the last commit before a change that must not alter any answer, such as one for speed, and name that program. Both must pass. Two programs with a different search differ here, so the last release is not always the right one:
+
+   ```sh
+   THREADGREP_REF_BIN=/path/to/other/threadgrep cargo test --locked --no-fail-fast \
+     --test safety_generator --test perf_parity -- --ignored reference_binary
+   ```
+
    `cargo test --workspace -- --ignored --list` shows all ignored tests and the helpers. If there is another one, add it here.
 6. Merge this in a pull request.
 

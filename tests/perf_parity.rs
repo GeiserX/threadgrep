@@ -6,10 +6,11 @@
 //! needles), `hide = "messages"`, `hide = "conversation"`, folder rules and
 //! title rules.
 //!
-//! When `THREADGREP_REF_BIN` is set to an older binary, every
-//! request (cold cache, warm cache, with/without `since`, with/without
-//! `serve.totals`, and `show`) is run against both binaries and stdout + exit
-//! code must match byte for byte.
+//! The test that needs `THREADGREP_REF_BIN` is ignored by default, so give
+//! `-- --ignored` too. With the variable set to an older binary, every request
+//! (cold cache, warm cache, with/without `since`, with/without `serve.totals`,
+//! and `show`) is run against both binaries and stdout + exit code must match
+//! byte for byte.
 //!
 //! Environment variables:
 //! - `THREADGREP_REF_BIN`: path to a reference binary
