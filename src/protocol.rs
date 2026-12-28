@@ -227,7 +227,7 @@ pub struct Found {
     /// The time of the newest message and the number of the source, for the order.
     #[serde(skip)]
     pub newest: (i64, usize),
-    /// Marks of the texts in it that a person seems to have typed. Another tool can know more.
+    /// Marks of the texts in it that a person must have typed. Another tool can know more.
     #[serde(skip)]
     pub typed: Vec<u64>,
 }
