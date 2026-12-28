@@ -17,6 +17,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 
 /// General error returned for the whole request when file handles run out even
@@ -107,6 +108,15 @@ fn soft_nofile() -> Option<u64> {
     getrlimit(Resource::RLIMIT_NOFILE).ok().map(|(soft, _)| soft)
 }
 
+/// The highest soft limit that anything here has seen. It is looked at before SQLite opens a
+/// database, so no database has a number above it. On Linux, another program can lower the limit
+/// of this one while it runs, and the files that are open keep their numbers.
+fn highest_nofile() -> u64 {
+    static HIGHEST: AtomicU64 = AtomicU64::new(0);
+    let soft = soft_nofile().unwrap_or(u64::MAX);
+    HIGHEST.fetch_max(soft, Ordering::Relaxed).max(soft)
+}
+
 /// Bounds worker concurrency by the free file descriptors under `RLIMIT_NOFILE`
 /// so high thread counts (e.g. `search.threads = 64` at `ulimit -n 256`) or low
 /// open-file limits do not exhaust descriptors.
@@ -189,11 +199,11 @@ impl Waiting {
 /// handle, whose close drops the locks.
 fn open_files(own: &HashSet<i32>) -> Result<HashSet<Key>> {
     let mut out = HashSet::new();
-    // When the soft limit is small, scan descriptor numbers directly with `fstat`:
+    // When the soft limit was always small, scan descriptor numbers directly with `fstat`:
     // this needs zero free file descriptors and works even when `EMFILE` is active.
-    // Nothing here lowers the limit, so no file that SQLite opened has a number above it.
-    if let Some(soft) = soft_nofile().filter(|soft| *soft <= DIRECT_SCAN_CAP as u64) {
-        for number in 0..(soft as i32) {
+    let highest = highest_nofile();
+    if highest <= DIRECT_SCAN_CAP as u64 {
+        for number in 0..(highest as i32) {
             if own.contains(&number) {
                 continue;
             }
@@ -206,8 +216,8 @@ fn open_files(own: &HashSet<i32>) -> Result<HashSet<Key>> {
         }
         return Ok(out);
     }
-    // When the system refuses the list, nobody knows which files are open: with this limit, their
-    // numbers can be above every bound. The error leaves all handles as they are.
+    // When the system refuses the list, nobody knows which files are open: with such a limit,
+    // their numbers can be above every bound. The error leaves all handles as they are.
     for entry in std::fs::read_dir("/dev/fd")? {
         let number = entry?.file_name().to_str().and_then(|n| n.parse().ok()).ok_or(ErrorKind::InvalidData)?;
         if own.contains(&number) {
@@ -311,18 +321,16 @@ pub fn connect(uri: &str, flags: OpenFlags) -> rusqlite::Result<(Connection, Cou
     }
     waiting().connections += 1;
     let counted = Counted(());
-    let first = {
+    let open = || {
         let _opening = OPENING.read().unwrap_or_else(|e| e.into_inner());
+        highest_nofile();
         Connection::open_with_flags(uri, flags)
     };
-    match first {
+    match open() {
         Ok(conn) => Ok((conn, counted)),
         Err(e) if is_sqlite_cantopen(&e) => {
             drain_waiting();
-            let second = {
-                let _opening = OPENING.read().unwrap_or_else(|e| e.into_inner());
-                Connection::open_with_flags(uri, flags)
-            };
+            let second = open();
             if let Err(ref e2) = second {
                 if is_fd_exhausted_sqlite(e2) {
                     mark_fd_exhausted_thread();
@@ -474,10 +482,11 @@ pub fn uses_wal(path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nix::sys::resource::setrlimit;
     use std::io::{BufRead, BufReader, Write};
     use std::path::PathBuf;
     use std::process::{Child, ChildStdout, Command, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     type Act = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
@@ -760,21 +769,60 @@ mod tests {
         drop(db);
     }
 
+    /// True in a program of its own that runs only this test, with this soft limit. The test starts
+    /// it here and ends when that one has ended. Whether it could run is always in the output.
+    fn is_alone(name: &str, limit: u64) -> bool {
+        let (_, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+        if std::env::var_os("THREADGREP_ALONE").is_some() {
+            setrlimit(Resource::RLIMIT_NOFILE, limit, hard).unwrap();
+            return true;
+        }
+        let end = if hard < limit {
+            format!("SKIPPED: it needs {limit} open files, and the hard limit is {hard}")
+        } else {
+            let mut program = Command::new(std::env::current_exe().unwrap());
+            let run = program.args(["--exact", name, "--nocapture"]).env("THREADGREP_ALONE", "1").output().unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success(), "{said}{}", String::from_utf8_lossy(&run.stderr));
+            assert!(said.contains("1 passed"), "{said}");
+            format!("ran with a limit of {limit} open files")
+        };
+        // The tests keep what `println!` says to themselves when they pass.
+        writeln!(std::io::stderr(), "{name}: {end}").unwrap();
+        false
+    }
+
+    /// Another program can lower the limit of this one below the number of an open database.
+    #[test]
+    fn a_limit_that_gets_lower_costs_no_lock() {
+        if !is_alone("handles::tests::a_limit_that_gets_lower_costs_no_lock", 256) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.sqlite");
+        make(&path, "delete");
+        let mut other = Other::new(&path);
+        let many: Vec<File> = (0..100).map(|_| File::open("/dev/null").unwrap()).collect();
+        let db = reading(&path);
+        look_at(&path);
+        assert!(!other.may_write(), "the control: somebody reads");
+        let (_, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+        setrlimit(Resource::RLIMIT_NOFILE, 64, hard).unwrap();
+        assert!(File::open("/dev/null").is_err(), "the control: every number below the limit is in use");
+        drain_waiting();
+        assert!(!other.may_write(), "the lock is lost");
+        drop((db, many));
+    }
+
     /// With a high limit, the numbers of the open files are not known when the system refuses
     /// to list them. The database can then be behind those that were looked at.
     #[test]
     fn a_list_of_open_files_that_is_not_whole_costs_no_lock() {
         const NAME: &str = "handles::tests::a_list_of_open_files_that_is_not_whole_costs_no_lock";
-        if std::env::var_os("THREADGREP_MANY_FILES").is_none() {
-            let mut program = Command::new(std::env::current_exe().unwrap());
-            let run =
-                program.args(["--exact", NAME, "--nocapture"]).env("THREADGREP_MANY_FILES", "1").output().unwrap();
-            assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let limit = DIRECT_SCAN_CAP as u64 + 200;
+        if !is_alone(NAME, limit) {
             return;
         }
-        let limit = DIRECT_SCAN_CAP as u64 + 200;
-        let (_, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
-        nix::sys::resource::setrlimit(Resource::RLIMIT_NOFILE, limit, hard).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.sqlite");
         make(&path, "delete");
