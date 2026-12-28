@@ -282,7 +282,7 @@ When only few files may be open, `serve` works with fewer threads. If it still r
 
 When another program has locked a database, `serve` waits for it. With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, it waits at most 5 seconds in the whole request, and it tries a conversation once more when one of its databases could not be read. Before this second try, every request reads a little of each database that it needs. When that fails, or when another file is in the place of a database by then, a search warns that some data could not be read and has `incomplete: true`. `show` gives the same error for every conversation that it does not return. This does not depend on what matches.
 
-In rare cases, a conversation is still missing without a warning, and `show` says that there is no such conversation. It happens when a lock begins after this reading and lasts longer than `serve` still waits, or when a database is replaced after it. Nothing hidden is shown.
+In rare cases, a conversation is still missing without a warning, and `show` says that there is no such conversation. It happens when a lock begins after this reading and lasts longer than `serve` still waits, or when a database is replaced after it. It can also happen when two or more readings in a row fail in a thread that helps. With one failed reading, nothing is lost. Nothing hidden is shown.
 
 With an exclusion list, a damaged database can lose conversations without a warning, in the worst case all of that database. To check one, close the tool and copy the database. Copy the file that ends with `-wal` too if there is one, because the newest data can be in it. Then run `sqlite3 <copy> "PRAGMA quick_check"`. Any line other than `ok` means damage.
 
