@@ -1547,20 +1547,13 @@ fn score(
     sample: Option<u64>,
 ) -> Vec<Found> {
     if matcher.browse {
+        let by_time = |a: Option<i64>, b: Option<i64>| {
+            if matcher.browse_oldest { (a.is_none(), a).cmp(&(b.is_none(), b)) } else { b.cmp(&a) }
+        };
         let mut talks = talks;
         talks.sort_by(|a, b| {
-            let ta = a.matches.first().and_then(|m| m.time);
-            let tb = b.matches.first().and_then(|m| m.time);
-            let by_time = if matcher.browse_oldest {
-                let key = |t: Option<i64>| match t {
-                    Some(v) => (0u8, v),
-                    None => (1u8, 0),
-                };
-                key(ta).cmp(&key(tb))
-            } else {
-                tb.cmp(&ta)
-            };
-            by_time.then_with(|| best_first(a.head.place(0.0, 0), b.head.place(0.0, 0)))
+            let time = |t: &Talk| t.matches.first().and_then(|m| m.time);
+            by_time(time(a), time(b)).then_with(|| best_first(a.head.place(0.0, 0), b.head.place(0.0, 0)))
         });
         let found = talks.into_iter().map(|talk| {
             let Talk { head, mut matches, messages, .. } = talk;
@@ -1595,6 +1588,10 @@ fn score(
             }
         });
         let mut out = join(found);
+        // A copy with more messages gives its own message, which can have another time.
+        out.sort_by_cached_key(|f| (f.newest.1, f.reference.clone(), f.mark.clone(), f.archived, f.file.clone()));
+        let time = |f: &Found| f.hits.first().and_then(|h| time::parse(h.time.as_deref()?));
+        out.sort_by(|a, b| by_time(time(a), time(b)));
         out.truncate(request.limit);
         return out;
     }

@@ -697,6 +697,39 @@ fn recent_shows_the_newest_message_of_a_conversation() {
     assert_eq!(convs[0]["hits"][0]["text"], "lantern last", "{v:#}");
 }
 
+/// The longer copy of a conversation gives the message, so its time decides the place.
+#[test]
+fn recent_sorts_by_the_time_that_it_shows() {
+    let home = Home::new();
+    let said = |all: &[(&str, &str)]| -> String {
+        let line = |(day, text): &(&str, &str)| {
+            let message = serde_json::json!({"role": "user", "content": [{"type": "text", "text": text}]});
+            let time = format!("{day}T10:00:00.000Z");
+            format!("{}\n", serde_json::json!({"type": "user", "cwd": "/w", "timestamp": time, "message": message}))
+        };
+        all.iter().map(line).collect()
+    };
+    let first = ("2020-01-01", "lantern");
+    home.write(".claude/projects/p/two.jsonl", said(&[first, ("2031-01-01", "newest")]));
+    home.write("old/p/two.jsonl", said(&[first, ("2021-01-01", "older"), ("2022-01-01", "old")]));
+    for id in ["b", "a", "c"] {
+        home.write(&format!(".claude/projects/p/{id}.jsonl"), said(&[("2025-01-01", id)]));
+    }
+    home.config("[[archives]]\nsource = \"claude\"\npath = \"~/old\"\n");
+    let recent = |args: &[&str]| -> Vec<(String, String)> {
+        let found = home.json(&[&["recent"], args].concat());
+        let text = |v: &serde_json::Value| v.as_str().unwrap().to_owned();
+        let all = found["conversations"].as_array().unwrap().iter();
+        all.map(|c| (text(&c["ref"]), text(&c["hits"][0]["text"]))).collect()
+    };
+    let names = |all: Vec<(String, String)>| all.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+    let all = recent(&[]);
+    assert_eq!(all.last().unwrap(), &("claude:two".to_owned(), "old".to_owned()), "{all:?}");
+    assert_eq!(names(all), ["claude:a", "claude:b", "claude:c", "claude:two"]);
+    assert_eq!(names(recent(&["--limit", "1"])), ["claude:a"]);
+    assert_eq!(names(recent(&["--set", "output.sort=oldest", "--limit", "1"])), ["claude:two"]);
+}
+
 #[test]
 fn an_empty_since_clears_days_and_until_filters() {
     let home = Home::new();
