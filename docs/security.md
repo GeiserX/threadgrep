@@ -345,7 +345,7 @@ The list has the format of the [exclusion list](#exclusion-list). It goes over s
 
 ## A faster answer
 
-**In 0.2.0, leave `cache` off if you use restrictions.** If a folder that holds transcripts is renamed and gets its old name back while `serve` reads it, the cache can remember incomplete facts. A conversation that your rules should hide can then be shown until its transcript changes. If you turned the cache on, remove `cache` from `[serve]` and delete the file `facts.json` in that folder. `serve` is slower without it. The next version fixes this.
+**In 0.2.0, leave `cache` off if you use restrictions.** If a folder that holds transcripts is renamed and gets its old name back while `serve` reads it, the cache can remember incomplete facts. A conversation that your rules should hide can then be shown until its transcript changes. If you turned the cache on, remove `cache` from `[serve]`, also in a file that the command names with `--config`. If the command in `authorized_keys` has `--set serve.cache=FOLDER`, remove that too. Then delete `facts.json` in the cache folder. `serve` is slower without it. The next version fixes this.
 
 `serve` must know which subagents and forks belong to which conversation, so it reads all transcripts for each request. With many gigabytes that takes most of the time. If you set `cache` in the `[serve]` section to a folder, `serve` keeps a file there and reads only the transcripts of Claude Code and Codex that are new or changed.
 
