@@ -742,6 +742,12 @@ fn completions(shell: Shell) -> String {
     let top_subs = sub_names(&root);
     let search_flags: Vec<String> = root.find_subcommand("search").map(long_flags).unwrap_or_default();
     let profiles = config::BUILTIN_PROFILES.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(" ");
+    // `config:show` and all others with a second word. After it, no other one can follow.
+    let both_words: Vec<String> = root
+        .get_subcommands()
+        .flat_map(|c| sub_names(c).into_iter().map(move |second| format!("{}:{second}", c.get_name())))
+        .collect();
+    let both_words = both_words.join("|");
 
     match shell {
         Shell::Bash => {
@@ -779,11 +785,8 @@ fn completions(shell: Shell) -> String {
             out.push_str("\tesac\n\tlocal cmd=\"\" sub=\"\"\n\tfor w in \"${COMP_WORDS[@]:1:COMP_CWORD-1}\"; do\n");
             out.push_str("\t\tif [ -z \"$cmd\" ]; then\n\t\t\tcase \"$w\" in\n");
             out.push_str(&format!("\t\t\t\t{}) cmd=\"$w\" ;;\n", top_subs.join("|")));
-            out.push_str(
-                "\t\t\tesac\n\t\telif [ -z \"$sub\" ] && [ \"$cmd\" = \"config\" ]; then\n\t\t\tcase \"$w\" in\n",
-            );
-            let config_subs = root.find_subcommand("config").map(sub_names).unwrap_or_default();
-            out.push_str(&format!("\t\t\t\t{}) sub=\"$w\" ;;\n", config_subs.join("|")));
+            out.push_str("\t\t\tesac\n\t\telif [ -z \"$sub\" ]; then\n\t\t\tcase \"$cmd:$w\" in\n");
+            out.push_str(&format!("\t\t\t\t{both_words}) sub=\"$w\" ;;\n"));
             out.push_str("\t\t\tesac\n\t\tfi\n\tdone\n\tcase \"$cmd:$sub\" in\n");
             for sub in root.get_subcommands() {
                 let sname = sub.get_name();
@@ -836,17 +839,25 @@ fn completions(shell: Shell) -> String {
                 }
             }
             out.push_str("    '1:command:->cmd' \\\n    '*::arg:->args'\n");
-            out.push_str(
-                "  case $state in\n    cmd) _describe 'command' commands ;;\n    args)\n      case $line[1] in\n",
-            );
+            out.push_str("  case $state in\n    cmd) _describe 'command' commands ;;\n    args)\n");
+            // Here `words` begins with the command.
+            out.push_str("      local w sub=\"\"\n      for w in \"${(@)words[2,CURRENT-1]}\"; do\n");
+            out.push_str("        [[ -z $sub ]] && case \"$line[1]:$w\" in\n");
+            out.push_str(&format!("          {both_words}) sub=$w ;;\n"));
+            out.push_str("        esac\n      done\n      case \"$line[1]:$sub\" in\n");
+            let mut offer = |name: &str, second: &str, words: Vec<String>| {
+                // `_values` without any is an error.
+                if !words.is_empty() {
+                    out.push_str(&format!("        {name}:{second}) _values 'options' {} ;;\n", words.join(" ")));
+                } else {
+                    out.push_str(&format!("        {name}:{second}) ;;\n"));
+                }
+            };
             for sub in root.get_subcommands() {
-                let words = sub_names(sub)
-                    .into_iter()
-                    .chain(long_flags(sub))
-                    .chain(sub.get_subcommands().flat_map(long_flags))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                out.push_str(&format!("        {}) _values 'options' {words} ;;\n", sub.get_name()));
+                for nested in sub.get_subcommands() {
+                    offer(sub.get_name(), nested.get_name(), long_flags(nested));
+                }
+                offer(sub.get_name(), "*", sub_names(sub).into_iter().chain(long_flags(sub)).collect());
             }
             out.push_str("      esac\n      ;;\n  esac\n}\n\n_threadgrep \"$@\"\n");
             out
@@ -860,13 +871,14 @@ fn completions(shell: Shell) -> String {
                     sub.get_name(),
                     about
                 ));
+                let seconds = sub_names(sub).join(" ");
                 for nested in sub.get_subcommands() {
                     let nabout = nested.get_about().map(|s| s.to_string()).unwrap_or_default().replace('\'', "\\'");
                     out.push_str(&format!(
-                        "complete -c threadgrep -n '__fish_seen_subcommand_from {}' -a '{}' -d '{}'\n",
+                        "complete -c threadgrep -n '__fish_seen_subcommand_from {}; and not \
+                         __fish_seen_subcommand_from {seconds}' -a '{}' -d '{nabout}'\n",
                         sub.get_name(),
                         nested.get_name(),
-                        nabout
                     ));
                     for arg in nested.get_arguments() {
                         if let Some(long) = arg.get_long() {

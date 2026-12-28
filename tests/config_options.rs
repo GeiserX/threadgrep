@@ -257,6 +257,48 @@ fn config_list_and_shell_completions_work() {
     }
 }
 
+/// `threadgrep index build delete` is a search, and `config init list` is an error.
+#[test]
+fn completions_offer_no_second_command_after_another_one() {
+    let home = Home::new();
+    // What the shell offers for the last of these words.
+    let bash = r#"source "$0"; COMP_WORDS=("$@"); COMP_CWORD=$(($# - 1)); _threadgrep; echo "${COMPREPLY[@]}""#;
+    // In place of the functions of zsh that find the words and show what is offered.
+    let zsh = r#"_arguments() { state=args; line=("${(@)all[2,-1]}"); words=("${(@)all[2,-1]}"); CURRENT=$#words }
+        _values() { shift; print -r -- "$@" }
+        all=("$@"); source "$0""#;
+    for (shell, script) in [("bash", bash), ("zsh", zsh)] {
+        let file = home.write(shell, home.run(&["config", "completions", shell]).out);
+        let offered = |words: &[&str]| {
+            let mut run = std::process::Command::new(shell);
+            run.arg(if shell == "zsh" { "-fc" } else { "-c" }).arg(script).arg(&file).arg("threadgrep").args(words);
+            let out = run.output().unwrap();
+            assert!(out.stderr.is_empty(), "{shell}, {words:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().split_whitespace().map(str::to_owned).collect::<Vec<_>>()
+        };
+        if std::process::Command::new(shell).args(["-c", ":"]).output().is_err() {
+            assert!(shell == "zsh" && !cfg!(target_os = "macos"), "there is no {shell}");
+            continue;
+        }
+        for (first, some) in [("index", "delete"), ("config", "list")] {
+            let seconds: Vec<_> = offered(&[first, ""]).into_iter().filter(|w| !w.starts_with('-')).collect();
+            assert!(seconds.len() > 2 && seconds.iter().any(|w| w == some), "{shell}, {first}: {seconds:?}");
+            for second in seconds.iter().filter(|second| *second != "completions") {
+                let after = offered(&[first, second, ""]);
+                assert!(!after.iter().any(|w| seconds.contains(w)), "{shell}, {first} {second}: {after:?}");
+            }
+        }
+        assert!(offered(&["config", "init", ""]).contains(&"--force".to_owned()), "{shell}");
+        if shell == "bash" {
+            assert_eq!(offered(&["index", "d"]), ["delete"]);
+            assert_eq!(offered(&["index", "build", "d"]), Vec::<String>::new());
+        }
+    }
+    let fish = home.run(&["config", "completions", "fish"]).out;
+    let line = fish.lines().find(|line| line.contains("-a 'delete'")).unwrap();
+    assert!(line.contains("_from index; and not __fish_seen_subcommand_from state build delete'"), "{line}");
+}
+
 #[test]
 fn no_match_explains_active_filters_and_suggests_options() {
     let home = dated_home();
