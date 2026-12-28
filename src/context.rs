@@ -69,7 +69,7 @@ pub struct Warning {
 }
 
 /// Source and message, with the count and one example.
-type Warnings = BTreeMap<(String, String), (u64, Option<String>)>;
+pub type Warnings = BTreeMap<(String, String), (u64, Option<String>)>;
 
 /// Collects problems from all threads and joins the ones that are alike.
 #[derive(Default)]
@@ -113,6 +113,8 @@ pub struct Lost {
     /// Transcripts of these sources can be in a place that cannot be read. So one
     /// that another tool names and that was not found can be there.
     pub absent: BTreeSet<String>,
+    /// Nobody knows which conversations of these sources something hidden belongs to.
+    pub kin: BTreeSet<String>,
 }
 
 impl Lost {
@@ -121,6 +123,7 @@ impl Lost {
         self.sources.extend(other.sources);
         self.names.extend(other.names);
         self.absent.extend(other.absent);
+        self.kin.extend(other.kin);
     }
 }
 
@@ -166,6 +169,9 @@ pub struct Ctx {
     stopped: Arc<AtomicBool>,
     /// Databases that some look in this request has seen, also when they are gone by now.
     there: Arc<Mutex<BTreeSet<PathBuf>>>,
+    fd_retry: Arc<AtomicBool>,
+    fd_real: Arc<AtomicBool>,
+    fd_exhausted: Arc<AtomicBool>,
     list: Option<Arc<Exclusions>>,
     /// Some rule that looks at more than one record is active in this request. Then
     /// nothing may be skipped without a reason that has a name: see [`Ctx::leave_out`].
@@ -213,6 +219,9 @@ impl Ctx {
             report: Arc::default(),
             stopped: Arc::default(),
             there: Arc::default(),
+            fd_retry: Arc::default(),
+            fd_real: Arc::default(),
+            fd_exhausted: Arc::default(),
             list: None,
             is_ruled: false,
             is_survey: false,
@@ -243,6 +252,9 @@ impl Ctx {
             report: self.report.clone(),
             stopped: self.stopped.clone(),
             there: self.there.clone(),
+            fd_retry: Arc::default(),
+            fd_real: Arc::default(),
+            fd_exhausted: self.fd_exhausted.clone(),
             list: self.list.clone(),
             is_ruled: self.is_ruled,
             is_survey: self.is_survey,
@@ -260,6 +272,11 @@ impl Ctx {
             keeps: AtomicBool::new(false),
             notes: Mutex::default(),
         }
+    }
+
+    /// The same as [`Ctx::one`], for a look that sees what a rule depends on.
+    pub fn ruled(&self) -> Self {
+        Self { is_ruled: true, ..self.one() }
     }
 
     /// For one attempt to read a database, which can be thrown away. What it hears does not
@@ -317,6 +334,7 @@ impl Ctx {
         for w in part.warnings() {
             self.report.add(&w.source, w.message, w.example.as_deref().map(Path::new), w.count);
         }
+        self.absorb_fd_flags(part);
     }
 
     /// What the present line said counts for the conversation. The index remembers its place.
@@ -361,6 +379,62 @@ impl Ctx {
         Guard { deadline: self.deadline, max_unpacked: self.max_unpacked }
     }
 
+    pub fn mark_fd_retry(&self) {
+        self.fd_retry.store(true, Ordering::Relaxed);
+    }
+
+    pub fn mark_fd_real(&self) {
+        self.fd_real.store(true, Ordering::Relaxed);
+        self.fd_retry.store(true, Ordering::Relaxed);
+    }
+
+    pub fn fd_flags(&self) -> (bool, bool) {
+        let real = self.fd_real.load(Ordering::Relaxed);
+        let retry = self.fd_retry.load(Ordering::Relaxed);
+        (real, real || retry)
+    }
+
+    pub fn absorb_fd_flags(&self, from: &Ctx) {
+        let (real, retry) = from.fd_flags();
+        if real {
+            self.mark_fd_real();
+        } else if retry {
+            self.mark_fd_retry();
+        }
+    }
+
+    pub fn take_fd_flags(&self) -> (bool, bool) {
+        let real = self.fd_real.swap(false, Ordering::Relaxed);
+        let retry = self.fd_retry.swap(false, Ordering::Relaxed);
+        (real, real || retry)
+    }
+
+    /// What the system refused to this thread counts for all who share these limits.
+    pub fn pass_on_fd_flags(&self) {
+        let (real, retry) = crate::handles::take_fd_flags();
+        if real {
+            self.mark_fd_real();
+        } else if retry {
+            self.mark_fd_retry();
+        }
+    }
+
+    pub fn take_fd_retry(&self) -> bool {
+        self.take_fd_flags().1
+    }
+
+    pub fn take_fd_real(&self) -> bool {
+        self.take_fd_flags().0
+    }
+
+    pub fn mark_fd_exhausted(&self) {
+        self.fd_exhausted.store(true, Ordering::Relaxed);
+    }
+
+    pub fn was_fd_exhausted(&self) -> bool {
+        self.fd_exhausted.load(Ordering::Relaxed)
+    }
+
     fn notes(&self) -> MutexGuard<'_, Notes> {
         self.notes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -394,6 +468,11 @@ impl Ctx {
         self.notes().lost.sources.insert(source.to_owned());
     }
 
+    /// A conversation of this source was not read, and it can belong to any other one of it.
+    pub fn lose_kin(&self, source: &str) {
+        self.notes().lost.kin.insert(source.to_owned());
+    }
+
     /// A folder that can hold any transcript of a source cannot be read.
     pub fn lose_absent(&self, source: &str) {
         self.notes().lost.absent.insert(source.to_owned());
@@ -418,12 +497,28 @@ impl Ctx {
         there.iter().filter(|path| path.parent() == Some(folder)).cloned().collect()
     }
 
+    /// The same for this folder and all folders in it.
+    pub fn seen_below(&self, folder: &Path) -> Vec<PathBuf> {
+        let there = self.there.lock().unwrap_or_else(|e| e.into_inner());
+        there.iter().filter(|path| path.starts_with(folder)).cloned().collect()
+    }
+
     pub fn lost(&self) -> Lost {
         self.notes().lost.clone()
     }
 
     pub fn warnings(&self) -> Vec<Warning> {
         self.report.take()
+    }
+
+    /// All warnings until now, for [`Ctx::reset_warnings`].
+    pub fn copy_warnings(&self) -> Warnings {
+        self.report.warnings.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Forgets the warnings of an attempt that counts no more.
+    pub fn reset_warnings(&self, to: Warnings) {
+        *self.report.warnings.lock().unwrap_or_else(|e| e.into_inner()) = to;
     }
 
     /// True when this pass decides about a conversation, so that everything that belongs
@@ -575,6 +670,7 @@ impl Ctx {
 
     /// Takes over what a part of the file told about a conversation of its own.
     pub fn adopt(&self, id: &str, part: &Ctx) {
+        self.absorb_fd_flags(part);
         let (heard, lost) = (part.heard(id), part.lost());
         let mut notes = self.notes();
         notes.lost.unit |= lost.unit;
@@ -586,6 +682,7 @@ impl Ctx {
 
     /// Takes over all that a file told which belongs to every conversation here.
     pub fn adopt_all(&self, part: &Ctx) {
+        self.absorb_fd_flags(part);
         let mut all = part.notes().heard.clone();
         part.notes().heard_by_id.values().for_each(|h| all.add(h.clone()));
         self.notes().heard.add(all.as_whole());
@@ -593,6 +690,7 @@ impl Ctx {
 
     /// Takes over what several conversations of a database told, or one of them.
     pub fn absorb(&self, part: &Ctx, id: Option<&str>) {
+        self.absorb_fd_flags(part);
         let (lost, heard) = {
             let part = part.notes();
             let one = |id: &str| part.heard_by_id.get(id).map(|h| (id.to_owned(), h.clone()));
@@ -660,5 +758,36 @@ impl Ctx {
 
     pub fn was_stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    /// Two worker threads that each hit a refused reading must both observe their own
+    /// retry mark rather than one stealing the other's through a shared atomic.
+    #[test]
+    fn two_worker_threads_do_not_steal_each_others_fd_retry_mark() {
+        let base = Ctx::new(Env::default(), None);
+        let ready = Arc::new(Barrier::new(2));
+        let marked = Arc::new(Barrier::new(2));
+        let got: Vec<bool> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let ctx = base.one();
+                let ready = Arc::clone(&ready);
+                let marked = Arc::clone(&marked);
+                handles.push(s.spawn(move || {
+                    ready.wait();
+                    ctx.mark_fd_retry();
+                    marked.wait();
+                    ctx.take_fd_retry()
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(got, vec![true, true], "both threads must observe their own refused-reading mark");
     }
 }

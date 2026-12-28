@@ -17,7 +17,7 @@ flate2 = "1.1.11"
 memchr = "2.8.4"
 # It stays at 0.29: later versions have no `fstat` for a plain number, which `src/handles.rs`
 # needs, and this crate has no `unsafe`.
-nix = { version = "0.29.0", default-features = false, features = ["feature", "fs", "signal", "user"] }
+nix = { version = "0.29.0", default-features = false, features = ["feature", "fs", "resource", "signal", "user"] }
 regex = { version = "1.12", default-features = false, features = ["std", "perf", "unicode"] }
 regex-automata = { version = "0.4.19", default-features = false, features = ["std", "perf", "unicode", "syntax", "meta"] }
 regex-syntax = "0.8.12"

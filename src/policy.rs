@@ -4,7 +4,7 @@
 //! From a request, only more rules of the exclusion list can come here.
 
 use crate::config::Serve;
-use crate::context::Env;
+use crate::context::{Env, Lost};
 use crate::exclude::Exclusions;
 use crate::logins::Logins;
 use crate::model::Conversation;
@@ -94,10 +94,28 @@ impl Policy {
         self.exclusions.is_some() || self.strict || self.logins.is_some() || self.hide_parents
     }
 
+    /// True when the record of another tool decides what the caller may see, although nothing
+    /// is checked once more at the end.
+    pub fn needs_late_look(&self) -> bool {
+        !self.is_guarded() && (self.no_archive || self.no_hidden || self.no_subagents || !self.under.is_empty())
+    }
+
     /// False for a subagent or a run without a person, when these are forbidden.
     /// Without a link, nobody knows whether a person used the other program.
     pub fn admits(&self, c: &Conversation, link: Option<&Link>) -> bool {
         !(self.no_subagents && (c.subagent || link.map_or(c.driven, |l| l.subagent)))
+    }
+
+    /// True when a damaged record of another tool can hide a conversation, although no list
+    /// looks for it. A folder rule needs no such record.
+    pub fn needs_links(&self) -> bool {
+        !self.is_guarded() && (self.no_archive || self.no_hidden || self.no_subagents)
+    }
+
+    /// False when what decides about this conversation in the record of another tool is damaged.
+    pub fn knows(&self, key: &str, lost: &Lost) -> bool {
+        let source = key.split_once(':').map_or(key, |(source, _)| source);
+        !(self.needs_links() && (lost.names.contains(key) || lost.sources.contains(source)))
     }
 
     pub fn exclusions(&self) -> Option<&Arc<Exclusions>> {

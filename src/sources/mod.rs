@@ -2,7 +2,7 @@
 //! [`Conversation`]s. `docs/adding-a-source.md` explains how to write one.
 
 use crate::config::Settings;
-use crate::context::{Ctx, Env};
+use crate::context::{Ctx, Env, Lost};
 use crate::exclude::Spot;
 use crate::glob;
 use crate::index::{self, Picked};
@@ -64,7 +64,8 @@ pub struct Unit {
     /// Set when it lies in a `.tar.gz`. `path` then goes on inside of it.
     pub pack: Option<Packed>,
     /// The real path of each file that was found together with it, for an adapter that
-    /// [looks beside](Adapter::looks_beside) the file. What is not here is not read.
+    /// [looks beside](Adapter::looks_beside) the file. What is not here is not read. A database
+    /// that is a link is also here with the path of the link.
     pub listed: Arc<HashSet<PathBuf>>,
 }
 
@@ -72,6 +73,14 @@ impl Unit {
     /// The file on the disk.
     pub fn file(&self) -> &Path {
         self.pack.as_ref().map_or(&self.path, |p| &p.file)
+    }
+
+    /// The folders where the tool can have what belongs to this file: `beside`, which is made
+    /// from the real path, and the root. They differ when the file was found through a link.
+    pub fn homes(&self, beside: Option<&Path>) -> Vec<PathBuf> {
+        let root = self.root.canonicalize().unwrap_or_else(|_| self.root.clone());
+        let root = Some(root).filter(|root| !root.is_file() && Some(&**root) != beside);
+        beside.map(Path::to_owned).into_iter().chain(root).collect()
     }
 }
 
@@ -90,6 +99,18 @@ pub enum Place {
     Extra,
     /// An archive folder from the config.
     Archive,
+}
+
+/// What a tool that drives others says about some conversations.
+#[derive(Default)]
+pub struct State {
+    /// What its damaged records can be about.
+    pub lost: Lost,
+    /// Each conversation of another tool that has a link, whether somebody asked for it or not.
+    pub linked: Vec<String>,
+    /// The records without a text, and the links from them. `None` when something could not be
+    /// read. The rest is then what was found before that.
+    pub found: Option<(Vec<Conversation>, Vec<Link>)>,
 }
 
 /// One tool drives another. The other tool's own record is then the same
@@ -185,13 +206,32 @@ pub trait Adapter: Send + Sync {
         false
     }
 
+    /// The tools whose conversations it can start.
+    fn can_run(&self) -> &[&str] {
+        &[]
+    }
+
+    /// The records of these conversations (`source:id`) and of those that run them, without a
+    /// text, the links from them, and what every damaged record can be about. All is from one
+    /// moment. It loses nothing else that belongs to them: damage there would show in the answer
+    /// that one of them matched. What was found is kept, also when a later step fails.
+    fn state(&self, _unit: &Unit, _names: &HashSet<String>, _ctx: &Ctx) -> State {
+        State::default()
+    }
+
+    /// The places of damaged records that a rule needs, without their content. Only for the
+    /// person whose computer it is.
+    fn damaged(&self, _unit: &Unit, _ctx: &Ctx) -> Vec<String> {
+        vec![]
+    }
+
     /// Conversations of other tools that this tool started.
     fn links(&self, _unit: &Unit, _ctx: &Ctx) -> Vec<Link> {
         vec![]
     }
 
     /// Only the names of these [`Link`]s: the inner one and the outer one. `None` when they
-    /// cannot be read.
+    /// cannot be read. What a damaged one can be about is lost.
     fn linked(&self, _unit: &Unit, _ctx: &Ctx) -> Option<Vec<[String; 2]>> {
         Some(vec![])
     }
@@ -271,9 +311,9 @@ pub trait Adapter: Send + Sync {
         false
     }
 
-    /// True when the database of this tool also knows more about the conversations in the
-    /// files beside it. Anything else in its place then counts as a database that cannot
-    /// be read.
+    /// True when the database of this tool also knows more about conversations that have
+    /// their text in files, of this tool or of another one. Anything else in its place then
+    /// counts as a database that cannot be read.
     fn has_database_beside_files(&self) -> bool {
         false
     }
@@ -529,10 +569,11 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
 fn id_of(adapter: &dyn Adapter, unit: &Unit, ctx: &Ctx) -> Option<String> {
     adapter.id_in_name(unit).or_else(|| {
         // Whoever reads it later reports what is wrong with it.
-        let (mut ctx, mut id) = (ctx.survey(), None);
+        let (mut sub, mut id) = (ctx.survey(), None);
         // A damaged pack still tells whose it is.
-        ctx.is_ruled = true;
-        read(adapter, unit, &Ask { subagents: true, only_id: true, ..Ask::default() }, &ctx, &mut |c| id = Some(c.id));
+        sub.is_ruled = true;
+        read(adapter, unit, &Ask { subagents: true, only_id: true, ..Ask::default() }, &sub, &mut |c| id = Some(c.id));
+        ctx.absorb_fd_flags(&sub);
         id
     })
 }
@@ -726,6 +767,10 @@ impl Configured {
                     ),
                     Err(e) if is_absent(&e) => {}
                     Err(e) => {
+                        if crate::handles::is_fd_exhausted_io(&e) {
+                            crate::handles::mark_fd_exhausted_thread();
+                            ctx.mark_fd_real();
+                        }
                         ctx.warn(self.adapter.id(), format!("a folder cannot be read: {}", e.kind()), Some(folder));
                     }
                 }
@@ -790,6 +835,15 @@ impl Configured {
                 ctx.note(self.adapter.id(), what, Some(path), 1);
             }
             None => ctx.warn(self.adapter.id(), what, Some(path)),
+        }
+    }
+
+    /// Nobody can read what a database there says about conversations in files. Only a rule
+    /// depends on that.
+    fn lose_database(&self, path: &Path, ctx: &Ctx) {
+        ctx.lose_source(self.adapter.id());
+        if ctx.is_ruled {
+            ctx.warn(self.adapter.id(), "a database cannot be read: it is not a regular file", Some(path));
         }
     }
 
@@ -877,7 +931,12 @@ impl Configured {
             Ok(top) => top,
             // Most people do not have most tools. A root from the config is
             // different: somebody expects it to be there.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && place == Place::Default => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && place == Place::Default => {
+                if self.adapter.drives_others() && !ctx.is_absent(root) {
+                    self.lose_database(root, ctx);
+                }
+                return;
+            }
             Err(e) => return ctx.warn(id, format!("a root cannot be read: {}", e.kind()), Some(root)),
         };
         let is_folder = top.is_dir();
@@ -898,8 +957,20 @@ impl Configured {
         let left = |rel: &str| -> Vec<Vec<usize>> {
             globs.iter().chain(&self.exclude).map(|pattern| glob::left(pattern, rel)).collect()
         };
+        let is_excluded = |rel: &str| {
+            let unpacked = plain(Path::new(rel));
+            let names = [Some(rel), unpacked.to_str()];
+            self.exclude.iter().any(|p| names.iter().flatten().any(|name| glob::matches(p, name)))
+        };
+        // The same for what the walk finds and for what it misses at the end.
+        let is_database = |rel: &str| {
+            self.adapter.has_database_beside_files()
+                && (rel.ends_with(".db") || rel.ends_with(".sqlite"))
+                && globs.iter().any(|p| glob::matches(p, rel))
+        };
         let mut folders = HashSet::from([(top.clone(), left(""))]);
-        let mut todo = vec![(top, String::new())];
+        let mut databases = HashSet::new();
+        let mut todo = vec![(top.clone(), String::new())];
         while let Some((folder, below)) = todo.pop() {
             if ctx.expired() {
                 return;
@@ -907,6 +978,10 @@ impl Configured {
             let entries = match std::fs::read_dir(&folder) {
                 Ok(entries) => entries,
                 Err(e) => {
+                    if crate::handles::is_fd_exhausted_io(&e) {
+                        crate::handles::mark_fd_exhausted_thread();
+                        ctx.mark_fd_real();
+                    }
                     self.missed_folder(&below, &folder, &format!("a folder cannot be read: {}", e.kind()), ctx);
                     continue;
                 }
@@ -922,9 +997,7 @@ impl Configured {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 let rel = if below.is_empty() { name.into_owned() } else { format!("{below}/{name}") };
-                let unpacked = plain(Path::new(&rel));
-                let names = [Some(rel.as_str()), unpacked.to_str()];
-                if self.exclude.iter().any(|p| names.iter().flatten().any(|name| glob::matches(p, name))) {
+                if is_excluded(&rel) {
                     continue;
                 }
                 let is_file = globs.iter().any(|p| glob::matches(p, &rel));
@@ -943,12 +1016,17 @@ impl Configured {
                     ctx.follow(link, real);
                     Ok(path.metadata()?.file_type())
                 });
-                let is_database = is_file && self.adapter.has_database_beside_files() && rel.ends_with(".db");
+                let is_database = is_database(&rel);
                 if is_database {
                     ctx.saw(&entry.path());
+                    databases.insert(entry.path());
+                    out.listed.insert(entry.path());
+                    ctx.saw(root);
                 }
-                if is_database && ctx.is_ruled && !kind.as_ref().is_ok_and(|kind| kind.is_file()) {
-                    ctx.warn(id, "a database cannot be read: it is not a regular file", Some(&path));
+                // It can also be below a link that leads nowhere.
+                let is_lost = is_database || kind.is_err() && self.adapter.drives_others();
+                if is_lost && !kind.as_ref().is_ok_and(|kind| kind.is_file()) {
+                    self.lose_database(&path, ctx);
                 }
                 match kind {
                     // Also when a link led there, or only the link has the name.
@@ -984,6 +1062,15 @@ impl Configured {
                         }
                     }
                 }
+            }
+        }
+        // What was there a moment ago in the same request cannot be read now.
+        let rel = |path: &Path| path.strip_prefix(&top).ok().map(|rel| rel.to_string_lossy().into_owned());
+        for path in ctx.seen_below(&top).into_iter().filter(|path| !databases.contains(path)) {
+            // An excluded folder counts for all that is in it.
+            let is_left_out = |rel: &str| Path::new(rel).ancestors().any(|p| p.to_str().is_some_and(&is_excluded));
+            if rel(&path).is_some_and(|rel| is_database(&rel) && !is_left_out(&rel)) {
+                self.lose_database(&path, ctx);
             }
         }
     }
@@ -1061,6 +1148,10 @@ pub fn names_in(source: &str, folder: &Path, ctx: &Ctx) -> Vec<String> {
     match read() {
         Ok(names) => names.into_iter().filter(|n| !is_index(folder, n)).collect(),
         Err(e) => {
+            if crate::handles::is_fd_exhausted_io(&e) {
+                crate::handles::mark_fd_exhausted_thread();
+                ctx.mark_fd_real();
+            }
             if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
                 ctx.warn(source, format!("a folder cannot be read: {}", e.kind()), Some(folder));
             }
@@ -1381,7 +1472,6 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
 pub mod testing {
     //! Helpers for adapter tests.
     use super::*;
-    use crate::context::Lost;
     use crate::exclude::Exclusions;
     use std::sync::Arc;
 
@@ -1656,7 +1746,7 @@ pub mod testing {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
-            let code = text.split("#[cfg(test)]").next().unwrap();
+            let code = text.split("\n#[cfg(test)]").next().unwrap();
             let count: usize = ["fs::read", "read_dir(", "File::open", "read_to_string("]
                 .iter()
                 .map(|call| code.matches(call).count())

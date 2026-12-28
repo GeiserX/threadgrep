@@ -705,6 +705,114 @@ fn a_database_of_opencode_with_another_name_leaves_the_messages_to_the_files() {
     }
 }
 
+/// The config can name a database that has another name. Only its row knows that the session was
+/// archived, or got a title with a word of the list.
+#[test]
+fn a_database_of_opencode_with_another_name_counts_for_the_files_beside_it() {
+    let list = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+    let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+    let changes = [
+        ("", [1, 1]),
+        ("update session set time_archived = 1", [0, 1]),
+        ("update session set title = 'Juniper Bay'", [1, 0]),
+    ];
+    let configs = [
+        ("files = [\"*.db\", \"storage/session/*/*.json\", \"project/*/storage/session/info/*.json\"]", false),
+        ("files = [\"*.db\", \"storage/session/*/*.json\", \"project/*/storage/session/info/*.json\"]", true),
+    ];
+    let mut wrong = Vec::new();
+    for (config, is_link) in configs {
+        for is_first in [false, true] {
+            for (change, want) in changes {
+                let home = Home::new();
+                home.config(&format!("[sources.opencode]\n{config}\n"));
+                let list = home.write("list.toml", list).display().to_string();
+                opencode_files("/w/shop", SAID, is_first).iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+                let sql = format!(
+                    "create table session(id text primary key, parent_id text, directory text, title text,
+                       time_created integer, time_updated integer, time_archived integer);
+                     create table session_message(id text primary key, session_id text, type text, time_created integer, data text);
+                     insert into session values('s1', null, '/w/shop', 'Cart', 1, 1, null); {change};"
+                );
+                let own = format!("{OPENCODE}/own.db");
+                let real = home.write(if is_link { "disk/a.db" } else { &own }, &database("own.db", &sql)[0].1);
+                if is_link {
+                    std::os::unix::fs::symlink(real, home.path(&own)).unwrap();
+                }
+                for (rule, want) in [&["--no-archive"][..], &["--exclude-file", &list]].into_iter().zip(want) {
+                    let v = home.serve(rule, ask.as_bytes()).0;
+                    let got = v["search"]["conversations"].as_array().map_or(9, Vec::len);
+                    if got != want {
+                        wrong.push(format!(
+                            "{config} link {is_link} {is_first} {change} {}: {got}, not {want}",
+                            rule[0]
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The database of one tool is not a lost one for another source that reads the same folder.
+#[test]
+fn two_sources_on_one_folder_both_show_their_conversations() {
+    let own = |kind: &str| {
+        format!(
+            "[custom.notes]\nkind = \"sqlite\"\nroots = [\"~/{kind}\"]\nfiles = [\"**/*.db\"]\nquery = \"select * from chats\"\n"
+        )
+    };
+    let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+    for (folder, files) in [(".local/share/goose", goose_database("/w/shop")), (OPENCODE, opencode_database("/w/shop"))]
+    {
+        let home = Home::new();
+        home.config(&own(folder));
+        let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+        for (path, bytes) in &files {
+            let db = rusqlite::Connection::open(home.write(path, bytes)).unwrap();
+            db.execute_batch(
+                "create table chats(id text, role text, text text, folder text);
+                 insert into chats values('n1', 'user', 'a lantern in a note', '/w/shop');",
+            )
+            .unwrap();
+        }
+        for rule in [&["--exclude-file", &list][..], &["--hide-parents"], &["--no-archive"], &[]] {
+            let v = home.serve(rule, ask.as_bytes()).0;
+            let found = v["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{folder} {rule:?}: {v:#}"));
+            let mut names: Vec<&str> = found.iter().map(|c| c["ref"].as_str().unwrap()).collect();
+            names.sort_unstable();
+            assert_eq!(names.len(), 2, "{folder} {rule:?}: {v:#}");
+            assert!(names.contains(&"notes:n1"), "{folder} {rule:?}: {names:?}");
+        }
+    }
+}
+
+/// A source can leave out the database of another tool in its folder. It is then not a lost one.
+#[test]
+fn a_database_that_a_source_excludes_is_not_lost_for_it() {
+    let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+    for (place, exclude) in
+        [("", "opencode.db"), ("other/", "other/opencode.db"), ("other/", "other"), ("a/other/", "a")]
+    {
+        let home = Home::new();
+        home.config(&format!(
+            "[sources.goose]\ndefault_roots = false\nroots = [\"~/all\"]\nfiles = [\"**/*.db\", \"**/*.jsonl\"]\nexclude_files = [\"{exclude}\"]\n\
+             [sources.opencode]\ndefault_roots = false\nroots = [\"~/all\"]\nfiles = [\"**/opencode.db\"]\n"
+        ));
+        let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+        home.write("all/sessions/sessions.db", &goose_database("/w/shop")[0].1);
+        home.write(&format!("all/{place}opencode.db"), &opencode_database("/w/shop")[0].1);
+        for rule in [&["--exclude-file", &list][..], &["--hide-parents"], &["--no-archive"], &[]] {
+            let v = home.serve(rule, ask.as_bytes()).0;
+            let found = v["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{exclude} {rule:?}: {v:#}"));
+            let mut names: Vec<&str> = found.iter().map(|c| c["ref"].as_str().unwrap()).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["goose:s1", "opencode:s1"], "{exclude} {rule:?}: {v:#}");
+        }
+    }
+}
+
 /// Only the row of a session tells that it is a subagent. Its messages are only in the files.
 #[test]
 fn a_subagent_that_only_the_database_knows_is_left_out() {

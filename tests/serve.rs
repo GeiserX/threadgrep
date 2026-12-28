@@ -4,6 +4,7 @@ mod common;
 use common::{Home, claude, snapshot, t3};
 use serde_json::{Value, json};
 use std::os::unix::fs::symlink;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 struct Site {
     home: Home,
@@ -350,7 +351,10 @@ fn a_caller_cannot_tell_a_source_that_is_off_from_an_unknown_one() {
 fn with_open_files(limit: u32, home: &Home, args: &[&str], ask: &str) -> Option<Value> {
     let whole = home.serve_command(args);
     let mut limited = std::process::Command::new("sh");
-    limited.args(["-c", &format!("ulimit -n {limit} && exec \"$0\" \"$@\"")]);
+    // Another test that starts a program at the same moment can leave a pipe open in this one: a
+    // Mac cannot make a pipe that no program inherits in one step. The limit would count it.
+    let close = "exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-";
+    limited.args(["-c", &format!("{close}; ulimit -n {limit} && exec \"$0\" \"$@\"")]);
     limited.arg(whole.get_program()).args(whole.get_args());
     limited.env_clear().envs(whole.get_envs().filter_map(|(k, v)| Some((k, v?))));
     let ask = home.write("ask.json", ask);
@@ -461,4 +465,81 @@ fn many_databases_need_few_open_files() {
         // The second answer tells whether the database is to blame or only the moment.
         assert!(names.is_empty(), "{mode}: {names:?} missing in {answer:#}\nand when asked again: {:?}", missing());
     }
+}
+
+/// The tests that keep many databases open take turns. Together they would need more open
+/// files than a Mac allows this process.
+fn many_open() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// High `search.threads` under the macOS default limit of 256 open files must
+/// bound concurrency by free handles and never drop a conversation.
+#[test]
+fn high_threads_at_256_open_files_drops_no_conversation() {
+    let _turn = many_open();
+    let home = Home::new();
+    std::fs::create_dir_all(home.path("many")).unwrap();
+    let mut writers = Vec::new();
+    for i in 0..60 {
+        let db = rusqlite::Connection::open(home.path(&format!("many/{i}.sqlite"))).unwrap();
+        db.execute_batch(
+            "pragma journal_mode = wal; pragma synchronous = off; create table msgs(id, k, role, text);
+             insert into msgs values('c', 'k', 'user', 'a lantern');",
+        )
+        .unwrap();
+        db.execute("update msgs set id = ?1", [format!("c{i}")]).unwrap();
+        writers.push(db);
+    }
+    home.config(&format!(
+        "[search]\nthreads = 64\n[sources.t3code]\nenabled = false\n[custom.my]\nkind = \"sqlite\"\nroots = [{:?}]\n\
+         files = [\"*.sqlite\"]\nquery = \"select id, k as key, role, text from msgs\"\n",
+        home.path("many").display().to_string()
+    ));
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+    let ask = r#"{"version": 1, "search": {"queries": ["lantern"], "limit": 100}}"#;
+    let answer = with_open_files(256, &home, &["--exclude-file", &list], ask).unwrap();
+    assert_eq!(answer["search"]["conversations"].as_array().map(Vec::len), Some(60), "{answer:#}");
+    drop(writers);
+}
+
+/// At `ulimit -n 6`, bounding concurrency and zero-FD draining lets all 40 WAL
+/// databases succeed instead of silently dropping 39/40. At `ulimit -n 5`
+/// (physically impossible for a 3-FD WAL database), the whole request fails with
+/// one general error for both `search` and `show` instead of a partial answer.
+#[test]
+fn too_few_open_files_returns_general_error_for_search_and_show() {
+    let _turn = many_open();
+    let home = Home::new();
+    std::fs::create_dir_all(home.path("many")).unwrap();
+    let mut writers = Vec::new();
+    for i in 0..40 {
+        let db = rusqlite::Connection::open(home.path(&format!("many/{i}.sqlite"))).unwrap();
+        db.execute_batch(
+            "pragma journal_mode = wal; pragma synchronous = off; create table msgs(id, k, role, text);
+             insert into msgs values('c', 'k', 'user', 'a lantern');",
+        )
+        .unwrap();
+        db.execute("update msgs set id = ?1", [format!("c{i}")]).unwrap();
+        writers.push(db);
+    }
+    home.config(&format!(
+        "[sources.t3code]\nenabled = false\n[custom.my]\nkind = \"sqlite\"\nroots = [{:?}]\n\
+         files = [\"*.sqlite\"]\nquery = \"select id, k as key, role, text from msgs\"\n",
+        home.path("many").display().to_string()
+    ));
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
+    let search_ask = r#"{"version": 1, "search": {"queries": ["lantern"], "limit": 40}}"#;
+    let at_six = with_open_files(6, &home, &["--exclude-file", &list], search_ask).unwrap();
+    assert_eq!(at_six["search"]["conversations"].as_array().map(Vec::len), Some(40), "at 6 FDs: {at_six:#}");
+    for ask in [search_ask, r#"{"version": 1, "show": {"ref": "my:c0"}}"#] {
+        let answer = with_open_files(5, &home, &["--exclude-file", &list], ask).unwrap();
+        assert_eq!(
+            answer["error"]["message"].as_str(),
+            Some("too many files are open to check safely; ask again"),
+            "ulimit -n 5 must return general error, not partial answer: {answer:#}"
+        );
+    }
+    drop(writers);
 }

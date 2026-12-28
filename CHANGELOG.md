@@ -23,8 +23,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Results that are equal in score, time and id are always in the same order. Until now, it could change from one search to the next.
 - `serve` ends with an error when reading its config takes longer than 30 seconds. Until now, it could wait forever.
+- When a thread is in two databases of T3 Code, its title, its folder and its mark as a subagent no longer depend on which database is larger. `show` takes them from the same database as a search.
 - The cache of `serve` has a checksum for each transcript. Until now, one damaged byte could go unnoticed.
+- When few files may be open, threadgrep uses fewer threads. A request to `serve` that still runs out of open files ends with an error. Until now, it left out conversations without a warning.
 - With `serve.cache`, `serve` could remember the folder and the origin of a session from another file. That happened when a folder on the way to a transcript was renamed and got its old name back while `serve` read it. `serve` could then show a conversation that the exclusion list hides because of its fork. Now the cache remembers only what was read from the file that is there, and it is made again after the update.
+- A session that is hidden only because of its thread in T3 Code was returned when there was a folder or a broken link in the place of the T3 Code database. With `--no-archive`, `--no-subagents`, `--no-hidden` or `--only-under` alone, this also happened when `serve` could not read the database. Now the session is left out, and with an exclusion list the request ends with an error.
+- With `--no-archive`, the older file copy of an archived conversation of OpenCode or Goose was returned when the database had tables that threadgrep does not know. Now it is left out.
+- With `--no-archive`, an archived conversation was returned when the folder `threads` of Zed or `storage` of OpenCode, or a session file of Goose, was itself a link. An exclusion list also missed a word that only the sidebar database of Zed has.
+- When the database of OpenCode was a link, `show` said that two conversations have the same name although there was only one.
+- `threadgrep sources` did not name a folder in the place of a database, or links of T3 Code that cannot be read, although the warning of `serve` says that it does.
+- A conversation that is hidden only because of a row in the T3 Code database could be returned when that row was damaged. This was so with `--no-archive`, `--no-subagents` and `--no-hidden`, and for the parent of a subagent with an exclusion list or `--hide-parents`. Now `serve` hides every conversation that the row can be about, and warns. `threadgrep sources` names the row.
+- With `--no-archive`, `--no-subagents`, `--no-hidden` or `--only-under`, `show` could return a conversation without a warning when the time limit passed during its last check. Now it ends with an error.
+- With restrictions, sessions of OpenCode were left out when a broken database of another tool was in the same folder.
+- With restrictions, a thread of Zed could be left out of one answer while another program changed the link to the sidebar database.
 
 ## [0.2.0] - 2026-12-28
 

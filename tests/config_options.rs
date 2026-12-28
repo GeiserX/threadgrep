@@ -257,14 +257,19 @@ fn config_list_and_shell_completions_work() {
     }
 }
 
-/// `threadgrep index build delete` is a search, and `config init list` is an error.
+/// `threadgrep index build delete` is a search, and `config init list` is an error. The options
+/// can still follow.
 #[test]
-fn completions_offer_no_second_command_after_another_one() {
+fn completions_offer_only_options_after_a_second_command() {
     let home = Home::new();
-    // What the shell offers for the last of these words.
-    let bash = r#"source "$0"; COMP_WORDS=("$@"); COMP_CWORD=$(($# - 1)); _threadgrep; echo "${COMPREPLY[@]}""#;
+    // What the shell offers for the last of these words. `compgen` ends with 1 when nothing fits.
+    let bash = r#"source "$0" || exit; COMP_WORDS=("$@"); COMP_CWORD=$(($# - 1))
+        _threadgrep || [ "$?${COMPREPLY[*]}" = 1 ] || exit; echo "${COMPREPLY[@]}""#;
     // In place of the functions of zsh that find the words and show what is offered.
-    let zsh = r#"_arguments() { state=args; line=("${(@)all[2,-1]}"); words=("${(@)all[2,-1]}"); CURRENT=$#words }
+    let zsh = r#"_arguments() {
+            state=args; line=("${(@)all[2,-1]}"); words=("${(@)all[2,-1]}"); CURRENT=$#words
+            if [[ $all[-1] == -* ]]; then print -r -- "${(@)${(@M)@:#--*}%%\[*}"; fi
+        }
         _values() { shift; print -r -- "$@" }
         all=("$@"); source "$0""#;
     for (shell, script) in [("bash", bash), ("zsh", zsh)] {
@@ -273,7 +278,7 @@ fn completions_offer_no_second_command_after_another_one() {
             let mut run = std::process::Command::new(shell);
             run.arg(if shell == "zsh" { "-fc" } else { "-c" }).arg(script).arg(&file).arg("threadgrep").args(words);
             let out = run.output().unwrap();
-            assert!(out.stderr.is_empty(), "{shell}, {words:?}: {}", String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && out.stderr.is_empty(), "{shell}, {words:?}: {out:?}");
             String::from_utf8(out.stdout).unwrap().split_whitespace().map(str::to_owned).collect::<Vec<_>>()
         };
         if std::process::Command::new(shell).args(["-c", ":"]).output().is_err() {
@@ -286,6 +291,8 @@ fn completions_offer_no_second_command_after_another_one() {
             for second in seconds.iter().filter(|second| *second != "completions") {
                 let after = offered(&[first, second, ""]);
                 assert!(!after.iter().any(|w| seconds.contains(w)), "{shell}, {first} {second}: {after:?}");
+                let options = offered(&[first, second, "-"]);
+                assert!(options.iter().any(|w| w == "--config"), "{shell}, {first} {second}: {options:?}");
             }
         }
         assert!(offered(&["config", "init", ""]).contains(&"--force".to_owned()), "{shell}");

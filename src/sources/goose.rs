@@ -24,7 +24,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct Goose;
 
@@ -127,21 +127,29 @@ fn is_text(unit: &Unit) -> bool {
 }
 
 /// The database holds this session, with everything that was said since. None when there is
-/// a database that cannot be read. That is reported when it is read as a unit.
+/// a database that cannot be read or has unknown tables. That is reported when it is read as a unit.
 fn imported(unit: &Unit, id: &str, ctx: &Ctx) -> Option<bool> {
-    let path = unit.path.with_file_name(DATABASE);
-    if ctx.is_absent(&path) {
-        return Some(false);
+    let mut places: Vec<PathBuf> = vec![unit.path.with_file_name(DATABASE)];
+    // The file can be a link in the folder with the database.
+    for root in unit.homes(None) {
+        places.extend(["sessions", "data/sessions"].map(|folder| root.join(folder).join(DATABASE)));
     }
-    db::read(&path, ctx.deadline, |db| {
-        Ok(db::has_columns(db, &TABLES)?
-            && db.query_row(
-                "select exists(select 1 from sessions s join messages m on m.session_id = s.id where s.id = ?1)",
-                [id],
-                |r| r.get(0),
-            )?)
-    })
-    .ok()
+    places.sort();
+    places.dedup();
+    places.retain(|path| !ctx.is_absent(path));
+    let all: Option<Vec<bool>> = places.iter().map(|path| is_in(path, id, ctx)).collect();
+    all.map(|all| all.contains(&true))
+}
+
+fn is_in(path: &Path, id: &str, ctx: &Ctx) -> Option<bool> {
+    let read = db::read(path, ctx.deadline, |db| {
+        if !db::has_columns(db, &TABLES)? {
+            return Ok(None);
+        }
+        let query = "select exists(select 1 from sessions s join messages m on m.session_id = s.id where s.id = ?1)";
+        db.query_row(query, [id], |r| r.get(0)).map(Some)
+    });
+    read.ok().flatten()
 }
 
 fn read_file(unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {

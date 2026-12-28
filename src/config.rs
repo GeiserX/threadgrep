@@ -247,11 +247,12 @@ pub struct Search {
 
 impl Search {
     pub fn workers(&self) -> usize {
-        match self.threads {
+        let wanted = match self.threads {
             // Half of the processors, so that the computer stays usable.
             0 => std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2)).min(16),
             n => n,
-        }
+        };
+        crate::handles::max_workers(wanted)
     }
 }
 

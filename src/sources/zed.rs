@@ -115,7 +115,8 @@ impl Adapter for Zed {
 impl Zed {
     fn read_ids(&self, unit: &Unit, ids: &[&str], ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let path = Some(unit.path.as_path());
-        let (sidebar, is_unsure) = sidebar(&unit.path, ctx);
+        let homes = unit.homes(unit.path.parent().and_then(Path::parent));
+        let sidebars: Vec<_> = homes.iter().map(|data| sidebar(data, ctx.is_ruled || ask.whole, ctx)).collect();
         let result = db::listen_and_read_many(ID, &unit.path, &OWNERS, ids, ctx, |db, part| {
             let mut all: Vec<Conversation> = Vec::new();
             let mut trouble = Trouble::default();
@@ -147,9 +148,10 @@ impl Zed {
         ctx.note(ID, "threads have an unknown version, so something in them may be missing", path, trouble.versions);
         ctx.note(ID, "messages are not in a known form and were skipped", path, trouble.messages);
         for mut c in all {
-            c.is_unsure = is_unsure;
-            if let Some(entry) = sidebar.get(&c.id) {
-                c.archived = entry.archived;
+            c.is_unsure = sidebars.iter().any(|(_, is_unsure)| *is_unsure);
+            let entries: Vec<&Entry> = sidebars.iter().filter_map(|(entries, _)| entries.get(&c.id)).collect();
+            for entry in entries {
+                c.archived |= entry.archived;
                 c.titles.extend(entry.titles.iter().chain(&c.title).cloned());
                 c.title = title(entry.named.clone()).or(c.title);
                 entry.folders.iter().for_each(|f| c.add_folder(f));
@@ -195,10 +197,9 @@ fn title(given: Option<String>) -> Option<String> {
 /// All channels share the threads. A channel archives most of what it finds on
 /// its first start, so a thread counts as archived only when all of them agree.
 /// Also tells whether one of them is there and cannot be read.
-fn sidebar(threads: &Path, ctx: &Ctx) -> (HashMap<String, Entry>, bool) {
+fn sidebar(data: &Path, is_named: bool, ctx: &Ctx) -> (HashMap<String, Entry>, bool) {
     let mut out: HashMap<String, Entry> = HashMap::new();
     let mut is_unsure = false;
-    let Some(data) = threads.parent().and_then(Path::parent) else { return (out, false) };
     for channel in ["stable", "preview", "nightly", "dev"] {
         let path = data.join(format!("db/0-{channel}/db.sqlite"));
         if ctx.is_absent(&path) {
@@ -207,8 +208,10 @@ fn sidebar(threads: &Path, ctx: &Ctx) -> (HashMap<String, Entry>, bool) {
         let read = db::read(&path, ctx.deadline, |db| {
             // Zed has an archive since March 2026.
             let wanted = ["session_id", "archived", "folder_paths", "folder_paths_order"];
+            // Only what the last try has heard counts: another one can have read another file.
+            let part = ctx.one();
             if !db::has_columns(db, &[("sidebar_threads", &wanted)])? {
-                return Ok(vec![]);
+                return Ok((vec![], part));
             }
             let own = db::has_columns(db, &[("sidebar_threads", &["title_override"])])?;
             let own = if own { "title_override" } else { "null" };
@@ -226,7 +229,7 @@ fn sidebar(threads: &Path, ctx: &Ctx) -> (HashMap<String, Entry>, bool) {
                 let id = r.get::<_, String>(0)?;
                 for column in 6..columns {
                     if let ValueRef::Text(t) | ValueRef::Blob(t) = r.get_ref(column)? {
-                        ctx.hear_about(&id, &String::from_utf8_lossy(t), Spot::Whole);
+                        part.hear_about(&id, &String::from_utf8_lossy(t), Spot::Whole);
                     }
                 }
                 let named = text(r, 2);
@@ -240,10 +243,12 @@ fn sidebar(threads: &Path, ctx: &Ctx) -> (HashMap<String, Entry>, bool) {
                     },
                 ))
             })?;
-            found.collect()
+            let found: rusqlite::Result<Vec<_>> = found.collect();
+            Ok((found?, part))
         });
         match read {
-            Ok(found) => {
+            Ok((found, part)) => {
+                ctx.absorb(&part, None);
                 for (id, new) in found {
                     let entry = out.entry(id).or_insert(Entry { archived: true, ..Entry::default() });
                     entry.archived &= new.archived;
@@ -254,8 +259,8 @@ fn sidebar(threads: &Path, ctx: &Ctx) -> (HashMap<String, Entry>, bool) {
             }
             Err(why) => {
                 is_unsure = true;
-                // A link that leads nowhere counts only for a rule.
-                if ctx.is_ruled || !matches!(path.try_exists(), Ok(false)) {
+                // A link that leads nowhere counts only for a rule, and `threadgrep sources` names it.
+                if is_named || !matches!(path.try_exists(), Ok(false)) {
                     let what = format!("which threads are archived is not known: the sidebar database {why}");
                     ctx.warn(ID, what, Some(&path));
                 }
@@ -656,6 +661,39 @@ mod tests {
 
     fn hidden(c: &Conversation) -> Vec<&str> {
         c.messages.iter().filter(|m| m.hidden).map(|m| m.text.as_str()).collect()
+    }
+
+    /// The word and the folder of a rule must not come from two files.
+    #[test]
+    fn only_the_last_reading_of_a_moving_link_is_heard() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir_all(at("db/0-stable")).unwrap();
+        for (name, title) in [("old", "Juniper Bay"), ("new", "Cart")] {
+            let row = format!("insert into sidebar_threads values(x'01', 'a', '{title}', 0, '/{name}', '0', null);");
+            let tables = "create table sidebar_threads(thread_id blob primary key, session_id text, title text,
+                archived integer, folder_paths text, folder_paths_order text, title_override text);";
+            Connection::open(at(name)).unwrap().execute_batch(&format!("{tables}{row}")).unwrap();
+            std::os::unix::fs::symlink(at(name), at(&format!("to-{name}"))).unwrap();
+        }
+        let link = at("db/0-stable/db.sqlite");
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        let list = crate::exclude::Exclusions::load(None, Some(rules), &Env::default()).unwrap();
+        let list = std::sync::Arc::new(list);
+        for (is_moved, folder) in [(false, "/old"), (true, "/new")] {
+            std::fs::rename(at("to-old"), &link).unwrap();
+            if is_moved {
+                let (next, link) = (at("to-new"), link.clone());
+                db::when_a_link_is_followed(Some(Box::new(move || _ = std::fs::rename(&next, &link))));
+            } else {
+                std::os::unix::fs::symlink(at("old"), at("to-old")).unwrap();
+            }
+            let ctx = Ctx::new(Env::default(), None).quiet(Some(list.clone()));
+            let (all, is_unsure) = sidebar(dir.path(), false, &ctx);
+            db::when_a_link_is_followed(None);
+            assert_eq!((&all["a"].folders[..], is_unsure), (&[folder.to_owned()][..], false));
+            assert_eq!(ctx.heard_about("a").is_empty(), is_moved);
+        }
     }
 
     #[test]

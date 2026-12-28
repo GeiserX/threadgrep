@@ -2,7 +2,7 @@
 //! and joins the records that belong to one conversation.
 
 use crate::config::{Archived, Scoring, Settings};
-use crate::context::{Ctx, Warning};
+use crate::context::{Ctx, Lost, Warning};
 use crate::exclude::{Helper, Left};
 use crate::gate::{FreshFamily, Gate};
 use crate::index::Index;
@@ -33,10 +33,22 @@ const LATE: &str = "the time limit passed before it was checked what may be show
 const UNDATED: &str = "messages have no date, so the date filter left them out";
 
 /// Does not say how many or which: that can come from what the caller may not see.
-pub const UNCHECKED: &str = "some data could not be read to check what may be shown, so every conversation that it can \
-                         belong to was left out. `threadgrep sources` on that computer names it";
+pub const UNCHECKED: &str = "some data could not be read to check what may be shown. Conversations that it can belong to \
+                         were left out, but a change during this request can be missing. Ask again, or look at \
+                         `threadgrep sources` on that computer";
 
 const NOT_FOR_YOU: &str = "no such conversation here, or it may not be shown, or the time was too short";
+
+/// Not "no such conversation": whoever reads that stops looking.
+fn unchecked() -> Failure {
+    Failure::new(Code::Broken, UNCHECKED)
+}
+
+/// Whether a tool that drives others has a database that is there and cannot be opened.
+fn has_lost_database(ctx: &Ctx, all: &[Configured]) -> bool {
+    let lost = ctx.lost();
+    lost.unit || all.iter().any(|s| s.enabled && s.adapter.drives_others() && lost.sources.contains(s.adapter.id()))
+}
 
 /// One bit per distinct term of all wordings.
 type Mask = [u64; 4];
@@ -197,6 +209,67 @@ struct Head {
     mark: String,
     latest: i64,
     file: std::path::PathBuf,
+    typed: Vec<u64>,
+}
+
+/// The conversations that other tools run, by their names there.
+struct Links {
+    all: HashMap<String, Link>,
+    /// False when one of the databases could not be read.
+    is_known: bool,
+    /// What their damaged records can be about.
+    lost: Lost,
+}
+
+/// What the tools that drive others say after the text was read.
+#[derive(Default)]
+struct Late {
+    /// False when one of their databases could not be read.
+    is_known: bool,
+    /// The same at the start, and nothing was damaged since then.
+    is_whole: bool,
+    drivers: HashSet<String>,
+    /// What their damaged records can be about.
+    lost: Lost,
+    /// The tools that they can run.
+    driven: HashSet<String>,
+    /// By the conversation of the other tool.
+    links: HashMap<String, Link>,
+    /// Their own conversations by name and database. Two databases can have the same name.
+    own: HashMap<(String, std::path::PathBuf), Conversation>,
+}
+
+impl Late {
+    /// Whether the caller may still see this conversation from this file. `early` is what the
+    /// text was filtered with, and `typed` has the marks of its texts.
+    fn allows(&self, policy: &Policy, (name, file): (&str, &Path), typed: &[u64], early: &Links) -> bool {
+        if !policy.knows(name, &self.lost) {
+            return false;
+        }
+        let source = name.split_once(':').map_or(name, |(source, _)| source);
+        let drives = self.drivers.contains(source);
+        // Without an answer, what no such tool knew at the start stays. One of them can have run
+        // it since then, and the answer says that this could not be read. When the start could
+        // not be read either, one of them can have run anything that it can run.
+        if !self.is_known {
+            let is_free = if early.is_known { !early.all.contains_key(name) } else { !self.driven.contains(source) };
+            return !drives && is_free;
+        }
+        let link = self.links.get(name);
+        if drives {
+            // Another database can have a thread with the same id, and that one counts by itself.
+            let own = self.own.get(&(name.to_owned(), file.to_owned()));
+            return own.is_some_and(|c| policy.check(c).is_ok() && policy.admits(c, link));
+        }
+        match link {
+            // Whether a person used it is known only with the link.
+            None => !(policy.no_subagents && early.all.contains_key(name)),
+            Some(link) => {
+                let is_barred = link.archived && !policy.archive() || link.subagent && policy.no_subagents;
+                !is_barred && !typed.iter().any(|mark| link.not_typed.contains(mark))
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -353,8 +426,64 @@ impl Engine<'_> {
     /// Links are read even when the search or the policy leaves their source
     /// out, so that a subagent or an archived thread of one tool is known as such
     /// in the files of the other. What the policy hides has no name here.
-    fn links(&self) -> HashMap<String, Link> {
-        self.allowed(self.all_links())
+    fn links(&self) -> Links {
+        let links = self.all_links();
+        if self.policy.needs_links() && links.lost != Lost::default() {
+            self.ctx.note("search", UNCHECKED, None, 1);
+        }
+        Links { all: self.allowed(links.all), ..links }
+    }
+
+    /// Asks once more about these conversations. The text is there already, so a message that
+    /// came after a change of its thread is never shown without that change.
+    fn late(&self, names: &HashSet<String>, early: &Links) -> Late {
+        #[cfg(test)]
+        another_program_writes();
+        let mut late = Late::default();
+        let quiet = self.ctx.quiet(None);
+        late.is_known = self.look_again(&quiet, names, &mut late).is_some();
+        self.ctx.absorb_fd_flags(&quiet);
+        // What was damaged at the start has its warning already. All damage counts, not only that
+        // of what was found.
+        let is_old = late.lost.names.is_subset(&early.lost.names) && late.lost.sources.is_subset(&early.lost.sources);
+        late.is_whole = early.is_known && late.is_known && (is_old || !self.policy.needs_links());
+        // Past the time limit, the answer says that it is incomplete.
+        // When the first reading failed, each answer says so: whether this one fails depends on
+        // what was found.
+        if !(late.is_whole || self.ctx.expired()) {
+            self.ctx.note("search", UNCHECKED, None, 1);
+        }
+        late
+    }
+
+    /// What was found is kept, also when a later step or another database fails.
+    fn look_again(&self, quiet: &Ctx, names: &HashSet<String>, late: &mut Late) -> Option<()> {
+        let mut all = sources::configured(self.settings, &self.ctx.env);
+        all.retain(|s| s.enabled && s.adapter.drives_others());
+        late.driven = all.iter().flat_map(|s| s.adapter.can_run()).map(|id| (*id).to_owned()).collect();
+        late.drivers = all.iter().map(|s| s.adapter.id().to_owned()).collect();
+        let (mut is_known, mut linked) = (true, Vec::new());
+        for s in &all {
+            for unit in s.units(quiet, &mut HashSet::new()) {
+                let state = s.adapter.state(&unit, names, quiet);
+                late.lost.add(state.lost);
+                linked.extend(state.linked);
+                is_known &= state.found.is_some();
+                let (own, links) = state.found.unwrap_or_default();
+                late.own.extend(own.into_iter().map(|c| ((c.key(), unit.path.clone()), c)));
+                for mut link in links.into_iter().filter(|l| !l.deleted) {
+                    link.not_typed = sources::all_not_typed(late.links.get(&link.inner).into_iter().chain([&link]));
+                    late.links.insert(link.inner.clone(), link);
+                }
+            }
+        }
+        // Half an answer can miss a change. Nobody knows then what a link allows, so what it leads
+        // to is lost. That is every link: this look also counts for results that come later.
+        let is_known = is_known && !quiet.expired() && !has_lost_database(quiet, &all);
+        if !is_known {
+            late.lost.names.extend(linked);
+        }
+        is_known.then_some(())
     }
 
     fn allowed(&self, mut links: HashMap<String, Link>) -> HashMap<String, Link> {
@@ -371,19 +500,27 @@ impl Engine<'_> {
         links
     }
 
-    fn all_links(&self) -> HashMap<String, Link> {
+    fn all_links(&self) -> Links {
         let all = sources::configured(self.settings, &self.ctx.env);
         let quiet = self.ctx.quiet(None);
         let mut out: HashMap<String, Link> = HashMap::new();
+        let (mut is_known, mut lost) = (true, Lost::default());
         for s in all.iter().filter(|s| s.enabled && s.adapter.drives_others()) {
             for unit in s.units(&quiet, &mut HashSet::new()) {
-                for mut link in s.adapter.links(&unit, self.ctx).into_iter().filter(|l| !l.deleted) {
+                let part = self.ctx.one();
+                let links = s.adapter.links(&unit, &part);
+                is_known &= !part.lost().unit;
+                lost.add(part.lost());
+                self.ctx.absorb(&part, None);
+                for mut link in links.into_iter().filter(|l| !l.deleted) {
                     link.not_typed = sources::all_not_typed(out.get(&link.inner).into_iter().chain([&link]));
                     out.insert(link.inner.clone(), link);
                 }
             }
         }
-        out
+        is_known &= !has_lost_database(&quiet, &all);
+        self.ctx.absorb_fd_flags(&quiet);
+        Links { all: out, is_known, lost }
     }
 
     pub fn threads(&self) -> usize {
@@ -427,8 +564,53 @@ impl Engine<'_> {
         if self.policy.is_guarded() {
             return self.search_checked(request, matcher);
         }
+        self.with_all_files(|engine| engine.search_unchecked(request, matcher, &all))
+    }
+
+    /// Runs a request that no gate checks. With restrictions, the answer cannot name what is
+    /// missing in it. So when the system refuses to open a file, all of it runs once more with
+    /// one thread, and when that fails too, the request does.
+    fn with_all_files<T>(&self, run: impl Fn(&Engine) -> Result<T, Failure>) -> Result<T, Failure> {
+        use crate::handles::{TOO_MANY_OPEN_FILES, clear_fd_exhausted, drain_waiting, take_fd_flags};
+        if !self.policy.is_restricted() || self.policy.is_guarded() {
+            return run(self);
+        }
+        let flags = |ctx: &Ctx| {
+            let (own, helpers) = (take_fd_flags(), ctx.take_fd_flags());
+            (own.0 || helpers.0, own.1 || helpers.1)
+        };
+        let before = self.ctx.copy_warnings();
+        clear_fd_exhausted();
+        flags(self.ctx);
+        let answer = run(self);
+        let (is_refused, is_doubtful) = flags(self.ctx);
+        // The survey of `show` ends with this error itself.
+        if !is_doubtful && !answer.as_ref().is_err_and(|e| e.message == TOO_MANY_OPEN_FILES) {
+            return answer;
+        }
+        let too_many = || Err(Failure::new(Code::Broken, TOO_MANY_OPEN_FILES));
+        if self.ctx.expired() {
+            return if is_refused { too_many() } else { answer };
+        }
+        drain_waiting();
+        self.ctx.reset_warnings(before);
+        let mut settings = self.settings.clone();
+        settings.search.threads = 1;
+        let mut ctx = self.ctx.one();
+        ctx.threads = 1;
+        let answer = run(&Engine { settings: &settings, policy: self.policy, ctx: &ctx });
+        // Without the time to finish, that is no whole answer either.
+        if flags(&ctx).0 || is_refused && ctx.expired() { too_many() } else { answer }
+    }
+
+    fn search_unchecked(
+        &self,
+        request: &SearchRequest,
+        matcher: &Matcher,
+        all: &[Configured],
+    ) -> Result<SearchAnswer, Failure> {
         let archived = request.archived;
-        let mut jobs = self.jobs(&all, &request.sources, archived, &request.archives);
+        let mut jobs = self.jobs(all, &request.sources, archived, &request.archives);
         let absent: Vec<Warning> = request
             .sources
             .iter()
@@ -455,7 +637,10 @@ impl Engine<'_> {
                 jobs.retain(|(i, u)| may_be_since(&*all[*i].adapter, u, since));
             }
         }
-        let links = self.links();
+        let early = self.links();
+        let links = &early.all;
+        #[cfg(test)]
+        another_program_writes();
         if !request.subagents {
             // One tool can start hundreds of subagents in another. Their files
             // would be read only to be dropped.
@@ -466,7 +651,7 @@ impl Engine<'_> {
             });
         }
         let hidden = self.policy.hidden(request.hidden);
-        let filter = self.filter(request, &links, &all, false);
+        let filter = Filter { lost: Some(&early.lost), ..self.filter(request, links, all, false) };
         let ask = Ask { hidden, subagents: request.subagents, since, ..Ask::default() };
 
         let kept = std::sync::Arc::new(AtomicUsize::new(0));
@@ -485,6 +670,7 @@ impl Engine<'_> {
                             filter.take(*source, unit, c, Left::All, matcher, &mut part);
                         });
                     }
+                    self.ctx.pass_on_fd_flags();
                     parts.lock().unwrap_or_else(|e| e.into_inner()).push(part);
                 });
             }
@@ -507,7 +693,31 @@ impl Engine<'_> {
         }
         self.ctx.note("search", UNDATED, None, whole.undated);
         let messages: u64 = whole.counts.values().map(|c| c.1).sum();
-        let mut found = score(whole.talks, matcher, request, messages, &whole.exact, &whole.near, None);
+        let mut found = ranked(whole.talks, matcher, request, messages, &whole.exact, &whole.near, None);
+        if self.policy.needs_late_look() {
+            let mut rest = std::mem::take(&mut found).into_iter();
+            let mut last: Option<Late> = None;
+            loop {
+                // The next ones take the place of what is not allowed any more.
+                let mut some: Vec<Found> = rest.by_ref().take(request.limit - found.len()).collect();
+                let names = some.iter().flat_map(|f| f.also.iter().chain([&f.reference])).cloned().collect();
+                // One that failed is not tried again: each time can wait for a lock.
+                let late = last.take().filter(|l| !l.is_known).unwrap_or_else(|| self.late(&names, &early));
+                some.retain(|f| {
+                    // The own record of a tool that drives others counts only where its text is shown.
+                    let inner =
+                        f.also.iter().filter(|name| links.contains_key(*name) || late.links.contains_key(*name));
+                    let mut all = inner.chain([&f.reference]);
+                    all.all(|name| late.allows(self.policy, (name, &f.file), &f.typed, &early))
+                });
+                found.extend(some);
+                last = Some(late);
+                if found.len() >= request.limit || rest.len() == 0 || self.ctx.expired() {
+                    break;
+                }
+            }
+        }
+        found.truncate(request.limit);
         name_apart(&mut found, &whole.marks);
         if whole.kept.load(Ordering::Relaxed) > MAX_KEPT {
             return Err(Failure::new(Code::BadRequest, TOO_MANY));
@@ -553,6 +763,7 @@ impl Engine<'_> {
             archived: request.archived,
             hidden: self.policy.hidden(request.hidden),
             links,
+            lost: None,
             sources,
             exclude: all(&search.exclude_folders, &request.exclude_folders),
             skip: all(&search.exclude_conversations, &request.exclude_conversations),
@@ -692,13 +903,16 @@ impl Engine<'_> {
                 |(source, unit), c, left, part| second.take(*source, unit, c, left, matcher, part),
             );
             // An answer in part would depend on how many hidden ones were in the way.
-            if gate.was_stopped() {
+            if gate.was_stopped() || gate.was_fd_exhausted() {
                 break;
             }
             done.extend(families);
             for talk in checked.into_iter().flatten().flatten().flat_map(|part| part.talks) {
                 heap.extend(Next::new(talk, None, matcher, scoring));
             }
+        }
+        if gate.was_fd_exhausted() {
+            return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
         }
         if gate.was_stopped() || self.ctx.expired() {
             return Err(Failure::new(Code::Broken, LATE));
@@ -761,25 +975,71 @@ impl Engine<'_> {
         };
         let places = gate.places(to_refresh.len());
         let fresh: HashMap<usize, Option<Vec<Found>>> = if let [place] = &places[..] {
-            to_refresh.into_iter().map(|fam| (fam, refresh(fam, place))).collect()
+            let mut out = HashMap::with_capacity(to_refresh.len());
+            for fam in to_refresh {
+                crate::handles::clear_fd_exhausted();
+                let mut res = refresh(fam, place);
+                if crate::handles::take_fd_retry() {
+                    crate::handles::drain_waiting();
+                    crate::handles::clear_fd_exhausted();
+                    res = refresh(fam, place);
+                    if crate::handles::take_fd_exhausted() {
+                        gate.mark_fd_exhausted();
+                        break;
+                    }
+                }
+                out.insert(fam, res);
+            }
+            out
         } else {
             let next = AtomicUsize::new(0);
             let out = Mutex::new(HashMap::with_capacity(to_refresh.len()));
+            let retry_alone: Mutex<Vec<usize>> = Mutex::default();
             std::thread::scope(|scope| {
                 for place in places {
                     scope.spawn(|| {
                         let own = place;
                         while !self.ctx.expired() && !gate.was_stopped() {
                             let Some(&fam) = to_refresh.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                            crate::handles::clear_fd_exhausted();
                             let res = refresh(fam, &own);
-                            out.lock().unwrap_or_else(|e| e.into_inner()).insert(fam, res);
+                            if crate::handles::take_fd_retry() {
+                                retry_alone.lock().unwrap_or_else(|e| e.into_inner()).push(fam);
+                            } else {
+                                out.lock().unwrap_or_else(|e| e.into_inner()).insert(fam, res);
+                            }
                         }
                     });
                 }
             });
-            out.into_inner().unwrap_or_else(|e| e.into_inner())
+            let mut out = out.into_inner().unwrap_or_else(|e| e.into_inner());
+            let retry_alone = retry_alone.into_inner().unwrap_or_else(|e| e.into_inner());
+            if !retry_alone.is_empty() && !self.ctx.expired() && !gate.was_stopped() {
+                crate::handles::drain_waiting();
+                let place = &gate.places(1)[0];
+                for fam in retry_alone {
+                    crate::handles::clear_fd_exhausted();
+                    let res = refresh(fam, place);
+                    if crate::handles::take_fd_exhausted() {
+                        gate.mark_fd_exhausted();
+                        break;
+                    }
+                    out.insert(fam, res);
+                }
+            }
+            out
         };
+        if gate.was_fd_exhausted() {
+            return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+        }
         let linked = gate.newly_linked();
+        if gate.was_fd_exhausted() {
+            return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+        }
+        // Asked in every search, so this does not tell that something was found.
+        if linked.is_none() && !self.ctx.expired() {
+            self.ctx.note("search", UNCHECKED, None, 1);
+        }
         let mut verified = Vec::with_capacity(found.len());
         let mut seen: HashSet<(String, String)> = HashSet::new();
         for f in found {
@@ -858,6 +1118,15 @@ impl Engine<'_> {
     }
 
     pub fn show(&self, request: &ShowRequest) -> Result<ShowAnswer, Failure> {
+        let said = self.with_all_files(|engine| engine.show_once(request));
+        // The last look is not whole then. Each name gets this, or it would tell which one is there.
+        if self.policy.needs_late_look() && self.ctx.expired() {
+            return Err(Failure::new(Code::Broken, LATE));
+        }
+        said
+    }
+
+    fn show_once(&self, request: &ShowRequest) -> Result<ShowAnswer, Failure> {
         // An id can contain an @ or end like a mark, so each reading is tried.
         let whole = request.reference.as_str();
         let split = whole.rsplit_once('@').map(|(name, message)| (name, Some(message)));
@@ -879,23 +1148,48 @@ impl Engine<'_> {
                 Ok(gate)
             })
             .transpose()?;
+        // With a gate that checks all, the list has seen the links already.
+        let early = if self.policy.is_guarded() { None } else { Some(self.links()) };
+        #[cfg(test)]
+        if early.is_some() {
+            another_program_writes();
+        }
         let mut first = None;
         for (name, message) in split.into_iter().chain([(whole, None)]) {
             let read = unmarked(name).map(|(name, mark)| (name, Some(mark))).into_iter().chain([(name, None)]);
             for (name, mark) in read {
-                match self.show_message(request, gate.as_ref(), name, mark, message) {
+                match self.show_message(request, gate.as_ref(), early.as_ref(), name, mark, message) {
                     Err(e) if e.code == Code::NotFound => first = first.or(Some(e)),
                     other => return other,
                 }
             }
         }
+        // The same for each name, or the answer would tell that this one is there.
+        if !self.can_look_again(gate.as_ref(), early.as_ref()) {
+            if gate.is_some_and(|g| g.was_fd_exhausted()) {
+                return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+            }
+            return Err(unchecked());
+        }
         Err(first.unwrap_or_else(|| Failure::new(Code::NotFound, "no such conversation here")))
+    }
+
+    /// Whether what T3 Code runs can be read at the end of a request. When the time is up, the
+    /// answer says that itself.
+    fn can_look_again(&self, gate: Option<&Gate>, early: Option<&Links>) -> bool {
+        let can = match (gate, early) {
+            (Some(gate), None) => gate.newly_linked().is_some(),
+            (_, Some(early)) if self.policy.needs_late_look() => self.late(&HashSet::new(), early).is_whole,
+            _ => true,
+        };
+        can || self.ctx.expired()
     }
 
     fn show_message(
         &self,
         request: &ShowRequest,
         gate: Option<&Gate>,
+        early: Option<&Links>,
         name: &str,
         mark: Option<&str>,
         message: Option<&str>,
@@ -916,11 +1210,8 @@ impl Engine<'_> {
         let own = self.sources();
         let all = checked.map_or(&own, |g| &*g.all);
         let hidden = self.policy.hidden(request.hidden);
-        // The list has seen the links already.
-        let links = match checked {
-            Some(gate) => self.allowed(gate.live_links()),
-            None => self.links(),
-        };
+        let live = checked.map(|gate| self.allowed(gate.live_links())).unwrap_or_default();
+        let links = early.map_or(&live, |early| &early.all);
         // More than one when several conversations have this id.
         let mut found: Vec<(Conversation, Job, Left, u64)> = Vec::new();
         let mut take = |mut c: Conversation, job: &Job, left: Left, links: &HashMap<String, Link>| {
@@ -949,11 +1240,25 @@ impl Engine<'_> {
                     own.push((c, job.clone(), left));
                 }
             });
+            if gate.was_fd_exhausted() {
+                return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+            }
             #[cfg(test)]
             the_last_check_begins();
             let mut own: Vec<_> = own.into_iter().flatten().flatten().flatten().collect();
             if !own.is_empty() && gate.family_needs_fresh(family) {
-                let Some((convs, raw_links)) = read_again(gate, family, &gate.places(1)[0]) else {
+                let place = &gate.places(1)[0];
+                crate::handles::clear_fd_exhausted();
+                let mut refreshed = read_again(gate, family, place);
+                if crate::handles::take_fd_retry() {
+                    crate::handles::drain_waiting();
+                    crate::handles::clear_fd_exhausted();
+                    refreshed = read_again(gate, family, place);
+                    if crate::handles::take_fd_exhausted() {
+                        return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+                    }
+                }
+                let Some((convs, raw_links)) = refreshed else {
                     return Err(missing());
                 };
                 fresh_links = Some(self.allowed(raw_links));
@@ -963,23 +1268,38 @@ impl Engine<'_> {
                     .map(|(job, c, left)| (c, job, left))
                     .collect();
             }
-            if gate.newly_linked().is_none_or(|new| new.contains(&family)) {
+            // It is hidden. An error of the next look would tell that it is there.
+            if own.is_empty() {
                 return Err(missing());
+            }
+            let new = gate.newly_linked();
+            if gate.was_fd_exhausted() {
+                return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+            }
+            match new {
+                None if !self.ctx.expired() => return Err(unchecked()),
+                Some(new) if !new.contains(&family) => {}
+                _ => return Err(missing()),
             }
             own.sort_by(|a, b| (a.1.0, &a.1.1.path).cmp(&(b.1.0, &b.1.1.path)));
             // Only the newest link counts: the older one can say that it is archived.
-            let links = fresh_links.as_ref().unwrap_or(&links);
+            let links = fresh_links.as_ref().unwrap_or(links);
             own.into_iter().for_each(|(c, job, left)| take(c, &job, left, links));
         } else {
             let ask = Ask { hidden, subagents: true, id: Some(id.to_owned()), ..Ask::default() };
-            let jobs = self.jobs(all, &[source.to_owned()], Archived::Include, &request.archives);
+            let mut jobs = self.jobs(all, &[source.to_owned()], Archived::Include, &request.archives);
+            // Of two databases with an equal copy the first one counts, and not the larger one.
+            // For files, the order by size stays: an archived copy can be the first by its path.
+            if jobs.first().is_some_and(|(i, _)| all[*i].adapter.drives_others()) {
+                jobs.sort_by(|a, b| (a.0, &a.1.path).cmp(&(b.0, &b.1.path)));
+            }
             // Some adapters look into the file for it.
             let in_time = jobs.iter().take_while(|_| !self.ctx.expired());
             for job in in_time.filter(|(i, u)| all[*i].adapter.may_hold(u, id)) {
                 sources::read(&*all[job.0].adapter, &job.1, &ask, self.ctx, &mut |c| {
                     // Half a conversation does not name all of its folders.
                     if !restricted || !self.ctx.expired() {
-                        take(c, job, Left::All, &links);
+                        take(c, job, Left::All, links);
                     }
                 });
                 if self.ctx.expired() {
@@ -1004,9 +1324,18 @@ impl Engine<'_> {
                 missing()
             });
         };
-        let link = fresh_links.as_ref().unwrap_or(&links).get(&c.key());
+        let link = fresh_links.as_ref().unwrap_or(links).get(&c.key());
         c.archived |= unit.place == Place::Archive || link.is_some_and(|l| l.archived);
         hide_not_typed(&mut c, link);
+        if let Some(early) = early.filter(|_| self.policy.needs_late_look()) {
+            let key = c.key();
+            let late = self.late(&HashSet::from([key.clone()]), early);
+            if !late.allows(self.policy, (&key, &unit.path), &[], early) {
+                let is_whole = late.is_whole || self.ctx.expired();
+                return Err(if is_whole { missing() } else { unchecked() });
+            }
+            hide_not_typed(&mut c, late.links.get(&key));
+        }
         c.messages.retain(|m| (hidden || !m.hidden) && !(m.sidechain && self.policy.no_subagents));
         let mut head = head(i, &all[i], &unit, &c, link, 200, left);
         head.unpack = head.unpack.map(|file| self.policy.unpack(file));
@@ -1130,7 +1459,18 @@ impl Engine<'_> {
     /// Reads everything once and counts it.
     pub fn inventory(&self) -> Vec<Inventory> {
         let all = sources::configured(self.settings, &self.ctx.env);
-        let (mut jobs, mut older) = self.states(&all, &[], Archived::Include, &[]);
+        // Somebody looks here for what a rule could not check, so it names the same.
+        let ruled = self.ctx.ruled();
+        let (mut jobs, mut older) = Engine { ctx: &ruled, ..*self }.states(&all, &[], Archived::Include, &[]);
+        self.all_links();
+        for s in all.iter().filter(|s| s.enabled) {
+            for unit in s.units(&ruled.quiet(None), &mut HashSet::new()) {
+                for place in s.adapter.damaged(&unit, self.ctx) {
+                    let why = format!("{place} cannot be read, so `threadgrep serve` can hide more than its rules say");
+                    self.ctx.note(s.adapter.id(), why, Some(&unit.path), 1);
+                }
+            }
+        }
         jobs.retain(|(i, _)| all[*i].enabled);
         older.retain(|(i, _)| all[*i].enabled);
         let counts: Vec<[AtomicUsize; 2]> = all.iter().map(|_| Default::default()).collect();
@@ -1188,6 +1528,8 @@ struct Filter<'a> {
     archived: Archived,
     hidden: bool,
     links: &'a HashMap<String, Link>,
+    /// What the damaged records of other tools can be about.
+    lost: Option<&'a Lost>,
     sources: &'a [Configured],
     exclude: Vec<&'a str>,
     skip: Vec<&'a str>,
@@ -1261,7 +1603,8 @@ impl Filter<'_> {
             Err(Refusal::UnknownFolder) => return part.unknown += 1,
             Err(Refusal::Unsure) => return self.ctx.note("search", UNCHECKED, None, 1),
         }
-        if !self.policy.admits(&c, link) {
+        let is_known = self.lost.is_none_or(|lost| self.policy.knows(&c.key(), lost));
+        if !is_known || !self.policy.admits(&c, link) {
             return;
         }
         let mark = mark_of(&c);
@@ -1398,6 +1741,13 @@ impl Filter<'_> {
             head.unpack = head.unpack.map(|file| self.policy.unpack(file));
             head.mark = format!("{mark:016x}");
             head.subagent = subagent;
+            if self.policy.needs_late_look() {
+                // The first one can be the title.
+                let typed = c.messages.iter().filter(|m| !m.hidden && m.role == Role::User);
+                let keys: HashSet<&str> = matches.iter().map(|m| m.key.as_str()).collect();
+                let shown = typed.enumerate().filter(|(i, m)| *i == 0 || keys.contains(m.key.as_str()));
+                head.typed = shown.map(|(_, m)| sources::mark(&m.text)).collect();
+            }
             part.talks.push(Talk { head, matches, undated, messages: count });
         }
     }
@@ -1501,6 +1851,7 @@ fn head(
         mark: String::new(),
         latest: i64::MIN,
         file: unit.path.clone(),
+        typed: vec![],
     }
 }
 
@@ -1605,7 +1956,23 @@ fn best_first(a: Rank, b: Rank) -> std::cmp::Ordering {
     by_place.then_with(|| (id_a, record_a).cmp(&(id_b, record_b)))
 }
 
+/// The best conversations, not more than the limit.
 fn score(
+    talks: Vec<Talk>,
+    matcher: &Matcher,
+    request: &SearchRequest,
+    messages: u64,
+    exact: &[u64],
+    near: &[u64],
+    sample: Option<u64>,
+) -> Vec<Found> {
+    let mut out = ranked(talks, matcher, request, messages, exact, near, sample);
+    out.truncate(request.limit);
+    out
+}
+
+/// All conversations that fit, the best first.
+fn ranked(
     talks: Vec<Talk>,
     matcher: &Matcher,
     request: &SearchRequest,
@@ -1653,6 +2020,7 @@ fn score(
                 unpack: head.unpack,
                 more: messages.saturating_sub(hits.len() as u64),
                 hits,
+                typed: head.typed,
             }
         });
         let mut out = join(found);
@@ -1660,7 +2028,6 @@ fn score(
         out.sort_by_cached_key(|f| (f.newest.1, f.reference.clone(), f.mark.clone(), f.archived, f.file.clone()));
         let time = |f: &Found| f.hits.first().and_then(|h| time::parse(h.time.as_deref()?));
         out.sort_by(|a, b| by_time(time(a), time(b)));
-        out.truncate(request.limit);
         return out;
     }
     let s = &request.scoring;
@@ -1701,6 +2068,7 @@ fn score(
             mark: head.mark,
             file: head.file,
             newest: (head.latest, head.source),
+            typed: head.typed,
             reference,
             source: head.source_id,
             title: head.title,
@@ -1715,9 +2083,7 @@ fn score(
             hits,
         }
     });
-    let mut out = join(found);
-    out.truncate(request.limit);
-    out
+    join(found)
 }
 
 /// False when every message in this file is certainly older. The clock of the
@@ -1830,6 +2196,7 @@ pub fn join(sorted: impl IntoIterator<Item = Found>) -> Vec<Found> {
                 (keep.resume, keep.unpack) = (late.resume, late.unpack);
             }
             keep.folder = keep.folder.take().or(late.folder);
+            keep.typed.append(&mut late.typed);
             for name in std::iter::once(late.reference).chain(late.also) {
                 own.entry(name.clone()).or_default().push(first);
                 if name != keep.reference && !keep.also.contains(&name) {
@@ -1903,20 +2270,23 @@ pub fn join_hosts_for<T>(mut all: Vec<T>, sort: crate::config::Sort, found: impl
 }
 
 #[cfg(test)]
-pub use tests::{another_program_writes, the_last_check_begins};
+pub use tests::{a_step_ends, another_program_writes, the_last_check_begins, the_second_reading_begins};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::Connection;
     use serde_json::json;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     type Write = Box<dyn FnOnce()>;
 
     thread_local! {
         static WRITE: RefCell<Option<(usize, Write)>> = RefCell::default();
+        /// How many steps of the last look at T3 Code still work.
+        static STEPS: Cell<Option<usize>> = Cell::default();
         /// The databases of this test are in WAL mode. Each one has a connection here that keeps
         /// its log alive, as T3 Code does while it runs.
         static LOGS: RefCell<Option<Vec<(PathBuf, Connection)>>> = RefCell::default();
@@ -1925,9 +2295,25 @@ mod tests {
     /// In place of the number of a reading: when everything was checked once, and nobody has
     /// asked yet what needs a last check. It does not depend on how often something is read.
     const BEGINS: usize = usize::MAX;
+    /// Between the two readings of the last look at T3 Code, which must be one moment.
+    const BETWEEN: usize = usize::MAX - 1;
+
+    pub fn a_step_ends() -> rusqlite::Result<()> {
+        let Some(left) = STEPS.get() else { return Ok(()) };
+        STEPS.set(Some(left.saturating_sub(1)));
+        if left == 0 { Err(rusqlite::Error::InvalidQuery) } else { Ok(()) }
+    }
 
     pub fn the_last_check_begins() {
-        if let Some((_, write)) = WRITE.with_borrow_mut(|write| write.take_if(|(reading, _)| *reading == BEGINS)) {
+        begins(BEGINS);
+    }
+
+    pub fn the_second_reading_begins() {
+        begins(BETWEEN);
+    }
+
+    fn begins(moment: usize) {
+        if let Some((_, write)) = WRITE.with_borrow_mut(|write| write.take_if(|(reading, _)| *reading == moment)) {
             write();
         }
     }
@@ -1975,7 +2361,7 @@ mod tests {
     /// Does once what a test wants before the last check, or before one of its readings.
     pub fn another_program_writes() {
         let now = WRITE.with_borrow_mut(|write| match write {
-            Some((BEGINS, _)) => None,
+            Some((BETWEEN.., _)) => None,
             Some((0, _)) => write.take(),
             Some((later, _)) => {
                 *later -= 1;
@@ -2083,6 +2469,34 @@ mod tests {
     }
 
     #[test]
+    fn a_database_that_is_gone_later_in_a_request_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".t3");
+        let settings = Settings::default();
+        let env = crate::context::Env { home: dir.path().to_owned(), ..Default::default() };
+        let all = sources::configured(&settings, &env);
+        let source = all.iter().find(|s| s.adapter.id() == "t3code").unwrap();
+        let looks = |ctx: &Ctx| {
+            let quiet = ctx.quiet(None);
+            let units = source.units(&quiet, &mut HashSet::new()).len();
+            (units, quiet.lost().sources.contains("t3code"))
+        };
+        for gone in ["userdata/statev2.sqlite", "userdata", ""] {
+            std::fs::create_dir_all(root.join("userdata")).unwrap();
+            let ctx = Ctx::new(env.clone(), None);
+            assert_eq!(looks(&ctx), (0, false));
+            std::fs::write(root.join("userdata/statev2.sqlite"), "").unwrap();
+            assert_eq!(looks(&ctx), (1, false));
+            std::fs::rename(root.join(gone), dir.path().join("away")).unwrap();
+            assert_eq!(looks(&ctx), (0, true), "{gone}");
+            // Another request has not seen it.
+            assert_eq!(looks(&Ctx::new(env.clone(), None)), (0, false), "{gone}");
+            let away = dir.path().join("away");
+            let _ = if away.is_dir() { std::fs::remove_dir_all(&away) } else { std::fs::remove_file(&away) };
+        }
+    }
+
+    #[test]
     fn the_last_check_finds_a_thread_with_the_same_id_in_its_own_database() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
@@ -2161,6 +2575,1178 @@ mod tests {
         assert_eq!(get(&[with("/b", "2", &[])]), None);
         // Its own file goes first.
         assert_eq!(get(&[with("/b", "2", &["opencode:s0"]), with("/a", "3", &[])]).as_deref(), Some("3"));
+    }
+
+    /// Without a list, a rule can depend on the record of T3 Code. That record changes after it
+    /// was read, and then a new turn comes into the session.
+    #[test]
+    fn a_turn_after_a_change_in_t3_code_is_never_shown_without_a_list() {
+        const THREADS: &str = "orchestration_v2_projection_threads";
+        type Rule = fn(&mut crate::config::Serve);
+        let rules: [(&str, Rule); 4] = [
+            ("archive", |s| s.archive = false),
+            ("subagents", |s| s.subagents = false),
+            ("hidden", |s| s.hidden = false),
+            ("under", |s| s.only_under = vec!["~/open".into()]),
+        ];
+        let changes = [
+            ("archive", format!("update {THREADS} set archived_at = '2030-01-02'")),
+            (
+                "subagents",
+                format!(
+                    "update {THREADS} set payload_json = '{{\"lineage\":{{\"parentThreadId\":\"x\",\"relationshipToParent\":\"subagent\"}}}}'"
+                ),
+            ),
+            ("hidden", String::new()),
+            ("under", String::new()),
+        ];
+        let mut wrong = Vec::new();
+        for ((rule, set), (_, change)) in rules.iter().zip(&changes) {
+            for (is_new_link, is_show) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut readings = 0;
+                loop {
+                    let home = tempfile::tempdir().unwrap();
+                    let home = home.path();
+                    let open = home.join("open").canonicalize().unwrap_or_else(|_| {
+                        std::fs::create_dir(home.join("open")).unwrap();
+                        home.join("open").canonicalize().unwrap()
+                    });
+                    let db = t3(home, ".t3", &[["root", "a lantern"]]);
+                    db.execute("update projection_projects set workspace_root = ?1", [open.to_str().unwrap()]).unwrap();
+                    let links = "orchestration_v2_projection_provider_threads";
+                    if is_new_link {
+                        db.execute_batch(&format!("create table kept as select * from {links}; delete from {links}"))
+                            .unwrap();
+                        db.execute_batch(change).unwrap();
+                    }
+                    let line = |text: &str| {
+                        let said = json!({"type": "user", "cwd": open, "timestamp": "2030-01-02T10:00:01.000Z",
+                            "sessionId": SESSION, "message": {"role": "user", "content": text}});
+                        format!("{said}\n")
+                    };
+                    let file = home.join(".claude/projects/p").join(SESSION).with_extension("jsonl");
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(&file, line("a lantern")).unwrap();
+                    let (late, change, rule) = (line("late lantern"), change.clone(), *rule);
+                    let write = move || {
+                        if is_new_link {
+                            db.execute_batch(&format!("insert into {links} select * from kept")).unwrap();
+                        } else {
+                            db.execute_batch(&change).unwrap();
+                        }
+                        if rule == "hidden" || rule == "under" {
+                            inject(&db, "late lantern");
+                        }
+                        let mut old = std::fs::read_to_string(&file).unwrap();
+                        old.push_str(&late);
+                        std::fs::write(&file, old).unwrap();
+                    };
+                    let ask = if is_show {
+                        json!({"version": 1, "show": {"ref": format!("claude:{SESSION}"), "after": 9}})
+                    } else {
+                        json!({"version": 1, "search": {"queries": ["lantern"], "sources": ["claude"], "hits": 9}})
+                    };
+                    let mut settings = Settings::default();
+                    settings.search.threads = 1;
+                    set(&mut settings.serve);
+                    let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+                    let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+                    let ask = ask.to_string();
+                    WRITE.set(Some((readings, Box::new(write))));
+                    let answer = crate::serve::answer(ask.as_bytes(), &settings, &options, env);
+                    if WRITE.take().is_some() {
+                        assert!(format!("{answer:?}").contains("a lantern"), "{rule}: {answer:?}");
+                        break;
+                    }
+                    if format!("{answer:?}").contains("late lantern") {
+                        wrong.push(format!("{rule}, new link: {is_new_link}, show: {is_show}, reading {readings}"));
+                    }
+                    readings += 1;
+                }
+                assert!(readings >= 2, "{rule}: {readings}");
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The search reads a thread and its messages one after the other, on another thread.
+    #[test]
+    fn the_late_look_knows_a_thread_that_changed_or_cannot_be_read() {
+        const SET: &str = "update orchestration_v2_projection_threads set";
+        let inner = format!("claude:{SESSION}");
+        let subagent = json!({"lineage": {"relationshipToParent": "subagent"}});
+        for (change, [thread, session, other]) in [
+            (String::new(), [true, true, true]),
+            (format!("{SET} archived_at = '2030-01-02'"), [false, false, true]),
+            (format!("{SET} payload_json = '{subagent}'"), [false, false, true]),
+            (format!("{SET} deleted_at = '2030-01-02'"), [false, false, true]),
+            ("drop table orchestration_v2_projection_threads".into(), [false, false, true]),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let db = t3(home.path(), ".t3", &[["root", "a lantern"]]);
+            let mut settings = Settings::default();
+            (settings.serve.archive, settings.serve.subagents) = (false, false);
+            let env = crate::context::Env { home: home.path().to_owned(), ..Default::default() };
+            let policy = Policy::new(&settings.serve, &env).unwrap();
+            let ctx = Ctx::new(env, None);
+            let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+            let early = engine.links();
+            assert!(early.is_known && early.all.contains_key(&inner));
+            db.execute_batch(&change).unwrap();
+            let names = ["t3code:root", &inner, "claude:other"];
+            let late = engine.late(&names.map(str::to_owned).into(), &early);
+            let file = home.path().canonicalize().unwrap().join(".t3/userdata/statev2.sqlite");
+            let allowed = names.map(|name| late.allows(&policy, (name, &file), &[], &early));
+            assert_eq!(allowed, [thread, session, other], "{change}");
+        }
+    }
+
+    /// A database that stays damaged must not hide conversations without a word, and the
+    /// words must not tell whether something matched.
+    #[test]
+    fn a_late_look_that_fails_says_so_whatever_matched() {
+        let ask = |word: &str, sources: &[&str], reading: usize, change: &'static str, seconds: u64| {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let db = t3(home, ".t3", &[["root", "a lantern"]]);
+            let file = home.join(".claude/projects/p").join(SESSION).with_extension("jsonl");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let said = |id: &str, text: &str| {
+                json!({"type": "user", "timestamp": "2030-01-02T10:00:01.000Z", "sessionId": id,
+                    "message": {"role": "user", "content": text}})
+                .to_string()
+            };
+            std::fs::write(&file, said(SESSION, "a lantern")).unwrap();
+            let own = SESSION.replace("001", "777");
+            std::fs::write(file.with_file_name(&own).with_extension("jsonl"), said(&own, "a kettle")).unwrap();
+            let write = move || {
+                db.execute_batch(change).unwrap();
+                if seconds == 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(1100));
+                }
+            };
+            let mut settings = Settings::default();
+            settings.search.threads = 1;
+            settings.serve.archive = false;
+            let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+            let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+            let ask = json!({"version": 1, "search": {"queries": [word], "sources": sources, "seconds": seconds}});
+            WRITE.set(Some((reading, Box::new(write))));
+            let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+            assert!(WRITE.take().is_none());
+            let found = answer.search.unwrap();
+            let names: Vec<String> = found.conversations.into_iter().map(|f| f.reference).collect();
+            let warnings: Vec<String> = found.searched.warnings.into_iter().map(|w| w.message).collect();
+            (names, warnings, found.searched.incomplete)
+        };
+        // The first reading of the links does not need this column.
+        const DAMAGE: &str = "alter table orchestration_v2_projection_messages rename column created_at to other";
+        let kettle = format!("claude:{}", SESSION.replace("001", "777"));
+        let lantern = format!("claude:{SESSION}");
+        for reading in [0, 1] {
+            for (word, names) in [("lantern", vec![]), ("kettle", vec![kettle.clone()]), ("nothing", vec![])] {
+                let answer = ask(word, &["claude"], reading, DAMAGE, 60);
+                assert_eq!(answer, (names, vec![UNCHECKED.to_owned()], false), "{word}, {reading}");
+            }
+        }
+        assert_eq!(ask("lantern", &["claude"], 1, "", 60), (vec![lantern], vec![], false));
+        for word in ["lantern", "nothing"] {
+            assert_eq!(ask(word, &["claude"], 1, "", 1), (vec![], vec![], true), "{word}");
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        t3(home.path(), ".t3", &[["root", "a lantern"]]).execute_batch(DAMAGE).unwrap();
+        let ctx = Ctx::new(crate::context::Env { home: home.path().to_owned(), ..Default::default() }, None);
+        Engine { settings: &Settings::default(), policy: &Policy::default(), ctx: &ctx }.inventory();
+        let named = |w: &Warning| w.example.as_deref().is_some_and(|path| path.ends_with("statev2.sqlite"));
+        assert!(ctx.warnings().iter().any(named), "`threadgrep sources` names the file");
+    }
+
+    /// Without a list. The answer when another program writes before this reading.
+    fn plain(home: &Path, set: impl Fn(&mut Settings), search: serde_json::Value, write: Write) -> SearchAnswer {
+        let mut settings = Settings::default();
+        settings.search.threads = 1;
+        set(&mut settings);
+        let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+        let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+        WRITE.set(Some((1, write)));
+        let ask = json!({"version": 1, "search": search}).to_string();
+        let answer = crate::serve::answer(ask.as_bytes(), &settings, &options, env);
+        let is_unused = WRITE.take().is_some();
+        let found = answer.search.unwrap_or_else(|| panic!("{:?}", answer.error));
+        assert!(!is_unused, "there was no late look");
+        found
+    }
+
+    fn names(answer: &SearchAnswer) -> Vec<&str> {
+        answer.conversations.iter().map(|f| f.reference.as_str()).collect()
+    }
+
+    fn session(home: &Path, place: &str, id: &str, text: &str) {
+        let file = home.join(place).join(id).with_extension("jsonl");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let said = json!({"type": "user", "timestamp": "2030-01-02T10:00:01.000Z", "sessionId": id,
+            "message": {"role": "user", "content": text}});
+        std::fs::write(file, said.to_string()).unwrap();
+    }
+
+    /// Two databases can have a thread with the same id. Each one counts by itself.
+    #[test]
+    fn the_late_look_judges_a_thread_by_its_own_database() {
+        const SET: &str = "update orchestration_v2_projection_threads set";
+        let subagent = json!({"lineage": {"relationshipToParent": "subagent"}});
+        type Rule = fn(&mut Settings, &Path);
+        let cases: [(String, Rule); 3] = [
+            (format!("{SET} archived_at = '2030-01-02'"), |s, _| s.serve.archive = false),
+            (format!("{SET} payload_json = '{subagent}'"), |s, _| s.serve.subagents = false),
+            ("update projection_projects set workspace_root = '/w/shut'".into(), |s, home| {
+                s.serve.only_under = vec![home.join("open").display().to_string()]
+            }),
+        ];
+        for (change, rule) in &cases {
+            for limit in [1, 9] {
+                let home = tempfile::tempdir().unwrap();
+                let home = &home.path().canonicalize().unwrap();
+                std::fs::create_dir(home.join("open")).unwrap();
+                let sql = format!("update projection_projects set workspace_root = '{}'", home.join("open").display());
+                t3(home, "one", &[["root", "a lantern in one"]]).execute_batch(&sql).unwrap();
+                t3(home, "two", &[["root", "a lantern in two"]]).execute_batch(&format!("{sql};{change}")).unwrap();
+                let roots = ["one", "two"].map(|r| home.join(r).display().to_string());
+                let set = |s: &mut Settings| {
+                    rule(s, home);
+                    s.sources.entry("t3code".into()).or_default().roots = roots.to_vec();
+                };
+                let ask = json!({"queries": ["lantern"], "limit": limit});
+                let found = plain(home, set, ask, Box::new(|| ()));
+                assert_eq!(names(&found), ["t3code:root"], "{change}, {limit}");
+                assert_eq!(found.conversations[0].hits[0].text, "a lantern in one");
+                assert!(found.searched.warnings.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn the_next_conversation_takes_the_place_of_one_that_the_late_look_refuses() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let texts = ["lantern lantern lantern", "lantern lantern", "a lantern", "one lantern of many other words"];
+        let ids = ["a", "b", "c", "d"];
+        let threads: Vec<[&str; 2]> = ids.into_iter().zip(texts).map(|(id, text)| [id, text]).collect();
+        let ask = json!({"queries": ["lantern"], "limit": 2});
+        let set = |s: &mut Settings| s.serve.archive = false;
+        let db = t3(home, ".t3", &threads);
+        let found = plain(home, set, ask.clone(), Box::new(|| ()));
+        let before: Vec<String> = names(&found).into_iter().map(str::to_owned).collect();
+        assert_eq!(before.len(), 2);
+        let gone = before.iter().map(|name| format!("'{}'", &name[7..])).collect::<Vec<_>>().join(", ");
+        let sql = format!(
+            "update orchestration_v2_projection_threads set archived_at = '2030-01-02' where thread_id in ({gone})"
+        );
+        let found = plain(home, set, ask, Box::new(move || db.execute_batch(&sql).unwrap()));
+        let after = names(&found);
+        assert!(after.len() == 2 && !after.iter().any(|name| before.iter().any(|b| b == name)), "{before:?} {after:?}");
+    }
+
+    /// Nobody asked about this text, so nothing in the answer may come from the damage.
+    #[test]
+    fn a_damaged_answer_of_an_agent_does_not_change_the_late_look() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let db = t3(home, ".t3", &[["root", "a lantern"]]);
+        let long = json!({"text": "7".repeat(30_000)}).to_string();
+        let sql = "insert into orchestration_v2_projection_messages values('m', 'root', 'assistant', '2030-01-02', ?1)";
+        db.execute(sql, [&long]).unwrap();
+        drop(db);
+        let path = home.join(".t3/userdata/statev2.sqlite");
+        let mut bytes = std::fs::read(&path).unwrap();
+        let page = bytes.chunks_mut(4096).find(|page| page[4..].iter().all(|b| *b == b'7')).unwrap();
+        page[..4].fill(0xff);
+        std::fs::write(&path, bytes).unwrap();
+        session(home, ".claude/projects/p", SESSION, "a lantern");
+        let set = |s: &mut Settings| s.serve.archive = false;
+        let ask = |word: &str| {
+            let ask = json!({"queries": [word], "sources": ["claude"]});
+            let found = plain(home, set, ask, Box::new(|| ()));
+            (found.conversations.len(), found.searched.warnings.len())
+        };
+        assert_eq!([ask("lantern").0, ask("nothing").0], [1, 0]);
+        assert_eq!(ask("lantern").1, ask("nothing").1);
+    }
+
+    /// A row that gets damaged after the first reading hides its session too.
+    #[test]
+    fn a_link_that_is_damaged_later_in_a_request_hides() {
+        let rules: [fn(&mut Settings); 3] =
+            [|s| s.serve.archive = false, |s| s.serve.subagents = false, |s| s.serve.hidden = false];
+        for (rule, shows) in rules.into_iter().flat_map(|rule| [(rule, true), (rule, false)]) {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let db = t3(home, ".t3", &[["root", "a lantern"]]);
+            session(home, ".claude/projects/p", SESSION, "a lantern");
+            let write = move || {
+                if !shows {
+                    db.execute_batch("update orchestration_v2_projection_provider_threads set payload_json = '{bad'")
+                        .unwrap();
+                }
+            };
+            let ask = json!({"queries": ["lantern"], "sources": ["claude"]});
+            assert_eq!(names(&plain(home, rule, ask, Box::new(write))).len(), usize::from(shows));
+        }
+    }
+
+    const THREADS: &str = "orchestration_v2_projection_threads";
+    const LINKS: &str = "orchestration_v2_projection_provider_threads";
+    type Rule = fn(&mut Settings);
+    /// Each rule that asks T3 Code once more, and how it is called.
+    const LATE_RULES: [(&str, Rule); 3] = [
+        ("archive", |s| s.serve.archive = false),
+        ("subagents", |s| s.serve.subagents = false),
+        ("hidden", |s| s.serve.hidden = false),
+    ];
+
+    fn serve_with(home: &Path, set: impl Fn(&mut Settings), ask: serde_json::Value) -> crate::protocol::Response {
+        let mut settings = Settings::default();
+        settings.search.threads = 1;
+        set(&mut settings);
+        let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+        let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+        let mut ask = ask;
+        ask["version"] = json!(1);
+        crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env)
+    }
+
+    /// The last look reads the links and what they lead to. A thread that is archived before it
+    /// must not be missed because its row, or that of its link, gets damaged between the two. And
+    /// what happens after that moment counts from the next request on.
+    #[test]
+    fn the_last_look_at_t3_code_sees_one_moment() {
+        in_wal_mode(|| {
+            let subagent = json!({"lineage": {"relationshipToParent": "subagent"}});
+            let archive = format!("update {THREADS} set archived_at = '2030-01-02';");
+            let hides = [archive.clone(), format!("update {THREADS} set payload_json = '{subagent}';")];
+            let damages = [
+                format!("update {THREADS} set payload_json = '{{bad';"),
+                format!("update {LINKS} set payload_json = '{{bad';"),
+                format!("update {LINKS} set payload_json = null;"),
+                format!("update {LINKS} set driver = cast(driver as blob);"),
+                format!("update {LINKS} set thread_id = cast(thread_id as blob);"),
+            ];
+            let native = |id: serde_json::Value| {
+                let link = json!({"nativeThreadRef": {"nativeId": id}});
+                format!("update {LINKS} set payload_json = '{link}';")
+            };
+            let moved = format!(
+                "insert into {THREADS} values('next', 'p', 'cart', null, null, '{{}}');
+                 update {LINKS} set thread_id = 'next';"
+            );
+            // What T3 Code writes in normal use, and whether the conversation still has a link then.
+            let normal = [
+                (native(json!("another")), false),
+                (native(json!(null)), false),
+                (format!("update {THREADS} set deleted_at = '2030-01-02';"), false),
+                (moved.clone(), true),
+            ];
+            let mut wrong = Vec::new();
+            for ((rule, set), hide) in LATE_RULES.into_iter().zip(&hides) {
+                let none = String::new();
+                let mut cases = vec![(none.clone(), none.clone(), true)];
+                cases.extend([(hide.clone(), none.clone(), false), (none.clone(), hide.clone(), true)]);
+                cases.push((format!("{moved}{hide}"), none.clone(), false));
+                for damage in &damages {
+                    cases.extend([
+                        (hide.clone(), damage.clone(), false),
+                        (damage.clone(), none.clone(), false),
+                        (format!("{hide}{damage}"), none.clone(), false),
+                        (none.clone(), format!("{hide}{damage}"), true),
+                    ]);
+                }
+                for (write, has_link) in &normal {
+                    // Without its link, nobody knows whether a person used it.
+                    cases.push((write.clone(), none.clone(), *has_link || rule != "subagents"));
+                    cases.push((none.clone(), write.clone(), true));
+                }
+                for ((before, between, is_visible), is_show) in
+                    cases.into_iter().flat_map(|case| [(case.clone(), false), (case, true)])
+                {
+                    let home = tempfile::tempdir().unwrap();
+                    let home = home.path();
+                    let db = t3(home, ".t3", &[["root", "a lantern"]]);
+                    session(home, ".claude/projects/p", SESSION, "a lantern");
+                    let (first, second) = (before.clone(), between.clone());
+                    let write = move || {
+                        db.execute_batch(&first).unwrap();
+                        let write = move || db.execute_batch(&second).unwrap();
+                        WRITE.set(Some((BETWEEN, Box::new(write))));
+                    };
+                    WRITE.set(Some((1, Box::new(write))));
+                    let name = format!("claude:{SESSION}");
+                    let ask = if is_show {
+                        json!({"show": {"ref": name}})
+                    } else {
+                        json!({"search": {"queries": ["lantern"], "sources": ["claude"]}})
+                    };
+                    let said = serve_with(home, set, ask);
+                    assert!(WRITE.take().is_none(), "there was no last look: {said:?}");
+                    let is_shown =
+                        said.show.is_some() || said.search.is_some_and(|s| names(&s).contains(&name.as_str()));
+                    if is_shown != is_visible {
+                        wrong.push(format!("{rule}, show: {is_show}, before: {before} between: {between} {is_shown}"));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        });
+    }
+
+    /// A new link, and a later step that fails: a missing column, an error, or another database.
+    /// What was known by then still hides, and the answer does not tell it.
+    #[test]
+    fn the_last_look_keeps_what_it_found_when_it_fails() {
+        let other = SESSION.replace("001", "777");
+        let link = json!({"nativeThreadRef": {"nativeId": SESSION}});
+        let runs = format!(
+            "insert into {LINKS} values('root', 'claudeAgent', '{link}');
+             update {THREADS} set archived_at = '2030-01-02';"
+        );
+        let fails = [
+            format!("alter table {THREADS} rename column title to other;"),
+            "drop table projection_projects;
+             create view projection_projects as select project_id, workspace_root from nowhere;"
+                .into(),
+        ];
+        // What was found, and whether each of the two conversations is still visible.
+        let all_found = [
+            (String::new(), [true, true]),
+            (runs.clone(), [false, true]),
+            (format!("{runs} update {THREADS} set payload_json = '{{bad';"), [false, true]),
+            (format!("insert into {LINKS} values('root', 'claudeAgent', '{{bad');"), [false, false]),
+        ];
+        let mut wrong = Vec::new();
+        for (rule, set) in LATE_RULES {
+            // The database that fails, and the one where something was found.
+            for (failed, known) in [("one", "one"), ("one", "two"), ("two", "one")] {
+                for (fail, (found, visible)) in fails.iter().flat_map(|fail| all_found.iter().map(move |f| (fail, f))) {
+                    let ask = |ask: serde_json::Value| {
+                        let home = tempfile::tempdir().unwrap();
+                        let home = home.path();
+                        let roots: BTreeSet<&str> = [failed, known].into();
+                        let mut dbs: HashMap<&str, Connection> =
+                            roots.iter().map(|root| (*root, t3(home, root, &[["root", "wool"]]))).collect();
+                        dbs.values().for_each(|db| db.execute_batch(&format!("delete from {LINKS}")).unwrap());
+                        session(home, ".claude/projects/p", SESSION, "a lantern");
+                        session(home, ".claude/projects/p", &other, "a kettle");
+                        let (found, fail) = (found.clone(), fail.clone());
+                        let write = move || {
+                            dbs[known].execute_batch(&found).unwrap();
+                            dbs.remove(failed).unwrap().execute_batch(&fail).unwrap();
+                        };
+                        WRITE.set(Some((1, Box::new(write))));
+                        let set = |s: &mut Settings| {
+                            set(s);
+                            s.sources.entry("t3code".into()).or_default().roots =
+                                roots.iter().map(|root| home.join(root).display().to_string()).collect();
+                        };
+                        let said = serve_with(home, set, ask);
+                        assert!(WRITE.take().is_none(), "there was no last look: {said:?}");
+                        said
+                    };
+                    let place = format!("{rule}, {failed} fails with {fail} and {known} has {found}");
+                    let search = |word: &str| {
+                        let found = ask(json!({"search": {"queries": [word], "sources": ["claude"]}})).search.unwrap();
+                        let told: Vec<_> =
+                            found.searched.warnings.iter().map(|w| (w.count, w.message.clone())).collect();
+                        assert_eq!(told, [(1, UNCHECKED.to_owned())], "{place}, {word}");
+                        !found.conversations.is_empty()
+                    };
+                    let show = |name: &str| {
+                        let said = ask(json!({"show": {"ref": format!("claude:{name}")}}));
+                        let failure = said.error.map(|e| (e.code, e.message));
+                        assert!(failure.is_none() || failure == Some((Code::Broken, UNCHECKED.to_owned())), "{place}");
+                        said.show.is_some()
+                    };
+                    assert_eq!([search("nothing"), show("nobody")], [false, false], "{place}");
+                    let got = [[search("lantern"), search("kettle")], [show(SESSION), show(&other)]];
+                    if got != [*visible, *visible] {
+                        wrong.push(format!("{place}: {got:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// What T3 Code runs is missing then, also when nothing about it changed: nobody knows whether
+    /// it did.
+    #[test]
+    fn a_last_look_that_fails_at_any_step_leaves_out_what_has_a_link() {
+        struct End;
+        impl Drop for End {
+            fn drop(&mut self) {
+                STEPS.set(None);
+            }
+        }
+        let _end = End;
+        let id = |i: usize| SESSION.replace("001", &format!("{i:03}"));
+        let names_of = |all: &[usize]| all.iter().map(|i| format!("claude:{}", id(*i))).collect::<BTreeSet<_>>();
+        let threads: Vec<String> = (1..=12).map(|i| format!("root-{i}")).collect();
+        let threads: Vec<[&str; 2]> = threads.iter().map(|id| [id.as_str(), "wool"]).collect();
+        let old: Vec<usize> = (1..=12).collect();
+        // The new link is the first one that is read. The damage is looked for before that.
+        let link = json!({"nativeThreadRef": {"nativeId": id(500)}});
+        let takes = format!(
+            "insert into {THREADS} values('new', 'p', 'cart', '2030-01-02', null, '{{}}');
+             insert into {LINKS}(rowid, thread_id, driver, payload_json) values(-1, 'new', 'claudeAgent', '{link}');"
+        );
+        for (rule, set) in LATE_RULES {
+            for steps in 0..99 {
+                let home = tempfile::tempdir().unwrap();
+                let home = home.path();
+                let db = t3(home, ".t3", &threads);
+                for i in old.iter().copied().chain([500, 777]) {
+                    session(home, ".claude/projects/p", &id(i), "a lantern");
+                }
+                let takes = takes.clone();
+                let write = move || {
+                    db.execute_batch(&takes).unwrap();
+                    STEPS.set(Some(steps));
+                };
+                let ask = json!({"queries": ["lantern"], "sources": ["claude"], "limit": 50});
+                let found = plain(home, set, ask, Box::new(write));
+                STEPS.set(None);
+                let shown: BTreeSet<String> = names(&found).into_iter().map(str::to_owned).collect();
+                let told: Vec<_> = found.searched.warnings.iter().map(|w| w.message.as_str()).collect();
+                if told.is_empty() {
+                    let new: &[usize] = if rule == "archive" { &[] } else { &[500] };
+                    assert_eq!(shown, names_of(&[&old[..], &[777], new].concat()), "{rule}: nothing failed");
+                    assert!(steps > 2 * old.len(), "{rule}: only {steps} steps");
+                    break;
+                }
+                assert!(told == [UNCHECKED] && steps < 98, "{rule}, {steps}: {told:?}");
+                // Before the first link is read, nobody knows of the new one.
+                let new: &[usize] = if steps < 2 { &[500] } else { &[] };
+                assert_eq!(shown, names_of(&[&[777], new].concat()), "{rule}, {steps}");
+            }
+        }
+    }
+
+    /// When a result is left out, the next one takes its place, and the look that failed is not
+    /// repeated. What it knew counts for that one too.
+    #[test]
+    fn a_last_look_that_fails_counts_for_the_next_results_too() {
+        let ids = [SESSION.to_owned(), SESSION.replace("001", "002"), SESSION.replace("001", "003")];
+        for (rule, set) in LATE_RULES {
+            for (failed, known) in [("one", "two"), ("two", "one")] {
+                // The first two get a link to an archived thread.
+                for is_linked in [true, false] {
+                    let home = tempfile::tempdir().unwrap();
+                    let home = home.path();
+                    let [broken, good] =
+                        [failed, known].map(|root| t3(home, root, &[["root", "wool"], ["next", "wool"]]));
+                    for db in [&broken, &good] {
+                        db.execute_batch(&format!("delete from {LINKS}")).unwrap();
+                    }
+                    ids.iter().for_each(|id| session(home, ".claude/projects/p", id, "a lantern"));
+                    let takes = ["root", "next"].iter().zip(&ids).map(|(thread, id)| {
+                        let link = json!({"nativeThreadRef": {"nativeId": id}});
+                        format!("insert into {LINKS} values('{thread}', 'claudeAgent', '{link}');")
+                    });
+                    let takes = takes.collect::<String>() + &format!("update {THREADS} set archived_at = '2030-01-02'");
+                    let write = move || {
+                        if is_linked {
+                            good.execute_batch(&takes).unwrap();
+                        }
+                        broken.execute_batch(&format!("alter table {THREADS} rename column title to other")).unwrap();
+                    };
+                    let set = |s: &mut Settings| {
+                        set(s);
+                        let roots = ["one", "two"].map(|root| home.join(root).display().to_string());
+                        s.sources.entry("t3code".into()).or_default().roots = roots.to_vec();
+                    };
+                    let ask = json!({"queries": ["lantern"], "sources": ["claude"], "limit": 1});
+                    let found = plain(home, set, ask, Box::new(write));
+                    let first = if is_linked { &ids[2] } else { &ids[0] };
+                    assert_eq!(names(&found), [format!("claude:{first}")], "{rule}, {failed} fails");
+                    let told: Vec<_> = found.searched.warnings.iter().map(|w| w.message.as_str()).collect();
+                    assert_eq!(told, [UNCHECKED], "{rule}, {failed} fails");
+                }
+            }
+        }
+    }
+
+    /// The last look is not whole then, so nobody knows whether the conversation may be shown.
+    #[test]
+    fn show_says_when_the_time_ends_during_the_last_look() {
+        let ask = |set: Rule, name: &str, sql: &str| {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let db = t3(home, ".t3", &[["root", "wool"]]);
+            session(home, ".claude/projects/p", SESSION, "a lantern");
+            session(home, ".claude/projects/p", &SESSION.replace("001", "777"), "a kettle");
+            let sql = sql.to_owned();
+            let write = move || {
+                db.execute_batch(&sql).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+            };
+            WRITE.set(Some((1, Box::new(write))));
+            let limit = |s: &mut Settings| {
+                set(s);
+                s.serve.max_seconds = 1;
+            };
+            let said = serve_with(home, limit, json!({"show": {"ref": name}}));
+            assert!(WRITE.take().is_none(), "there was no last look: {said:?}");
+            assert!(said.show.is_none(), "{name}: {said:?}");
+            said.error.map(|e| (e.code, e.message))
+        };
+        let archive = format!("update {THREADS} set archived_at = '2030-01-02'");
+        let id = |number: &str| format!("claude:{}", SESSION.replace("001", number));
+        std::thread::scope(|scope| {
+            for (rule, set) in LATE_RULES {
+                for (name, sql) in [(id("001"), ""), (id("001"), &archive), (id("777"), ""), (id("999"), "")] {
+                    let ask = &ask;
+                    scope.spawn(move || {
+                        assert_eq!(
+                            ask(set, &name, sql),
+                            Some((Code::Broken, LATE.to_owned())),
+                            "{rule}, {name}, {sql}"
+                        );
+                    });
+                }
+            }
+        });
+    }
+
+    /// A database without a log is read again when it changes meanwhile. Only the last reading
+    /// counts, or all of them when that one failed.
+    #[test]
+    fn a_last_look_that_is_repeated_counts_the_last_answer() {
+        let link = json!({"nativeThreadRef": {"nativeId": SESSION}});
+        let damaged = format!(
+            "insert into {LINKS} values('root', 'claudeAgent', '{link}');
+             update {THREADS} set archived_at = '2030-01-02', payload_json = '{{bad';"
+        );
+        let fail = format!("alter table {THREADS} rename column title to other;");
+        let works = format!("alter table {THREADS} rename column other to title;");
+        let repair = format!("update {THREADS} set archived_at = null, payload_json = '{{}}';");
+        let gone = format!("{repair} delete from {LINKS};");
+        for (first, second, is_visible, is_told) in [
+            (format!("{damaged}{fail}"), format!("{repair}{works}"), true, false),
+            (damaged.clone(), repair.clone(), true, false),
+            (damaged.clone(), format!("{gone}{fail}"), false, true),
+            (String::new(), format!("{damaged}{fail}"), false, true),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let path = home.join(".t3/userdata/statev2.sqlite");
+            let db = t3(home, ".t3", &[["root", "wool"]]);
+            db.execute_batch(&format!("delete from {LINKS}; pragma journal_mode = wal;")).unwrap();
+            drop(db);
+            session(home, ".claude/projects/p", SESSION, "a lantern");
+            let place = format!("{first} and then {second}");
+            let write = move || {
+                Connection::open(&path).unwrap().execute_batch(&first).unwrap();
+                assert!(!path.with_extension("sqlite-wal").exists(), "the control: it is read without a lock");
+                let write = move || Connection::open(&path).unwrap().execute_batch(&second).unwrap();
+                WRITE.set(Some((BETWEEN, Box::new(write))));
+            };
+            let ask = json!({"queries": ["lantern"], "sources": ["claude"]});
+            let found = plain(home, |s| s.serve.archive = false, ask, Box::new(write));
+            assert_eq!(
+                [!names(&found).is_empty(), !found.searched.warnings.is_empty()],
+                [is_visible, is_told],
+                "{place}"
+            );
+        }
+    }
+
+    /// The warning must be the same whether something matched or not, and whether it is hidden.
+    #[test]
+    fn damage_during_a_request_is_told_whatever_was_found() {
+        let id = |number: &str| SESSION.replace("001", number);
+        let name = |number: &str| format!("claude:{}", id(number));
+        let damage = format!("update {THREADS} set payload_json = '{{bad' where thread_id = 'root'");
+        let ask = |set: Option<Rule>, reading: usize, sql: &str, ask: &serde_json::Value| {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let db = t3(home, ".t3", &[["root", "wool"], ["old", "wool"]]);
+            db.execute_batch(&format!("update {THREADS} set archived_at = '2030-01-02' where thread_id = 'old'"))
+                .unwrap();
+            for (number, text) in [("001", "a lantern"), ("002", "a hidden carrot"), ("777", "a kettle")] {
+                session(home, ".claude/projects/p", &id(number), text);
+            }
+            let sql = sql.to_owned();
+            WRITE.set(Some((reading, Box::new(move || db.execute_batch(&sql).unwrap()))));
+            let said = match set {
+                Some(set) => serve_with(home, set, ask.clone()),
+                // As the command of a person on this computer.
+                None => {
+                    let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+                    let ctx = Ctx::new(env, None);
+                    let engine = Engine { settings: &Settings::default(), policy: &Policy::default(), ctx: &ctx };
+                    let said = if ask["show"].is_null() {
+                        engine.search(&serde_json::from_value(ask["search"].clone()).unwrap()).map(Ok)
+                    } else {
+                        engine.show(&serde_json::from_value(ask["show"].clone()).unwrap()).map(Err)
+                    };
+                    let mut all = crate::protocol::Response::new();
+                    match said {
+                        Ok(Ok(found)) => all.search = Some(found),
+                        Ok(Err(shown)) => all.show = Some(shown),
+                        Err(why) => all.error = Some(why),
+                    }
+                    all
+                }
+            };
+            assert!(WRITE.take().is_none(), "nothing was written: {said:?}");
+            said
+        };
+        let search = |word: &str| json!({"search": {"queries": [word], "sources": ["claude"]}});
+        let show = |name: &str| json!({"show": {"ref": name}});
+        let found = |said: crate::protocol::Response| {
+            let found = said.search.unwrap();
+            let told: Vec<String> =
+                found.searched.warnings.iter().map(|w| format!("{} {}", w.count, w.message)).collect();
+            (names(&found).into_iter().map(str::to_owned).collect::<Vec<_>>(), told)
+        };
+        for (rule, set) in LATE_RULES {
+            let hidden = if rule == "archive" { vec![] } else { vec![name("002")] };
+            for (word, before, after) in [
+                ("lantern", vec![name("001")], vec![]),
+                ("carrot", hidden.clone(), hidden),
+                ("kettle", vec![name("777")], vec![name("777")]),
+                ("nothing", vec![], vec![]),
+            ] {
+                assert_eq!(found(ask(Some(set), 1, "", &search(word))), (before, vec![]), "{rule}, {word}");
+                for reading in [0, 1] {
+                    let told = vec![format!("1 {UNCHECKED}")];
+                    let got = found(ask(Some(set), reading, &damage, &search(word)));
+                    assert_eq!(got, (after.clone(), told), "{rule}, {word}, {reading}");
+                }
+            }
+            let failure =
+                |sql: &str, name: &str| ask(Some(set), 0, sql, &show(name)).error.map(|e| (e.code, e.message));
+            let missing = failure("", "claude:nobody");
+            assert_eq!(missing, Some((Code::NotFound, NOT_FOR_YOU.to_owned())));
+            assert_eq!([failure("", &name("001")), failure(&damage, &name("777"))], [None, None], "{rule}");
+            for name in [name("001"), "claude:nobody".into(), "t3code:nobody".into(), "qwen:nobody".into()] {
+                assert_eq!(failure(&damage, &name), Some((Code::Broken, UNCHECKED.to_owned())), "{rule}, {name}");
+            }
+        }
+        // Without a rule nothing is left out, so there is nothing to say.
+        assert_eq!(found(ask(None, 0, &damage, &search("lantern"))), (vec![name("001")], vec![]));
+        assert_eq!(found(ask(None, 0, &damage, &search("nothing"))), (vec![], vec![]));
+        assert!(ask(None, 0, &damage, &show(&name("001"))).show.is_some());
+    }
+
+    /// A hidden thread can take over a conversation in the same moment in which its own row or the
+    /// new link gets damaged. Nobody has checked the two together then.
+    #[test]
+    fn a_damaged_thread_that_takes_over_a_conversation_hides_it() {
+        const THREADS: &str = "orchestration_v2_projection_threads";
+        const LINKS: &str = "orchestration_v2_projection_provider_threads";
+        let other = SESSION.replace("001", "777");
+        let damages = [
+            String::new(),
+            format!("update {THREADS} set payload_json = '{{bad'"),
+            format!("alter table {THREADS} rename column payload_json to other"),
+            format!("update {LINKS} set driver = cast(driver as blob)"),
+            format!("update {LINKS} set thread_id = cast(thread_id as blob)"),
+            format!("update {LINKS} set payload_json = '{{bad'"),
+        ];
+        let writes = std::iter::once(None).chain(damages.into_iter().map(Some));
+        let mut wrong = Vec::new();
+        for write in writes {
+            for ask in [
+                json!({"version": 1, "search": {"queries": ["lantern"]}}),
+                json!({"version": 1, "show": {"ref": format!("claude:{SESSION}")}}),
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let home = home.path();
+                let db = t3(home, ".t3", &[["root", "wool"]]);
+                db.execute_batch(&format!("delete from {LINKS}")).unwrap();
+                session(home, ".claude/projects/p", SESSION, "a lantern");
+                session(home, ".claude/projects/p", &other, "a lantern alone");
+                let link = json!({"nativeThreadRef": {"nativeId": SESSION}});
+                let sql = write.as_ref().map(|damage| {
+                    format!(
+                        "update {THREADS} set title = 'Juniper Bay';
+                         insert into {LINKS} values('root', 'claudeAgent', '{link}');
+                         {damage};"
+                    )
+                });
+                let said = answer(home, ask.clone(), move || sql.iter().for_each(|sql| db.execute_batch(sql).unwrap()));
+                let shown = match &said.search {
+                    Some(found) => names(found),
+                    None => said.show.iter().map(|c| c.reference.as_str()).collect(),
+                };
+                let is_shown = shown.contains(&format!("claude:{SESSION}").as_str());
+                if is_shown != write.is_none() {
+                    wrong.push(format!("{write:?} {ask}: {shown:?}"));
+                }
+                // The other one stays, or the answer says why nothing can be checked.
+                let is_told = format!("{said:?}").contains(UNCHECKED);
+                let has_other = shown.contains(&format!("claude:{other}").as_str());
+                assert!(said.show.is_some() || said.error.is_some() || has_other || is_told, "{write:?}: {said:?}");
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// What was damaged all the time hides what it can be about, and nothing more.
+    #[test]
+    fn damage_from_before_the_request_is_not_new_at_its_end() {
+        const THREADS: &str = "orchestration_v2_projection_threads";
+        const LINKS: &str = "orchestration_v2_projection_provider_threads";
+        for damage in [
+            String::new(),
+            format!("update {THREADS} set payload_json = '{{bad'"),
+            format!("update {THREADS} set thread_id = cast(thread_id as blob)"),
+            format!("update {LINKS} set driver = cast(driver as blob)"),
+            format!("update {LINKS} set thread_id = cast(thread_id as blob)"),
+            format!("update {LINKS} set payload_json = '{{bad'"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let db = t3(home, ".t3", &[["root", "a lantern"]]);
+            db.execute_batch(&damage).unwrap();
+            session(home, ".claude/projects/p", SESSION, "a lantern");
+            // T3 Code does not run this tool.
+            let said = json!({"type": "user", "sessionId": "alone", "message": {"role": "user", "parts": [{"text": "a lantern"}]}});
+            let file = home.join(".qwen/projects/p/chats/alone.jsonl");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, said.to_string()).unwrap();
+            let ask = json!({"version": 1, "search": {"queries": ["lantern"]}});
+            let found = answer(home, ask, || ()).search.unwrap();
+            let is_there = |name: &str| names(&found).contains(&name);
+            assert!(is_there("qwen:alone"), "{damage}: {found:?}");
+            assert_eq!(is_there(&format!("claude:{SESSION}")), damage.is_empty(), "{damage}");
+            let ask = json!({"version": 1, "show": {"ref": "qwen:alone"}});
+            assert!(answer(home, ask, || ()).show.is_some(), "{damage}");
+        }
+    }
+
+    /// A tool call is read only for a conversation that matches. A warning about it would tell
+    /// that something hidden is there.
+    #[test]
+    fn damage_that_only_a_match_shows_gives_no_warning() {
+        for (record, shown) in [(r#"{"output": "wool"}"#, 1), (r#"{"output": "wo"#, 0)] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let db = t3(home, ".t3", &[["root", "a lantern"], ["other", "a cart"]]);
+            db.execute_batch(
+                "create table orchestration_v2_projection_tool_calls(id text primary key, thread_id text, payload_json text)",
+            )
+            .unwrap();
+            db.execute("insert into orchestration_v2_projection_tool_calls values('c', 'root', ?1)", [record]).unwrap();
+            let [there, nowhere] = ["lantern", "nothing"].map(|word| {
+                let ask = json!({"version": 1, "search": {"queries": [word]}});
+                let found = answer(home, ask, || ()).search.unwrap();
+                let told: Vec<_> = found.searched.warnings.iter().map(|w| (w.message.clone(), w.count)).collect();
+                (names(&found).len(), told)
+            });
+            assert_eq!((there.0, nowhere.0), (shown, 0), "{record}");
+            assert_eq!(there.1, nowhere.1, "{record}");
+        }
+    }
+
+    /// The first reading fails on the title of this thread, and the late one does not need it.
+    #[test]
+    fn a_late_reading_of_the_links_that_works_is_used() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let db = t3(home, ".t3", &[["root", "a lantern"]]);
+        db.execute_batch(
+            "update orchestration_v2_projection_threads set archived_at = '2030-01-02';
+             insert into orchestration_v2_projection_threads(thread_id, project_id, title, payload_json)
+               values('other', 'p', x'ff', '{}');
+             insert into orchestration_v2_projection_provider_threads
+               values('other', 'claudeAgent', '{\"nativeThreadRef\": {\"nativeId\": \"any\"}}');",
+        )
+        .unwrap();
+        let own = SESSION.replace("001", "777");
+        session(home, ".claude/projects/p", SESSION, "a lantern");
+        session(home, ".claude/projects/p", &own, "a lantern alone");
+        for (word, all) in [("lantern", vec![format!("claude:{own}")]), ("nothing", vec![])] {
+            let ask = json!({"queries": [word], "sources": ["claude"]});
+            let found = plain(home, |s| s.serve.archive = false, ask, Box::new(|| ()));
+            assert_eq!(names(&found), all);
+            let told: Vec<u64> =
+                found.searched.warnings.iter().filter(|w| w.message == UNCHECKED).map(|w| w.count).collect();
+            assert_eq!(told, [1], "{word}");
+        }
+    }
+
+    /// Nobody knows then which sessions T3 Code runs, so each one that it can run is left out.
+    #[test]
+    fn links_that_can_never_be_read_hide_what_t3_code_can_run() {
+        for is_damaged in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let db = t3(home, ".t3", &[["root", "a lantern"]]);
+            db.execute_batch("update orchestration_v2_projection_threads set archived_at = '2030-01-02'").unwrap();
+            if is_damaged {
+                let sql =
+                    "insert into orchestration_v2_projection_provider_threads values('other', cast(x'ff' as text), ?1)";
+                db.execute(sql, [json!({"nativeThreadRef": {"nativeId": "any"}}).to_string()]).unwrap();
+            }
+            session(home, ".claude/projects/p", SESSION, "a lantern");
+            session(home, ".claude/projects/p", &SESSION.replace("001", "777"), "a lantern alone");
+            let said = json!({"type": "user", "sessionId": "alone", "message": {"role": "user", "parts": [{"text": "a lantern"}]}});
+            let file = home.join(".qwen/projects/p/chats/alone.jsonl");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, said.to_string()).unwrap();
+            let rules: [fn(&mut Settings); 4] = [
+                |s| s.serve.archive = false,
+                |s| s.serve.subagents = false,
+                |s| s.serve.hidden = false,
+                |s| s.serve.only_under = vec!["/".into()],
+            ];
+            for rule in rules {
+                for (word, sources) in [("lantern", &["claude"][..]), ("nothing", &["claude"]), ("lantern", &[])] {
+                    let ask = json!({"queries": [word], "sources": sources, "limit": 1});
+                    let found = plain(home, rule, ask, Box::new(|| ()));
+                    let has_claude = names(&found).iter().any(|name| name.starts_with("claude:"));
+                    let told = found.searched.warnings.iter().filter(|w| w.message == UNCHECKED);
+                    // The count must not tell how much matched.
+                    assert_eq!(told.map(|w| w.count).sum::<u64>(), u64::from(is_damaged), "{word}");
+                    assert!(!(is_damaged && has_claude), "{:?}", names(&found));
+                }
+            }
+            let ask = json!({"queries": ["lantern"], "limit": 9});
+            let found = plain(home, |s| s.serve.archive = false, ask, Box::new(|| ()));
+            let own = format!("claude:{}", SESSION.replace("001", "777"));
+            let all = names(&found);
+            assert_eq!(all.contains(&own.as_str()), !is_damaged, "{all:?}");
+            assert!(!all.contains(&format!("claude:{SESSION}").as_str()), "{all:?}");
+            assert!(all.iter().any(|name| name.starts_with("qwen:")), "T3 Code cannot run it: {all:?}");
+        }
+    }
+
+    /// A caller stops looking after "nothing found", so a last look that fails never says that.
+    /// It fails for each name and word in the same way, or it would tell that something is there.
+    #[test]
+    fn a_last_look_that_fails_never_looks_like_nothing_found() {
+        // It belongs to no conversation here, so only a look at all links meets it.
+        let native = json!({"nativeThreadRef": {"nativeId": "any"}});
+        let bad = format!(
+            "insert into orchestration_v2_projection_provider_threads values('other', cast(x'ff' as text), '{native}')"
+        );
+        let hidden = SESSION.replace("001", "002");
+        let refs =
+            [format!("claude:{SESSION}"), "t3code:root".into(), format!("claude:{hidden}"), "claude:none".into()];
+        let mut asks: Vec<_> = refs.iter().map(|r| json!({"version": 1, "show": {"ref": r}})).collect();
+        asks.extend(["lantern", "nothing"].map(|word| json!({"version": 1, "search": {"queries": [word]}})));
+        for is_guarded in [false, true] {
+            for ask in &asks {
+                let mut fails = 0;
+                for reading in 0.. {
+                    let home = tempfile::tempdir().unwrap();
+                    let home = home.path();
+                    let db = t3(home, ".t3", &[["root", "a lantern"], ["shut", "a lantern in Juniper Bay"]]);
+                    let sql =
+                        "update orchestration_v2_projection_threads set archived_at = '2030' where thread_id = 'shut'";
+                    db.execute_batch(sql).unwrap();
+                    session(home, ".claude/projects/p", SESSION, "a lantern");
+                    session(home, ".claude/projects/p", &hidden, "a lantern");
+                    let mut settings = Settings::default();
+                    settings.search.threads = 1;
+                    settings.serve.archive = false;
+                    if is_guarded {
+                        let list = home.join("list.toml");
+                        std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+                        settings.serve.exclude_file = list.display().to_string();
+                    }
+                    let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+                    let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+                    let bad = bad.clone();
+                    WRITE.set(Some((reading, Box::new(move || db.execute_batch(&bad).unwrap()))));
+                    let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+                    if WRITE.take().is_some() {
+                        break;
+                    }
+                    let told = answer.search.iter().flat_map(|s| &s.searched.warnings).any(|w| w.message == UNCHECKED)
+                        || answer.error.as_ref().is_some_and(|e| e.code == Code::Broken && e.message == UNCHECKED);
+                    assert!(told, "{ask}, {is_guarded}, {reading}: {answer:?}");
+                    assert!(!format!("{answer:?}").contains("a lantern"), "{ask}, {is_guarded}, {reading}");
+                    fails += 1;
+                }
+                assert!(fails > 0, "{ask}, {is_guarded}: there was no last look");
+            }
+        }
+    }
+
+    /// The look that failed counts, also when the next one works.
+    #[test]
+    fn a_last_look_of_show_that_fails_once_is_no_missing_conversation() {
+        for is_guarded in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let db = t3(home, ".t3", &[["root", "a lantern"]]);
+            session(home, ".claude/projects/p", SESSION, "a lantern");
+            let mut settings = Settings::default();
+            settings.search.threads = 1;
+            settings.serve.archive = false;
+            settings.serve.hide_parents = is_guarded;
+            let ask = json!({"version": 1, "show": {"ref": format!("claude:{SESSION}")}}).to_string();
+            let mut told = Vec::new();
+            let second = Connection::open(db.path().unwrap()).unwrap();
+            for reading in 0.. {
+                let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+                let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+                let native = json!({"nativeThreadRef": {"nativeId": "any"}});
+                let bad = format!(
+                    "insert into orchestration_v2_projection_provider_threads values('other', cast(x'ff' as text), '{native}')"
+                );
+                let db = Connection::open(db.path().unwrap()).unwrap();
+                let write = move || {
+                    db.execute_batch(&bad).unwrap();
+                    let gone = "delete from orchestration_v2_projection_provider_threads where thread_id = 'other'";
+                    WRITE.set(Some((0, Box::new(move || db.execute_batch(gone).unwrap()))));
+                };
+                WRITE.set(Some((reading, Box::new(write))));
+                let answer = crate::serve::answer(ask.as_bytes(), &settings, &options, env);
+                let unused = WRITE.take();
+                let gone = "delete from orchestration_v2_projection_provider_threads where thread_id = 'other'";
+                if second.execute(gone, []).unwrap() == 0 && unused.is_some() {
+                    break;
+                }
+                assert!(answer.error.as_ref().is_none_or(|e| e.code != Code::NotFound), "{reading}: {answer:?}");
+                told.push(answer.error.is_some_and(|e| e.message == UNCHECKED));
+            }
+            assert!(told.contains(&true), "{is_guarded}: {told:?}");
+        }
+    }
+
+    /// Only the look at the end may fail for a hidden conversation, as for a name that is not
+    /// there. Any other error tells that it is there.
+    #[test]
+    fn a_look_that_fails_once_does_not_tell_a_hidden_conversation_from_none() {
+        let name = |n: usize| format!("claude:{}", SESSION.replace("001", &format!("{n:03}")));
+        // One may be shown. The next ones are hidden: by the text of a thread, by their own text,
+        // and because their thread was archived. Nothing has the last name.
+        for (has_list, names) in [
+            (true, vec![name(1), name(2), name(7), name(3), name(9)]),
+            (false, vec![name(1), name(3), "t3code:shut".into(), name(9)]),
+        ] {
+            let said = names.iter().map(|name| {
+                let mut said = Vec::new();
+                for reading in 0.. {
+                    let home = tempfile::tempdir().unwrap();
+                    let home = home.path();
+                    let db = t3(home, ".t3", &[["root", "wool"], ["word", "wool from Juniper Bay"], ["shut", "wool"]]);
+                    db.execute_batch("update orchestration_v2_projection_threads set archived_at = '2030' where thread_id = 'shut'").unwrap();
+                    for (n, text) in [(1, "a lantern"), (2, "a lantern"), (3, "a lantern"), (7, "a lantern in Juniper Bay")] {
+                        claude(home, &SESSION.replace("001", &format!("{n:03}")), text);
+                    }
+                    let native = json!({"nativeThreadRef": {"nativeId": "any"}});
+                    let bad = format!(
+                        "insert into orchestration_v2_projection_provider_threads values('other', cast(x'ff' as text), '{native}')"
+                    );
+                    let was_reached = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let reached = was_reached.clone();
+                    let write = move || {
+                        reached.set(true);
+                        db.execute_batch(&bad).unwrap();
+                        let gone = "delete from orchestration_v2_projection_provider_threads where thread_id = 'other'";
+                        WRITE.set(Some((0, Box::new(move || db.execute_batch(gone).unwrap()))));
+                    };
+                    let mut settings = Settings::default();
+                    settings.search.threads = 1;
+                    settings.serve.archive = false;
+                    if has_list {
+                        let list = home.join("list.toml");
+                        std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+                        settings.serve.exclude_file = list.display().to_string();
+                    }
+                    let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+                    let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+                    let ask = json!({"version": 1, "show": {"ref": name}}).to_string();
+                    WRITE.set(Some((reading, Box::new(write))));
+                    let answer = crate::serve::answer(ask.as_bytes(), &settings, &options, env);
+                    WRITE.take();
+                    if !was_reached.get() {
+                        break;
+                    }
+                    said.push(answer.error.map(|e| e.message));
+                }
+                said
+            });
+            let said: Vec<_> = said.collect();
+            let count = |of: &[Option<String>], what: &str| of.iter().flatten().filter(|m| *m == what).count();
+            let [shown, hidden @ .., none] = &said[..] else { panic!() };
+            assert!(count(shown, UNCHECKED) > 0 && count(shown, NOT_FOR_YOU) == 0, "{has_list}: {shown:?}");
+            assert!(count(none, UNCHECKED) > 0, "the control: {has_list}: {none:?}");
+            for (name, said) in names[1..].iter().zip(hidden) {
+                assert_eq!(count(said, UNCHECKED), count(none, UNCHECKED), "{has_list}, {name}: {said:?}, {none:?}");
+                assert_eq!(
+                    count(said, NOT_FOR_YOU) + count(said, UNCHECKED),
+                    said.len(),
+                    "{has_list}, {name}: {said:?}"
+                );
+            }
+        }
+    }
+
+    /// Another program locks the database before one of the readings and keeps it.
+    #[test]
+    fn a_lock_does_not_hold_up_the_answer_past_the_time_limit() {
+        let asks = [json!({"search": {"queries": ["lantern"]}}), json!({"show": {"ref": format!("claude:{SESSION}")}})];
+        let run = |is_guarded: bool, ask: &serde_json::Value| {
+            // The answer to a request with this time limit, how long it took, and how many of
+            // these readings it did not come to.
+            let answer = |seconds, reading, is_locked: bool| {
+                let home = tempfile::tempdir().unwrap();
+                let home = home.path();
+                let db = t3(home, ".t3", &[["root", "a lantern"]]);
+                session(home, ".claude/projects/p", SESSION, "a lantern");
+                let mut settings = Settings::default();
+                settings.search.threads = 1;
+                settings.serve.max_seconds = seconds;
+                settings.serve.archive = false;
+                if is_guarded {
+                    let list = home.join("list.toml");
+                    std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+                    settings.serve.exclude_file = list.display().to_string();
+                }
+                let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+                let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+                let mut ask = ask.clone();
+                ask["version"] = json!(1);
+                let (keep, _lock) = std::sync::mpsc::channel();
+                let write = move || {
+                    if is_locked {
+                        db.execute_batch("begin exclusive").unwrap();
+                    }
+                    keep.send(db).unwrap();
+                };
+                WRITE.set(Some((reading, Box::new(write))));
+                let start = std::time::Instant::now();
+                let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+                (answer, start.elapsed(), WRITE.take().map(|(left, _)| left))
+            };
+            const MANY: usize = 1000;
+            let readings = MANY - answer(600, MANY, false).2.unwrap();
+            assert!(readings > 0, "{ask}, {is_guarded}: there was no last look");
+            for reading in 0..readings {
+                // On a busy computer, the second can be over before this reading.
+                let mut tries = (0..20).map(|_| answer(1, reading, true));
+                let (answer, took, _) = tries
+                    .find(|(answer, took, left)| {
+                        let is_late = took.as_secs() >= 1;
+                        assert!(left.is_none() || is_late, "{ask}, {is_guarded}, {reading}: not read: {answer:?}");
+                        left.is_none()
+                    })
+                    .unwrap_or_else(|| panic!("{ask}, {is_guarded}, {reading}: the second was always over before"));
+                assert!(took < std::time::Duration::from_secs(3), "{ask}, {is_guarded}, {reading}: {took:?}");
+                let is_told = answer.search.as_ref().is_some_and(|s| s.searched.incomplete)
+                    || answer.error.as_ref().is_some_and(|e| e.message == LATE || e.message == NOT_FOR_YOU);
+                assert!(is_told, "{ask}, {is_guarded}, {reading}: {answer:?}");
+            }
+        };
+        std::thread::scope(|scope| {
+            for (is_guarded, ask) in [false, true].into_iter().flat_map(|g| asks.iter().map(move |ask| (g, ask))) {
+                scope.spawn(move || run(is_guarded, ask));
+            }
+        });
     }
 
     /// Another agent writes this turn in the thread `root`.
@@ -2513,8 +4099,8 @@ mod tests {
         for (reading, want) in without.iter().enumerate() {
             assert_eq!(get(&index, &list, reading).as_ref(), Some(want), "a poor index, before reading {reading}");
         }
-        // Without a list there is no last check, and nothing is written.
-        assert!(get(&index, "", 0).is_none());
+        // Without a list there is no last check: only T3 Code is read before the text and after it.
+        assert!(get(&index, "", 1).is_some() && get(&index, "", 2).is_none());
         let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
         let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
         let open = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
@@ -2934,5 +4520,253 @@ mod tests {
         let eng = Engine { settings: &settings, policy: &policy, ctx: &ctx };
         let err = eng.recent(&SearchRequest::default(), crate::config::Sort::Date).unwrap_err();
         assert_eq!(err.code, Code::Refused, "{err:?}");
+    }
+
+    /// Deterministic tests for all three silent-drop sites under `EMFILE`:
+    /// 1 = `early`, 2/3 = `check_unit_members` (T3 DB & Claude file), 4 = `newly_linked`.
+    /// Transient `EMFILE` retries alone and succeeds; persistent `EMFILE` returns one
+    /// general error for the whole request (both `search` and `show`).
+    #[test]
+    fn emfile_in_early_check_and_newly_linked_retries_then_returns_general_error() {
+        let line = json!({
+            "type": "user",
+            "sessionId": SESSION,
+            "cwd": "/w/open",
+            "timestamp": "2030-01-01T00:00:01Z",
+            "message": {"role": "user", "content": "a lantern"}
+        });
+        let asks = [
+            ("search", json!({"version": 1, "search": {"queries": ["lantern"], "limit": 10}})),
+            ("show", json!({"version": 1, "show": {"ref": format!("claude:{SESSION}"), "before": 5, "after": 5}})),
+        ];
+        // Reading numbers in `check_family_fresh` + `newly_linked`:
+        // 1 = `early` (Claude file), 2 = T3 DB check, 3 = Claude file check, 4 = `newly_linked`.
+        for (place, reading) in [("early", 1usize), ("check_db", 2), ("check_file", 3), ("newly_linked", 4)] {
+            for (kind, ask) in &asks {
+                let home = tempfile::tempdir().unwrap();
+                let _db = t3(home.path(), ".t3", &[["root", "wool"]]);
+                let file = home.path().join(".claude/projects/p").join(SESSION).with_extension("jsonl");
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, format!("{line}\n")).unwrap();
+
+                // Persistent EMFILE -> general error, never a silent drop or empty answer.
+                let resp = answer_at(reading, home.path(), ask.clone(), || {
+                    crate::db::clear_last_conn();
+                    crate::handles::drain_waiting();
+                    crate::handles::inject_emfile(100);
+                });
+                crate::handles::inject_emfile(0);
+                let resp = resp.unwrap_or_else(|| panic!("{place} ({kind}): reading {reading} was not reached"));
+                let err = resp
+                    .error
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{place} ({kind}): expected general error, got {resp:?}"));
+                assert_eq!(err.code, Code::Broken, "{place} ({kind}): {err:?}");
+                assert_eq!(err.message, crate::handles::TOO_MANY_OPEN_FILES, "{place} ({kind}): {err:?}");
+
+                // Transient EMFILE (first open fails, retry succeeds) -> full answer returned.
+                let resp_ok = answer_at(reading, home.path(), ask.clone(), || {
+                    crate::db::clear_last_conn();
+                    crate::handles::drain_waiting();
+                    crate::handles::inject_emfile(1);
+                });
+                crate::handles::inject_emfile(0);
+                let resp_ok =
+                    resp_ok.unwrap_or_else(|| panic!("{place} ({kind}): transient reading {reading} not reached"));
+                assert!(resp_ok.error.is_none(), "{place} ({kind}): transient retry failed: {:?}", resp_ok.error);
+                if *kind == "search" {
+                    let convs = &resp_ok.search.as_ref().unwrap().conversations;
+                    assert_eq!(convs.len(), 1, "{place} ({kind}): transient retry dropped conversation");
+                } else {
+                    let show = resp_ok.show.as_ref().unwrap();
+                    assert!(!show.messages.is_empty(), "{place} ({kind}): transient retry dropped messages");
+                }
+            }
+        }
+    }
+
+    /// The last look for a name that is not there: the system refuses to open a file, and that
+    /// is not data that cannot be read.
+    #[test]
+    fn a_refused_file_is_not_a_damaged_one_when_nothing_has_the_name() {
+        let ask = json!({"version": 1, "show": {"ref": "claude:nothing"}});
+        for (count, want) in [(1, "not_found"), (100, crate::handles::TOO_MANY_OPEN_FILES)] {
+            let home = tempfile::tempdir().unwrap();
+            let _db = t3(home.path(), ".t3", &[["root", "wool"]]);
+            claude(home.path(), SESSION, "a lantern");
+            let got = answer(home.path(), ask.clone(), move || {
+                crate::db::clear_last_conn();
+                crate::handles::drain_waiting();
+                crate::handles::inject_emfile(count);
+            });
+            crate::handles::inject_emfile(0);
+            let got = serde_json::to_string(&got).unwrap();
+            assert!(got.contains(want), "{count} refused: {got}");
+        }
+    }
+
+    /// Without a list, no gate checks the answer, and the last look at T3 Code decides. The
+    /// system refuses each opening in turn, on any thread, and with a list too. That is never told as something that is damaged or
+    /// not there, and nothing is left out without a word.
+    #[test]
+    fn a_refused_file_gives_the_whole_answer_or_the_error_also_without_a_list() {
+        use crate::handles::{TOO_MANY_OPEN_FILES, drain_waiting, inject_emfile_under, injected_under};
+        type Rule = fn(&mut crate::config::Serve);
+        let rules: [(&str, Rule); 5] = [
+            ("a list", |s| s.exclude_file = "~/exclude.toml".into()),
+            ("a folder", |s| s.only_under = vec!["/".into()]),
+            ("no archive", |s| s.archive = false),
+            ("no subagents", |s| s.subagents = false),
+            ("no hidden texts", |s| s.hidden = false),
+        ];
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let db = t3(home, ".t3", &[["root", "a lantern of the thread"], ["next", "wool"], ["last", "wool"]]);
+        // A list hears this too, and without an index all of the table is read.
+        db.execute_batch("create table notes(thread_id text, body text); insert into notes values('root', 'wool');")
+            .unwrap();
+        std::fs::write(home.join("exclude.toml"), "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+        claude(home, SESSION, "a lantern of the session");
+        claude(home, &SESSION.replace("001", "009"), "a lantern alone");
+        let show = |name: &str| json!({"version": 1, "show": {"ref": name}});
+        let asks = [
+            json!({"version": 1, "search": {"queries": ["lantern"], "limit": 10}}),
+            show("t3code:root"),
+            show(&format!("claude:{SESSION}")),
+        ];
+        let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+        let mut wrong = Vec::new();
+        let cases = rules.iter().flat_map(|rule| asks.iter().map(move |ask| (rule, ask)));
+        for (((name, set), ask), threads) in cases.flat_map(|case| [1, 4].map(|threads| (case, threads))) {
+            let rule = format!("{name}, {threads} threads");
+            let mut settings = Settings::default();
+            settings.search.threads = threads;
+            settings.serve.hidden = true;
+            set(&mut settings.serve);
+            let answer = |opens: usize, count: usize| {
+                crate::db::clear_last_conn();
+                drain_waiting();
+                inject_emfile_under(home, opens, count);
+                let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+                let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+                (answer, injected_under(home))
+            };
+            let want = answer(0, 0).0;
+            assert!(want.error.is_none(), "the control: {rule}, {ask}: {want:?}");
+            let want = serde_json::to_string(&want).unwrap();
+            for (count, is_transient) in [(1, true), (3, false), (10_000, false)] {
+                let mut errors = 0;
+                for opens in 0.. {
+                    let (got, left) = answer(opens, count);
+                    if left.0 > 0 || left == (0, count) {
+                        assert!(opens > 1, "the control: {rule}, {ask}: some files were refused");
+                        break;
+                    }
+                    let is_told = got.error.as_ref().is_some_and(|e| e.message == TOO_MANY_OPEN_FILES);
+                    errors += usize::from(is_told);
+                    let got = serde_json::to_string(&got).unwrap();
+                    // With a list, the first look at the stores ends the request at once.
+                    if got != want && (!is_told || is_transient && *name != "a list") {
+                        wrong.push(format!("{rule}, {ask}: {count} refused after {opens}: {got}"));
+                    }
+                }
+                assert!(errors > 0 || count < 10_000, "the control: {rule}, {ask}: some requests fail");
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    }
+
+    /// The same for a transcript that another thread reads.
+    #[test]
+    fn a_transcript_that_the_system_refuses_is_read_again_also_without_a_list() {
+        use crate::handles::{TOO_MANY_OPEN_FILES, inject_emfile};
+        use crate::index::tests::{before, is_waiting};
+        let home = tempfile::tempdir().unwrap();
+        let home = &*home.path().canonicalize().unwrap();
+        claude(home, SESSION, "a lantern of the session");
+        claude(home, &SESSION.replace("001", "009"), "a lantern alone");
+        let path = home.join(".claude/projects/p").join(SESSION).with_extension("jsonl");
+        let mut settings = Settings::default();
+        settings.search.threads = 2;
+        settings.serve.only_under = vec!["/".into()];
+        // With the index, a test can act before a file is opened.
+        settings.serve.index = home.join("index").display().to_string();
+        let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+        let answer = |settings: &Settings| {
+            let ask = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 10}}).to_string();
+            let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+            crate::serve::answer(ask.as_bytes(), settings, &options, env)
+        };
+        let want = answer(&settings);
+        assert_eq!(want.search.as_ref().unwrap().conversations.len(), 2, "the control: {want:?}");
+        before("state", &path, || inject_emfile(100));
+        let text = |answer| serde_json::to_string::<crate::protocol::Response>(&answer).unwrap();
+        assert_eq!(text(answer(&settings)), text(want));
+        assert!(!is_waiting(&path), "the control: it was refused");
+        before("state", &path, || inject_emfile(100));
+        before("state", &path, || inject_emfile(100));
+        let got = answer(&settings);
+        assert!(!is_waiting(&path), "the control: it was refused twice");
+        assert_eq!(got.error.map(|e| e.message).as_deref(), Some(TOO_MANY_OPEN_FILES));
+        // The second try has only the time that is left of the request.
+        settings.serve.max_seconds = 2;
+        let start = std::time::Instant::now();
+        before("state", &path, || inject_emfile(100));
+        before("state", &path, || std::thread::sleep(Duration::from_millis(2100)));
+        let got = answer(&settings);
+        assert!(!is_waiting(&path) && start.elapsed() < Duration::from_secs(20), "the control: it was read twice");
+        assert_eq!(got.error.map(|e| e.message).as_deref(), Some(TOO_MANY_OPEN_FILES), "{:?}", got.search);
+    }
+
+    /// A WAL database whose folder is read-only (no `-shm` can be created) fails with
+    /// `SQLITE_CANTOPEN` even though the database file itself is readable. It must NOT be
+    /// misclassified as FD exhaustion and must not block other healthy sources.
+    #[test]
+    fn unopenable_wal_db_in_readonly_folder_does_not_report_fd_exhaustion() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let oc_dir = home.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&oc_dir).unwrap();
+        let db_path = oc_dir.join("opencode.db");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "pragma journal_mode = wal;
+                 create table session(id text primary key, title text, directory text, time_created integer, time_updated integer);
+                 insert into session values('s1', 't', '/w/open', 1, 1);",
+            )
+            .unwrap();
+        }
+        // Snapshot db + wal bytes, remove -shm, rewrite db + wal, then make folder read-only.
+        let db_bytes = std::fs::read(&db_path).unwrap();
+        let wal_path = oc_dir.join("opencode.db-wal");
+        let wal_bytes = if wal_path.exists() { std::fs::read(&wal_path).unwrap() } else { vec![0u8; 32] };
+        let _ = std::fs::remove_file(oc_dir.join("opencode.db-shm"));
+        std::fs::write(&db_path, &db_bytes).unwrap();
+        std::fs::write(&wal_path, &wal_bytes).unwrap();
+        std::fs::set_permissions(&oc_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(oc_dir.clone());
+
+        claude(home.path(), SESSION, "a visible lantern");
+        let ask = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 10}});
+        let mut settings = Settings::default();
+        settings.search.threads = 2;
+        let list = home.path().join("list.toml");
+        std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+        settings.serve.exclude_file = list.display().to_string();
+        settings.serve.hidden = false;
+        let env = crate::context::Env { home: home.path().to_owned(), ..Default::default() };
+        let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+        let resp = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+        assert!(resp.error.is_none(), "healthy Claude source must not fail with error: {:?}", resp.error);
+        let convs = &resp.search.as_ref().unwrap().conversations;
+        assert_eq!(convs.len(), 1, "healthy Claude session must stay visible");
     }
 }

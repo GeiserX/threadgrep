@@ -183,7 +183,9 @@ impl CustomSource {
         let rank = |path: &Path| (!is_compressed(path), path.metadata().and_then(|m| m.modified()).ok());
         for path in copies(&plain(&unit.path)) {
             if path != unit.path && is_read(&path) && (rank(&path), &path) > (rank(&unit.path), &unit.path) {
-                self.read_jsonl(&Unit { path, ..unit.clone() }, &ctx.survey(), &mut |c| _ = out.insert(c.id));
+                let copy_ctx = ctx.survey();
+                self.read_jsonl(&Unit { path, ..unit.clone() }, &copy_ctx, &mut |c| _ = out.insert(c.id));
+                ctx.absorb_fd_flags(&copy_ctx);
             }
         }
         out
