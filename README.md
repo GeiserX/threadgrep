@@ -31,7 +31,7 @@ NOT SEARCHED: workshop: ssh: connect to host workshop port 22: Operation timed o
 - Copes with accents, one misspelled letter and common words in six languages.
 - Shows a conversation once when two tools recorded it, and prints the command that continues it where the tool has one.
 - Names every computer that could not be searched, with the reason, and counts the files that could not be read.
-- Only reads. It has no index, no background process and no telemetry. `serve` can keep [a small cache](docs/security.md#a-faster-answer), which is off by default. Its only network traffic is `ssh` to the hosts in your config.
+- Only reads. It has no background process and no telemetry. It can keep [a small index without any text](docs/search-index.md), and `serve` [a small cache](docs/security.md#a-faster-answer). Both are off by default. Its only network traffic is `ssh` to the hosts in your config.
 - Can limit an ssh key to searching, with [folder rules and an exclusion list](docs/security.md).
 
 ## Quick start
@@ -53,7 +53,7 @@ Replace the phrases with words you remember. Copy the `read:` command under a re
 - threadgrep is new, and options can still change between versions. Windows is not supported.
 - The adapters for T3 Code, Claude Code and Codex were compared with real histories. The others were written from the published source code of each tool and [tested only on synthetic files](docs/usage.md#supported-tools).
 - The search compares words and does not understand meaning. A description in other words, or in another language, almost always finds nothing. [The measured numbers](docs/evals.md) show how often.
-- There is no index, so a search reads the stores again each time. A date filter can skip older files. [Limits](docs/usage.md#limits) has the details and the other limits.
+- Without [the index](docs/search-index.md), which is off by default, a search reads the stores again each time. A date filter can skip older files. [Limits](docs/usage.md#limits) has the details and the other limits.
 
 ## Documentation
 
@@ -62,6 +62,7 @@ Replace the phrases with words you remember. Copy the `read:` command under a re
 - [Archive folders](docs/archives.md): conversations that were moved away from their tool
 - [Add a tool with config only](docs/custom-sources.md): JSON lines and SQLite
 - [Usage](docs/usage.md): options, exit codes, supported tools, privacy and limits
+- [The search index](docs/search-index.md): what is in it, and how to delete it
 - [JSON format](docs/json.md): for programs that call threadgrep
 - [Security of `threadgrep serve`](docs/security.md): a key that can only search, and what the rules cannot do
 - [Search quality and speed](docs/evals.md): how they are measured, and the results

@@ -168,6 +168,8 @@ impl Direct {
 impl Read for Direct {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         let n = self.file()?.read_at(buf, self.at)?;
+        #[cfg(test)]
+        crate::index::tests::count(n);
         self.at += n as u64;
         Ok(n)
     }

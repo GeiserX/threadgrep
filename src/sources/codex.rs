@@ -221,11 +221,16 @@ impl Adapter for Codex {
         records_while(ID, unit, ctx, |number, line| {
             let r: Record = serde_json::from_str(line).ok()?;
             let when = json::time(r.timestamp);
+            let known_of = |c: &Conversation| (c.messages.len(), c.folders.len(), c.family.len(), c.titles.len());
+            let before = (known_of(&c), c.title.is_some(), events.len(), has_meta);
             let p = match r.payload {
                 PayloadSlot::Missing => {
                     // Versions of early 2025 wrote the items without a wrapper.
                     let p: Payload = serde_json::from_str(line).ok()?;
                     item(&p, number, when, ask, &mut c.messages, &mut known);
+                    if known_of(&c) != before.0 {
+                        ctx.keep();
+                    }
                     return Some(true);
                 }
                 PayloadSlot::Other => return Some(true),
@@ -277,6 +282,9 @@ impl Adapter for Codex {
                     }
                 }
                 _ => {}
+            }
+            if (known_of(&c), c.title.is_some(), events.len(), has_meta) != before {
+                ctx.keep();
             }
             Some(is_wanted)
         });

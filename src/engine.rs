@@ -5,6 +5,7 @@ use crate::config::{Archived, Scoring, Settings};
 use crate::context::{Ctx, Warning};
 use crate::exclude::{Helper, Left};
 use crate::gate::{FreshFamily, Gate};
+use crate::index::Index;
 use crate::model::{Conversation, Message, Resume, Role};
 use crate::policy::{Policy, Refusal};
 use crate::protocol::{
@@ -18,12 +19,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Texts of matches that are kept until the scores are known.
 const MAX_KEPT: usize = 256 << 20;
 /// Stands for the number of messages here where the real one could tell something
 /// about hidden conversations. It decides how much more a rare word counts.
 const USUAL_SIZE: u64 = 20_000;
+/// How long an answer waits at most while the index is written.
+const KEEPING: Duration = Duration::from_secs(5);
 const TOO_MANY: &str = "too many messages match. Use rarer words, fewer wordings or a date";
 const LATE: &str = "the time limit passed before it was checked what may be shown, so nothing is returned";
 const UNDATED: &str = "messages have no date, so the date filter left them out";
@@ -716,6 +720,8 @@ impl Engine<'_> {
             return Err(Failure::new(Code::BadRequest, TOO_MANY));
         }
         self.ctx.note("search", UNDATED, None, undated);
+        #[cfg(test)]
+        the_last_check_begins();
         // If the queue ran out before we had enough hits, we checked every
         // candidate. With few visible matches, USUAL_SIZE can give rare words
         // almost the same weight as common ones. Only use the messages that
@@ -943,6 +949,8 @@ impl Engine<'_> {
                     own.push((c, job.clone(), left));
                 }
             });
+            #[cfg(test)]
+            the_last_check_begins();
             let mut own: Vec<_> = own.into_iter().flatten().flatten().flatten().collect();
             if !own.is_empty() && gate.family_needs_fresh(family) {
                 let Some((convs, raw_links)) = read_again(gate, family, &gate.places(1)[0]) else {
@@ -1059,6 +1067,66 @@ pub struct Inventory {
 }
 
 impl Engine<'_> {
+    /// Writes what the index learned after a search, when there is time for it. It is only for
+    /// speed: a slow disk does not keep the answer, and an error is none for the search.
+    pub fn keep_index(&self) {
+        let Some(index) = self.ctx.index.clone().filter(|index| index.is_old()) else { return };
+        let limit = Instant::now() + KEEPING;
+        let limit = self.ctx.deadline.map_or(limit, |d| d.min(limit));
+        let left = limit.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let (settings, mut ctx) = (self.settings.clone(), self.ctx.quiet(None));
+        ctx.deadline = Some(limit);
+        let (done, wait) = std::sync::mpsc::channel();
+        let work = move || {
+            let _ = Engine { settings: &settings, policy: &Policy::default(), ctx: &ctx }.save_index(&index);
+            let _ = done.send(());
+        };
+        if std::thread::Builder::new().spawn(work).is_ok() {
+            let _ = wait.recv_timeout(left);
+        }
+    }
+
+    /// Writes what the index learned, without the files that are gone.
+    fn save_index(&self, index: &Index) -> std::io::Result<()> {
+        if !index.is_old() {
+            return Ok(());
+        }
+        let quiet = self.ctx.quiet(None);
+        let engine = Engine { settings: self.settings, policy: &Policy::default(), ctx: &quiet };
+        let all = sources::configured(self.settings, &quiet.env);
+        let (jobs, older) = engine.states(&all, &[], Archived::Include, &[]);
+        if quiet.expired() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let is_on = |(i, _): &&Job| all[*i].enabled;
+        let key = |(i, unit): &Job| crate::index::key(all[*i].adapter.id(), &unit.path);
+        index.save(&jobs.iter().chain(&older).filter(is_on).map(key).collect(), quiet.deadline)
+    }
+
+    /// Reads every transcript once, so that the index knows all of them.
+    pub fn build_index(&self, index: &Index) -> std::io::Result<()> {
+        let all = sources::configured(self.settings, &self.ctx.env);
+        let (jobs, older) = self.states(&all, &[], Archived::Include, &[]);
+        let jobs: Vec<Job> = jobs.into_iter().chain(older).filter(|(i, _)| all[*i].adapter.is_one_file()).collect();
+        let next = AtomicUsize::new(0);
+        let ask = Ask { subagents: true, ..Ask::default() };
+        std::thread::scope(|scope| {
+            for _ in 0..self.threads() {
+                scope.spawn(|| {
+                    while let Some((i, unit)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if all[*i].enabled {
+                            sources::read(&*all[*i].adapter, unit, &ask, self.ctx, &mut drop);
+                        }
+                    }
+                });
+            }
+        });
+        self.save_index(index)
+    }
+
     /// Reads everything once and counts it.
     pub fn inventory(&self) -> Vec<Inventory> {
         let all = sources::configured(self.settings, &self.ctx.env);
@@ -1835,7 +1903,7 @@ pub fn join_hosts_for<T>(mut all: Vec<T>, sort: crate::config::Sort, found: impl
 }
 
 #[cfg(test)]
-pub use tests::another_program_writes;
+pub use tests::{another_program_writes, the_last_check_begins};
 
 #[cfg(test)]
 mod tests {
@@ -1843,16 +1911,71 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::json;
     use std::cell::RefCell;
+    use std::path::PathBuf;
 
     type Write = Box<dyn FnOnce()>;
 
     thread_local! {
         static WRITE: RefCell<Option<(usize, Write)>> = RefCell::default();
+        /// The databases of this test are in WAL mode. Each one has a connection here that keeps
+        /// its log alive, as T3 Code does while it runs.
+        static LOGS: RefCell<Option<Vec<(PathBuf, Connection)>>> = RefCell::default();
+    }
+
+    /// In place of the number of a reading: when everything was checked once, and nobody has
+    /// asked yet what needs a last check. It does not depend on how often something is read.
+    const BEGINS: usize = usize::MAX;
+
+    pub fn the_last_check_begins() {
+        if let Some((_, write)) = WRITE.with_borrow_mut(|write| write.take_if(|(reading, _)| *reading == BEGINS)) {
+            write();
+        }
+    }
+
+    /// Runs a test with all its databases in WAL mode.
+    fn in_wal_mode(test: fn()) {
+        struct End;
+        impl Drop for End {
+            fn drop(&mut self) {
+                LOGS.set(None);
+            }
+        }
+        let _end = End;
+        LOGS.set(Some(Vec::new()));
+        test();
+    }
+
+    fn open(path: PathBuf) -> Connection {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let db = Connection::open(&path).unwrap();
+        LOGS.with_borrow_mut(|logs| {
+            let Some(logs) = logs else { return };
+            let mode: String = db.query_row("pragma journal_mode = wal", [], |r| r.get(0)).unwrap();
+            assert_eq!(mode, "wal");
+            let keeper = Connection::open(&path).unwrap();
+            let count =
+                |db: &Connection| db.query_row("select count(*) from sqlite_schema", [], |r| r.get::<_, i64>(0));
+            assert_eq!(count(&keeper), Ok(0));
+            // Those of homes that are gone would use up the files that a process may open.
+            logs.retain(|(path, _)| path.exists());
+            logs.push((path, keeper));
+        });
+        db
+    }
+
+    fn check_logs() {
+        let is_there = |path: &Path, end: &str| Path::new(&format!("{}{end}", path.display())).exists();
+        LOGS.with_borrow(|logs| {
+            for (path, _) in logs.iter().flatten().filter(|(path, _)| path.exists()) {
+                assert!(is_there(path, "-wal") && is_there(path, "-shm"), "the control: {} has no log", path.display());
+            }
+        });
     }
 
     /// Does once what a test wants before the last check, or before one of its readings.
     pub fn another_program_writes() {
         let now = WRITE.with_borrow_mut(|write| match write {
+            Some((BEGINS, _)) => None,
             Some((0, _)) => write.take(),
             Some((later, _)) => {
                 *later -= 1;
@@ -1869,9 +1992,7 @@ mod tests {
 
     /// A database of T3 Code with these threads: id and text. Each one runs a session.
     fn t3(home: &Path, folder: &str, threads: &[[&str; 2]]) -> Connection {
-        let path = home.join(folder).join("userdata/statev2.sqlite");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let db = Connection::open(path).unwrap();
+        let db = open(home.join(folder).join("userdata/statev2.sqlite"));
         db.execute_batch(
             "create table projection_projects(project_id text primary key, workspace_root text);
              create table orchestration_v2_projection_threads(thread_id text primary key, project_id text,
@@ -1915,6 +2036,17 @@ mod tests {
         ask: serde_json::Value,
         write: impl FnOnce() + 'static,
     ) -> Option<crate::protocol::Response> {
+        answer_with(|_| (), reading, home, ask, write)
+    }
+
+    /// The same with other settings.
+    fn answer_with(
+        change: impl FnOnce(&mut Settings),
+        reading: usize,
+        home: &Path,
+        ask: serde_json::Value,
+        write: impl FnOnce() + 'static,
+    ) -> Option<crate::protocol::Response> {
         let mut settings = Settings::default();
         settings.search.threads = 1;
         let list = home.join("list.toml");
@@ -1935,10 +2067,13 @@ mod tests {
                 .insert("crush".into(), crate::config::Source { enabled: true, roots, ..Default::default() });
         }
         settings.serve.hidden = false;
+        change(&mut settings);
         let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
         let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
         WRITE.set(Some((reading, Box::new(write))));
+        check_logs();
         let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+        check_logs();
         WRITE.take().is_none().then_some(answer)
     }
 
@@ -2090,9 +2225,7 @@ mod tests {
         values('m2', 's1', 'user', '[{"type":"text","data":{"text":"TEXT"}}]', null, 2, 2, null);"#;
 
     fn database(home: &Path, path: &str, schema: &str) -> Connection {
-        let path = home.join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let db = Connection::open(path).unwrap();
+        let db = open(home.join(path));
         db.execute_batch(schema).unwrap();
         db
     }
@@ -2327,6 +2460,201 @@ mod tests {
                 assert_eq!(get(reading).unwrap(), quiet, "{case}, before reading {reading}: {ask}");
             }
             assert_ne!(get(1).unwrap(), quiet, "{case}: the control, it is there in both readings: {ask}");
+        }
+    }
+
+    fn claude_file(home: &Path) -> PathBuf {
+        let file = home.join(".claude/projects/p").join(SESSION).with_extension("jsonl");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        file
+    }
+
+    fn claude_line(text: &str) -> String {
+        json!({"type": "user", "cwd": "/w/open", "timestamp": "2030-01-02T10:00:01.000Z", "sessionId": SESSION,
+            "message": {"role": "user", "content": text}})
+        .to_string()
+    }
+
+    /// Neither the reading before the last check nor the check itself uses the index. A list
+    /// that does not ask for hidden text leaves only the guard for a reading that decides.
+    #[test]
+    fn no_reading_of_the_last_check_uses_the_index() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let db = std::rc::Rc::new(t3(home, ".t3", &[["root", "wool"]]));
+        std::fs::write(claude_file(home), ["a lantern", "a second lantern"].map(|t| claude_line(t) + "\n").concat())
+            .unwrap();
+        let (list, index) = (home.join("quiet.toml"), home.join("index").display().to_string());
+        std::fs::write(&list, "hidden_text = false\n[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+        let ask = json!({"version": 1, "search": {"queries": ["lantern"], "sources": ["claude"], "hits": 9}});
+        let get = |index: &str, list: &str, reading: usize| {
+            say(&db, "root", "wool");
+            let change = |settings: &mut Settings| {
+                settings.serve.index = index.to_owned();
+                settings.serve.exclude_file = list.to_owned();
+            };
+            let db = db.clone();
+            let write = move || say(&db, "root", "ask Juniper Bay");
+            Some(serde_json::to_string(&answer_with(change, reading, home, ask.clone(), write)?).unwrap())
+        };
+        let list = list.display().to_string();
+        let without: Vec<_> = (0..).map_while(|reading| get("", &list, reading)).collect();
+        // Before the first reading, that one, the one of T3 Code, the last one, and the links.
+        let is_shown: Vec<_> = without.iter().map(|got| got.contains("a second lantern")).collect();
+        assert_eq!(is_shown, [false, false, false, true, true]);
+        // Until the file counts as settled.
+        std::thread::sleep(Duration::from_millis(2300));
+        for (reading, want) in without.iter().enumerate() {
+            assert_eq!(get(&index, &list, reading).as_ref(), Some(want), "before reading {reading}");
+        }
+        let mut settings = Settings::default();
+        settings.serve.index = index.clone();
+        crate::index::tests::forget_the_rest(&settings, home);
+        for (reading, want) in without.iter().enumerate() {
+            assert_eq!(get(&index, &list, reading).as_ref(), Some(want), "a poor index, before reading {reading}");
+        }
+        // Without a list there is no last check, and nothing is written.
+        assert!(get(&index, "", 0).is_none());
+        let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+        let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+        let open = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+        let open = serde_json::to_string(&open).unwrap();
+        assert!(open.contains("a lantern") && !open.contains("a second lantern"), "the control: {open}");
+    }
+
+    /// A long file changes during the last check. Several threads and one see the same in it.
+    #[test]
+    fn several_threads_and_one_come_to_the_same_last_check() {
+        const HARD: &str = "a text that is hard to read";
+        const TERM: &str = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        let aside = |kind: &str, text: &str| json!({"type": kind, "data": text}).to_string();
+        let wool = "wool ".repeat(60_000);
+        let mut old = vec![claude_line("a lantern")];
+        old.resize(16, aside("progress", &wool));
+        assert!(old.iter().map(String::len).sum::<usize>() > crate::exclude::LONG);
+        let with = |at: usize, line: String| {
+            let mut new = old.clone();
+            new[at] = line;
+            new
+        };
+        let mut unclear = with(1, aside("progress", "Juniper Bay"));
+        // More levels than the threads may judge on their own.
+        unclear[2] = aside("pr-link", &format!("hello %{}3Athere", "25".repeat(64)));
+        let elsewhere = format!("{TERM}folders = [\"/w/elsewhere\"]\n");
+        let cases = [
+            ("a word", TERM, with(7, aside("progress", &format!("{wool} Juniper Bay"))), false),
+            ("nothing of interest", TERM, with(7, aside("progress", &format!("{wool} silk"))), true),
+            (HARD, elsewhere.as_str(), unclear, true),
+        ];
+        let ask = json!({"version": 1, "search": {"queries": ["lantern"], "sources": ["claude"]}});
+        for (case, rule, new, stays) in &cases {
+            let get = |threads: usize, reading: usize| {
+                let home = tempfile::tempdir().unwrap();
+                let home = home.path();
+                let db = t3(home, ".t3", &[["root", "wool"]]);
+                let (file, list) = (claude_file(home), home.join("rule.toml"));
+                std::fs::write(&file, old.join("\n") + "\n").unwrap();
+                std::fs::write(&list, rule).unwrap();
+                let change = |settings: &mut Settings| {
+                    settings.search.threads = threads;
+                    settings.serve.exclude_file = list.display().to_string();
+                };
+                let new = new.join("\n") + "\n";
+                // Several threads hide a file with such a text when it changed a moment before.
+                let must_wait = *case == HARD && threads > 1;
+                let write = move || {
+                    let _db = db;
+                    std::fs::write(&file, new).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(if must_wait { 2100 } else { 0 }));
+                };
+                let got = answer_with(change, reading, home, ask.clone(), write)?;
+                Some(serde_json::to_string(&got).unwrap().replace(&home.display().to_string(), ""))
+            };
+            // Before the check, after the first reading, and after the last one.
+            for reading in [0, 1, 2, 3, 4] {
+                let one = get(1, reading).unwrap();
+                assert_eq!(
+                    one.contains("a lantern"),
+                    *stays || reading == 4,
+                    "{case}, before reading {reading}: {one}"
+                );
+                assert_eq!(get(4, reading).unwrap(), one, "{case}, before reading {reading}");
+            }
+        }
+    }
+
+    /// A hidden word that comes after the first check, and before the last one, hides all of the
+    /// family. No answer may be made of what was true at the first check alone.
+    #[test]
+    fn a_word_that_comes_before_the_last_check_hides_the_family() {
+        let mut wrong = Vec::new();
+        let places = ["nowhere", "thread", "title", "session", "thread alone", "title alone"];
+        for (place, is_show) in places.into_iter().flat_map(|place| [(place, false), (place, true)]) {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let db = t3(home, ".t3", &[["root", "a lantern"]]);
+            let file = claude_file(home);
+            // Without a session, the database has all of the family.
+            let has_session = !place.ends_with("alone");
+            if has_session {
+                std::fs::write(&file, claude_line("a lantern") + "\n").unwrap();
+            }
+            let write = move || match place {
+                "nowhere" => {}
+                "session" => {
+                    std::fs::write(&file, [claude_line("a lantern"), claude_line("Juniper Bay")].join("\n") + "\n")
+                        .unwrap()
+                }
+                "thread" | "thread alone" => {
+                    let sql = "insert into orchestration_v2_projection_messages
+                         values('word', 'root', 'user', '2030-01-02T10:00:01Z', '{\"text\":\"Juniper Bay\"}')";
+                    db.execute(sql, []).unwrap();
+                }
+                _ => {
+                    let sql = "update orchestration_v2_projection_threads set title = 'Juniper Bay'";
+                    db.execute(sql, []).unwrap();
+                }
+            };
+            let ask = if is_show {
+                let name = if has_session { format!("claude:{SESSION}") } else { "t3code:root".to_owned() };
+                json!({"version": 1, "show": {"ref": name}})
+            } else {
+                json!({"version": 1, "search": {"queries": ["lantern"]}})
+            };
+            let got = format!("{:?}", answer_at(BEGINS, home, ask, write).expect("nothing was checked"));
+            if got.contains("a lantern") != (place == "nowhere") {
+                wrong.push(format!("{place}, show: {is_show}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The same tests with a database that has a log, which is what T3 Code uses. Such a
+    /// database can be read in another way, so the others say nothing about it.
+    mod with_a_log {
+        macro_rules! again {
+            ($($name:ident)*) => {
+                $(#[test]
+                fn $name() {
+                    super::in_wal_mode(super::$name);
+                })*
+            };
+        }
+        again! {
+            a_word_that_comes_before_the_last_check_hides_the_family
+            the_last_check_finds_a_thread_with_the_same_id_in_its_own_database
+            a_record_of_two_threads_with_one_session_is_found_when_the_other_one_is_better
+            two_threads_with_the_same_id_and_no_common_session_stay_two
+            an_edited_fork_is_found_again_behind_another_one
+            a_turn_is_hidden_when_any_link_said_during_the_request_that_nobody_typed_it
+            a_turn_after_the_word_is_never_shown
+            what_arrives_after_the_first_reading_changes_nothing_in_the_answer
+            no_reading_of_the_last_check_uses_the_index
+            several_threads_and_one_come_to_the_same_last_check
+            a_new_title_takes_the_same_title_from_no_other_session
+            a_turn_that_nobody_typed_does_not_push_out_another_conversation
+            a_session_that_leaves_the_archive_before_the_last_check_is_not_shown_as_archived
+            what_changed_before_the_last_check_is_put_in_order_again
         }
     }
 

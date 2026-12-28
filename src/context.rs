@@ -1,6 +1,7 @@
 //! What a search run shares: where it may look, how long, and what went wrong.
 
 use crate::exclude::{self, Exclusions, Heard, Spare, Spot};
+use crate::index::{Index, Pick, Picks, State};
 use crate::lines::Guard;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -86,6 +87,10 @@ impl Report {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.warnings.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     fn take(&self) -> Vec<Warning> {
         let mut all = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *all)
@@ -135,6 +140,10 @@ struct Notes {
     named: HashSet<String>,
     /// Why nothing came out of a file, although nothing is wrong with it.
     left_out: Option<&'static str>,
+    /// The lines that told something, and the length of the longest line.
+    picks: (Vec<Pick>, u64),
+    /// The files that were read for the index, as they were when they were opened.
+    opened: Vec<State>,
 }
 
 /// Passed to every adapter call.
@@ -182,6 +191,14 @@ pub struct Ctx {
     /// A text had too many levels of escapes at such a moment. That ends this reading and
     /// nothing else: see [`Ctx::is_in_doubt`].
     in_doubt: AtomicBool,
+    /// Tells which lines of an unchanged file a search needs.
+    pub index: Option<Arc<Index>>,
+    /// Only these lines of the file are read.
+    pub picks: Option<Arc<Picks>>,
+    /// The index wants to know which lines told something.
+    pub is_noted: bool,
+    /// The reader found something in the present line.
+    keeps: AtomicBool,
     notes: Mutex<Notes>,
 }
 
@@ -207,6 +224,10 @@ impl Ctx {
             spare: None,
             is_shared: AtomicBool::new(false),
             in_doubt: AtomicBool::new(false),
+            index: None,
+            picks: None,
+            is_noted: false,
+            keeps: AtomicBool::new(false),
             notes: Mutex::default(),
         }
     }
@@ -233,6 +254,10 @@ impl Ctx {
             spare: None,
             is_shared: AtomicBool::new(false),
             in_doubt: AtomicBool::new(false),
+            index: self.index.clone(),
+            picks: None,
+            is_noted: false,
+            keeps: AtomicBool::new(false),
             notes: Mutex::default(),
         }
     }
@@ -261,6 +286,74 @@ impl Ctx {
     /// The same for the pass that only learns what belongs together.
     pub fn survey(&self) -> Self {
         Self { is_survey: true, ..self.quiet(None) }
+    }
+
+    /// For one reading with the index, which can be thrown away: with warnings of its own.
+    pub fn apart(&self, picks: Option<Arc<Picks>>) -> Self {
+        Self { report: Arc::default(), index: None, is_noted: picks.is_none(), picks, ..self.one() }
+    }
+
+    /// Nothing at all went wrong.
+    pub fn is_clean(&self) -> bool {
+        !self.expired() && !self.is_cancelled() && self.lost() == Lost::default() && self.report.is_empty()
+    }
+
+    /// Both learned the same beside the conversations.
+    pub fn is_like(&self, other: &Ctx) -> bool {
+        let (a, b) = (self.notes(), other.notes());
+        (&a.files, &a.named, a.left_out, &a.followed) == (&b.files, &b.named, b.left_out, &b.followed)
+    }
+
+    /// Takes over everything from a reading [`Ctx::apart`].
+    pub fn take_over(&self, part: &Ctx) {
+        let (from, mut to) = (std::mem::take(&mut *part.notes()), self.notes());
+        to.lost.unit |= from.lost.unit;
+        to.lost.add(from.lost);
+        to.files.extend(from.files);
+        to.named.extend(from.named);
+        to.followed.extend(from.followed);
+        to.left_out = from.left_out.or(to.left_out);
+        for w in part.warnings() {
+            self.report.add(&w.source, w.message, w.example.as_deref().map(Path::new), w.count);
+        }
+    }
+
+    /// What the present line said counts for the conversation. The index remembers its place.
+    pub fn keep(&self) {
+        self.keeps.store(true, Ordering::Relaxed);
+    }
+
+    /// The present line was read. `is_first` counts too: it shows that the file is not empty.
+    pub fn picked(&self, line: Pick, is_first: bool) {
+        let is_kept = self.keeps.swap(false, Ordering::Relaxed);
+        if is_kept || is_first {
+            self.notes().picks.0.push(line);
+        }
+    }
+
+    /// The file was read. This is the length of its longest line.
+    pub fn measured(&self, longest: u64) {
+        self.notes().picks.1 = longest;
+    }
+
+    pub fn opened(&self, file: State) {
+        self.notes().opened.push(file);
+    }
+
+    /// Something was read, and all of it is this file. A reader that does not say what it
+    /// opened teaches nothing. A folder on the way can be another one for a moment.
+    pub fn has_read_only(&self, file: State) -> bool {
+        let notes = self.notes();
+        !notes.opened.is_empty() && notes.opened.iter().all(|opened| *opened == file)
+    }
+
+    pub fn picks(&self) -> (Vec<Pick>, u64) {
+        std::mem::take(&mut self.notes().picks)
+    }
+
+    /// Some rule waits for what the files say.
+    pub fn listens(&self) -> bool {
+        self.list.is_some()
     }
 
     pub fn guard(&self) -> Guard {

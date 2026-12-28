@@ -17,11 +17,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `threadgrep config init`, `threadgrep config list [FILTER]`, `threadgrep config completions <bash|zsh|fish>`, and nearest-name suggestions for mistyped settings.
 - `search.since` and `search.until` in config (accepting ISO dates and plain relative dates such as `yesterday`, `today`, `7d`, `3 days ago`), `[searches.<name>]` saved searches (`--saved`), `output.sort` (`--sort score|date|oldest`), `output.group` (`--group`), `output.format = "compact"`, `output.template`, and `output.columns`.
 - `threadgrep recent` to browse recent conversations without a query, `threadgrep resume REF [--print]`, bare/prefix id resolution in `show` and `resume`, excerpt match highlighting following `--color`, no-match filter diagnostics, mistyped-command hints, and a read-only Claude Code `cleanupPeriodDays` hint in `threadgrep sources`.
+- [A search index](docs/search-index.md), off by default. It makes repeated searches of large histories faster and holds no text. `index.folder` switches it on for your own searches and `serve.index` for `serve`. `threadgrep index` builds it, shows its state or deletes it.
 
 ### Fixed
 
 - Results that are equal in score, time and id are always in the same order. Until now, it could change from one search to the next.
 - `serve` ends with an error when reading its config takes longer than 30 seconds. Until now, it could wait forever.
+- The cache of `serve` has a checksum for each transcript. Until now, one damaged byte could go unnoticed.
 
 ## [0.2.0] - 2026-12-28
 

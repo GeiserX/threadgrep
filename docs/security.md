@@ -60,6 +60,7 @@ The serving side sets these, with flags or in the `[serve]` section of its own c
 | `--login-of FILE` | `login_of` | Says which login a conversation belongs to |
 | `--allow-caller-rules` | | Let a request bring [rules of its own](#rules-that-come-with-a-request) |
 | | `cache = "FOLDER"` | Remember [where transcripts belong](#a-faster-answer). Off by default. Leave it off in 0.2.0 if you use restrictions |
+| | `index = "FOLDER"` | Remember [which lines a search needs](search-index.md). Off by default |
 | `--max-seconds N` | `max_seconds` | End every request after this time. The default is 50 |
 | | `totals = true` | Tell the caller [how much was searched and left out](#what-the-caller-learns). Off by default |
 | | `max_results` | Most conversations in one answer. The default is 100 |
@@ -335,7 +336,7 @@ A computer that keeps old conversations for others may not be the right place fo
 The list has the format of the [exclusion list](#exclusion-list). It goes over standard input, inside the request.
 
 - It is added to the rules of the serving side. A conversation is hidden when either of them hides it. Nothing in it can loosen a rule there.
-- threadgrep does not write it to a file, an argument, a variable or a log. An error names the place of a mistake, such as `rules: terms section 1`, and never quotes the list. This also holds for the [cache](#a-faster-answer). The caller shows an error as the other computer sends it, so send the list only to a computer that you trust.
+- threadgrep does not write it to a file, an argument, a variable or a log. An error names the place of a mistake, such as `rules: terms section 1`, and never quotes the list. This also holds for the [cache](#a-faster-answer) and [the index](search-index.md). The caller shows an error as the other computer sends it, so send the list only to a computer that you trust.
 - If the list is empty or has a mistake, the answer is an error without results. If the caller cannot read its own file, it does not ask that host and says so.
 - `~` in the list is the home folder on the serving side.
 - Such a request cannot also name archive folders.
@@ -354,6 +355,8 @@ The list has the format of the [exclusion list](#exclusion-list). It goes over s
 - The rules are applied anew for each request. Before a conversation is returned, everything that belongs to it is read from the real files.
 - `serve` makes the folder and the file so that only your account can open them. If another account owns them or can read them, or if the file is damaged, the cache is not used. For a folder that you make yourself, run `chmod 700` on it.
 - The cache is not used with `totals = true`, because the totals need every message.
+
+[The search index](search-index.md) helps with the rest, also with `totals = true`. Set `index` in the `[serve]` section to a folder. It remembers which lines of a transcript a search needs, but not what is in them. The last check before a conversation is returned never uses it.
 
 ## How the folder rule decides
 

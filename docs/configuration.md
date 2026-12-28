@@ -145,6 +145,10 @@ languages = ["en", "es"]
 
 An `[[archives]]` section adds old conversations that were moved away from their tool. [Archive folders](archives.md) lists what each tool allows.
 
+## Faster searches
+
+`index.folder` names a folder in which threadgrep makes its own one for [the search index](search-index.md). It is off by default.
+
 ## Clues in different messages
 
 For a search like `plant tomato beds compost`, one message might say "plant tomato beds" and a reply might suggest compost.

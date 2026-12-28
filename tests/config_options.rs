@@ -556,6 +556,24 @@ fn every_set_counts_around_a_command_of_two_words() {
             assert!(shown.contains(line), "{args:?}: {line} is not in {shown}");
         }
     }
+
+    home.claude("one", "/w/shop", &["a lantern"]);
+    let [own, served] = ["index.folder", "serve.index"].map(|key| format!("{key}={}", home.path(key).display()));
+    let is_there = || ["index.folder", "serve.index"].map(|f| home.path(f).join(".threadgrep-index").exists());
+    for (action, there) in [("build", true), ("state", true), ("delete", false)] {
+        for args in [
+            &["--set", &own, "index", "--set", &served, action][..],
+            &["--set", &own, "index", action, "--set", &served],
+            &["index", "--set", &own, action, "--set", &served],
+        ] {
+            if action == "delete" {
+                run(&["--set", &own, "--set", &served, "index", "build"]);
+            }
+            let out = run(args);
+            assert!(!out.contains(": off"), "{args:?}: {out}");
+            assert_eq!(is_there(), [there; 2], "{args:?}");
+        }
+    }
 }
 
 /// One of the two values would be ignored without a word. On one side it was always an error.
@@ -570,13 +588,15 @@ fn a_flag_with_one_value_is_refused_on_both_sides() {
         ("--format", ["json", "text"]),
         ("--color", ["never", "always"]),
     ];
-    let commands: [&[&str]; 9] = [
+    let commands: [&[&str]; 11] = [
         &["search", "lantern"],
         &["lantern"],
         &["recent"],
         &["show", "claude:one"],
         &["resume", "claude:one", "--print"],
         &["sources"],
+        &["index", "state"],
+        &["index", "build"],
         &["config", "show"],
         &["config", "list"],
         &["config", "check"],
@@ -595,7 +615,7 @@ fn a_flag_with_one_value_is_refused_on_both_sides() {
             run(&[flag, a], command, &[flag, a]),
             run(&[&glued_a], command, &[&glued_b]),
         ];
-        if let [word @ "config", more] = command {
+        if let [word @ ("index" | "config"), more] = command {
             both.push(run(&[word, flag, a], &[more], &[flag, b]));
             both.push(run(&[flag, a], &[word, flag, b], &[more]));
         }

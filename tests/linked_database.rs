@@ -218,6 +218,52 @@ fn a_database_that_cannot_be_read_hides_what_it_knows_more_about() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The index was made while the database was not there, or while it could be read. It knows
+/// nothing about this database, so with it every answer is the one without it.
+#[test]
+fn a_database_that_cannot_be_read_hides_the_same_with_an_index() {
+    let mut homes = Vec::new();
+    for (tool, make, at) in TOOLS {
+        for (what, put) in BROKEN {
+            for was_there in [true, false] {
+                let home = Home::new();
+                home.write("list.toml", LIST);
+                home.claude("11111111-2222-4333-8444-555555555555", "/w", &["another lantern"]);
+                drop(make(&home));
+                if !was_there {
+                    std::fs::remove_file(home.path(at)).unwrap();
+                }
+                homes.push((home, tool, at, what, put, was_there));
+            }
+        }
+    }
+    // Only a file that did not change for two seconds is remembered.
+    std::thread::sleep(std::time::Duration::from_millis(2300));
+    let mut wrong = Vec::new();
+    for (home, tool, at, what, put, was_there) in &homes {
+        let list = home.path("list.toml");
+        let set = format!("serve.index={}", home.path("index").display());
+        let rules = [&["--no-archive"][..], &["--exclude-file", list.to_str().unwrap()]];
+        let with = |rules: &[&str]| asked(home, tool, &[rules, &["--set", &set]].concat());
+        for rules in rules {
+            let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
+            let first = home.serve(&[rules, &["--set", &set]].concat(), ask.as_bytes()).0;
+            assert!(first.to_string().contains("a lantern"), "the control: {tool}, {what}, {rules:?}: {first}");
+        }
+        let state = home.run(&["--set", &set, "index", "state"]).out;
+        assert!(state.contains(": 1 transcripts, "), "the control, the index is made: {state}");
+        let _ = std::fs::remove_file(home.path(at));
+        put(&home.path(at));
+        for rules in rules {
+            let (got, want) = (with(rules), asked(home, tool, rules));
+            if got != want || got.0 || got.1 || !got.2.contains("that it can belong to was left out") {
+                wrong.push(format!("{tool}, {what}, was there: {was_there}, {rules:?}: {got:?} and not {want:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Zed keeps its sidebar in another folder, which can be a link to a disk that is not there.
 #[test]
 fn a_folder_of_the_sidebar_that_leads_nowhere_hides_the_threads() {

@@ -7,9 +7,11 @@
 //! transcripts of all that it lets through.
 
 use crate::context::{Ctx, Lost};
+use crate::index::fnv;
 use crate::model::Conversation;
 use crate::sources::Unit;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::fs::Metadata;
 use std::io::Write;
@@ -20,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Raise it when the meaning of anything in the file changes.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 /// A file that changed so short ago can change again with the same time.
 const SETTLED: i128 = 2_000_000_000;
 
@@ -126,12 +128,35 @@ struct Entry {
     found: Vec<Fact>,
 }
 
+/// An [`Entry`] as it was written, with its checksum. One changed byte can leave valid JSON.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sealed {
+    sum: u64,
+    entry: Box<RawValue>,
+}
+
+impl Sealed {
+    fn sum(head: &str, key: &str, entry: &RawValue) -> u64 {
+        fnv(&[head.as_bytes(), key.as_bytes(), entry.get().as_bytes()])
+    }
+
+    fn new(head: &str, key: &str, entry: &Entry) -> Option<Self> {
+        let entry = serde_json::value::to_raw_value(entry).ok()?;
+        Some(Self { sum: Self::sum(head, key, &entry), entry })
+    }
+
+    fn open(self, head: &str, key: &str) -> Option<Entry> {
+        (self.sum == Self::sum(head, key, &self.entry)).then(|| serde_json::from_str(self.entry.get()).ok())?
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stored {
     head: String,
     /// By source and path.
-    files: HashMap<String, Entry>,
+    files: HashMap<String, Sealed>,
 }
 
 pub struct Facts {
@@ -192,7 +217,9 @@ impl Facts {
             let stored: Stored = serde_json::from_slice(&std::fs::read(&file).ok()?).ok()?;
             (stored.head == head).then_some(stored.files)
         };
-        let old = read().unwrap_or_default().into_iter().map(|(k, v)| (k, (v, AtomicBool::new(false)))).collect();
+        let good = |(k, v): (String, Sealed)| Some((v.open(&head, &k)?, k));
+        let old = read().unwrap_or_default().into_iter().filter_map(good);
+        let old = old.map(|(v, k)| (k, (v, AtomicBool::new(false)))).collect();
         Some(Self { file, head, old, new: Mutex::default() })
     }
 
@@ -238,6 +265,8 @@ impl Facts {
         if !is_new && files.len() == old_len {
             return;
         }
+        let seal = |(k, e): (String, Entry)| Some((Sealed::new(&self.head, &k, &e)?, k));
+        let files = files.into_iter().filter_map(seal).map(|(e, k)| (k, e)).collect();
         let Ok(bytes) = serde_json::to_vec(&Stored { head: self.head, files }) else { return };
         // Another request can write at the same time. A reader never sees half a file.
         let part = self.file.with_file_name(format!("facts.{}", std::process::id()));
@@ -246,6 +275,47 @@ impl Facts {
         let done = made.and_then(|mut f| f.write_all(&bytes)).and_then(|()| std::fs::rename(&part, &self.file));
         if done.is_err() {
             let _ = std::fs::remove_file(&part);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::Env;
+    use crate::sources::testing::unit_at;
+
+    /// Whatever byte changes, a fact is as it was written or it is not there.
+    #[test]
+    fn a_changed_byte_is_never_believed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s1.jsonl");
+        std::fs::write(&path, "one line").unwrap();
+        let unit = unit_at(&path, dir.path());
+        let folder = dir.path().join("cache");
+        let ctx = Ctx::new(Env { home: dir.path().into(), ..Env::default() }, None);
+        let open = || Facts::open(folder.to_str().unwrap(), &ctx).unwrap();
+        let mut c = Conversation::new("claude", "agent-7");
+        c.add_folder("/work/vault");
+        c.subagent = true;
+        c.parent = Some("claude:s1".into());
+        let facts = open();
+        let before = Before(stamp(&path.metadata().unwrap()));
+        facts.put("claude", &unit, Some(before), vec![(c.clone(), Some(1), Some(2))], &ctx);
+        facts.save();
+        let want = vec![(c, Some(1), Some(2))];
+        assert_eq!(open().get("claude", &unit).as_ref(), Some(&want));
+        let file = folder.join("facts.json");
+        let good = std::fs::read(&file).unwrap();
+        for at in 0..good.len() {
+            for bit in 0..8 {
+                let mut bytes = good.clone();
+                bytes[at] ^= 1 << bit;
+                std::fs::write(&file, bytes).unwrap();
+                if let Some(got) = open().get("claude", &unit) {
+                    assert_eq!(got, want, "byte {at}, bit {bit}");
+                }
+            }
         }
     }
 }

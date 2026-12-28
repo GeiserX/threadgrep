@@ -747,6 +747,7 @@ dependencies = [
  "regex-automata",
  "regex-syntax",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
