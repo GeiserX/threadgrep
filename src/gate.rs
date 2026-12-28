@@ -1140,6 +1140,13 @@ impl<'a> Gate<'a> {
     /// Nobody checked the conversation at its other end with them. It is asked after the last
     /// text was read, so a word came after the text if its link is not there yet. `None` when
     /// the links cannot be read, so each family can have a new one.
+    ///
+    /// Every record that says which thread runs which conversation, and that the start did not
+    /// know, counts as a new link, also when it or its thread is damaged. When the database or
+    /// such a record can no longer be read, that counts as a new link or as "cannot be checked",
+    /// and never as "nothing new". What was already lost at the start does not count again:
+    /// `settle()` has applied the rules to it. The answer depends only on these records, never on
+    /// what the request matched.
     pub fn newly_linked(&self) -> Option<HashSet<usize>> {
         #[cfg(test)]
         crate::engine::another_program_writes();
