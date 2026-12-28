@@ -271,6 +271,8 @@ Some parts of a database, such as its tool calls, are read only for conversation
 
 The same happens when the program runs out of open files while it checks a conversation. The conversation is then left out without a warning, and `threadgrep sources` can show nothing wrong. `show` answers that there is no such conversation, or that it may not be shown. This does not happen with the default settings and a limit of 256 open files or more. `ulimit -n` shows the limit of the shell that starts `serve`, and `ulimit -n 1024` raises it. A very high `search.threads` needs a higher limit.
 
+If the T3 Code database cannot be read at the very end of a request with an exclusion list, `--strict`, `--only-login` or `--hide-parents`, for example because another program has locked it, conversations can be missing from the answer without a warning. `show` can then say that there is no such conversation. Nothing hidden is shown.
+
 `serve` refuses every request, without a search, in these cases:
 
 - The list is missing, cannot be read, has a mistake or has no rule.
