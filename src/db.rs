@@ -215,6 +215,8 @@ fn read_file<T>(
     deadline: Option<Instant>,
     mut read: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
 ) -> Result<T, String> {
+    #[cfg(test)]
+    tests::a_reading_fails(path)?;
     let wal = uses_wal(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData => "is not a SQLite database".to_owned(),
         _ => format!("cannot be read: {}", e.kind()),
@@ -1342,7 +1344,10 @@ pub fn listen_to_many(
                     is_over.store(true, Ordering::Relaxed);
                 }
             }
-            Err(why) => ctx.warn(source, format!("the database {why}"), Some(path)),
+            Err(why) => {
+                ctx.mark_unread();
+                ctx.warn(source, format!("the database {why}"), Some(path));
+            }
         }
     }
     if plain.is_empty() || is_over.load(Ordering::Relaxed) || ctx.expired() {
@@ -1385,6 +1390,7 @@ pub fn listen_to_many(
         Ok(Some(plans)) => plans,
         Ok(None) => return false,
         Err(why) => {
+            ctx.mark_unread();
             ctx.warn(source, format!("the database {why}"), Some(path));
             return true;
         }
@@ -1463,6 +1469,7 @@ pub fn listen_to_many(
                             }
                             Err(why) => {
                                 ctx.pass_on_fd_flags();
+                                ctx.mark_unread();
                                 ctx.warn(source, format!("the database {why}"), Some(path));
                             }
                         }
@@ -1575,6 +1582,7 @@ pub fn listen_to_many(
                     Err(why) => {
                         ctx.pass_on_fd_flags();
                         had_error.store(true, Ordering::Relaxed);
+                        ctx.mark_unread();
                         ctx.warn(source, format!("the database {why}"), Some(path));
                     }
                 }
@@ -1645,6 +1653,7 @@ pub fn listen_to_many(
                             }
                             Err(why) => {
                                 ctx.pass_on_fd_flags();
+                                ctx.mark_unread();
                                 ctx.warn(source, format!("the database {why}"), Some(path));
                             }
                         }
@@ -2558,7 +2567,7 @@ pub(crate) fn when_a_link_is_followed(change: Option<Box<dyn FnMut()>>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::context::Env;
     use std::sync::Arc;
@@ -2577,6 +2586,34 @@ mod tests {
     pub(super) fn another_program_writes() {
         if let Some(write) = WRITE.take() {
             write();
+        }
+    }
+
+    /// For each database, how many readings by any thread are left before one that fails.
+    static FAILS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+    /// The reading of this database after `later` others fails once.
+    pub(crate) fn fail_once(path: &Path, later: usize) {
+        FAILS.lock().unwrap().insert(path.to_owned(), later);
+    }
+
+    /// Whether that reading is still to come. It does not fail any more then.
+    pub(crate) fn has_not_failed(path: &Path) -> bool {
+        FAILS.lock().unwrap().remove(path).is_some()
+    }
+
+    pub(super) fn a_reading_fails(path: &Path) -> Result<(), String> {
+        let mut fails = FAILS.lock().unwrap();
+        match fails.get_mut(path) {
+            Some(0) => {
+                fails.remove(path);
+                Err("failed for a test".to_owned())
+            }
+            Some(later) => {
+                *later -= 1;
+                Ok(())
+            }
+            None => Ok(()),
         }
     }
 

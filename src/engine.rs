@@ -1063,7 +1063,7 @@ impl Engine<'_> {
             }
         }
         let linked = gate.newly_linked();
-        let is_same = unread.is_empty() || gate.is_same(|i| second.wants(i));
+        let is_same = gate.is_same(|i| second.wants(i));
         if gate.was_fd_exhausted() {
             return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
         }
@@ -4870,10 +4870,14 @@ mod tests {
 
     /// Answers with a list of the word above, on this thread alone.
     fn ask_with_list(home: &Path, ask: &serde_json::Value) -> crate::protocol::Response {
+        ask_with_threads(1, home, ask)
+    }
+
+    fn ask_with_threads(threads: usize, home: &Path, ask: &serde_json::Value) -> crate::protocol::Response {
         let list = home.join("list.toml");
         std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
         let mut settings = Settings::default();
-        settings.search.threads = 1;
+        settings.search.threads = threads;
         settings.serve.exclude_file = list.display().to_string();
         let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
         let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
@@ -5001,6 +5005,53 @@ mod tests {
             is_broken_between(home.path().join(at), LAST_CHECK, if at == T3_AT { 3 } else { 2 });
             assert_eq!(found_and_told(&ask_with_list(home.path(), &search)), (wanted, false), "{broken}");
             assert!(WRITE.take().is_none());
+        }
+    }
+
+    /// Every reading before the last check fails once, also those of the threads that help.
+    #[test]
+    fn one_reading_that_fails_loses_no_conversation_without_a_word() {
+        const VISIBLE: [&str; 3] = ["one", "two", "z\u{fc}rich"];
+        let shapes = [
+            ("an index", "create table notes(thread_id text, body text); create index i on notes(thread_id);"),
+            ("no index", "create table notes(thread_id text, body text);"),
+            ("no type", "create table notes(thread_id, body text);"),
+        ];
+        for ((shape, notes), workers) in shapes.into_iter().flat_map(|shape| [(shape, 1), (shape, 4)]) {
+            let run = |later: Option<usize>| {
+                let home = tempfile::tempdir().unwrap();
+                let threads = VISIBLE.iter().chain(&["hidden"]).map(|id| [*id, "a lantern"]).collect::<Vec<_>>();
+                let db = t3(home.path(), ".t3", &threads);
+                db.execute_batch(notes).unwrap();
+                for [id, _] in &threads {
+                    let body = if *id == "hidden" { "Juniper Bay" } else { "wool" };
+                    db.execute("insert into notes values(?1, ?2)", [id, &body]).unwrap();
+                }
+                drop(db);
+                let path = home.path().join(T3_AT).canonicalize().unwrap();
+                if let Some(later) = later {
+                    let path = path.clone();
+                    WRITE.set(Some((FIRST_CHECK, Box::new(move || crate::db::tests::fail_once(&path, later)))));
+                }
+                let (mut found, is_told) =
+                    found_and_told(&ask_with_threads(workers, home.path(), &search_for("lantern")));
+                assert!(WRITE.take().is_none());
+                found.sort_unstable();
+                (found, is_told, crate::db::tests::has_not_failed(&path))
+            };
+            let all: Vec<String> = VISIBLE.iter().map(|id| format!("t3code:{id}")).collect();
+            assert_eq!(run(None), (all.clone(), false, false), "the control: {shape}, threads: {workers}");
+            let mut failed = 0;
+            loop {
+                let (found, is_told, is_over) = run(Some(failed));
+                assert!(is_told || found == all, "{shape}, threads: {workers}, reading {failed}: {found:?}");
+                assert!(!found.contains(&"t3code:hidden".to_owned()), "{shape}, threads: {workers}, reading {failed}");
+                if is_over {
+                    break;
+                }
+                failed += 1;
+            }
+            assert!(failed > 3, "the control: {shape}, threads: {workers}, only {failed} readings");
         }
     }
 

@@ -853,7 +853,7 @@ impl<'a> Gate<'a> {
         let retry_families: Mutex<HashSet<usize>> = Mutex::default();
         crate::handles::clear_fd_exhausted();
         let _ = self.quiet.take_fd_retry();
-        let told = self.told(&flat, &closed);
+        let told = self.told(families, &flat, &closed);
         let told_fd_hit = crate::handles::take_fd_retry() || self.quiet.take_fd_retry();
         if told_fd_hit {
             let mut rf = retry_families.lock().unwrap_or_else(|e| e.into_inner());
@@ -956,7 +956,12 @@ impl<'a> Gate<'a> {
     /// What the databases say about all the conversations in `work`, by job, where
     /// reading it at once is faster. It closes the families that it hides, and it
     /// stops when hardly any is left.
-    fn told(&self, work: &[(usize, usize, &str)], closed: &[Arc<AtomicBool>]) -> HashMap<usize, Ctx> {
+    fn told(
+        &self,
+        families: &[usize],
+        work: &[(usize, usize, &str)],
+        closed: &[Arc<AtomicBool>],
+    ) -> HashMap<usize, Ctx> {
         let mut jobs: HashMap<usize, HashMap<&str, Vec<usize>>> = HashMap::new();
         for (at, job, id) in work {
             jobs.entry(*job).or_default().entry(id).or_default().push(*at);
@@ -974,6 +979,9 @@ impl<'a> Gate<'a> {
             };
             let ids = owners.keys().map(|id| (*id).to_owned()).collect();
             let is_told = self.all[*source].adapter.hear_all(unit, &ids, &ctx, &left);
+            if ctx.was_unread() {
+                self.unread().extend(owners.values().flatten().map(|at| families[*at]));
+            }
             if ctx.fd_flags().1 {
                 self.quiet.absorb_fd_flags(&ctx);
             } else if is_told {
