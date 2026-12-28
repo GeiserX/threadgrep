@@ -245,8 +245,9 @@ impl Late {
         }
         let source = name.split_once(':').map_or(name, |(source, _)| source);
         let drives = self.drivers.contains(source);
-        // Without an answer, only what no such tool knew at the start is certain. When that
-        // could not be read either, one of them can have run anything that it can run.
+        // Without an answer, what no such tool knew at the start stays. One of them can have run
+        // it since then, and the answer says that this could not be read. When the start could
+        // not be read either, one of them can have run anything that it can run.
         if !self.is_known {
             let is_free = if early.is_known { !early.all.contains_key(name) } else { !self.driven.contains(source) };
             return !drives && is_free;
