@@ -3,7 +3,7 @@
 //! later migrations in <https://github.com/pingdotgg/t3code>.
 
 use super::{Adapter, Ask, Link, Unit};
-use crate::context::{Ctx, Env};
+use crate::context::{Ctx, Env, Lost};
 use crate::db;
 use crate::json;
 use crate::model::{Conversation, Message, Role};
@@ -101,16 +101,25 @@ impl Adapter for T3Code {
         &["claude", "codex", "gemini", "opencode"]
     }
 
-    fn state(&self, unit: &Unit, ids: &[&str], ctx: &Ctx) -> Option<(Vec<Conversation>, Vec<Link>)> {
+    fn state(&self, unit: &Unit, names: &HashSet<String>, ctx: &Ctx) -> Option<(Vec<Conversation>, Vec<Link>, Lost)> {
         let ask = |id: &str| Ask { subagents: true, id: Some(id.to_owned()), ..Ask::default() };
         let quiet = ctx.quiet(None);
-        let read = db::listen_and_read_many(ID, &unit.path, &OWNERS, ids, &quiet, |db, part| {
+        // Without a list it hears nothing, so it needs no ids.
+        let read = db::listen_and_read_many(ID, &unit.path, &OWNERS, &[], &quiet, |db, part| {
+            let all = part.one();
+            let linked = linked_on(db, &all)?;
+            #[cfg(test)]
+            crate::engine::the_second_reading_begins();
+            let outer = linked.iter().filter(|[inner, _]| names.contains(inner)).map(|[_, outer]| outer);
+            let ids = outer.chain(names).filter_map(|name| name.strip_prefix(ID)?.strip_prefix(':'));
+            // Also without any conversation, or a warning would tell that one was found.
+            let ids: Vec<&str> = ids.chain([""]).collect::<BTreeSet<_>>().into_iter().collect();
             let mut own = Vec::new();
-            for id in ids {
+            for id in &ids {
                 let Some(found) = threads_on(db, &ask(id), part)? else { return Ok(None) };
                 own.extend(found);
             }
-            let mut links = links_on(db, ids, &HashMap::new(), part)?;
+            let mut links = links_on(db, &ids, &HashMap::new(), part)?;
             // Like `links`: the turns count only where the thread runs a conversation.
             let runs = links.iter().filter(|l| !l.subagent && !l.deleted).filter_map(|l| l.outer.split_once(':'));
             let runs: Vec<String> = runs.map(|(_, id)| id.to_owned()).collect::<BTreeSet<_>>().into_iter().collect();
@@ -119,7 +128,7 @@ impl Adapter for T3Code {
             for link in &mut links {
                 link.not_typed = not_typed.get(&link.outer).cloned().unwrap_or_default();
             }
-            Ok(Some((own, links)))
+            Ok(Some((own, links, all.lost())))
         });
         ctx.absorb_fd_flags(&quiet);
         read.ok().flatten()
@@ -211,30 +220,7 @@ impl Adapter for T3Code {
     }
 
     fn linked(&self, unit: &Unit, ctx: &Ctx) -> Option<Vec<[String; 2]>> {
-        // The same join as in `links`, or an old link would look like a new one. A link whose
-        // thread is damaged counts too: it can be a new one.
-        let query = format!(
-            "select n.driver, {NATIVE_ID} native, coalesce(t.thread_id, n.thread_id) \
-             from {NATIVE} n left join {THREADS} t on t.thread_id = n.thread_id \
-             where typeof(n.thread_id) = 'text' and typeof(n.driver) = 'text' and typeof(native) = 'text'"
-        );
-        let read = db::read(&unit.path, ctx.deadline, |db| {
-            damage(db, None, ctx)?;
-            if !db::has_columns(db, &[(NATIVE, &["thread_id", "driver", "payload_json"]), (THREADS, &["thread_id"])])? {
-                return Ok(vec![]);
-            }
-            let mut out = Vec::new();
-            let mut stmt = db.prepare_cached(&query)?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                if let Some(source) = ours(&row.get::<_, String>(0)?) {
-                    let (native, thread): (String, String) = (row.get(1)?, row.get(2)?);
-                    out.push([format!("{source}:{native}"), format!("{ID}:{thread}")]);
-                }
-            }
-            Ok(out)
-        });
-        read.ok()
+        db::read(&unit.path, ctx.deadline, |db| linked_on(db, ctx)).ok()
     }
 
     fn damaged(&self, unit: &Unit, ctx: &Ctx) -> Vec<String> {
@@ -541,6 +527,30 @@ fn damage(db: &rusqlite::Connection, ids: Option<&[&str]>, ctx: &Ctx) -> rusqlit
             if is_first {
                 out.push(Damaged { table: NATIVE, row: row.get(0)?, is_skipped: true });
             }
+        }
+    }
+    Ok(out)
+}
+
+/// The names of both ends of every link. What a damaged row can be about is lost.
+fn linked_on(db: &rusqlite::Connection, ctx: &Ctx) -> rusqlite::Result<Vec<[String; 2]>> {
+    damage(db, None, ctx)?;
+    if !db::has_columns(db, &[(NATIVE, &["thread_id", "driver", "payload_json"]), (THREADS, &["thread_id"])])? {
+        return Ok(vec![]);
+    }
+    // The same join as in `links`, or an old link would look like a new one. A link whose
+    // thread is damaged counts too: it can be a new one.
+    let mut stmt = db.prepare_cached(&format!(
+        "select n.driver, {NATIVE_ID} native, coalesce(t.thread_id, n.thread_id) \
+         from {NATIVE} n left join {THREADS} t on t.thread_id = n.thread_id \
+         where typeof(n.thread_id) = 'text' and typeof(n.driver) = 'text' and typeof(native) = 'text'"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        if let Some(source) = ours(&row.get::<_, String>(0)?) {
+            let (native, thread): (String, String) = (row.get(1)?, row.get(2)?);
+            out.push([format!("{source}:{native}"), format!("{ID}:{thread}")]);
         }
     }
     Ok(out)

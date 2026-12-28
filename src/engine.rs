@@ -457,21 +457,8 @@ impl Engine<'_> {
         late.drivers = all.iter().map(|s| s.adapter.id().to_owned()).collect();
         for s in &all {
             for unit in s.units(quiet, &mut HashSet::new()) {
-                let part = quiet.one();
-                let linked = s.adapter.linked(&unit, &part);
-                quiet.absorb_fd_flags(&part);
-                let linked = linked?;
-                late.lost.add(part.lost());
-                let outer = linked.iter().filter(|[inner, _]| names.contains(inner)).map(|[_, outer]| outer);
-                // Also without any conversation, or a warning would tell that one was found.
-                let ids: HashSet<&str> = outer
-                    .chain(names)
-                    .filter_map(|name| name.split_once(':').filter(|(source, _)| *source == s.adapter.id()))
-                    .map(|(_, id)| id)
-                    .chain([""])
-                    .collect();
-                let ids: Vec<&str> = ids.into_iter().collect();
-                let (own, links) = s.adapter.state(&unit, &ids, quiet)?;
+                let (own, links, lost) = s.adapter.state(&unit, names, quiet)?;
+                late.lost.add(lost);
                 late.own.extend(own.into_iter().map(|c| ((c.key(), unit.path.clone()), c)));
                 for mut link in links.into_iter().filter(|l| !l.deleted) {
                     link.not_typed = sources::all_not_typed(late.links.get(&link.inner).into_iter().chain([&link]));
@@ -2268,7 +2255,7 @@ pub fn join_hosts_for<T>(mut all: Vec<T>, sort: crate::config::Sort, found: impl
 }
 
 #[cfg(test)]
-pub use tests::{another_program_writes, the_last_check_begins};
+pub use tests::{another_program_writes, the_last_check_begins, the_second_reading_begins};
 
 #[cfg(test)]
 mod tests {
@@ -2290,9 +2277,19 @@ mod tests {
     /// In place of the number of a reading: when everything was checked once, and nobody has
     /// asked yet what needs a last check. It does not depend on how often something is read.
     const BEGINS: usize = usize::MAX;
+    /// Between the two readings of the last look at T3 Code, which must be one moment.
+    const BETWEEN: usize = usize::MAX - 1;
 
     pub fn the_last_check_begins() {
-        if let Some((_, write)) = WRITE.with_borrow_mut(|write| write.take_if(|(reading, _)| *reading == BEGINS)) {
+        begins(BEGINS);
+    }
+
+    pub fn the_second_reading_begins() {
+        begins(BETWEEN);
+    }
+
+    fn begins(moment: usize) {
+        if let Some((_, write)) = WRITE.with_borrow_mut(|write| write.take_if(|(reading, _)| *reading == moment)) {
             write();
         }
     }
@@ -2340,7 +2337,7 @@ mod tests {
     /// Does once what a test wants before the last check, or before one of its readings.
     pub fn another_program_writes() {
         let now = WRITE.with_borrow_mut(|write| match write {
-            Some((BEGINS, _)) => None,
+            Some((BETWEEN.., _)) => None,
             Some((0, _)) => write.take(),
             Some((later, _)) => {
                 *later -= 1;
@@ -2871,6 +2868,110 @@ mod tests {
             let ask = json!({"queries": ["lantern"], "sources": ["claude"]});
             assert_eq!(names(&plain(home, rule, ask, Box::new(write))).len(), usize::from(shows));
         }
+    }
+
+    const THREADS: &str = "orchestration_v2_projection_threads";
+    const LINKS: &str = "orchestration_v2_projection_provider_threads";
+    type Rule = fn(&mut Settings);
+    /// Each rule that asks T3 Code once more, and how it is called.
+    const LATE_RULES: [(&str, Rule); 3] = [
+        ("archive", |s| s.serve.archive = false),
+        ("subagents", |s| s.serve.subagents = false),
+        ("hidden", |s| s.serve.hidden = false),
+    ];
+
+    fn serve_with(home: &Path, set: Rule, ask: serde_json::Value) -> crate::protocol::Response {
+        let mut settings = Settings::default();
+        settings.search.threads = 1;
+        set(&mut settings);
+        let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+        let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+        let mut ask = ask;
+        ask["version"] = json!(1);
+        crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env)
+    }
+
+    /// The last look reads the links and what they lead to. A thread that is archived before it
+    /// must not be missed because its row, or that of its link, gets damaged between the two. And
+    /// what happens after that moment counts from the next request on.
+    #[test]
+    fn the_last_look_at_t3_code_sees_one_moment() {
+        in_wal_mode(|| {
+            let subagent = json!({"lineage": {"relationshipToParent": "subagent"}});
+            let archive = format!("update {THREADS} set archived_at = '2030-01-02';");
+            let hides = [archive.clone(), format!("update {THREADS} set payload_json = '{subagent}';")];
+            let damages = [
+                format!("update {THREADS} set payload_json = '{{bad';"),
+                format!("update {LINKS} set payload_json = '{{bad';"),
+                format!("update {LINKS} set payload_json = null;"),
+                format!("update {LINKS} set driver = cast(driver as blob);"),
+                format!("update {LINKS} set thread_id = cast(thread_id as blob);"),
+            ];
+            let native = |id: serde_json::Value| {
+                let link = json!({"nativeThreadRef": {"nativeId": id}});
+                format!("update {LINKS} set payload_json = '{link}';")
+            };
+            let moved = format!(
+                "insert into {THREADS} values('next', 'p', 'cart', null, null, '{{}}');
+                 update {LINKS} set thread_id = 'next';"
+            );
+            // What T3 Code writes in normal use, and whether the conversation still has a link then.
+            let normal = [
+                (native(json!("another")), false),
+                (native(json!(null)), false),
+                (format!("update {THREADS} set deleted_at = '2030-01-02';"), false),
+                (moved.clone(), true),
+            ];
+            let mut wrong = Vec::new();
+            for ((rule, set), hide) in LATE_RULES.into_iter().zip(&hides) {
+                let none = String::new();
+                let mut cases = vec![(none.clone(), none.clone(), true)];
+                cases.extend([(hide.clone(), none.clone(), false), (none.clone(), hide.clone(), true)]);
+                cases.push((format!("{moved}{hide}"), none.clone(), false));
+                for damage in &damages {
+                    cases.extend([
+                        (hide.clone(), damage.clone(), false),
+                        (damage.clone(), none.clone(), false),
+                        (format!("{hide}{damage}"), none.clone(), false),
+                        (none.clone(), format!("{hide}{damage}"), true),
+                    ]);
+                }
+                for (write, has_link) in &normal {
+                    // Without its link, nobody knows whether a person used it.
+                    cases.push((write.clone(), none.clone(), *has_link || rule != "subagents"));
+                    cases.push((none.clone(), write.clone(), true));
+                }
+                for ((before, between, is_visible), is_show) in
+                    cases.into_iter().flat_map(|case| [(case.clone(), false), (case, true)])
+                {
+                    let home = tempfile::tempdir().unwrap();
+                    let home = home.path();
+                    let db = t3(home, ".t3", &[["root", "a lantern"]]);
+                    session(home, ".claude/projects/p", SESSION, "a lantern");
+                    let (first, second) = (before.clone(), between.clone());
+                    let write = move || {
+                        db.execute_batch(&first).unwrap();
+                        let write = move || db.execute_batch(&second).unwrap();
+                        WRITE.set(Some((BETWEEN, Box::new(write))));
+                    };
+                    WRITE.set(Some((1, Box::new(write))));
+                    let name = format!("claude:{SESSION}");
+                    let ask = if is_show {
+                        json!({"show": {"ref": name}})
+                    } else {
+                        json!({"search": {"queries": ["lantern"], "sources": ["claude"]}})
+                    };
+                    let said = serve_with(home, set, ask);
+                    assert!(WRITE.take().is_none(), "there was no last look: {said:?}");
+                    let is_shown =
+                        said.show.is_some() || said.search.is_some_and(|s| names(&s).contains(&name.as_str()));
+                    if is_shown != is_visible {
+                        wrong.push(format!("{rule}, show: {is_show}, before: {before} between: {between} {is_shown}"));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        });
     }
 
     /// A hidden thread can take over a conversation in the same moment in which its own row or the

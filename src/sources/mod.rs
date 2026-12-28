@@ -2,7 +2,7 @@
 //! [`Conversation`]s. `docs/adding-a-source.md` explains how to write one.
 
 use crate::config::Settings;
-use crate::context::{Ctx, Env};
+use crate::context::{Ctx, Env, Lost};
 use crate::exclude::Spot;
 use crate::glob;
 use crate::index::{self, Picked};
@@ -199,10 +199,16 @@ pub trait Adapter: Send + Sync {
         &[]
     }
 
-    /// The records of these conversations without a text, and the links from them, all from one
-    /// moment. It reads nothing else that belongs to them: damage there would show in the answer
+    /// The records of these conversations (`source:id`) and of those that run them, without a
+    /// text, the links from them, and what every damaged record can be about. All is from one
+    /// moment. It loses nothing else that belongs to them: damage there would show in the answer
     /// that one of them matched. `None` when something could not be read.
-    fn state(&self, _unit: &Unit, _ids: &[&str], _ctx: &Ctx) -> Option<(Vec<Conversation>, Vec<Link>)> {
+    fn state(
+        &self,
+        _unit: &Unit,
+        _names: &HashSet<String>,
+        _ctx: &Ctx,
+    ) -> Option<(Vec<Conversation>, Vec<Link>, Lost)> {
         None
     }
 
@@ -1459,7 +1465,6 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
 pub mod testing {
     //! Helpers for adapter tests.
     use super::*;
-    use crate::context::Lost;
     use crate::exclude::Exclusions;
     use std::sync::Arc;
 
@@ -1734,7 +1739,7 @@ pub mod testing {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
-            let code = text.split("#[cfg(test)]").next().unwrap();
+            let code = text.split("\n#[cfg(test)]").next().unwrap();
             let count: usize = ["fs::read", "read_dir(", "File::open", "read_to_string("]
                 .iter()
                 .map(|call| code.matches(call).count())
