@@ -34,7 +34,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - When the database of OpenCode was a link, `show` said that two conversations have the same name although there was only one.
 - `threadgrep sources` did not name a folder in the place of a database, or links of T3 Code that cannot be read, although the warning of `serve` says that it does.
 - A conversation that is hidden only because of a row in the T3 Code database could be returned when that row was damaged. This was so with `--no-archive`, `--no-subagents` and `--no-hidden`, and for the parent of a subagent with an exclusion list or `--hide-parents`. Now `serve` hides every conversation that the row can be about, and warns. `threadgrep sources` names the row.
-- With `--no-archive`, `--no-subagents`, `--no-hidden` or `--only-under`, `show` could return a conversation without a warning when the time limit passed during its last check. Now it ends with an error.
 - With restrictions, sessions of OpenCode were left out when a broken database of another tool was in the same folder.
 - With restrictions, a thread of Zed could be left out of one answer while another program changed the link to the sidebar database.
 
