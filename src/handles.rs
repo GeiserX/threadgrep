@@ -28,8 +28,8 @@ pub const TOO_MANY_OPEN_FILES: &str = "too many files are open to check safely; 
 /// may have only 256 files open on a Mac.
 const ENOUGH: usize = 8;
 
-/// Direct `fstat` scan bound used when `/dev/fd` cannot be opened or the soft
-/// `RLIMIT_NOFILE` is small. Uses zero free file descriptors.
+/// Direct `fstat` scan bound used when the soft `RLIMIT_NOFILE` is small. Uses zero free
+/// file descriptors.
 const DIRECT_SCAN_CAP: i32 = 4096;
 
 thread_local! {
@@ -189,10 +189,10 @@ impl Waiting {
 /// handle, whose close drops the locks.
 fn open_files(own: &HashSet<i32>) -> Result<HashSet<Key>> {
     let mut out = HashSet::new();
-    let soft = soft_nofile().unwrap_or(DIRECT_SCAN_CAP as u64);
     // When the soft limit is small, scan descriptor numbers directly with `fstat`:
     // this needs zero free file descriptors and works even when `EMFILE` is active.
-    if soft <= DIRECT_SCAN_CAP as u64 {
+    // Nothing here lowers the limit, so no file that SQLite opened has a number above it.
+    if let Some(soft) = soft_nofile().filter(|soft| *soft <= DIRECT_SCAN_CAP as u64) {
         for number in 0..(soft as i32) {
             if own.contains(&number) {
                 continue;
@@ -206,40 +206,23 @@ fn open_files(own: &HashSet<i32>) -> Result<HashSet<Key>> {
         }
         return Ok(out);
     }
-    match std::fs::read_dir("/dev/fd") {
-        Ok(entries) => {
-            for entry in entries {
-                let number = entry?.file_name().to_str().and_then(|n| n.parse().ok()).ok_or(ErrorKind::InvalidData)?;
-                if own.contains(&number) {
-                    continue;
-                }
-                // The type of the device number is another one on a Mac.
-                #[allow(clippy::unnecessary_cast)]
-                match nix::sys::stat::fstat(number) {
-                    Ok(stat) => _ = out.insert((stat.st_dev as u64, stat.st_ino)),
-                    // Another thread has just closed it.
-                    Err(Errno::EBADF) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            Ok(out)
+    // When the system refuses the list, nobody knows which files are open: with this limit, their
+    // numbers can be above every bound. The error leaves all handles as they are.
+    for entry in std::fs::read_dir("/dev/fd")? {
+        let number = entry?.file_name().to_str().and_then(|n| n.parse().ok()).ok_or(ErrorKind::InvalidData)?;
+        if own.contains(&number) {
+            continue;
         }
-        Err(e) if is_fd_exhausted_io(&e) => {
-            for number in 0..DIRECT_SCAN_CAP {
-                if own.contains(&number) {
-                    continue;
-                }
-                #[allow(clippy::unnecessary_cast)]
-                match nix::sys::stat::fstat(number) {
-                    Ok(stat) => _ = out.insert((stat.st_dev as u64, stat.st_ino)),
-                    Err(Errno::EBADF) => {}
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            Ok(out)
+        // The type of the device number is another one on a Mac.
+        #[allow(clippy::unnecessary_cast)]
+        match nix::sys::stat::fstat(number) {
+            Ok(stat) => _ = out.insert((stat.st_dev as u64, stat.st_ino)),
+            // Another thread has just closed it.
+            Err(Errno::EBADF) => {}
+            Err(e) => return Err(e.into()),
         }
-        Err(e) => Err(e),
     }
+    Ok(out)
 }
 
 static WAITING: LazyLock<Mutex<Waiting>> = LazyLock::new(Mutex::default);
@@ -775,6 +758,37 @@ mod tests {
         }
         assert!(!is_lost, "the lock was lost after {looks} looks");
         drop(db);
+    }
+
+    /// With a high limit, the numbers of the open files are not known when the system refuses
+    /// to list them. The database can then be behind those that were looked at.
+    #[test]
+    fn a_list_of_open_files_that_is_not_whole_costs_no_lock() {
+        const NAME: &str = "handles::tests::a_list_of_open_files_that_is_not_whole_costs_no_lock";
+        if std::env::var_os("THREADGREP_MANY_FILES").is_none() {
+            let mut program = Command::new(std::env::current_exe().unwrap());
+            let run =
+                program.args(["--exact", NAME, "--nocapture"]).env("THREADGREP_MANY_FILES", "1").output().unwrap();
+            assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+            return;
+        }
+        let limit = DIRECT_SCAN_CAP as u64 + 200;
+        let (_, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+        nix::sys::resource::setrlimit(Resource::RLIMIT_NOFILE, limit, hard).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.sqlite");
+        make(&path, "delete");
+        let mut other = Other::new(&path);
+        let many: Vec<File> = (0..DIRECT_SCAN_CAP).map(|_| File::open("/dev/null").unwrap()).collect();
+        let db = reading(&path);
+        look_at(&path);
+        assert!(!other.may_write(), "the control: somebody reads");
+        let rest: Vec<File> = std::iter::from_fn(|| File::open("/dev/null").ok()).collect();
+        assert!(std::fs::read_dir("/dev/fd").is_err(), "the control: the system refuses the list");
+        drain_waiting();
+        drop(rest);
+        assert!(!other.may_write(), "the lock is lost");
+        drop((db, many));
     }
 
     /// Only what SQLite has open stays, however many files are read.
