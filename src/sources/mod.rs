@@ -944,6 +944,17 @@ impl Configured {
         let left = |rel: &str| -> Vec<Vec<usize>> {
             globs.iter().chain(&self.exclude).map(|pattern| glob::left(pattern, rel)).collect()
         };
+        let is_excluded = |rel: &str| {
+            let unpacked = plain(Path::new(rel));
+            let names = [Some(rel), unpacked.to_str()];
+            self.exclude.iter().any(|p| names.iter().flatten().any(|name| glob::matches(p, name)))
+        };
+        // The same for what the walk finds and for what it misses at the end.
+        let is_database = |rel: &str| {
+            self.adapter.has_database_beside_files()
+                && (rel.ends_with(".db") || rel.ends_with(".sqlite"))
+                && globs.iter().any(|p| glob::matches(p, rel))
+        };
         let mut folders = HashSet::from([(top.clone(), left(""))]);
         let mut databases = HashSet::new();
         let mut todo = vec![(top.clone(), String::new())];
@@ -973,9 +984,7 @@ impl Configured {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 let rel = if below.is_empty() { name.into_owned() } else { format!("{below}/{name}") };
-                let unpacked = plain(Path::new(&rel));
-                let names = [Some(rel.as_str()), unpacked.to_str()];
-                if self.exclude.iter().any(|p| names.iter().flatten().any(|name| glob::matches(p, name))) {
+                if is_excluded(&rel) {
                     continue;
                 }
                 let is_file = globs.iter().any(|p| glob::matches(p, &rel));
@@ -994,9 +1003,7 @@ impl Configured {
                     ctx.follow(link, real);
                     Ok(path.metadata()?.file_type())
                 });
-                let is_database = is_file
-                    && self.adapter.has_database_beside_files()
-                    && (rel.ends_with(".db") || rel.ends_with(".sqlite"));
+                let is_database = is_database(&rel);
                 if is_database {
                     ctx.saw(&entry.path());
                     databases.insert(entry.path());
@@ -1047,7 +1054,9 @@ impl Configured {
         // What was there a moment ago in the same request cannot be read now.
         let rel = |path: &Path| path.strip_prefix(&top).ok().map(|rel| rel.to_string_lossy().into_owned());
         for path in ctx.seen_below(&top).into_iter().filter(|path| !databases.contains(path)) {
-            if rel(&path).is_some_and(|rel| globs.iter().any(|p| glob::matches(p, &rel))) {
+            // An excluded folder counts for all that is in it.
+            let is_left_out = |rel: &str| Path::new(rel).ancestors().any(|p| p.to_str().is_some_and(&is_excluded));
+            if rel(&path).is_some_and(|rel| is_database(&rel) && !is_left_out(&rel)) {
                 self.lose_database(&path, ctx);
             }
         }
