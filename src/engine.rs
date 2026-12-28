@@ -3040,14 +3040,16 @@ mod tests {
     fn a_lock_does_not_hold_up_the_answer_past_the_time_limit() {
         let asks = [json!({"search": {"queries": ["lantern"]}}), json!({"show": {"ref": format!("claude:{SESSION}")}})];
         let run = |is_guarded: bool, ask: &serde_json::Value| {
-            for reading in 0.. {
+            // The answer to a request with this time limit, how long it took, and how many of
+            // these readings it did not come to.
+            let answer = |seconds, reading, is_locked: bool| {
                 let home = tempfile::tempdir().unwrap();
                 let home = home.path();
                 let db = t3(home, ".t3", &[["root", "a lantern"]]);
                 session(home, ".claude/projects/p", SESSION, "a lantern");
                 let mut settings = Settings::default();
                 settings.search.threads = 1;
-                settings.serve.max_seconds = 1;
+                settings.serve.max_seconds = seconds;
                 settings.serve.archive = false;
                 if is_guarded {
                     let list = home.join("list.toml");
@@ -3058,24 +3060,35 @@ mod tests {
                 let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
                 let mut ask = ask.clone();
                 ask["version"] = json!(1);
-                let (keep, lock) = std::sync::mpsc::channel();
+                let (keep, _lock) = std::sync::mpsc::channel();
                 let write = move || {
-                    db.execute_batch("begin exclusive").unwrap();
+                    if is_locked {
+                        db.execute_batch("begin exclusive").unwrap();
+                    }
                     keep.send(db).unwrap();
                 };
                 WRITE.set(Some((reading, Box::new(write))));
                 let start = std::time::Instant::now();
                 let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
-                if WRITE.take().is_some() {
-                    assert!(reading > 0, "{ask}, {is_guarded}: there was no last look");
-                    break;
-                }
-                let took = start.elapsed();
+                (answer, start.elapsed(), WRITE.take().map(|(left, _)| left))
+            };
+            const MANY: usize = 1000;
+            let readings = MANY - answer(600, MANY, false).2.unwrap();
+            assert!(readings > 0, "{ask}, {is_guarded}: there was no last look");
+            for reading in 0..readings {
+                // On a busy computer, the second can be over before this reading.
+                let mut tries = (0..20).map(|_| answer(1, reading, true));
+                let (answer, took, _) = tries
+                    .find(|(answer, took, left)| {
+                        let is_late = took.as_secs() >= 1;
+                        assert!(left.is_none() || is_late, "{ask}, {is_guarded}, {reading}: not read: {answer:?}");
+                        left.is_none()
+                    })
+                    .unwrap_or_else(|| panic!("{ask}, {is_guarded}, {reading}: the second was always over before"));
                 assert!(took < std::time::Duration::from_secs(3), "{ask}, {is_guarded}, {reading}: {took:?}");
                 let is_told = answer.search.as_ref().is_some_and(|s| s.searched.incomplete)
                     || answer.error.as_ref().is_some_and(|e| e.message == LATE || e.message == NOT_FOR_YOU);
                 assert!(is_told, "{ask}, {is_guarded}, {reading}: {answer:?}");
-                drop(lock);
             }
         };
         std::thread::scope(|scope| {
