@@ -383,6 +383,9 @@ mod tests {
                     scope.spawn(|| {
                         while !is_over.load(Ordering::Relaxed) {
                             look_at(path);
+                            if waiting().others.len() >= 16 {
+                                is_over.store(true, Ordering::Relaxed);
+                            }
                         }
                     });
                 }
