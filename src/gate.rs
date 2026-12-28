@@ -1164,7 +1164,8 @@ impl<'a> Gate<'a> {
             sources::read_family(&**adapter, unit, ids, &ask, &ctx, &mut keep, &mut links_out);
             (ctx, found, links_out)
         };
-        let mut got = read(Some(self.spare.clone()));
+        // With one thread in the settings nobody can help, so it hears each line in order.
+        let mut got = read((self.threads > 1).then(|| self.spare.clone()));
         if got.0.is_in_doubt() {
             drop(got);
             got = read(None);
@@ -1595,8 +1596,8 @@ mod tests {
         }
     }
 
-    /// Only a file that several threads listen to can need a second reading. In every other one
-    /// each line is heard after the lines before it.
+    /// Only a file that several threads can listen to can need a second reading. In every other
+    /// one, and with one thread in the settings, each line is heard after the lines before it.
     #[test]
     fn a_text_that_nobody_can_read_needs_a_second_reading_only_in_a_long_file() {
         let deep = progress(&format!("hello %{}3Athere", "25".repeat(80)));
@@ -1608,7 +1609,10 @@ mod tests {
             ("long", format!("{wool}{deep}"), 0, 2),
             ("long, after the word", format!("{word}{wool}{deep}"), 1, 2),
         ] {
-            assert_eq!(talk(&[("long", text)], 3, |_| ()), (clear, times), "{what}");
+            for (threads, times) in [(1, 1), (3, times)] {
+                let got = talk(&[("long", text.clone())], threads, |_| ());
+                assert_eq!(got, (clear, times), "{what}, {threads} threads");
+            }
         }
     }
 
