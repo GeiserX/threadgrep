@@ -449,7 +449,16 @@ fn many_databases_need_few_open_files() {
         ));
         let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
         let ask = r#"{"version": 1, "search": {"queries": ["lantern"], "limit": 100}}"#;
-        let answer = with_open_files(48, &home, &["--exclude-file", &list], ask).unwrap();
-        assert_eq!(answer["search"]["conversations"].as_array().map(Vec::len), Some(100), "{mode}: {answer:#}");
+        let missing = || {
+            let mut answer = with_open_files(48, &home, &["--exclude-file", &list], ask).unwrap();
+            let found = answer["search"]["conversations"].take();
+            let found = found.as_array().unwrap_or_else(|| panic!("{mode}: {answer:#}"));
+            let is_there = |name: &String| found.iter().any(|c| c["ref"] == name.as_str());
+            let missing: Vec<_> = (0..100).map(|i| format!("my:c{i}")).filter(|name| !is_there(name)).collect();
+            (missing, answer)
+        };
+        let (names, answer) = missing();
+        // The second answer tells whether the database is to blame or only the moment.
+        assert!(names.is_empty(), "{mode}: {names:?} missing in {answer:#}\nand when asked again: {:?}", missing());
     }
 }

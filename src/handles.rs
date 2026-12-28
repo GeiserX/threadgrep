@@ -383,6 +383,9 @@ mod tests {
                     scope.spawn(|| {
                         while !is_over.load(Ordering::Relaxed) {
                             look_at(path);
+                            if waiting().others.len() >= 16 {
+                                is_over.store(true, Ordering::Relaxed);
+                            }
                         }
                     });
                 }
@@ -391,6 +394,8 @@ mod tests {
                 }
             });
             assert_eq!(lost, 0, "the lock was lost");
+            // The others can be done before the first look above. A lost lock does not come back.
+            assert!(!other.may_write(), "the lock was lost");
             drop(db);
         });
     }

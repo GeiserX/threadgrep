@@ -1,6 +1,6 @@
 //! What a search run shares: where it may look, how long, and what went wrong.
 
-use crate::exclude::{Exclusions, Heard, Spot};
+use crate::exclude::{self, Exclusions, Heard, Spare, Spot};
 use crate::lines::Guard;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -175,6 +175,13 @@ pub struct Ctx {
     outer: Option<Arc<AtomicBool>>,
     /// Per-request cache for database unindexed table scans.
     pub db_cache: Option<Arc<crate::db::RequestCache>>,
+    /// The threads that may help to listen to a long file.
+    pub spare: Option<Arc<Spare>>,
+    /// Other threads can listen to the present file now, so its lines are not heard in order.
+    is_shared: AtomicBool,
+    /// A text had too many levels of escapes at such a moment. That ends this reading and
+    /// nothing else: see [`Ctx::is_in_doubt`].
+    in_doubt: AtomicBool,
     notes: Mutex<Notes>,
 }
 
@@ -197,6 +204,9 @@ impl Ctx {
             cancel: None,
             outer: None,
             db_cache: None,
+            spare: None,
+            is_shared: AtomicBool::new(false),
+            in_doubt: AtomicBool::new(false),
             notes: Mutex::default(),
         }
     }
@@ -220,6 +230,9 @@ impl Ctx {
             cancel: self.cancel.clone(),
             outer: self.outer.clone(),
             db_cache: self.db_cache.clone(),
+            spare: None,
+            is_shared: AtomicBool::new(false),
+            in_doubt: AtomicBool::new(false),
             notes: Mutex::default(),
         }
     }
@@ -347,9 +360,10 @@ impl Ctx {
         std::mem::take(&mut self.notes().named)
     }
 
-    /// True when the family being checked is already known to be hidden.
+    /// True when the family being checked is already known to be hidden, or when only another
+    /// reading can tell.
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.iter().chain(&self.outer).any(|c| c.load(Ordering::Relaxed))
+        self.is_in_doubt() || self.cancel.iter().chain(&self.outer).any(|c| c.load(Ordering::Relaxed))
     }
 
     /// Takes a record as it was stored, before anything is left out of it. It
@@ -361,13 +375,64 @@ impl Ctx {
         if let Some(list) = &self.list {
             let mut notes = self.notes();
             let heard = list.listen(record, spot, &notes.heard);
-            notes.heard.add(heard);
-            if let Some(cancel) = &self.cancel
-                && list.hides_anywhere(&notes.heard)
-            {
-                cancel.store(true, Ordering::Relaxed);
-            }
+            self.add(list, &mut notes, heard);
         }
+    }
+
+    fn add(&self, list: &Exclusions, notes: &mut Notes, mut heard: Heard) {
+        // Lines from before this record can still wait for a thread. The words in it count.
+        if heard.is_unclear() && self.is_shared.load(Ordering::Relaxed) {
+            self.in_doubt.store(true, Ordering::Relaxed);
+            heard = heard.hits();
+        }
+        notes.heard.add(heard);
+        if let Some(cancel) = &self.cancel
+            && list.hides_anywhere(&notes.heard)
+        {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Runs `read`, which passes on the lines of a file of this size. Other threads listen to
+    /// a long one, when there are some to spare.
+    pub fn hear_lines<T>(&self, size: u64, read: impl FnOnce(&mut dyn FnMut(u64, &str)) -> T) -> T {
+        match (&self.list, &self.spare) {
+            (Some(list), Some(spare)) if size >= exclude::LONG as u64 => {
+                let add = |heard: Heard| self.add(list, &mut self.notes(), heard);
+                self.is_shared.store(true, Ordering::Relaxed);
+                let out = list.listen_beside(spare, &add, read);
+                self.is_shared.store(false, Ordering::Relaxed);
+                out
+            }
+            _ => read(&mut |number, line| self.hear(line, Spot::Line(number))),
+        }
+    }
+
+    /// Only one thread can tell what this file says, from its first line to its last. Of this
+    /// reading, only the words count that it found: see [`Ctx::hits`].
+    ///
+    /// A rule that has its word is not looked for again, and what nobody looks for cannot be
+    /// unclear. One thread knows the words of all lines before a record. With several, some of
+    /// them are not known yet, so more rules look, and never fewer: a word that is found is
+    /// found with one thread too, but a text can be unclear only here.
+    pub fn is_in_doubt(&self) -> bool {
+        self.in_doubt.load(Ordering::Relaxed)
+    }
+
+    /// The words that this reading found, in the file and by the id of a conversation. Only
+    /// one thread hears the latter, so a text that is unclear there stays so.
+    pub fn hits(&self) -> (Heard, HashMap<String, Heard>) {
+        let notes = self.notes();
+        (notes.heard.hits(), notes.heard_by_id.clone())
+    }
+
+    /// Adds the words of an earlier reading, because a file can have changed since. Only
+    /// after this reading: a rule that has its word is not looked for again, and then a text
+    /// that nobody can read would count for nothing.
+    pub fn add_hits(&self, (heard, by_id): (Heard, HashMap<String, Heard>)) {
+        let mut notes = self.notes();
+        notes.heard.add(heard);
+        by_id.into_iter().for_each(|(id, h)| notes.heard_by_id.entry(id).or_default().add(h));
     }
 
     /// This file was read to its end, and all of it was passed on.

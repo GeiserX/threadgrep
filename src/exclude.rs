@@ -19,10 +19,12 @@ use regex_automata::{Input, MatchKind, PatternID, PatternSet};
 use regex_syntax::hir::{Hir, HirKind, Look, Repetition};
 use serde::Deserialize;
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{ErrorKind, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex};
 use unicode_normalization::UnicodeNormalization;
 
@@ -114,6 +116,56 @@ const FOLDER_FIELDS: [&str; 17] = [
     "worktree_path",
 ];
 
+/// Below this size, other threads cost more than they save.
+pub const LONG: usize = 4 << 20;
+/// More threads than this wait for the one that reads.
+const HELPERS: usize = 4;
+/// So much text goes to another thread at once.
+const PART: usize = 1 << 20;
+
+/// The threads of one request that have nothing to do. All its checks share them, so that
+/// several long files do not start more threads than the settings allow.
+pub struct Spare(AtomicIsize);
+
+/// One thread, until it is dropped.
+pub struct Helper<'a>(&'a Spare);
+
+impl Spare {
+    pub fn new(threads: usize) -> Self {
+        Self(AtomicIsize::new(threads as isize))
+    }
+
+    /// For a thread that works in any case. It is taken before that thread starts, so that no
+    /// helper gets its place. A thread takes one only once.
+    pub fn work(&self) -> Helper<'_> {
+        let left = self.0.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(left > 0, "more threads work than the settings allow");
+        Helper(self)
+    }
+
+    /// For one more thread, when there is one to spare.
+    fn take(&self) -> Option<Helper<'_>> {
+        let left = self.0.fetch_sub(1, Ordering::Relaxed);
+        let own = Helper(self);
+        (left > 0).then_some(own)
+    }
+
+    fn is_there(&self) -> bool {
+        self.0.load(Ordering::Relaxed) > 0
+    }
+
+    #[cfg(test)]
+    pub fn left(&self) -> isize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Helper<'_> {
+    fn drop(&mut self) {
+        self.0.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Place {
     Line(u64),
@@ -176,6 +228,15 @@ impl Heard {
     pub fn as_whole(self) -> Self {
         let parts = self.parts.into_iter().map(|(rule, _, text, _)| (rule, Place::About, text, false)).collect();
         Self { parts, titles: BTreeSet::new(), ..self }
+    }
+
+    pub fn is_unclear(&self) -> bool {
+        self.is_unclear
+    }
+
+    /// Only the words that were found.
+    pub fn hits(&self) -> Self {
+        Self { whole: self.whole.clone(), parts: self.parts.clone(), ..Self::default() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1151,6 +1212,80 @@ impl Exclusions {
         heard
     }
 
+    /// Runs `read`, which passes on each line of one long file with its number, while the
+    /// `spare` threads listen to these lines. `add` gets what they heard, and has all of it at
+    /// the end. A line is never divided, so a word cannot be lost between two parts.
+    ///
+    /// The thread that reads never waits: when the others have enough to do, it listens too.
+    /// So at most one part of [`PART`] bytes for each thread and two more are in memory.
+    pub fn listen_beside<T>(
+        &self,
+        spare: &Spare,
+        add: &(dyn Fn(Heard) + Sync),
+        read: impl FnOnce(&mut dyn FnMut(u64, &str)) -> T,
+    ) -> T {
+        type Part = (Vec<(u64, usize)>, String);
+        let listen = |(lines, text): &Part| {
+            let (mut heard, mut from) = (Heard::default(), 0);
+            for (number, end) in lines {
+                let new = self.listen(&text[from..*end], Spot::Line(*number), &heard);
+                heard.add(new);
+                from = *end;
+            }
+            if !heard.is_empty() {
+                add(heard);
+            }
+        };
+        let (send, parts) = mpsc::sync_channel::<Part>(1);
+        let parts = Mutex::new(parts);
+        let next = || parts.lock().unwrap_or_else(|e| e.into_inner()).recv().ok();
+        let helpers = &AtomicUsize::new(0);
+        let help = |_own: Helper| {
+            while let Some(part) = next() {
+                listen(&part);
+            }
+            helpers.fetch_sub(1, Ordering::Relaxed);
+        };
+        std::thread::scope(|scope| {
+            let pass_on = |part: Part| {
+                if helpers.load(Ordering::Relaxed) < HELPERS
+                    && let Some(own) = spare.take()
+                {
+                    helpers.fetch_add(1, Ordering::Relaxed);
+                    scope.spawn(move || help(own));
+                }
+                if let Err(TrySendError::Full(part) | TrySendError::Disconnected(part)) = send.try_send(part) {
+                    listen(&part);
+                }
+            };
+            let (mut lines, mut text) = (Vec::new(), String::new());
+            let out = read(&mut |number, line| {
+                if text.len() + line.len() > PART && !lines.is_empty() {
+                    pass_on((std::mem::take(&mut lines), std::mem::take(&mut text)));
+                }
+                // Without anybody to help, there is no reason to copy a line.
+                let is_alone = || lines.is_empty() && helpers.load(Ordering::Relaxed) == 0 && !spare.is_there();
+                if line.len() > PART || is_alone() {
+                    // It would need too much memory to let many long lines wait.
+                    let heard = self.listen(line, Spot::Line(number), &Heard::default());
+                    return if heard.is_empty() {
+                    } else {
+                        add(heard)
+                    };
+                }
+                text.push_str(line);
+                lines.push((number, text.len()));
+            });
+            listen(&(lines, text));
+            drop(send);
+            // The others can still be busy with the parts before it.
+            while let Some(part) = next() {
+                listen(&part);
+            }
+            out
+        })
+    }
+
     fn places(&self, folders: &[String]) -> Places {
         if folders.is_empty() { None } else { folders.iter().map(|f| self.place(f)).collect() }
     }
@@ -1228,6 +1363,11 @@ impl Exclusions {
     /// Removes what the rules hide. `titles` are titles from other records,
     /// and `files` is every path that leads to the file.
     pub fn apply(&self, c: &mut Conversation, titles: &[&str], files: &[PathBuf]) -> Left {
+        self.apply_with(&Spare::new(0), c, titles, files)
+    }
+
+    /// The same, with the help of these threads for a long conversation.
+    pub fn apply_with(&self, spare: &Spare, c: &mut Conversation, titles: &[&str], files: &[PathBuf]) -> Left {
         let places = self.places(c.sure_folders());
         if !self.folders.0.is_empty() && places.as_ref().is_none_or(|p| p.iter().any(|p| self.folders.may_have(p))) {
             return Left::Nothing;
@@ -1285,14 +1425,45 @@ impl Exclusions {
         let title = !names.iter().any(|t| hit(Hide::Messages, t));
         let folder = !folders().any(|t| hit(Hide::Messages, t));
         let before = c.messages.len();
-        let mut whole = false;
-        c.messages.retain(|m| {
-            let (all, any) = if whole { (true, true) } else { look(&m.text) };
-            whole |= all;
-            !any
+        let (whole, next) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let messages = &c.messages;
+        // The places of the messages that a rule hides.
+        let search = || {
+            let mut hidden = Vec::new();
+            while !whole.load(Ordering::Relaxed) {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                let Some(m) = messages.get(at) else { break };
+                let (all, any) = look(&m.text);
+                if all {
+                    whole.store(true, Ordering::Relaxed);
+                }
+                if any {
+                    hidden.push(at);
+                }
+            }
+            hidden
+        };
+        let is_long = messages.iter().map(|m| m.text.len()).sum::<usize>() >= LONG;
+        let helpers: Vec<Helper> = (0..HELPERS).map_while(|_| spare.take().filter(|_| is_long)).collect();
+        let hidden: HashSet<usize> = std::thread::scope(|scope| {
+            let search = &search;
+            let mut all = Vec::new();
+            for own in helpers {
+                all.push(scope.spawn(move || {
+                    let _own = own;
+                    search()
+                }));
+            }
+            let own = search();
+            let others = all.into_iter().flat_map(|one| one.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            others.chain(own).collect()
         });
-        if whole {
+        if whole.into_inner() {
             return Left::Nothing;
+        }
+        if !hidden.is_empty() {
+            let mut at = 0..;
+            c.messages.retain(|_| at.next().is_none_or(|at: usize| !hidden.contains(&at)));
         }
         if title && folder && c.messages.len() == before {
             return Left::All;
@@ -1325,6 +1496,119 @@ mod tests {
         c.add_folder(folder);
         c.messages = said.iter().enumerate().map(|(i, t)| Message::new(i, None, Role::User, *t)).collect();
         c
+    }
+
+    /// A word in every place where a long file could be divided, for one thread and for more.
+    #[test]
+    fn several_threads_hear_what_one_hears() {
+        let all = "[[terms]]\nwords = [\"Juniper Bay\"]\n[[terms]]\nwords = [\"lantern\"]\nhide = \"messages\"";
+        let list = list(all);
+        let wool = |len: usize| "wool ".repeat(len / 5 + 1)[..len].to_owned();
+        let with = |before: usize, word: &str| format!("{}{word} {}", wool(before), wool(300));
+        let none = || (0..40).map(|_| wool(PART / 7)).collect::<Vec<_>>();
+        let mut files = vec![none(), vec![], vec!["Juniper Bay".into()]];
+        for word in ["Juniper Bay", "a lantern"] {
+            // Around the border of the first part.
+            for before in [PART - 11, PART - 6, PART - 1, PART] {
+                files.push(vec![wool(before), word.into(), wool(PART)]);
+                files.push(vec![with(before, word)]);
+            }
+            for at in [0, 6, 7, 8, 39] {
+                let mut lines = none();
+                lines[at] = with(at, word);
+                files.push(lines);
+            }
+            let mut lines = none();
+            lines.push(with(3 * PART, word));
+            files.push(lines);
+        }
+        for (nr, lines) in files.iter().enumerate() {
+            let listen = |helpers| {
+                let heard = Mutex::new(Heard::default());
+                let read = |hear: &mut dyn FnMut(u64, &str)| {
+                    lines.iter().zip(1..).for_each(|(line, number)| hear(number, line));
+                    lines.len()
+                };
+                let count = list.listen_beside(&Spare::new(helpers), &|h| heard.lock().unwrap().add(h), read);
+                assert_eq!(count, lines.len());
+                heard.into_inner().unwrap()
+            };
+            let mut one = Heard::default();
+            for (line, number) in lines.iter().zip(1..) {
+                one.add(list.listen(line, Spot::Line(number), &one));
+            }
+            assert_eq!(one.is_empty(), nr < 2, "file {nr}");
+            for helpers in [0, 1, 2, HELPERS] {
+                assert_eq!(listen(helpers), one, "file {nr}, {helpers} threads");
+            }
+        }
+    }
+
+    /// The thread that reads must not wait for ever for threads that are gone.
+    #[test]
+    fn a_panic_of_a_listening_thread_ends_the_check() {
+        let list = list("[[terms]]\nwords = [\"Juniper Bay\"]");
+        let line = format!("Juniper Bay {}", "wool ".repeat(PART / 6));
+        let run = || {
+            list.listen_beside(&Spare::new(2), &|_| panic!("on purpose"), |hear| (1..20).for_each(|n| hear(n, &line)))
+        };
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err());
+        let run = || {
+            list.listen_beside(&Spare::new(2), &|_| (), |hear| {
+                (1..5).for_each(|n| hear(n, &line));
+                panic!("on purpose")
+            })
+        };
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err());
+    }
+
+    /// Three checks with three threads need no more, and the last one gets the others.
+    #[test]
+    fn long_files_share_the_threads_of_a_request() {
+        let list = list("[[terms]]\nwords = [\"Juniper Bay\"]\nhide = \"messages\"");
+        let line = format!("Juniper Bay {}", "wool ".repeat(PART / 6));
+        let spare = Spare::new(3);
+        let threads = || {
+            let all = Mutex::new(HashSet::new());
+            let add = |_| {
+                all.lock().unwrap().insert(std::thread::current().id());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            list.listen_beside(&spare, &add, |hear| (1..30).for_each(|n| hear(n, &line)));
+            all.into_inner().unwrap().len()
+        };
+        let first = spare.work();
+        let others = [spare.work(), spare.work()];
+        assert!(spare.take().is_none());
+        assert_eq!(threads(), 1);
+        drop(others);
+        assert_eq!(threads(), 3);
+        drop(first);
+        assert_eq!(spare.0.into_inner(), 3, "every thread was given back");
+    }
+
+    #[test]
+    fn several_threads_hide_what_one_hides() {
+        let wool = "wool ".repeat(4000);
+        let count = LONG / wool.len() + 2;
+        for (hide, expected) in [("messages", SOME), ("conversation", Left::Nothing)] {
+            let list = list(&format!("[[terms]]\nwords = [\"Juniper Bay\"]\nhide = \"{hide}\""));
+            for places in [vec![], vec![0], vec![count - 1], vec![1, 2, count / 2]] {
+                let mut said = vec![wool.as_str(); count];
+                places.iter().for_each(|at| said[*at] = "it is for Juniper Bay");
+                let run = |threads| {
+                    let mut c = talk("/w", &said);
+                    let left = list.apply_with(&Spare::new(threads), &mut c, &[], &["/s/1".into()]);
+                    (left, c.messages.iter().map(|m| m.key.clone()).collect::<Vec<_>>())
+                };
+                let one = run(0);
+                assert_eq!(one.0, if places.is_empty() { Left::All } else { expected }, "{hide} {places:?}");
+                if one.0 != Left::Nothing {
+                    assert_eq!(one.1.len(), count - places.len(), "{hide} {places:?}");
+                }
+                assert_eq!(run(4), one, "{hide} {places:?}");
+            }
+        }
     }
 
     fn left(rules: &str, c: &Conversation) -> Left {

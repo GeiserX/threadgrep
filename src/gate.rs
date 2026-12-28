@@ -8,8 +8,9 @@
 use crate::config::Settings;
 use crate::context::{Ctx, Lost};
 use crate::engine::{Engine, Job};
-use crate::exclude::{Exclusions, Left};
+use crate::exclude::{Exclusions, Helper, Left, Spare};
 use crate::facts::{Before, Facts};
+use crate::lines;
 use crate::model::{Conversation, Message};
 use crate::policy::Policy;
 use crate::protocol::{Code, Failure};
@@ -72,6 +73,7 @@ pub struct Gate<'a> {
     /// One conversation can decide about others.
     is_guarded: bool,
     threads: usize,
+    spare: Arc<Spare>,
     /// Its warnings go nowhere: they can come from what the caller may not see.
     quiet: Ctx,
     /// Every source that is switched on, also one that the policy leaves out:
@@ -221,6 +223,7 @@ impl<'a> Gate<'a> {
         let mut gate = Self {
             policy,
             threads: engine.threads(),
+            spare: Arc::new(Spare::new(engine.threads())),
             quiet: ctx.quiet(list.clone().filter(|l| l.needs_hidden_text())),
             list,
             is_guarded,
@@ -720,6 +723,11 @@ impl<'a> Gate<'a> {
         grouped
     }
 
+    /// The places of the threads for so many checks, one for each. The others can help.
+    pub fn places(&self, checks: usize) -> Vec<Helper<'_>> {
+        (0..self.threads.min(checks).max(1)).map(|_| self.spare.work()).collect()
+    }
+
     /// Reads everything that is stored about these families. The result is
     /// `None` for a family with something in it that a rule hides or that
     /// cannot be read. Otherwise `visit` got each of its conversations, with
@@ -738,9 +746,11 @@ impl<'a> Gate<'a> {
         let told = self.told(&flat, &closed);
         let files: Vec<_> = families.iter().map(|family| self.files(*family)).collect();
         let next = AtomicUsize::new(0);
+        let places = self.places(grouped.len());
         std::thread::scope(|scope| {
-            for _ in 0..self.threads.min(grouped.len()).max(1) {
+            for place in places {
                 scope.spawn(|| {
+                    let _place = place;
                     while let Some((at, job, ids)) = grouped.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if closed[*at].load(Ordering::Relaxed) {
                             continue;
@@ -832,7 +842,9 @@ impl<'a> Gate<'a> {
     ///
     /// Returns `None` if any job fails the check, if a previously-live link's
     /// outer thread disappeared or was deleted, or if the deadline passes.
-    pub fn check_family_fresh(&self, family: usize) -> Option<FreshFamily> {
+    ///
+    /// The thread that calls it has its place already: see [`Self::places`].
+    pub fn check_family_fresh(&self, family: usize, _place: &Helper) -> Option<FreshFamily> {
         let grouped = self.family_work(&[family]);
         let files = self.files(family);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1130,33 +1142,45 @@ impl<'a> Gate<'a> {
         fresh_links: Option<&mut Vec<Link>>,
     ) -> bool {
         let adapter = &self.all[source].adapter;
-        let mut ctx = self.quiet.one();
-        ctx.is_told = told.is_some();
-        ctx.checked = files.clone();
-        ctx.cancel = Some(cancel.clone());
-        if let Some(told) = told {
-            for &id in ids {
-                ctx.absorb(told, Some(id));
-            }
-        }
         let ask = self.ask();
         let wanted: HashSet<&str> = ids.iter().copied().collect();
-        let mut found = Vec::new();
-        let mut links_out = Vec::new();
-        sources::read_family(
-            &**adapter,
-            unit,
-            ids,
-            &ask,
-            &ctx,
-            &mut |c| {
+        let once = |spare: Option<Arc<Spare>>| {
+            let mut ctx = self.quiet.one();
+            ctx.is_told = told.is_some();
+            ctx.checked = files.clone();
+            ctx.cancel = Some(cancel.clone());
+            ctx.spare = spare;
+            if let Some(told) = told {
+                for &id in ids {
+                    ctx.absorb(told, Some(id));
+                }
+            }
+            let (mut found, mut links_out) = (Vec::new(), Vec::new());
+            let mut keep = |c: Conversation| {
                 // The subagents in a pack have no other record.
                 if wanted.contains(c.id.as_str()) || unit.pack.is_some() && c.gone {
                     found.push(c);
                 }
-            },
-            &mut links_out,
-        );
+            };
+            sources::read_family(&**adapter, unit, ids, &ask, &ctx, &mut keep, &mut links_out);
+            (ctx, found, links_out)
+        };
+        let read = |spare| lines::watched(|| once(spare));
+        // With one thread in the settings nobody can help, so it hears each line in order.
+        let (mut got, first) = read((self.threads > 1).then(|| self.spare.clone()));
+        if got.0.is_in_doubt() && !cancel.load(Ordering::Relaxed) {
+            let (hits, second);
+            hits = got.0.hits();
+            drop(got);
+            (got, second) = read(None);
+            got.0.add_hits(hits);
+            // One thread could have had to stop at the text that nobody can read. Only the same
+            // files can tell now whether it knew the words by then.
+            if !lines::is_unchanged(&first, &second) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        let (ctx, found, links_out) = got;
         if let Some(out) = fresh_links {
             out.extend(links_out);
         }
@@ -1230,7 +1254,7 @@ impl<'a> Gate<'a> {
                 {
                     return false;
                 }
-                left = list.apply(&mut c, &titles, &ways);
+                left = list.apply_with(&self.spare, &mut c, &titles, &ways);
                 if is_aside && left != Left::All {
                     return false;
                 }
@@ -1381,6 +1405,8 @@ mod tests {
     use super::*;
     use crate::config::{LoginOf, Serve};
     use crate::context::Env;
+    use crate::exclude::Spot;
+    use std::time::Duration;
 
     /// The plain way to find them: every folder above every path.
     fn plain_ways_to(file: &Path, led: &HashMap<PathBuf, Vec<PathBuf>>) -> Vec<PathBuf> {
@@ -1494,6 +1520,252 @@ mod tests {
         }
         let loud = std::panic::catch_unwind(|| open(Some("old-s1"), false, true));
         assert!(loud.is_err(), "a test names the file");
+    }
+
+    /// Longer than it takes until the last change of a file is old enough.
+    const OLD: Duration = Duration::from_millis(2100);
+
+    /// What happens while the long file is checked: before the first reading (1) and after it
+    /// (2), before the second one (3) and after it (4).
+    type Act = Box<dyn Fn(usize, &Path, &Ctx) + Send + Sync>;
+
+    /// Says how often it reads a file whose name begins with `long`. A file with `said` in its
+    /// name is short, but its messages are long.
+    struct Talker(Arc<AtomicUsize>, Act);
+
+    impl Adapter for Talker {
+        fn id(&self) -> &str {
+            "claude"
+        }
+        fn label(&self) -> &str {
+            "Talker"
+        }
+        fn default_roots(&self, _: &Env) -> Vec<PathBuf> {
+            vec![]
+        }
+        fn files(&self) -> Vec<String> {
+            vec![]
+        }
+        fn read(&self, unit: &Unit, _: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+            let name = sources::stem(&unit.path);
+            let is_long = name.starts_with("long");
+            let before = 2 * self.0.fetch_add(usize::from(is_long), Ordering::Relaxed);
+            let act = |step| {
+                if is_long && ctx.checks() {
+                    self.1(before + step, &unit.path, ctx);
+                }
+            };
+            act(1);
+            sources::records("claude", unit, ctx, |_, _| Some(()));
+            act(2);
+            let mut c = Conversation::new("claude", name.as_str());
+            c.add_folder("/usr");
+            let wool = "wool ".repeat(if name.contains("said") { crate::exclude::LONG / 50 } else { 1 });
+            c.messages.extend((0..20).map(|i| Message::new(i, None, crate::model::Role::User, wool.as_str())));
+            sink(c);
+        }
+    }
+
+    /// Checks these files of [`Talker`], each a family of its own, with a rule for a word that
+    /// was heard before and does not count in their folder. `new` is asked before each check.
+    /// Gives how many were clear, and how often the long one was read.
+    fn talk(files: &[(&str, String)], threads: usize, new: impl Fn(&Gate) + Sync) -> (usize, usize) {
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\nfolders = [\"/w/elsewhere\"]\n";
+        let (clear, _, times) = talk_with(rules, Box::new(|_, _, _| ()), files, threads, new);
+        (clear, times)
+    }
+
+    /// The same with this list, and with something that happens while the long file is
+    /// checked. Also gives how many messages are left, of 20 in each file.
+    fn talk_with(
+        rules: &str,
+        act: Act,
+        files: &[(&str, String)],
+        threads: usize,
+        new: impl Fn(&Gate) + Sync,
+    ) -> (usize, usize, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let folder = home.join(".claude/projects/p");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, text) in files {
+            std::fs::write(folder.join(format!("{name}.jsonl")), text).unwrap();
+        }
+        let list = home.join("list.toml");
+        std::fs::write(&list, rules).unwrap();
+        let serve = Serve { exclude_file: list.display().to_string(), ..Serve::default() };
+        let mut settings = Settings { serve, ..Settings::default() };
+        settings.search.threads = threads;
+        settings.sources.insert("t3code".into(), crate::config::Source { enabled: false, ..Default::default() });
+        let env = Env { home, ..Env::default() };
+        let policy = Policy::new(&settings.serve, &env).unwrap();
+        let ctx = Ctx::new(env, None);
+        let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+        let mut gate = Gate::new(&engine, None).unwrap();
+        let read = Arc::new(AtomicUsize::new(0));
+        let all = Arc::get_mut(&mut gate.all).unwrap();
+        all.iter_mut().find(|s| s.adapter.id() == "claude").unwrap().adapter = Box::new(Talker(read.clone(), act));
+        gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+        let families: Vec<usize> =
+            files.iter().map(|(name, _)| gate.family(&format!("claude:{name}")).unwrap()).collect();
+        read.store(0, Ordering::Relaxed);
+        let new = || {
+            new(&gate);
+            0
+        };
+        let left = gate.check(&families, new, |_, c, _, n| *n += c.messages.len());
+        assert_eq!(gate.spare.left(), threads as isize, "every place was given back");
+        let clear: Vec<Vec<usize>> = left.into_iter().flatten().collect();
+        (clear.len(), clear.iter().flatten().sum(), read.load(Ordering::Relaxed))
+    }
+
+    fn progress(text: &str) -> String {
+        serde_json::json!({"type": "progress", "data": text}).to_string() + "\n"
+    }
+
+    /// A check that has not begun yet has its place already, so a helper cannot take it. Else
+    /// one more thread would work than the settings allow.
+    #[test]
+    fn a_thread_has_its_place_before_it_begins() {
+        let heard = progress(&"wool ".repeat(crate::exclude::LONG / 40)).repeat(9);
+        for long in [("long-heard", heard), ("long-said", progress("wool"))] {
+            let files = [long, ("s1", progress("wool")), ("s2", progress("wool")), ("s3", progress("wool"))];
+            for (threads, free) in [(1, 0), (2, 0), (4, 0), (6, 2)] {
+                // Later, some have given it back, because nothing is left to check.
+                let first = Mutex::new(None);
+                let new = |gate: &Gate| {
+                    first.lock().unwrap().get_or_insert(gate.spare.left());
+                };
+                assert_eq!(talk(&files, threads, new).0, files.len());
+                assert_eq!(first.into_inner().unwrap(), Some(free), "{}, {threads} threads", files[0].0);
+            }
+        }
+    }
+
+    /// Only a file that several threads can listen to can need a second reading. In every other
+    /// one, and with one thread in the settings, each line is heard after the lines before it.
+    #[test]
+    fn a_text_that_nobody_can_read_needs_a_second_reading_only_in_a_long_file() {
+        let deep = progress(&format!("hello %{}3Athere", "25".repeat(80)));
+        let wool = progress(&"wool ".repeat(crate::exclude::LONG / 40)).repeat(9);
+        let word = progress("Juniper Bay");
+        let cases = [
+            ("short", deep.clone(), 0, 1),
+            ("short, after the word", format!("{word}{deep}"), 1, 1),
+            ("long", format!("{wool}{deep}"), 0, 2),
+            ("long, after the word", format!("{word}{wool}{deep}"), 1, 2),
+        ];
+        std::thread::scope(|s| {
+            for (what, text, clear, times) in &cases {
+                for (threads, times) in [(1, 1), (3, *times)] {
+                    s.spawn(move || {
+                        let got = talk(&[("long", text.clone())], threads, |_| std::thread::sleep(OLD));
+                        assert_eq!(got, (*clear, times), "{what}, {threads} threads");
+                    });
+                }
+            }
+        });
+    }
+
+    /// A long file with a text that nobody can read has a second reading. One thread would have
+    /// stopped in the first one, so what changes until the end of the second one hides it.
+    #[test]
+    fn what_changes_until_the_second_reading_hides_the_conversation() {
+        let deep = format!("hello %{}3Athere", "25".repeat(80));
+        let wool = progress(&"wool ".repeat(crate::exclude::LONG / 40)).repeat(9);
+        let bay = progress("Juniper Bay");
+        let both = serde_json::json!({"type": "progress", "data": ["Juniper Bay", deep]}).to_string() + "\n";
+        let (before, after) = (format!("{wool}{both}"), format!("{wool}{}", progress(&deep)));
+        // The word is known before the text, so an unchanged file is shown.
+        let known = format!("{bay}{after}");
+        let word = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        // Nobody finds this one, so the text is not clear also after the first word.
+        let other = "[[terms]]\nwords = [\"Copper Kettle\"]\n";
+        let elsewhere = format!("{word}folders = [\"/w\"]\n");
+        let only_messages = format!("{word}hide = \"messages\"\n");
+        let nothing: Act = Box::new(|_, _, _| ());
+        let write = |text: &str| -> Act {
+            let text = text.to_owned();
+            Box::new(move |step, path, _| {
+                if step == 2 {
+                    std::fs::write(path, &text).unwrap();
+                }
+            })
+        };
+        // Only the second reading sees another folder. Then the first one is back.
+        let swap: Act = Box::new({
+            let known = known.clone();
+            move |step, path, _| {
+                let folder = path.parent().unwrap();
+                let [first, second] = ["first", "second"].map(|name| folder.with_file_name(name));
+                if step == 2 {
+                    std::fs::create_dir(&second).unwrap();
+                    std::fs::write(second.join(path.file_name().unwrap()), &known).unwrap();
+                    std::fs::rename(folder, first).unwrap();
+                    std::fs::rename(second, folder).unwrap();
+                } else if step == 4 {
+                    std::fs::rename(folder, second).unwrap();
+                    std::fs::rename(first, folder).unwrap();
+                }
+            }
+        });
+        // Before the long file, this reads a small one, which is another one after that.
+        let small = |next: Option<&'static str>| -> Act {
+            Box::new(move |step, path, ctx| {
+                let small = path.with_file_name("small.txt");
+                match next {
+                    _ if step % 2 == 1 => drop(lines::open(&small, ctx.guard()).unwrap()),
+                    Some(next) if step == 2 => std::fs::write(small, next).unwrap(),
+                    _ => {}
+                }
+            })
+        };
+        // Like a database, which nobody compares: only the first reading hears the text.
+        let once: Act = Box::new({
+            let deep = deep.clone();
+            move |step, _, ctx| {
+                if step == 1 {
+                    ctx.hear_about("long", &deep, Spot::Whole);
+                }
+            }
+        });
+        // It is old enough at the end, but a change in between could have the same time.
+        let new: Act = Box::new({
+            let known = known.clone();
+            move |step, path, _| match step {
+                1 => std::fs::write(path, &known).unwrap(),
+                2 => std::thread::sleep(OLD),
+                _ => {}
+            }
+        });
+        let here = format!("{word}folders = [\"/usr\"]\n{other}");
+        let cases = [
+            ("everywhere", format!("{word}{other}"), &before, write(&wool), 0, 1),
+            ("in this folder", here, &before, write(&wool), 0, 2),
+            ("in another folder", format!("{elsewhere}{other}"), &before, write(&wool), 0, 2),
+            ("only messages", format!("{only_messages}{other}"), &before, write(&wool), 0, 2),
+            ("no word", other.to_owned(), &after, write(&wool), 0, 2),
+            ("the text stays", elsewhere.clone(), &known, write(&after), 0, 2),
+            ("nothing changes", elsewhere.clone(), &known, nothing, 20, 2),
+            ("a new file", elsewhere.clone(), &known, new, 0, 2),
+            ("another folder for a while", elsewhere.clone(), &known, swap, 0, 2),
+            ("a small file stays", elsewhere.clone(), &known, small(None), 20, 2),
+            ("a small file changes", elsewhere.clone(), &known, small(Some("silk")), 0, 2),
+            ("a text that is heard once", elsewhere, &known, once, 0, 2),
+        ];
+        std::thread::scope(|s| {
+            for (what, rules, text, act, messages, times) in cases {
+                s.spawn(move || {
+                    let files = [("long", text.clone())];
+                    let got = talk_with(&rules, act, &files, 3, |gate| {
+                        let folder = gate.quiet.env.home.join(".claude/projects/p");
+                        std::fs::write(folder.join("small.txt"), "wool").unwrap();
+                        std::thread::sleep(OLD);
+                    });
+                    assert_eq!(got, (messages.min(1), messages, times), "{what}");
+                });
+            }
+        });
     }
 
     /// Something can change between the survey and the check. A conversation that was
@@ -1641,9 +1913,9 @@ mod tests {
             let family = gate.family("t3code:t1").unwrap();
             let got = gate.check(&[family], || 0, |_, _, _, n| *n += 1);
             assert!(got[0].is_some());
-            assert!(gate.check_family_fresh(family).is_some());
+            assert!(gate.check_family_fresh(family, &gate.places(1)[0]).is_some());
             db.execute("insert into notes values(?1, ?2)", [id, text]).unwrap();
-            assert_eq!(gate.check_family_fresh(family).is_none(), want, "{id} {text}");
+            assert_eq!(gate.check_family_fresh(family, &gate.places(1)[0]).is_none(), want, "{id} {text}");
         }
     }
 
@@ -1759,9 +2031,10 @@ mod tests {
 
         let fam_a = gate.family("t3code:t-a").unwrap();
         let fam_b = gate.family("t3code:t-b").unwrap();
-        let (got_a, _) = gate.check_family_fresh(fam_a).expect("t-a should pass recheck");
-        let (got_b, _) =
-            gate.check_family_fresh(fam_b).expect("t-b should pass recheck even when its db was not in told_jobs");
+        let (got_a, _) = gate.check_family_fresh(fam_a, &gate.places(1)[0]).expect("t-a should pass recheck");
+        let (got_b, _) = gate
+            .check_family_fresh(fam_b, &gate.places(1)[0])
+            .expect("t-b should pass recheck even when its db was not in told_jobs");
         assert!(got_a.iter().any(|(_, c, _)| c.key() == "t3code:t-a"), "missing t-a");
         assert!(got_b.iter().any(|(_, c, _)| c.key() == "t3code:t-b"), "missing t-b");
     }
@@ -1831,7 +2104,7 @@ mod tests {
         let mut gate = Gate::new(&engine, None).unwrap();
         gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
         let fam = gate.family("claude:c-del").unwrap();
-        assert!(gate.check_family_fresh(fam).is_some(), "live outer thread should pass");
+        assert!(gate.check_family_fresh(fam, &gate.places(1)[0]).is_some(), "live outer thread should pass");
 
         // Delete the outer T3 thread between survey and final check: must fail closed.
         let db = rusqlite::Connection::open(&db_path).unwrap();
@@ -1841,7 +2114,7 @@ mod tests {
         )
         .unwrap();
         drop(db);
-        assert!(gate.check_family_fresh(fam).is_none(), "deleted outer thread must fail closed");
+        assert!(gate.check_family_fresh(fam, &gate.places(1)[0]).is_none(), "deleted outer thread must fail closed");
     }
 
     #[test]
@@ -1917,7 +2190,10 @@ mod tests {
         let db = rusqlite::Connection::open(&db_path).unwrap();
         db.execute("update side set body = 'Juniper Bay' where thread_id = 't-000'", []).unwrap();
         drop(db);
-        assert!(gate.check_family_fresh(fam).is_none(), "hidden `also` member must drop the family");
+        assert!(
+            gate.check_family_fresh(fam, &gate.places(1)[0]).is_none(),
+            "hidden `also` member must drop the family"
+        );
     }
 
     #[test]
@@ -1996,7 +2272,7 @@ mod tests {
             "new parent outside family mid-request must fail closed"
         );
         assert!(
-            gate.check_family_fresh(fam).is_none(),
+            gate.check_family_fresh(fam, &gate.places(1)[0]).is_none(),
             "fresh check must also fail closed when parent changes mid-request"
         );
     }
