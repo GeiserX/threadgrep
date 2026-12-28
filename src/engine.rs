@@ -1264,6 +1264,10 @@ impl Engine<'_> {
                     .map(|(job, c, left)| (c, job, left))
                     .collect();
             }
+            // It is hidden. An error of the next look would tell that it is there.
+            if own.is_empty() {
+                return Err(missing());
+            }
             let new = gate.newly_linked();
             if gate.was_fd_exhausted() {
                 return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
@@ -3032,6 +3036,76 @@ mod tests {
                 told.push(answer.error.is_some_and(|e| e.message == UNCHECKED));
             }
             assert!(told.contains(&true), "{is_guarded}: {told:?}");
+        }
+    }
+
+    /// Only the look at the end may fail for a hidden conversation, as for a name that is not
+    /// there. Any other error tells that it is there.
+    #[test]
+    fn a_look_that_fails_once_does_not_tell_a_hidden_conversation_from_none() {
+        let name = |n: usize| format!("claude:{}", SESSION.replace("001", &format!("{n:03}")));
+        // One may be shown. The next ones are hidden: by the text of a thread, by their own text,
+        // and because their thread was archived. Nothing has the last name.
+        for (has_list, names) in [
+            (true, vec![name(1), name(2), name(7), name(3), name(9)]),
+            (false, vec![name(1), name(3), "t3code:shut".into(), name(9)]),
+        ] {
+            let said = names.iter().map(|name| {
+                let mut said = Vec::new();
+                for reading in 0.. {
+                    let home = tempfile::tempdir().unwrap();
+                    let home = home.path();
+                    let db = t3(home, ".t3", &[["root", "wool"], ["word", "wool from Juniper Bay"], ["shut", "wool"]]);
+                    db.execute_batch("update orchestration_v2_projection_threads set archived_at = '2030' where thread_id = 'shut'").unwrap();
+                    for (n, text) in [(1, "a lantern"), (2, "a lantern"), (3, "a lantern"), (7, "a lantern in Juniper Bay")] {
+                        claude(home, &SESSION.replace("001", &format!("{n:03}")), text);
+                    }
+                    let native = json!({"nativeThreadRef": {"nativeId": "any"}});
+                    let bad = format!(
+                        "insert into orchestration_v2_projection_provider_threads values('other', cast(x'ff' as text), '{native}')"
+                    );
+                    let was_reached = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let reached = was_reached.clone();
+                    let write = move || {
+                        reached.set(true);
+                        db.execute_batch(&bad).unwrap();
+                        let gone = "delete from orchestration_v2_projection_provider_threads where thread_id = 'other'";
+                        WRITE.set(Some((0, Box::new(move || db.execute_batch(gone).unwrap()))));
+                    };
+                    let mut settings = Settings::default();
+                    settings.search.threads = 1;
+                    settings.serve.archive = false;
+                    if has_list {
+                        let list = home.join("list.toml");
+                        std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+                        settings.serve.exclude_file = list.display().to_string();
+                    }
+                    let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+                    let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+                    let ask = json!({"version": 1, "show": {"ref": name}}).to_string();
+                    WRITE.set(Some((reading, Box::new(write))));
+                    let answer = crate::serve::answer(ask.as_bytes(), &settings, &options, env);
+                    WRITE.take();
+                    if !was_reached.get() {
+                        break;
+                    }
+                    said.push(answer.error.map(|e| e.message));
+                }
+                said
+            });
+            let said: Vec<_> = said.collect();
+            let count = |of: &[Option<String>], what: &str| of.iter().flatten().filter(|m| *m == what).count();
+            let [shown, hidden @ .., none] = &said[..] else { panic!() };
+            assert!(count(shown, UNCHECKED) > 0 && count(shown, NOT_FOR_YOU) == 0, "{has_list}: {shown:?}");
+            assert!(count(none, UNCHECKED) > 0, "the control: {has_list}: {none:?}");
+            for (name, said) in names[1..].iter().zip(hidden) {
+                assert_eq!(count(said, UNCHECKED), count(none, UNCHECKED), "{has_list}, {name}: {said:?}, {none:?}");
+                assert_eq!(
+                    count(said, NOT_FOR_YOU) + count(said, UNCHECKED),
+                    said.len(),
+                    "{has_list}, {name}: {said:?}"
+                );
+            }
         }
     }
 
