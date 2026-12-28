@@ -33,8 +33,9 @@ const LATE: &str = "the time limit passed before it was checked what may be show
 const UNDATED: &str = "messages have no date, so the date filter left them out";
 
 /// Does not say how many or which: that can come from what the caller may not see.
-pub const UNCHECKED: &str = "some data could not be read to check what may be shown, so every conversation that it can \
-                         belong to was left out. `threadgrep sources` on that computer names it";
+pub const UNCHECKED: &str = "some data could not be read to check what may be shown. Conversations that it can belong to \
+                         were left out, but a change during this request can be missing. `threadgrep sources` on that \
+                         computer names it";
 
 const NOT_FOR_YOU: &str = "no such conversation here, or it may not be shown, or the time was too short";
 

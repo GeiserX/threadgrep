@@ -204,7 +204,7 @@ fn a_database_that_cannot_be_read_hides_what_it_knows_more_about() {
             put(&home.path(at));
             for rules in [&["--no-archive"][..], &["--no-subagents"], &["--exclude-file", list.to_str().unwrap()]] {
                 let (is_found, is_shown, warnings) = asked(&home, tool, rules);
-                if is_found || is_shown || !warnings.contains("that it can belong to was left out") {
+                if is_found || is_shown || !warnings.contains("that it can belong to were left out") {
                     wrong.push(format!("{tool}, {what}, {rules:?}: {is_found} {is_shown} {warnings}"));
                 }
             }
@@ -256,7 +256,7 @@ fn a_database_that_cannot_be_read_hides_the_same_with_an_index() {
         put(&home.path(at));
         for rules in rules {
             let (got, want) = (with(rules), asked(home, tool, rules));
-            if got != want || got.0 || got.1 || !got.2.contains("that it can belong to was left out") {
+            if got != want || got.0 || got.1 || !got.2.contains("that it can belong to were left out") {
                 wrong.push(format!("{tool}, {what}, was there: {was_there}, {rules:?}: {got:?} and not {want:?}"));
             }
         }
@@ -327,7 +327,7 @@ fn a_database_of_t3_code_that_cannot_be_read_hides_what_it_can_run() {
                 let is_other_there = rules[0] == "--only-under" || found.contains("goose:s1");
                 !found.contains(&claude)
                     && is_other_there
-                    && found.contains("was left out")
+                    && found.contains("were left out")
                     && shown["error"].is_object()
             };
             if !is_right || shown.to_string().contains("a lantern") {
@@ -353,7 +353,7 @@ fn a_database_with_unknown_tables_counts_as_one_that_cannot_be_read() {
         Connection::open(home.path(at)).unwrap().execute_batch("create table notes(id text)").unwrap();
         for rules in [&["--no-archive"][..], &["--no-subagents"], &["--exclude-file", list.to_str().unwrap()]] {
             let (is_found, is_shown, warnings) = asked(&home, tool, rules);
-            assert!(!is_found && !is_shown && warnings.contains("was left out"), "{tool}, {rules:?}: {warnings}");
+            assert!(!is_found && !is_shown && warnings.contains("were left out"), "{tool}, {rules:?}: {warnings}");
         }
         let (is_found, is_shown, _) = asked(&home, tool, &[]);
         assert!(is_found && is_shown, "{tool}");
