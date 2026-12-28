@@ -92,7 +92,9 @@ impl Watchdog {
         Self { shared }
     }
 
-    pub fn replace(&self, deadline: Instant) {
+    /// False when the time was over before. The other thread then writes the answer.
+    #[must_use]
+    pub fn replace(&self, deadline: Instant) -> bool {
         let (lock, cvar) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !state.done {
@@ -100,13 +102,17 @@ impl Watchdog {
             state.phase1 = false;
             cvar.notify_all();
         }
+        !state.done
     }
 
-    pub fn disarm(&self) {
+    /// False when the time was over before, as for [`Self::replace`].
+    pub fn disarm(&self) -> bool {
         let (lock, cvar) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let in_time = !state.done;
         state.done = true;
         cvar.notify_all();
+        in_time
     }
 
     fn finish(&self, response: &Response) -> u8 {
@@ -119,6 +125,13 @@ impl Watchdog {
         let code = write_response_to(response, out);
         self.disarm();
         code
+    }
+}
+
+/// There is only one answer. When the watchdog writes it, it also ends the process.
+pub fn wait_for_the_end() -> ! {
+    loop {
+        std::thread::park();
     }
 }
 
@@ -150,7 +163,9 @@ pub fn run_with_watchdog(
 ) -> u8 {
     let seconds = loaded.as_ref().map_or(0, |l| l.settings.serve.max_seconds);
     // Replace the pre-config limit with the configured deadline measured from process start.
-    watchdog.replace(phase2_deadline(started, seconds));
+    if !watchdog.replace(phase2_deadline(started, seconds)) {
+        wait_for_the_end();
+    }
     let response = match loaded {
         Ok(loaded) => match read_request(loaded.settings.serve.request_kb * 1024) {
             Ok(bytes) => answer(&bytes, &loaded.settings, options, env),
@@ -314,18 +329,36 @@ mod tests {
         // Phase 2 `replace` extends the deadline past Phase 1 and sets phase1=false.
         let (tx2, rx2) = mpsc::channel();
         let started = Instant::now();
-        let w2 = Watchdog::start_with(started, Duration::from_millis(40), move |phase1| {
+        let w2 = Watchdog::start_with(started, Duration::from_millis(500), move |phase1| {
             let _ = tx2.send(phase1);
         });
-        w2.replace(started + Duration::from_millis(120));
-        std::thread::sleep(Duration::from_millis(60));
+        assert!(w2.replace(started + Duration::from_millis(1500)));
+        std::thread::sleep(Duration::from_millis(600));
         assert!(rx2.try_recv().is_err(), "replace did not extend phase 1 deadline");
         assert_eq!(
-            rx2.recv_timeout(Duration::from_millis(500)).ok(),
+            rx2.recv_timeout(Duration::from_secs(20)).ok(),
             Some(false),
             "phase 2 should fire with phase1=false"
         );
         w2.disarm();
+    }
+
+    /// Both would write an answer when reading the config fails at the end of its time.
+    #[test]
+    fn nothing_is_answered_after_the_watchdog_has_answered() {
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        let late = Watchdog::start_with(started, Duration::ZERO, move |phase1| {
+            let _ = tx.send(phase1);
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)).ok(), Some(true));
+        assert!(!late.disarm());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let options = Options { allow_caller_roots: false, allow_caller_rules: false };
+            let _ = tx.send(run_with_watchdog(Err("bad".into()), &options, Env::default(), started, &late));
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "a second answer was written");
     }
 
     #[test]
@@ -344,10 +377,10 @@ mod tests {
         let fired = Arc::new(AtomicBool::new(false));
         let fired_bg = Arc::clone(&fired);
         let started = Instant::now();
-        let w = Watchdog::start_with(started, Duration::from_millis(40), move |_| {
+        let w = Watchdog::start_with(started, Duration::from_secs(30), move |_| {
             fired_bg.store(true, Ordering::SeqCst);
         });
-        w.replace(started + Duration::from_millis(40));
+        assert!(w.replace(started + Duration::from_millis(40)));
         let mut slow = SlowWriter(Duration::from_millis(120));
         let response = Response::failure(Code::Broken, "the config could not be read in time");
         let code = w.finish_to(&response, &mut slow);

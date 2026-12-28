@@ -608,7 +608,9 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
                 && a.allow_caller_roots
                 && l.settings.serve.is_restricted()
             {
-                watchdog.disarm();
+                if !watchdog.disarm() {
+                    serve::wait_for_the_end();
+                }
                 return Err("--allow-caller-roots cannot be used together with a restriction".into());
             }
             let options =
