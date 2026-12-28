@@ -8,6 +8,8 @@ mod common;
 use common::Home;
 use nix::sys::resource::{UsageWho, getrusage};
 use serde_json::json;
+use std::fs::File;
+use std::io::Write;
 
 /// The most memory that a program needed which this one has started and waited for.
 fn peak() -> usize {
@@ -21,17 +23,19 @@ fn peak_with(records: usize) -> (usize, usize) {
     let home = Home::new();
     let path = home.claude("s1", "/w/open", &["a lantern", "it is lit"]);
     // This belongs to no message, so the reader forgets it. A rule counts there too.
-    let line = json!({"type": "progress", "data": "wool Juniper ".repeat(30_000)}).to_string();
-    let mut text = std::fs::read_to_string(&path).unwrap();
-    (0..records).for_each(|_| text.extend([&line, "\n"]));
-    std::fs::write(&path, &text).unwrap();
+    let line = json!({"type": "progress", "data": "wool Juniper ".repeat(30_000)}).to_string() + "\n";
+    // One by one: on Linux, the peak of a program also counts what the one that starts it has
+    // ever had in memory, so the whole text must never be here.
+    let mut file = File::options().append(true).open(&path).unwrap();
+    (0..records).for_each(|_| file.write_all(line.as_bytes()).unwrap());
+    let size = file.metadata().unwrap().len() as usize;
     let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n");
     let args = ["--set", "search.threads=3", "--exclude-file", list.to_str().unwrap()];
     let ask = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
     let (answer, code) = home.serve(&args, ask.as_bytes());
     assert_eq!(code, 0, "{answer}");
     assert_eq!(answer["search"]["conversations"].as_array().unwrap().len(), 1);
-    (text.len(), peak())
+    (size, peak())
 }
 
 /// Several threads listen to one long file. The one that reads is faster, and must help
