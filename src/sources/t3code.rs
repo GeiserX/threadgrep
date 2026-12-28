@@ -211,15 +211,16 @@ impl Adapter for T3Code {
     }
 
     fn linked(&self, unit: &Unit, ctx: &Ctx) -> Option<Vec<[String; 2]>> {
-        // The same join as in `links`, or an old link would look like a new one.
+        // The same join as in `links`, or an old link would look like a new one. A link whose
+        // thread is damaged counts too: it can be a new one.
         let query = format!(
             "select n.driver, {NATIVE_ID} native, coalesce(t.thread_id, n.thread_id) \
-             from {NATIVE} n left join {THREADS} t on t.thread_id = n.thread_id where {IS_WHOLE}"
+             from {NATIVE} n left join {THREADS} t on t.thread_id = n.thread_id \
+             where typeof(n.thread_id) = 'text' and typeof(n.driver) = 'text' and typeof(native) = 'text'"
         );
         let read = db::read(&unit.path, ctx.deadline, |db| {
             damage(db, None, ctx)?;
-            let threads: &[&str] = &["thread_id", "payload_json"];
-            if !db::has_columns(db, &[(NATIVE, &["thread_id", "driver", "payload_json"]), (THREADS, threads)])? {
+            if !db::has_columns(db, &[(NATIVE, &["thread_id", "driver", "payload_json"]), (THREADS, &["thread_id"])])? {
                 return Ok(vec![]);
             }
             let mut out = Vec::new();

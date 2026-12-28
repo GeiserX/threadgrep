@@ -2872,6 +2872,56 @@ mod tests {
         }
     }
 
+    /// A hidden thread can take over a conversation in the same moment in which its own row gets
+    /// damaged. Its new link still tells that nobody checked the two together.
+    #[test]
+    fn a_damaged_thread_that_takes_over_a_conversation_hides_it() {
+        const THREADS: &str = "orchestration_v2_projection_threads";
+        let other = SESSION.replace("001", "777");
+        let damages = [
+            String::new(),
+            format!("update {THREADS} set payload_json = '{{bad'"),
+            format!("alter table {THREADS} rename column payload_json to other"),
+        ];
+        let writes = std::iter::once(None).chain(damages.into_iter().map(Some));
+        let mut wrong = Vec::new();
+        for write in writes {
+            for ask in [
+                json!({"version": 1, "search": {"queries": ["lantern"]}}),
+                json!({"version": 1, "show": {"ref": format!("claude:{SESSION}")}}),
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let home = home.path();
+                let db = t3(home, ".t3", &[["root", "wool"]]);
+                db.execute_batch("delete from orchestration_v2_projection_provider_threads").unwrap();
+                session(home, ".claude/projects/p", SESSION, "a lantern");
+                session(home, ".claude/projects/p", &other, "a lantern alone");
+                let link = json!({"nativeThreadRef": {"nativeId": SESSION}});
+                let sql = write.as_ref().map(|damage| {
+                    format!(
+                        "update {THREADS} set title = 'Juniper Bay';
+                         insert into orchestration_v2_projection_provider_threads values('root', 'claudeAgent', '{link}');
+                         {damage};"
+                    )
+                });
+                let said = answer(home, ask.clone(), move || sql.iter().for_each(|sql| db.execute_batch(sql).unwrap()));
+                let shown = match &said.search {
+                    Some(found) => names(found),
+                    None => said.show.iter().map(|c| c.reference.as_str()).collect(),
+                };
+                let is_shown = shown.contains(&format!("claude:{SESSION}").as_str());
+                if is_shown != write.is_none() {
+                    wrong.push(format!("{write:?} {ask}: {shown:?}"));
+                }
+                assert!(
+                    said.show.is_some() || said.error.is_some() || shown.contains(&format!("claude:{other}").as_str()),
+                    "{write:?}"
+                );
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// The first reading fails on the title of this thread, and the late one does not need it.
     #[test]
     fn a_late_reading_of_the_links_that_works_is_used() {
