@@ -4,6 +4,7 @@
 mod common;
 use common::Home;
 use serde_json::{Value, json};
+use std::time::Duration;
 
 const SEARCH: &[u8] = br#"{"version": 1, "search": {"queries": ["lantern"], "limit": 100, "hits": 50}}"#;
 
@@ -16,12 +17,27 @@ fn aside(text: &str) -> String {
     json!({"type": "progress", "data": text}).to_string()
 }
 
-/// The answer for this file, which must not depend on the number of threads.
-fn answer(records: &[String], rule: &str) -> Value {
+/// Several threads hide a file with a text that nobody can read when it changed less than
+/// 2 seconds before. One thread has no need of that. So the files get old enough first.
+fn wait_until_old() {
+    std::thread::sleep(Duration::from_millis(2100));
+}
+
+fn store(records: &[String], rule: &str) -> Home {
     let home = Home::new();
     home.write(".claude/projects/p/long.jsonl", records.join("\n") + "\n");
     home.claude("short", "/w/shop", &["another lantern"]);
-    let list = home.write("exclude.toml", rule).display().to_string();
+    home.write("exclude.toml", rule);
+    home
+}
+
+fn answer(records: &[String], rule: &str) -> Value {
+    answer_of(&store(records, rule))
+}
+
+/// The answer for this store, which must not depend on the number of threads.
+fn answer_of(home: &Home) -> Value {
+    let list = home.path("exclude.toml").display().to_string();
     let run = |threads: &str| {
         let threads = format!("search.threads={threads}");
         let run = home.serve_raw(&["--exclude-file", &list, "--set", &threads], SEARCH);
@@ -87,12 +103,14 @@ fn a_text_that_nobody_can_read_counts_as_with_one_thread() {
     let mut records = vec![record("user", json!("a lantern in the cart")), aside("Juniper Bay")];
     records.resize(24, aside(&"wool ".repeat(60_000)));
     records.push(deep.clone());
-    assert_eq!(refs(&answer(&records, &term(""))), ["claude:long", "claude:short"]);
-    // The word comes only after it, or another rule still waits.
     let mut late = records.clone();
     late.swap(1, 24);
-    assert_eq!(refs(&answer(&late, &term(""))), ["claude:short"]);
-    assert_eq!(refs(&answer(&records, &term("[[terms]]\nwords = [\"walnut\"]\n"))), ["claude:short"]);
+    let known = store(&records, &term(""));
+    // The word comes only after it, or another rule still waits.
+    let others = [store(&late, &term("")), store(&records, &term("[[terms]]\nwords = [\"walnut\"]\n"))];
+    wait_until_old();
+    assert_eq!(refs(&answer_of(&known)), ["claude:long", "claude:short"]);
+    others.iter().for_each(|home| assert_eq!(refs(&answer_of(home)), ["claude:short"]));
 }
 
 /// A record of its own for the rules, which they hear at once while others still wait.
@@ -110,17 +128,22 @@ fn deep(levels: usize) -> String {
 fn a_record_that_is_heard_at_once_does_not_overtake_the_lines_before_it() {
     const TERM: &str = "[[terms]]\nwords = [\"Juniper Bay\"]\nfolders = [\"/w/elsewhere\"]\n";
     let wool = aside(&"wool ".repeat(100_000));
+    let both = ["claude:long", "claude:short"];
+    let mut cases = Vec::new();
     for levels in [62, 63, 64, 65, 80] {
         for record in [about, aside] {
             let mut records = vec![record_of("a lantern"), aside("Juniper Bay"), record(&deep(levels))];
             records.resize(12, wool.clone());
-            assert_eq!(refs(&answer(&records, TERM)), ["claude:long", "claude:short"], "{levels} levels");
+            cases.push((store(&records, TERM), &both[..], format!("{levels} levels")));
             // Before the word, a text that nobody can read hides the conversation.
             records.swap(1, 2);
-            let both = ["claude:long", "claude:short"];
             let want = if levels < 63 { &both[..] } else { &both[1..] };
-            assert_eq!(refs(&answer(&records, TERM)), want, "{levels} levels, before the word");
+            cases.push((store(&records, TERM), want, format!("{levels} levels, before the word")));
         }
+    }
+    wait_until_old();
+    for (home, want, what) in cases {
+        assert_eq!(refs(&answer_of(&home)), want, "{what}");
     }
 }
 
@@ -148,10 +171,10 @@ fn any_mix_of_records_counts_as_with_one_thread() {
     const ELSEWHERE: &str = "folders = [\"/w/elsewhere\"]\n";
     let count = std::env::var("THREADGREP_LONG_STORES").ok().and_then(|n| n.parse().ok()).unwrap_or(16);
     let (mut shown, mut hidden) = (0, 0);
-    for store in 0..count {
+    let files = 4;
+    let make = |store: u64| {
         let mut r = Rng(0x51ab + store * 7919);
         let home = Home::new();
-        let files = 4;
         for file in 0..files {
             let mut records: Vec<String> = (0..9).map(|_| aside(&"wool ".repeat(80_000 + r.below(40_000)))).collect();
             for _ in 0..3 + r.below(5) {
@@ -180,16 +203,25 @@ fn any_mix_of_records_counts_as_with_one_thread() {
             6 => format!("{BAY}hide = \"messages\"\n{WALNUT}{ELSEWHERE}"),
             _ => format!("{BAY}hide = \"messages\"\n{ELSEWHERE}{WALNUT}{ELSEWHERE}"),
         };
-        let list = home.write("exclude.toml", rules.as_str()).display().to_string();
-        let run = |threads: usize| {
-            let threads = format!("search.threads={threads}");
-            home.serve_raw(&["--exclude-file", &list, "--set", &threads], SEARCH).out
-        };
-        let one = run(1);
-        let found = refs(&serde_json::from_str(&one).unwrap()).len();
-        (shown, hidden) = (shown + found, hidden + files - found);
-        for threads in [2, 6, 30] {
-            assert_eq!(run(threads), one, "store {store}, {threads} threads: {rules}");
+        home.write("exclude.toml", rules.as_str());
+        (store, home, rules)
+    };
+    // A few at a time, because each one has some megabytes.
+    for first in (0..count).step_by(8) {
+        let stores: Vec<_> = (first..count.min(first + 8)).map(make).collect();
+        wait_until_old();
+        for (store, home, rules) in stores {
+            let list = home.path("exclude.toml").display().to_string();
+            let run = |threads: usize| {
+                let threads = format!("search.threads={threads}");
+                home.serve_raw(&["--exclude-file", &list, "--set", &threads], SEARCH).out
+            };
+            let one = run(1);
+            let found = refs(&serde_json::from_str(&one).unwrap()).len();
+            (shown, hidden) = (shown + found, hidden + files - found);
+            for threads in [2, 6, 30] {
+                assert_eq!(run(threads), one, "store {store}, {threads} threads: {rules}");
+            }
         }
     }
     assert!(shown.min(hidden) * 5 > count as usize, "the control: {shown} shown, {hidden} hidden");

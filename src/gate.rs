@@ -10,6 +10,7 @@ use crate::context::{Ctx, Lost};
 use crate::engine::{Engine, Job};
 use crate::exclude::{Exclusions, Helper, Left, Spare};
 use crate::facts::{Before, Facts};
+use crate::lines;
 use crate::model::{Conversation, Message};
 use crate::policy::Policy;
 use crate::protocol::{Code, Failure};
@@ -1143,7 +1144,7 @@ impl<'a> Gate<'a> {
         let adapter = &self.all[source].adapter;
         let ask = self.ask();
         let wanted: HashSet<&str> = ids.iter().copied().collect();
-        let read = |spare: Option<Arc<Spare>>| {
+        let once = |spare: Option<Arc<Spare>>| {
             let mut ctx = self.quiet.one();
             ctx.is_told = told.is_some();
             ctx.checked = files.clone();
@@ -1164,13 +1165,20 @@ impl<'a> Gate<'a> {
             sources::read_family(&**adapter, unit, ids, &ask, &ctx, &mut keep, &mut links_out);
             (ctx, found, links_out)
         };
+        let read = |spare| lines::watched(|| once(spare));
         // With one thread in the settings nobody can help, so it hears each line in order.
-        let mut got = read((self.threads > 1).then(|| self.spare.clone()));
+        let (mut got, first) = read((self.threads > 1).then(|| self.spare.clone()));
         if got.0.is_in_doubt() && !cancel.load(Ordering::Relaxed) {
-            let hits = got.0.hits();
+            let (hits, second);
+            hits = got.0.hits();
             drop(got);
-            got = read(None);
+            (got, second) = read(None);
             got.0.add_hits(hits);
+            // One thread could have had to stop at the text that nobody can read. Only the same
+            // files can tell now whether it knew the words by then.
+            if !lines::is_unchanged(&first, &second) {
+                cancel.store(true, Ordering::Relaxed);
+            }
         }
         let (ctx, found, links_out) = got;
         if let Some(out) = fresh_links {
@@ -1397,6 +1405,8 @@ mod tests {
     use super::*;
     use crate::config::{LoginOf, Serve};
     use crate::context::Env;
+    use crate::exclude::Spot;
+    use std::time::Duration;
 
     /// The plain way to find them: every folder above every path.
     fn plain_ways_to(file: &Path, led: &HashMap<PathBuf, Vec<PathBuf>>) -> Vec<PathBuf> {
@@ -1512,10 +1522,16 @@ mod tests {
         assert!(loud.is_err(), "a test names the file");
     }
 
+    /// Longer than it takes until the last change of a file is old enough.
+    const OLD: Duration = Duration::from_millis(2100);
+
+    /// What happens while the long file is checked: before the first reading (1) and after it
+    /// (2), before the second one (3) and after it (4).
+    type Act = Box<dyn Fn(usize, &Path, &Ctx) + Send + Sync>;
+
     /// Says how often it reads a file whose name begins with `long`. A file with `said` in its
-    /// name is short, but its messages are long. After each check, a long file gets the second
-    /// text, if there is one.
-    struct Talker(Arc<AtomicUsize>, Option<String>);
+    /// name is short, but its messages are long.
+    struct Talker(Arc<AtomicUsize>, Act);
 
     impl Adapter for Talker {
         fn id(&self) -> &str {
@@ -1532,11 +1548,16 @@ mod tests {
         }
         fn read(&self, unit: &Unit, _: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
             let name = sources::stem(&unit.path);
-            self.0.fetch_add(usize::from(name.starts_with("long")), Ordering::Relaxed);
+            let is_long = name.starts_with("long");
+            let before = 2 * self.0.fetch_add(usize::from(is_long), Ordering::Relaxed);
+            let act = |step| {
+                if is_long && ctx.checks() {
+                    self.1(before + step, &unit.path, ctx);
+                }
+            };
+            act(1);
             sources::records("claude", unit, ctx, |_, _| Some(()));
-            if let Some(next) = self.1.as_ref().filter(|_| ctx.checks() && name.starts_with("long")) {
-                std::fs::write(&unit.path, next).unwrap();
-            }
+            act(2);
             let mut c = Conversation::new("claude", name.as_str());
             c.add_folder("/usr");
             let wool = "wool ".repeat(if name.contains("said") { crate::exclude::LONG / 50 } else { 1 });
@@ -1550,15 +1571,15 @@ mod tests {
     /// Gives how many were clear, and how often the long one was read.
     fn talk(files: &[(&str, String)], threads: usize, new: impl Fn(&Gate) + Sync) -> (usize, usize) {
         let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\nfolders = [\"/w/elsewhere\"]\n";
-        let (clear, _, times) = talk_with(rules, None, files, threads, new);
+        let (clear, _, times) = talk_with(rules, Box::new(|_, _, _| ()), files, threads, new);
         (clear, times)
     }
 
-    /// The same with this list, and with another text for the long file after the first check.
-    /// Also gives how many messages are left, of 20 in each file.
+    /// The same with this list, and with something that happens while the long file is
+    /// checked. Also gives how many messages are left, of 20 in each file.
     fn talk_with(
         rules: &str,
-        next: Option<String>,
+        act: Act,
         files: &[(&str, String)],
         threads: usize,
         new: impl Fn(&Gate) + Sync,
@@ -1583,7 +1604,7 @@ mod tests {
         let mut gate = Gate::new(&engine, None).unwrap();
         let read = Arc::new(AtomicUsize::new(0));
         let all = Arc::get_mut(&mut gate.all).unwrap();
-        all.iter_mut().find(|s| s.adapter.id() == "claude").unwrap().adapter = Box::new(Talker(read.clone(), next));
+        all.iter_mut().find(|s| s.adapter.id() == "claude").unwrap().adapter = Box::new(Talker(read.clone(), act));
         gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
         let families: Vec<usize> =
             files.iter().map(|(name, _)| gate.family(&format!("claude:{name}")).unwrap()).collect();
@@ -1628,49 +1649,123 @@ mod tests {
         let deep = progress(&format!("hello %{}3Athere", "25".repeat(80)));
         let wool = progress(&"wool ".repeat(crate::exclude::LONG / 40)).repeat(9);
         let word = progress("Juniper Bay");
-        for (what, text, clear, times) in [
+        let cases = [
             ("short", deep.clone(), 0, 1),
             ("short, after the word", format!("{word}{deep}"), 1, 1),
             ("long", format!("{wool}{deep}"), 0, 2),
             ("long, after the word", format!("{word}{wool}{deep}"), 1, 2),
-        ] {
-            for (threads, times) in [(1, 1), (3, times)] {
-                let got = talk(&[("long", text.clone())], threads, |_| ());
-                assert_eq!(got, (clear, times), "{what}, {threads} threads");
+        ];
+        std::thread::scope(|s| {
+            for (what, text, clear, times) in &cases {
+                for (threads, times) in [(1, 1), (3, *times)] {
+                    s.spawn(move || {
+                        let got = talk(&[("long", text.clone())], threads, |_| std::thread::sleep(OLD));
+                        assert_eq!(got, (*clear, times), "{what}, {threads} threads");
+                    });
+                }
             }
-        }
+        });
     }
 
-    /// A long file with a text that nobody can read, which changes before the second reading.
-    /// The words of the first one still count, and only after the second one.
+    /// A long file with a text that nobody can read has a second reading. One thread would have
+    /// stopped in the first one, so what changes until the end of the second one hides it.
     #[test]
-    fn a_word_counts_also_when_it_is_gone_in_the_second_reading() {
+    fn what_changes_until_the_second_reading_hides_the_conversation() {
         let deep = format!("hello %{}3Athere", "25".repeat(80));
         let wool = progress(&"wool ".repeat(crate::exclude::LONG / 40)).repeat(9);
+        let bay = progress("Juniper Bay");
         let both = serde_json::json!({"type": "progress", "data": ["Juniper Bay", deep]}).to_string() + "\n";
         let (before, after) = (format!("{wool}{both}"), format!("{wool}{}", progress(&deep)));
+        // The word is known before the text, so an unchanged file is shown.
+        let known = format!("{bay}{after}");
         let word = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
         // Nobody finds this one, so the text is not clear also after the first word.
         let other = "[[terms]]\nwords = [\"Copper Kettle\"]\n";
-        for (what, rules, first, next, messages, times) in [
-            ("everywhere", format!("{word}{other}"), &before, &wool, 0, 1),
-            ("in this folder", format!("{word}folders = [\"/usr\"]\n{other}"), &before, &wool, 0, 2),
-            ("in another folder", format!("{word}folders = [\"/w\"]\n{other}"), &before, &wool, 20, 2),
-            ("only messages", format!("{word}hide = \"messages\"\n{other}"), &before, &wool, 19, 2),
-            ("no word", other.to_owned(), &after, &wool, 20, 2),
-            // Known too early, the word would hide that the text is still there.
-            (
-                "the text stays",
-                format!("{word}folders = [\"/w\"]\n"),
-                &format!("{}{after}", progress("Juniper Bay")),
-                &after,
-                0,
-                2,
-            ),
-        ] {
-            let got = talk_with(&rules, Some(next.clone()), &[("long", first.clone())], 3, |_| ());
-            assert_eq!(got, (messages.min(1), messages, times), "{what}");
-        }
+        let elsewhere = format!("{word}folders = [\"/w\"]\n");
+        let only_messages = format!("{word}hide = \"messages\"\n");
+        let nothing: Act = Box::new(|_, _, _| ());
+        let write = |text: &str| -> Act {
+            let text = text.to_owned();
+            Box::new(move |step, path, _| {
+                if step == 2 {
+                    std::fs::write(path, &text).unwrap();
+                }
+            })
+        };
+        // Only the second reading sees another folder. Then the first one is back.
+        let swap: Act = Box::new({
+            let known = known.clone();
+            move |step, path, _| {
+                let folder = path.parent().unwrap();
+                let [first, second] = ["first", "second"].map(|name| folder.with_file_name(name));
+                if step == 2 {
+                    std::fs::create_dir(&second).unwrap();
+                    std::fs::write(second.join(path.file_name().unwrap()), &known).unwrap();
+                    std::fs::rename(folder, first).unwrap();
+                    std::fs::rename(second, folder).unwrap();
+                } else if step == 4 {
+                    std::fs::rename(folder, second).unwrap();
+                    std::fs::rename(first, folder).unwrap();
+                }
+            }
+        });
+        // Before the long file, this reads a small one, which is another one after that.
+        let small = |next: Option<&'static str>| -> Act {
+            Box::new(move |step, path, ctx| {
+                let small = path.with_file_name("small.txt");
+                match next {
+                    _ if step % 2 == 1 => drop(lines::open(&small, ctx.guard()).unwrap()),
+                    Some(next) if step == 2 => std::fs::write(small, next).unwrap(),
+                    _ => {}
+                }
+            })
+        };
+        // Like a database, which nobody compares: only the first reading hears the text.
+        let once: Act = Box::new({
+            let deep = deep.clone();
+            move |step, _, ctx| {
+                if step == 1 {
+                    ctx.hear_about("long", &deep, Spot::Whole);
+                }
+            }
+        });
+        // It is old enough at the end, but a change in between could have the same time.
+        let new: Act = Box::new({
+            let known = known.clone();
+            move |step, path, _| match step {
+                1 => std::fs::write(path, &known).unwrap(),
+                2 => std::thread::sleep(OLD),
+                _ => {}
+            }
+        });
+        let here = format!("{word}folders = [\"/usr\"]\n{other}");
+        let cases = [
+            ("everywhere", format!("{word}{other}"), &before, write(&wool), 0, 1),
+            ("in this folder", here, &before, write(&wool), 0, 2),
+            ("in another folder", format!("{elsewhere}{other}"), &before, write(&wool), 0, 2),
+            ("only messages", format!("{only_messages}{other}"), &before, write(&wool), 0, 2),
+            ("no word", other.to_owned(), &after, write(&wool), 0, 2),
+            ("the text stays", elsewhere.clone(), &known, write(&after), 0, 2),
+            ("nothing changes", elsewhere.clone(), &known, nothing, 20, 2),
+            ("a new file", elsewhere.clone(), &known, new, 0, 2),
+            ("another folder for a while", elsewhere.clone(), &known, swap, 0, 2),
+            ("a small file stays", elsewhere.clone(), &known, small(None), 20, 2),
+            ("a small file changes", elsewhere.clone(), &known, small(Some("silk")), 0, 2),
+            ("a text that is heard once", elsewhere, &known, once, 0, 2),
+        ];
+        std::thread::scope(|s| {
+            for (what, rules, text, act, messages, times) in cases {
+                s.spawn(move || {
+                    let files = [("long", text.clone())];
+                    let got = talk_with(&rules, act, &files, 3, |gate| {
+                        let folder = gate.quiet.env.home.join(".claude/projects/p");
+                        std::fs::write(folder.join("small.txt"), "wool").unwrap();
+                        std::thread::sleep(OLD);
+                    });
+                    assert_eq!(got, (messages.min(1), messages, times), "{what}");
+                });
+            }
+        });
     }
 
     /// Something can change between the survey and the check. A conversation that was

@@ -419,13 +419,14 @@ impl Ctx {
         self.in_doubt.load(Ordering::Relaxed)
     }
 
-    /// The words that this reading found, in the file and by the id of a conversation.
+    /// The words that this reading found, in the file and by the id of a conversation. Only
+    /// one thread hears the latter, so a text that is unclear there stays so.
     pub fn hits(&self) -> (Heard, HashMap<String, Heard>) {
         let notes = self.notes();
-        (notes.heard.hits(), notes.heard_by_id.iter().map(|(id, h)| (id.clone(), h.hits())).collect())
+        (notes.heard.hits(), notes.heard_by_id.clone())
     }
 
-    /// Adds the words of an earlier reading, because the file can have changed since. Only
+    /// Adds the words of an earlier reading, because a file can have changed since. Only
     /// after this reading: a rule that has its word is not looked for again, and then a text
     /// that nobody can read would count for nothing.
     pub fn add_hits(&self, (heard, by_id): (Heard, HashMap<String, Heard>)) {

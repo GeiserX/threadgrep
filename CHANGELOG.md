@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
-- With an exclusion list, `serve` checks one long transcript with several threads. Until now, one thread did all of it while the others waited.
+- With an exclusion list, `serve` checks one long transcript with several threads. Until now, one thread did all of it while the others waited. If such a transcript has a text with too many levels of escapes, it is read a second time. The conversation is hidden if one of its files changes until then, or changed less than 2 seconds before.
 
 ## [0.2.0] - 2026-12-28
 

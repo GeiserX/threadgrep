@@ -1,9 +1,13 @@
 //! Reads text files line by line, compressed or not, with a cap on line size.
 
+use crate::facts::{Stamp, is_settled, stamp};
 use crate::handles::Direct;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs::Metadata;
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::Path;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime};
 
 /// A longer line is skipped and counted. A tool result with an embedded
 /// image makes a long line, but one far below this.
@@ -84,15 +88,64 @@ pub enum Line<'a> {
     },
 }
 
+/// A file or a folder at the moment when it was opened, before anything was read.
+pub struct Opened {
+    path: PathBuf,
+    /// None when it could not be opened.
+    state: Option<Stamp>,
+    /// Asked at that moment: later, a change right after it would look old enough too.
+    is_settled: bool,
+}
+
+thread_local! {
+    /// What this thread opened, while [`watched`] runs.
+    static OPENED: RefCell<Option<Vec<Opened>>> = const { RefCell::new(None) };
+}
+
+/// Tells what `read` opened: transcripts, packs, the files beside them, and the folders whose
+/// names it listed. Databases are not among them.
+pub fn watched<T>(read: impl FnOnce() -> T) -> (T, Vec<Opened>) {
+    let before = OPENED.replace(Some(Vec::new()));
+    let out = read();
+    (out, OPENED.replace(before).unwrap_or_default())
+}
+
+/// Opens something and remembers it for [`watched`]. `open` also gives its state.
+pub fn opened<T>(path: &Path, open: impl FnOnce() -> io::Result<(T, Metadata)>) -> io::Result<T> {
+    let now = SystemTime::now();
+    let (out, state) = match open() {
+        Ok((out, meta)) => (Ok(out), Some(stamp(&meta))),
+        Err(e) => (Err(e), None),
+    };
+    OPENED.with_borrow_mut(|all| {
+        let is_settled = state.is_none_or(|state| is_settled(&state, now));
+        all.iter_mut().for_each(|all| all.push(Opened { path: path.to_owned(), state, is_settled }));
+    });
+    out
+}
+
+/// True when everything that the first reading opened is certainly the same after the second
+/// one, and the second one did not open another file at one of these paths.
+pub fn is_unchanged(first: &[Opened], second: &[Opened]) -> bool {
+    let now = |path: &Path| path.metadata().ok().map(|meta| stamp(&meta));
+    let known: HashMap<&Path, Option<Stamp>> = first.iter().map(|f| (f.path.as_path(), now(&f.path))).collect();
+    let is_same = |file: &Opened| known.get(file.path.as_path()).is_none_or(|now| *now == file.state);
+    !first.is_empty() && first.iter().all(|f| f.is_settled) && first.iter().chain(second).all(is_same)
+}
+
 /// Opens a file, choosing the decompressor from its first bytes and not from
 /// its name, so that a renamed file still reads.
 pub fn open(path: &Path, guard: Guard) -> io::Result<Box<dyn BufRead + Send>> {
-    // Asked first, because to open a pipe waits until somebody writes into it.
-    if !path.metadata()?.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
-    }
-    // Any file can be a database, for example when a pattern of the config matches one.
-    let mut file = Direct::open(path)?;
+    let mut file = opened(path, || {
+        // Asked first, because to open a pipe waits until somebody writes into it.
+        if !path.metadata()?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        // Any file can be a database, for example when a pattern of the config matches one.
+        let file = Direct::open(path)?;
+        let meta = file.file()?.metadata()?;
+        Ok((file, meta))
+    })?;
     let mut magic = [0u8; 4];
     let mut have = 0;
     while have < 4 {
@@ -178,6 +231,115 @@ mod tests {
     use std::time::Duration;
 
     const FREE: Guard = Guard { deadline: None, max_unpacked: MAX_UNPACKED };
+
+    /// Longer than it takes until the last change of a file is old enough.
+    const OLD: Duration = Duration::from_millis(2100);
+
+    /// Whether the files `a` and `b` in a folder count as unchanged after two readings of both,
+    /// with `wait` before the first one and `between` after it.
+    fn is_same(wait: Duration, between: impl Fn(&Path), after: impl Fn(&Path)) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        ["a", "b"].iter().for_each(|name| std::fs::write(folder.join(name), "one\n").unwrap());
+        std::thread::sleep(wait);
+        let read = || {
+            // The third one is never there, and that is a state too.
+            let read = |name| open(&folder.join(name), FREE).map(|mut file| io::copy(&mut file, &mut io::sink()));
+            watched(|| ["a", "b", "none"].map(|name| read(name).is_ok())).1
+        };
+        let first = read();
+        assert_eq!(first.len(), 3);
+        between(&folder);
+        let second = read();
+        after(&folder);
+        is_unchanged(&first, &second)
+    }
+
+    #[test]
+    fn only_a_file_that_nobody_touched_is_unchanged() {
+        type Act<'a> = &'a (dyn Fn(&Path) + Sync);
+        let nothing: Act = &|_| ();
+        let (none, old) = (Duration::ZERO, OLD);
+        // Keeps the size and the time of the last change of the content.
+        let rewrite = |path: &Path, text: &str| {
+            let time = path.metadata().unwrap().modified().unwrap();
+            std::fs::write(path, text).unwrap();
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        };
+        let swap = |folder: &Path, from: &str, to: &str| {
+            std::fs::rename(folder, folder.with_file_name(from)).unwrap();
+            let other = folder.with_file_name(to);
+            if !other.exists() {
+                std::fs::create_dir(&other).unwrap();
+                ["a", "b"].iter().for_each(|name| std::fs::write(other.join(name), "two\n").unwrap());
+            }
+            std::fs::rename(other, folder).unwrap();
+        };
+        let cases: [(&str, Duration, Act, Act, bool); 9] = [
+            ("nothing happens", old, nothing, nothing, true),
+            // At the end they look old enough, but a change in between can have the same time.
+            ("they are new at the first opening", none, &|_| std::thread::sleep(OLD), nothing, false),
+            ("one gets longer", old, &|f| std::fs::write(f.join("a"), "one\ntwo\n").unwrap(), nothing, false),
+            ("the other one gets longer", old, &|f| std::fs::write(f.join("b"), "one\ntwo\n").unwrap(), nothing, false),
+            ("one is written with its old time", old, &|f| rewrite(&f.join("a"), "two\n"), nothing, false),
+            ("one goes", old, &|f| std::fs::remove_file(f.join("a")).unwrap(), nothing, false),
+            ("one comes", old, &|f| std::fs::write(f.join("none"), "one\n").unwrap(), nothing, false),
+            ("one changes at the end", old, nothing, &|f| rewrite(&f.join("b"), "two\n"), false),
+            // The files are the same ones again, and only the second reading saw others.
+            ("the folder is another one for a while", old, &|f| swap(f, "x", "y"), &|f| swap(f, "y", "x"), false),
+        ];
+        std::thread::scope(|s| {
+            for (what, wait, between, after, expected) in cases {
+                s.spawn(move || assert_eq!(is_same(wait, between, after), expected, "{what}"));
+            }
+        });
+        assert!(!is_unchanged(&[], &[]), "nobody knows what was read");
+    }
+
+    /// The time of the content and the time of the entry both have to be old.
+    #[test]
+    fn a_time_that_is_new_or_still_to_come_is_not_old() {
+        let is_same = |time: SystemTime, wait| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a");
+            std::fs::File::create(&path).unwrap().set_modified(time).unwrap();
+            std::thread::sleep(wait);
+            let read = || watched(|| open(&path, FREE).is_ok()).1;
+            is_unchanged(&read(), &read())
+        };
+        let hour = Duration::from_secs(3600);
+        assert!(is_same(SystemTime::now() - hour, OLD));
+        assert!(!is_same(SystemTime::now() + hour, OLD));
+        assert!(!is_same(SystemTime::now() - hour, Duration::ZERO), "the time was set a moment ago");
+    }
+
+    /// A folder and a pack are remembered like a file. Without [`watched`], nothing is.
+    #[test]
+    fn folders_and_packs_are_watched_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, pack) = (dir.path().join("folder"), dir.path().join("a.tar.gz"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("note.txt"), "wool").unwrap();
+        std::fs::write(&pack, "one").unwrap();
+        std::thread::sleep(OLD);
+        let ctx = crate::context::Ctx::new(crate::context::Env::default(), None);
+        let list = || crate::sources::names_in("claude", &folder, &ctx).len();
+        let open_pack = || usize::from(crate::pack::Pack::open(&pack, FREE).is_ok());
+        assert_eq!((list(), open_pack()), (1, 1));
+        let read = || [watched(list), watched(open_pack)];
+        let is_same = |first: &[(usize, Vec<Opened>); 2]| {
+            let second = read();
+            [0, 1].map(|i| is_unchanged(&first[i].1, &second[i].1))
+        };
+        let first = read();
+        assert_eq!(first.each_ref().map(|(n, all)| (*n, all.len())), [(1, 1), (1, 1)]);
+        assert_eq!(is_same(&first), [true, true]);
+        std::fs::remove_file(folder.join("note.txt")).unwrap();
+        std::fs::write(dir.path().join("b"), "two").unwrap();
+        std::fs::rename(dir.path().join("b"), &pack).unwrap();
+        assert_eq!(is_same(&first), [false, false]);
+    }
 
     /// 200 MB without a line break, in a few hundred KB.
     #[test]

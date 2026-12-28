@@ -1034,6 +1034,8 @@ impl<T: Clone> Listing<T> {
 
 /// The names in a folder. That it does not exist is normal.
 pub fn names_in(source: &str, folder: &Path, ctx: &Ctx) -> Vec<String> {
+    // Without the state, the error comes again below.
+    _ = lines::opened(folder, || Ok(((), folder.metadata()?)));
     let read = || -> std::io::Result<Vec<String>> {
         std::fs::read_dir(folder)?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect()
     };

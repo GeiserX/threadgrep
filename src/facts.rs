@@ -30,9 +30,9 @@ pub type Cached = (Conversation, Option<i64>, Option<i64>);
 /// What tells one state of a file from another. A program can set the size and the
 /// time of the last change of the content back, but not the time of the last change
 /// of the entry, which is the last value.
-type Stamp = (u64, u64, u64, i128, i128);
+pub type Stamp = (u64, u64, u64, i128, i128);
 
-fn stamp(meta: &Metadata) -> Stamp {
+pub fn stamp(meta: &Metadata) -> Stamp {
     let time = |seconds: i64, more: i64| i128::from(seconds) * 1_000_000_000 + i128::from(more);
     let (written, changed) = (time(meta.mtime(), meta.mtime_nsec()), time(meta.ctime(), meta.ctime_nsec()));
     (meta.dev(), meta.ino(), meta.len(), written, changed)
@@ -149,6 +149,13 @@ fn is_own(meta: &Metadata) -> bool {
 
 fn key(source: &str, unit: &Unit) -> Option<String> {
     Some(format!("{source}:{}", unit.path.to_str()?))
+}
+
+/// Whether the last change was so long before `now` that the next one gets another time. A
+/// time that is still to come tells nothing.
+pub fn is_settled(&(.., written, changed): &Stamp, now: SystemTime) -> bool {
+    let now = now.duration_since(UNIX_EPOCH).map_or(0, |now| now.as_nanos() as i128);
+    now - written > SETTLED && now - changed > SETTLED
 }
 
 /// A state of a file, from before it was read.
