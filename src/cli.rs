@@ -122,7 +122,7 @@ enum ConfigAction {
     Example,
     /// Write a commented config file to the default or --config path
     Init {
-        /// Overwrite an existing config file
+        /// Overwrite an existing config file, also its limits for `threadgrep serve`
         #[arg(long)]
         force: bool,
     },
