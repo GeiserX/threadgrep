@@ -128,6 +128,11 @@ thread_local! {
     static LAST: RefCell<Option<(PathBuf, InodeKey, GuardedConn)>> = const { RefCell::new(None) };
 }
 
+#[cfg(test)]
+pub(crate) fn clear_last_conn() {
+    LAST.take();
+}
+
 /// Runs `read` on a read-only connection. It may be used again, so `read` leaves
 /// no setting behind.
 ///
@@ -193,7 +198,7 @@ pub fn read_each<I: Sync, T: Send>(
     let next = AtomicUsize::new(0);
     let work = || {
         let mut own: Vec<usize> = Vec::new();
-        read(path, ctx.deadline, |db| {
+        let res = read(path, ctx.deadline, |db| {
             let mut stmt = db.prepare_cached(query)?;
             let mut out = Vec::new();
             // `read` can start again, and then it needs the same items.
@@ -205,7 +210,14 @@ pub fn read_each<I: Sync, T: Send>(
                 out.push((i, each(&mut stmt, item)?));
             }
             Ok(out)
-        })
+        });
+        let (real, retry) = handles::take_fd_flags();
+        if real {
+            ctx.mark_fd_real();
+        } else if retry {
+            ctx.mark_fd_retry();
+        }
+        res
     };
     if items.len() < 2 {
         return Ok(work()?.into_iter().map(|(_, found)| found).collect());
@@ -224,6 +236,11 @@ pub fn read_each<I: Sync, T: Send>(
 
 fn explain(e: rusqlite::Error) -> String {
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseCorrupt, DatabaseLocked, NotADatabase, OperationInterrupted};
+    if handles::is_fd_exhausted_sqlite(&e) {
+        handles::mark_fd_exhausted_thread();
+    } else if handles::is_sqlite_cantopen(&e) {
+        handles::mark_cantopen_thread();
+    }
     match e.sqlite_error_code() {
         Some(DatabaseBusy | DatabaseLocked) => "is locked by another program".into(),
         Some(DatabaseCorrupt) => "is damaged".into(),
@@ -1366,7 +1383,15 @@ pub fn listen_to_many(
                                     is_over.store(true, Ordering::Relaxed);
                                 }
                             }
-                            Err(why) => ctx.warn(source, format!("the database {why}"), Some(path)),
+                            Err(why) => {
+                                let (real, retry) = handles::take_fd_flags();
+                                if real {
+                                    ctx.mark_fd_real();
+                                } else if retry {
+                                    ctx.mark_fd_retry();
+                                }
+                                ctx.warn(source, format!("the database {why}"), Some(path));
+                            }
                         }
                     }
                 });
@@ -1475,6 +1500,9 @@ pub fn listen_to_many(
                         }
                     }
                     Err(why) => {
+                        if handles::take_fd_exhausted() {
+                            ctx.mark_fd_retry();
+                        }
                         had_error.store(true, Ordering::Relaxed);
                         ctx.warn(source, format!("the database {why}"), Some(path));
                     }
@@ -1542,7 +1570,15 @@ pub fn listen_to_many(
                                     is_over.store(true, Ordering::Relaxed);
                                 }
                             }
-                            Err(why) => ctx.warn(source, format!("the database {why}"), Some(path)),
+                            Err(why) => {
+                                let (real, retry) = handles::take_fd_flags();
+                                if real {
+                                    ctx.mark_fd_real();
+                                } else if retry {
+                                    ctx.mark_fd_retry();
+                                }
+                                ctx.warn(source, format!("the database {why}"), Some(path));
+                            }
                         }
                     }
                 });
@@ -1638,12 +1674,13 @@ fn listen_many_on(
         // The file of this connection. A link can lead to another one by now.
         let path = &*db.path().map_or_else(|| behind(path), PathBuf::from);
         let db_bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
-        let want_helpers = if id_list.len() >= PREFETCH_MIN_IDS && db_bytes >= PREFETCH_MIN_DB_BYTES && ctx.threads > 1
-        {
-            (ctx.threads - 1).min(MAX_PREFETCH_WORKERS)
-        } else {
-            0
-        };
+        let avail_workers = handles::max_workers(ctx.threads);
+        let want_helpers =
+            if id_list.len() >= PREFETCH_MIN_IDS && db_bytes >= PREFETCH_MIN_DB_BYTES && avail_workers > 1 {
+                (avail_workers - 1).min(MAX_PREFETCH_WORKERS)
+            } else {
+                0
+            };
         let mut slots = PrefetchSlots::acquire(want_helpers);
         let in_a_block = id_list.len() as u64 * PREFETCH_BLOCK_BYTES / db_bytes.max(1);
         let chunk_size = if slots.count > 0 { in_a_block.clamp(1, INDEX_CHUNK as u64) as usize } else { INDEX_CHUNK };

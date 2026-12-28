@@ -166,6 +166,9 @@ pub struct Ctx {
     stopped: Arc<AtomicBool>,
     /// Databases that some look in this request has seen, also when they are gone by now.
     there: Arc<Mutex<BTreeSet<PathBuf>>>,
+    fd_retry: Arc<AtomicBool>,
+    fd_real: Arc<AtomicBool>,
+    fd_exhausted: Arc<AtomicBool>,
     list: Option<Arc<Exclusions>>,
     /// Some rule that looks at more than one record is active in this request. Then
     /// nothing may be skipped without a reason that has a name: see [`Ctx::leave_out`].
@@ -213,6 +216,9 @@ impl Ctx {
             report: Arc::default(),
             stopped: Arc::default(),
             there: Arc::default(),
+            fd_retry: Arc::default(),
+            fd_real: Arc::default(),
+            fd_exhausted: Arc::default(),
             list: None,
             is_ruled: false,
             is_survey: false,
@@ -243,6 +249,9 @@ impl Ctx {
             report: self.report.clone(),
             stopped: self.stopped.clone(),
             there: self.there.clone(),
+            fd_retry: self.fd_retry.clone(),
+            fd_real: self.fd_real.clone(),
+            fd_exhausted: self.fd_exhausted.clone(),
             list: self.list.clone(),
             is_ruled: self.is_ruled,
             is_survey: self.is_survey,
@@ -359,6 +368,37 @@ impl Ctx {
 
     pub fn guard(&self) -> Guard {
         Guard { deadline: self.deadline, max_unpacked: self.max_unpacked }
+    }
+
+    pub fn mark_fd_retry(&self) {
+        self.fd_retry.store(true, Ordering::Relaxed);
+    }
+
+    pub fn mark_fd_real(&self) {
+        self.fd_real.store(true, Ordering::Relaxed);
+        self.fd_retry.store(true, Ordering::Relaxed);
+    }
+
+    pub fn take_fd_flags(&self) -> (bool, bool) {
+        let real = self.fd_real.swap(false, Ordering::Relaxed);
+        let retry = self.fd_retry.swap(false, Ordering::Relaxed);
+        (real, real || retry)
+    }
+
+    pub fn take_fd_retry(&self) -> bool {
+        self.take_fd_flags().1
+    }
+
+    pub fn take_fd_real(&self) -> bool {
+        self.take_fd_flags().0
+    }
+
+    pub fn mark_fd_exhausted(&self) {
+        self.fd_exhausted.store(true, Ordering::Relaxed);
+    }
+
+    pub fn was_fd_exhausted(&self) -> bool {
+        self.fd_exhausted.load(Ordering::Relaxed)
     }
 
     fn notes(&self) -> MutexGuard<'_, Notes> {

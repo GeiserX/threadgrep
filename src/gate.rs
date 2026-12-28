@@ -254,6 +254,7 @@ impl<'a> Gate<'a> {
         };
         gate.quiet.is_ruled = is_guarded;
         gate.quiet.db_cache = Some(Arc::default());
+        crate::handles::clear_fd_exhausted();
         for (i, s) in gate.all.iter().enumerate() {
             let ctx = gate.quiet.one();
             let mut seen = HashSet::new();
@@ -292,6 +293,9 @@ impl<'a> Gate<'a> {
             gate.aliases.push(Aliases::new(led));
             gate.jobs.extend(units.into_iter().map(|u| (i, u)));
         }
+        if crate::handles::take_fd_exhausted() || gate.quiet.take_fd_real() {
+            return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+        }
         gate.jobs.sort_by_key(|(_, u)| std::cmp::Reverse(u.size));
         Ok(gate)
     }
@@ -315,6 +319,125 @@ impl<'a> Gate<'a> {
         let mentioned = Mutex::new(HashMap::<String, Vec<usize>>::new());
         // Nothing listens here: that is the work of `check`.
         let quiet = self.quiet.survey();
+        let retry_jobs: Mutex<Vec<usize>> = Mutex::default();
+        let run_job = |number: usize, solo: bool, own: &mut T, records: &mut Vec<Record>| -> bool {
+            let job = &self.jobs[number];
+            crate::handles::clear_fd_exhausted();
+            let ctx = quiet.one();
+            let (source, unit) = job;
+            let adapter = &self.all[*source].adapter;
+            let files = ways_to(unit.file(), &self.aliases[*source]);
+            let first = records.len();
+            // An older state can tell another origin, folder or title.
+            let older = self.older[*source].get(&unit.path).into_iter().flatten();
+            for older in older.filter(|_| self.is_guarded) {
+                let files = ways_to(older.file(), &self.aliases[*source]);
+                sources::read(&**adapter, older, &ask, &quiet.one(), &mut |mut c| {
+                    records.push(self.record(number, Some(older), &mut c, &files, true));
+                });
+            }
+            let hit = if solo {
+                crate::handles::take_fd_exhausted() || ctx.take_fd_real()
+            } else {
+                crate::handles::take_fd_retry() || ctx.take_fd_retry()
+            };
+            if hit {
+                records.truncate(first);
+                return false;
+            }
+            let facts = self.facts.as_ref().filter(|_| adapter.is_one_file() && unit.pack.is_none());
+            let known = facts.and_then(|f| f.get(adapter.id(), unit));
+            if let Some(known) = known.filter(|all| !all.is_empty() && !all.iter().any(|(c, e, l)| wanted(c, *e, *l))) {
+                records.extend(known.into_iter().map(|(mut c, _, _)| self.record(number, None, &mut c, &files, true)));
+                return true;
+            }
+            let own_first = records.len();
+            let before = facts.and_then(|_| Before::new(&unit.path));
+            #[cfg(test)]
+            crate::index::tests::meanwhile("facts", &unit.path);
+            let mut learned = Vec::new();
+            let mut staged: Vec<(Conversation, Left)> = Vec::new();
+            sources::read(&**adapter, unit, &ask, &ctx, &mut |mut c| {
+                let (mut earliest, mut latest) = (None::<i64>, None::<i64>);
+                if facts.is_some() || !self.policy.totals {
+                    for t in c.messages.iter().filter_map(|m| m.time) {
+                        earliest = Some(earliest.map_or(t, |e| e.min(t)));
+                        latest = Some(latest.map_or(t, |l| l.max(t)));
+                    }
+                }
+                if facts.is_some() {
+                    let messages = std::mem::take(&mut c.messages);
+                    learned.push((c.clone(), earliest, latest));
+                    c.messages = messages;
+                }
+                let is_wanted = self.policy.totals || c.gone || wanted(&c, earliest, latest);
+                let record = self.record(number, None, &mut c, &files, is_wanted);
+                let shown = is_wanted && record.left != Left::Nothing && !record.gone && !record.refused;
+                let left = record.left;
+                records.push(record);
+                if shown {
+                    staged.push((c, left));
+                }
+            });
+            let hit = if solo {
+                crate::handles::take_fd_exhausted() || ctx.take_fd_real()
+            } else {
+                crate::handles::take_fd_retry() || ctx.take_fd_retry()
+            };
+            if hit {
+                records.truncate(first);
+                return false;
+            }
+            for (c, left) in staged {
+                visit(job, c, left, own);
+            }
+            #[cfg(test)]
+            crate::index::tests::meanwhile("put", &unit.path);
+            if let Some(facts) = facts {
+                facts.put(adapter.id(), unit, before, learned, &ctx);
+            }
+            let mut read = ctx.files();
+            read.retain(|path| *path != unit.path);
+            if !read.is_empty() {
+                more.lock().unwrap_or_else(|e| e.into_inner()).insert(number, read);
+            }
+            // Only now everything in the file is known.
+            let mut missed = self.missed(&**adapter, unit, &ctx);
+            let named = ctx.named();
+            let is_silent = records.len() == own_first && named.is_empty() && !ctx.is_left_out();
+            if is_silent && missed == Lost::default() && !quiet.expired() && self.needs_account(job) {
+                // No reader may skip a file without a word, so a test ends here.
+                let what = format!("{}: nothing says why {} was left out", adapter.id(), unit.path.display());
+                if self.is_loud {
+                    panic!("{what}");
+                }
+                missed.unit = true;
+                missed.names.extend(adapter.owners(unit).into_iter().flatten());
+            }
+            let given: HashSet<&str> = records[own_first..].iter().map(|r| r.names[0].as_str()).collect();
+            let named = named.into_iter().map(|id| format!("{}:{id}", adapter.id()));
+            let named: Vec<_> = named.filter(|name| !given.contains(name.as_str())).collect();
+            if !named.is_empty() && !self.is_shared(job.0, &job.1) {
+                let mut mentioned = mentioned.lock().unwrap_or_else(|e| e.into_inner());
+                named.into_iter().for_each(|name| mentioned.entry(name).or_default().push(number));
+            }
+            if missed.unit && self.is_guarded {
+                records[first..].iter_mut().for_each(|r| r.left = Left::Nothing);
+            }
+            if missed != Lost::default() {
+                let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
+                results.1.unit |= missed.unit && adapter.drives_others();
+                // A file of one conversation has just told its names.
+                let told = records.len() > first && adapter.archive_files().is_some();
+                if missed.unit && adapter.owners(unit).is_none() && !told {
+                    results.1.sources.insert(adapter.id().to_owned());
+                    results.3 = true;
+                }
+                results.1.add(missed);
+                results.2 = true;
+            }
+            true
+        };
         std::thread::scope(|scope| {
             for _ in 0..self.threads.min(self.jobs.len()).max(1) {
                 scope.spawn(|| {
@@ -322,105 +445,11 @@ impl<'a> Gate<'a> {
                     let mut records = Vec::new();
                     loop {
                         let number = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(job) = self.jobs.get(number) else { break };
-                        if quiet.expired() {
+                        if number >= self.jobs.len() || quiet.expired() {
                             break;
                         }
-                        let ctx = quiet.one();
-                        let (source, unit) = job;
-                        let adapter = &self.all[*source].adapter;
-                        let files = ways_to(unit.file(), &self.aliases[*source]);
-                        let first = records.len();
-                        // An older state can tell another origin, folder or title.
-                        let older = self.older[*source].get(&unit.path).into_iter().flatten();
-                        for older in older.filter(|_| self.is_guarded) {
-                            let files = ways_to(older.file(), &self.aliases[*source]);
-                            sources::read(&**adapter, older, &ask, &quiet.one(), &mut |mut c| {
-                                records.push(self.record(number, Some(older), &mut c, &files, true));
-                            });
-                        }
-                        let facts = self.facts.as_ref().filter(|_| adapter.is_one_file() && unit.pack.is_none());
-                        let known = facts.and_then(|f| f.get(adapter.id(), unit));
-                        if let Some(known) =
-                            known.filter(|all| !all.is_empty() && !all.iter().any(|(c, e, l)| wanted(c, *e, *l)))
-                        {
-                            records.extend(
-                                known.into_iter().map(|(mut c, _, _)| self.record(number, None, &mut c, &files, true)),
-                            );
-                            continue;
-                        }
-                        let own_first = records.len();
-                        let before = facts.and_then(|_| Before::new(&unit.path));
-                        #[cfg(test)]
-                        crate::index::tests::meanwhile("facts", &unit.path);
-                        let mut learned = Vec::new();
-                        sources::read(&**adapter, unit, &ask, &ctx, &mut |mut c| {
-                            let (mut earliest, mut latest) = (None::<i64>, None::<i64>);
-                            if facts.is_some() || !self.policy.totals {
-                                for t in c.messages.iter().filter_map(|m| m.time) {
-                                    earliest = Some(earliest.map_or(t, |e| e.min(t)));
-                                    latest = Some(latest.map_or(t, |l| l.max(t)));
-                                }
-                            }
-                            if facts.is_some() {
-                                let messages = std::mem::take(&mut c.messages);
-                                learned.push((c.clone(), earliest, latest));
-                                c.messages = messages;
-                            }
-                            let is_wanted = self.policy.totals || c.gone || wanted(&c, earliest, latest);
-                            let record = self.record(number, None, &mut c, &files, is_wanted);
-                            let shown = is_wanted && record.left != Left::Nothing && !record.gone && !record.refused;
-                            let left = record.left;
-                            records.push(record);
-                            if shown {
-                                visit(job, c, left, &mut own);
-                            }
-                        });
-                        #[cfg(test)]
-                        crate::index::tests::meanwhile("put", &unit.path);
-                        if let Some(facts) = facts {
-                            facts.put(adapter.id(), unit, before, learned, &ctx);
-                        }
-                        let mut read = ctx.files();
-                        read.retain(|path| *path != unit.path);
-                        if !read.is_empty() {
-                            more.lock().unwrap_or_else(|e| e.into_inner()).insert(number, read);
-                        }
-                        // Only now everything in the file is known.
-                        let mut missed = self.missed(&**adapter, unit, &ctx);
-                        let named = ctx.named();
-                        let is_silent = records.len() == own_first && named.is_empty() && !ctx.is_left_out();
-                        if is_silent && missed == Lost::default() && !quiet.expired() && self.needs_account(job) {
-                            // No reader may skip a file without a word, so a test ends here.
-                            let what =
-                                format!("{}: nothing says why {} was left out", adapter.id(), unit.path.display());
-                            if self.is_loud {
-                                panic!("{what}");
-                            }
-                            missed.unit = true;
-                            missed.names.extend(adapter.owners(unit).into_iter().flatten());
-                        }
-                        let given: HashSet<&str> = records[own_first..].iter().map(|r| r.names[0].as_str()).collect();
-                        let named = named.into_iter().map(|id| format!("{}:{id}", adapter.id()));
-                        let named: Vec<_> = named.filter(|name| !given.contains(name.as_str())).collect();
-                        if !named.is_empty() && !self.is_shared(job.0, &job.1) {
-                            let mut mentioned = mentioned.lock().unwrap_or_else(|e| e.into_inner());
-                            named.into_iter().for_each(|name| mentioned.entry(name).or_default().push(number));
-                        }
-                        if missed.unit && self.is_guarded {
-                            records[first..].iter_mut().for_each(|r| r.left = Left::Nothing);
-                        }
-                        if missed != Lost::default() {
-                            let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
-                            results.1.unit |= missed.unit && adapter.drives_others();
-                            // A file of one conversation has just told its names.
-                            let told = records.len() > first && adapter.archive_files().is_some();
-                            if missed.unit && adapter.owners(unit).is_none() && !told {
-                                results.1.sources.insert(adapter.id().to_owned());
-                                results.3 = true;
-                            }
-                            results.1.add(missed);
-                            results.2 = true;
+                        if !run_job(number, false, &mut own, &mut records) {
+                            retry_jobs.lock().unwrap_or_else(|e| e.into_inner()).push(number);
                         }
                     }
                     let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
@@ -428,6 +457,21 @@ impl<'a> Gate<'a> {
                 });
             }
         });
+        let retry_jobs = retry_jobs.into_inner().unwrap_or_else(|e| e.into_inner());
+        if !retry_jobs.is_empty() && !quiet.expired() {
+            crate::handles::drain_waiting();
+            let mut own = new();
+            let mut records = Vec::new();
+            for number in retry_jobs {
+                if quiet.expired() {
+                    break;
+                }
+                if !run_job(number, true, &mut own, &mut records) {
+                    return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+                }
+            }
+            results.lock().unwrap_or_else(|e| e.into_inner()).0.push((records, own));
+        }
         // Half a check would let through what the other half hides.
         if quiet.expired() {
             return Err(Failure::new(
@@ -743,46 +787,109 @@ impl<'a> Gate<'a> {
         visit: impl Fn(&Job, Conversation, Left, &mut T) + Sync,
     ) -> Vec<Option<Vec<T>>> {
         let grouped = self.family_work(families);
+        let mut grouped_by_family: HashMap<usize, Vec<(usize, Vec<&str>)>> = HashMap::new();
+        for &(at, job, ref ids) in &grouped {
+            grouped_by_family.entry(at).or_default().push((job, ids.clone()));
+        }
         let flat: Vec<(usize, usize, &str)> =
             grouped.iter().flat_map(|(at, job, ids)| ids.iter().map(move |id| (*at, *job, *id))).collect();
         let closed: Vec<Arc<AtomicBool>> = families.iter().map(|_| Arc::new(AtomicBool::new(false))).collect();
         let done: Vec<Mutex<Vec<T>>> = families.iter().map(|_| Mutex::default()).collect();
+        let retry_families: Mutex<HashSet<usize>> = Mutex::default();
+        crate::handles::clear_fd_exhausted();
+        let _ = self.quiet.take_fd_retry();
         let told = self.told(&flat, &closed);
+        let told_fd_hit = crate::handles::take_fd_retry() || self.quiet.take_fd_retry();
+        if told_fd_hit {
+            let mut rf = retry_families.lock().unwrap_or_else(|e| e.into_inner());
+            rf.extend(0..families.len());
+        }
         let files: Vec<_> = families.iter().map(|family| self.files(*family)).collect();
-        let next = AtomicUsize::new(0);
-        let places = self.places(grouped.len());
-        std::thread::scope(|scope| {
-            for place in places {
-                scope.spawn(|| {
-                    let _place = place;
-                    while let Some((at, job, ids)) = grouped.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        if closed[*at].load(Ordering::Relaxed) {
-                            continue;
+        if !told_fd_hit {
+            let next = AtomicUsize::new(0);
+            let places = self.places(grouped.len());
+            std::thread::scope(|scope| {
+                for place in places {
+                    scope.spawn(|| {
+                        let _place = place;
+                        while let Some((at, job, ids)) = grouped.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            if closed[*at].load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            crate::handles::clear_fd_exhausted();
+                            let mut own = new();
+                            let family = families[*at];
+                            let is_clear = self.check_job_members(
+                                (family, &files[*at], &closed[*at]),
+                                *job,
+                                ids,
+                                told.get(job),
+                                None,
+                                Some(&mut |c, left, is_shown| {
+                                    if is_shown {
+                                        visit(&self.jobs[*job], c, left, &mut own);
+                                    }
+                                }),
+                                None,
+                            );
+                            if crate::handles::take_fd_retry() || self.quiet.take_fd_retry() {
+                                retry_families.lock().unwrap_or_else(|e| e.into_inner()).insert(*at);
+                                closed[*at].store(true, Ordering::Relaxed);
+                            } else if is_clear {
+                                done[*at].lock().unwrap_or_else(|e| e.into_inner()).push(own);
+                            } else {
+                                closed[*at].store(true, Ordering::Relaxed);
+                            }
                         }
-                        let mut own = new();
-                        let family = families[*at];
-                        let is_clear = self.check_job_members(
-                            (family, &files[*at], &closed[*at]),
-                            *job,
-                            ids,
-                            told.get(job),
-                            None,
-                            Some(&mut |c, left, is_shown| {
-                                if is_shown {
-                                    visit(&self.jobs[*job], c, left, &mut own);
-                                }
-                            }),
-                            None,
-                        );
-                        if is_clear {
-                            done[*at].lock().unwrap_or_else(|e| e.into_inner()).push(own);
-                        } else {
-                            closed[*at].store(true, Ordering::Relaxed);
-                        }
+                    });
+                }
+            });
+        }
+        let mut to_retry: Vec<usize> =
+            retry_families.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().collect();
+        to_retry.sort_unstable();
+        if !to_retry.is_empty() {
+            let _place = self.places(1);
+            crate::handles::drain_waiting();
+            for at in to_retry {
+                done[at].lock().unwrap_or_else(|e| e.into_inner()).clear();
+                closed[at].store(false, Ordering::Relaxed);
+                let family = families[at];
+                let Some(jobs_for_fam) = grouped_by_family.get(&at) else { continue };
+                for (job, ids) in jobs_for_fam {
+                    if closed[at].load(Ordering::Relaxed) {
+                        break;
                     }
-                });
+                    crate::handles::clear_fd_exhausted();
+                    let mut own = new();
+                    let is_clear = self.check_job_members(
+                        (family, &files[at], &closed[at]),
+                        *job,
+                        ids,
+                        None,
+                        None,
+                        Some(&mut |c, left, is_shown| {
+                            if is_shown {
+                                visit(&self.jobs[*job], c, left, &mut own);
+                            }
+                        }),
+                        None,
+                    );
+                    if crate::handles::take_fd_exhausted() || self.quiet.take_fd_real() {
+                        self.quiet.mark_fd_exhausted();
+                        closed[at].store(true, Ordering::Relaxed);
+                        break;
+                    } else if is_clear {
+                        done[at].lock().unwrap_or_else(|e| e.into_inner()).push(own);
+                    } else {
+                        closed[at].store(true, Ordering::Relaxed);
+                    }
+                }
+                if self.was_fd_exhausted() {
+                    break;
+                }
             }
-        });
+        }
         let done = done.into_iter().map(|d| d.into_inner().unwrap_or_else(|e| e.into_inner()));
         done.zip(closed).map(|(d, closed)| (!closed.load(Ordering::Relaxed)).then_some(d)).collect()
     }
@@ -865,8 +972,11 @@ impl<'a> Gate<'a> {
         // transaction as its rules, and everything else is read after it.
         let hasher = RandomState::new();
         let later = drivers.iter().skip(1).chain(&others);
-        let early: HashMap<usize, _> =
-            later.map(|(job, ids)| (*job, self.early((family, &files), *job, ids, &hasher))).collect();
+        let mut early: HashMap<usize, HashMap<String, Early>> = HashMap::new();
+        for (job, ids) in later {
+            let read = self.early((family, &files), *job, ids, &hasher)?;
+            early.insert(*job, read);
+        }
         let mut out_convs: Vec<(Job, Conversation, Left)> = Vec::new();
         let mut fresh_links_vec: Vec<Link> = Vec::new();
         let mut outer_left: HashMap<String, Left> = HashMap::new();
@@ -998,7 +1108,27 @@ impl<'a> Gate<'a> {
         crate::engine::another_program_writes();
         let mut new = HashSet::new();
         for (source, unit) in self.jobs.iter().filter(|(source, _)| self.all[*source].adapter.drives_others()) {
-            for [inner, outer] in self.all[*source].adapter.linked(unit, &self.quiet)? {
+            crate::handles::clear_fd_exhausted();
+            let _ = self.quiet.take_fd_retry();
+            let linked = match self.all[*source].adapter.linked(unit, &self.quiet) {
+                Some(v) => v,
+                None if crate::handles::take_fd_retry() || self.quiet.take_fd_retry() => {
+                    crate::handles::drain_waiting();
+                    crate::handles::clear_fd_exhausted();
+                    let _ = self.quiet.take_fd_retry();
+                    match self.all[*source].adapter.linked(unit, &self.quiet) {
+                        Some(v) => v,
+                        None => {
+                            if crate::handles::take_fd_exhausted() || self.quiet.take_fd_real() {
+                                self.quiet.mark_fd_exhausted();
+                            }
+                            return None;
+                        }
+                    }
+                }
+                None => return None,
+            };
+            for [inner, outer] in linked {
                 let ends = [self.families.of(&inner), self.families.of(&outer)];
                 if [&inner, &outer].iter().all(names_one) && ends[0] != ends[1] {
                     new.extend(ends.into_iter().flatten());
@@ -1009,25 +1139,27 @@ impl<'a> Gate<'a> {
     }
 
     /// What this job says about these conversations, by id. It decides nothing, so it does
-    /// not look for the words of the list.
+    /// not look for the words of the list. Returns `None` if file handles ran out so the
+    /// caller retries instead of treating all messages as new.
     fn early(
         &self,
         (family, files): (usize, &Arc<HashSet<PathBuf>>),
         job: usize,
         ids: &[&str],
         hasher: &RandomState,
-    ) -> HashMap<String, Early> {
+    ) -> Option<HashMap<String, Early>> {
         let mut all: HashMap<String, Early> = HashMap::new();
         // Nothing of this family is shown from a file that the survey found nothing in.
         let ids: Vec<&str> = ids.iter().copied().filter(|id| self.is_member(family, job, id)).collect();
         if ids.is_empty() {
-            return all;
+            return Some(all);
         }
         #[cfg(test)]
         crate::engine::another_program_writes();
         let (source, unit) = &self.jobs[job];
         let mut ctx = self.quiet.quiet(None);
         ctx.checked = files.clone();
+        crate::handles::clear_fd_exhausted();
         let mut take = |mut c: Conversation| {
             self.add_projects(&mut c);
             let known = all.entry(c.id).or_default();
@@ -1038,7 +1170,17 @@ impl<'a> Gate<'a> {
             }
         };
         sources::read_family(&*self.all[*source].adapter, unit, &ids, &self.ask(), &ctx, &mut take, &mut vec![]);
-        all
+        let (real, retry) = crate::handles::take_fd_flags();
+        let (ctx_real, ctx_retry) = ctx.take_fd_flags();
+        if real || ctx_real {
+            crate::handles::mark_fd_exhausted_thread();
+            return None;
+        }
+        if retry || ctx_retry {
+            crate::handles::mark_cantopen_thread();
+            return None;
+        }
+        Some(all)
     }
 
     /// What a check reads.
@@ -1086,6 +1228,15 @@ impl<'a> Gate<'a> {
     /// True when the time limit ended a check.
     pub fn was_stopped(&self) -> bool {
         self.quiet.was_stopped()
+    }
+
+    /// True when file handles ran out even after retrying alone.
+    pub fn was_fd_exhausted(&self) -> bool {
+        self.quiet.was_fd_exhausted()
+    }
+
+    pub fn mark_fd_exhausted(&self) {
+        self.quiet.mark_fd_exhausted();
     }
 
     #[allow(clippy::too_many_arguments)]

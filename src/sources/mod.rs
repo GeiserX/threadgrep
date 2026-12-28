@@ -726,6 +726,10 @@ impl Configured {
                     ),
                     Err(e) if is_absent(&e) => {}
                     Err(e) => {
+                        if crate::handles::is_fd_exhausted_io(&e) {
+                            crate::handles::mark_fd_exhausted_thread();
+                            ctx.mark_fd_retry();
+                        }
                         ctx.warn(self.adapter.id(), format!("a folder cannot be read: {}", e.kind()), Some(folder));
                     }
                 }
@@ -907,6 +911,10 @@ impl Configured {
             let entries = match std::fs::read_dir(&folder) {
                 Ok(entries) => entries,
                 Err(e) => {
+                    if crate::handles::is_fd_exhausted_io(&e) {
+                        crate::handles::mark_fd_exhausted_thread();
+                        ctx.mark_fd_retry();
+                    }
                     self.missed_folder(&below, &folder, &format!("a folder cannot be read: {}", e.kind()), ctx);
                     continue;
                 }
@@ -1061,6 +1069,10 @@ pub fn names_in(source: &str, folder: &Path, ctx: &Ctx) -> Vec<String> {
     match read() {
         Ok(names) => names.into_iter().filter(|n| !is_index(folder, n)).collect(),
         Err(e) => {
+            if crate::handles::is_fd_exhausted_io(&e) {
+                crate::handles::mark_fd_exhausted_thread();
+                ctx.mark_fd_retry();
+            }
             if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
                 ctx.warn(source, format!("a folder cannot be read: {}", e.kind()), Some(folder));
             }

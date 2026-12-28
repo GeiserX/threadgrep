@@ -692,13 +692,16 @@ impl Engine<'_> {
                 |(source, unit), c, left, part| second.take(*source, unit, c, left, matcher, part),
             );
             // An answer in part would depend on how many hidden ones were in the way.
-            if gate.was_stopped() {
+            if gate.was_stopped() || gate.was_fd_exhausted() {
                 break;
             }
             done.extend(families);
             for talk in checked.into_iter().flatten().flatten().flat_map(|part| part.talks) {
                 heap.extend(Next::new(talk, None, matcher, scoring));
             }
+        }
+        if gate.was_fd_exhausted() {
+            return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
         }
         if gate.was_stopped() || self.ctx.expired() {
             return Err(Failure::new(Code::Broken, LATE));
@@ -761,25 +764,67 @@ impl Engine<'_> {
         };
         let places = gate.places(to_refresh.len());
         let fresh: HashMap<usize, Option<Vec<Found>>> = if let [place] = &places[..] {
-            to_refresh.into_iter().map(|fam| (fam, refresh(fam, place))).collect()
+            let mut out = HashMap::with_capacity(to_refresh.len());
+            for fam in to_refresh {
+                crate::handles::clear_fd_exhausted();
+                let mut res = refresh(fam, place);
+                if crate::handles::take_fd_retry() {
+                    crate::handles::drain_waiting();
+                    crate::handles::clear_fd_exhausted();
+                    res = refresh(fam, place);
+                    if crate::handles::take_fd_exhausted() {
+                        gate.mark_fd_exhausted();
+                        break;
+                    }
+                }
+                out.insert(fam, res);
+            }
+            out
         } else {
             let next = AtomicUsize::new(0);
             let out = Mutex::new(HashMap::with_capacity(to_refresh.len()));
+            let retry_alone: Mutex<Vec<usize>> = Mutex::default();
             std::thread::scope(|scope| {
                 for place in places {
                     scope.spawn(|| {
                         let own = place;
                         while !self.ctx.expired() && !gate.was_stopped() {
                             let Some(&fam) = to_refresh.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                            crate::handles::clear_fd_exhausted();
                             let res = refresh(fam, &own);
-                            out.lock().unwrap_or_else(|e| e.into_inner()).insert(fam, res);
+                            if crate::handles::take_fd_retry() {
+                                retry_alone.lock().unwrap_or_else(|e| e.into_inner()).push(fam);
+                            } else {
+                                out.lock().unwrap_or_else(|e| e.into_inner()).insert(fam, res);
+                            }
                         }
                     });
                 }
             });
-            out.into_inner().unwrap_or_else(|e| e.into_inner())
+            let mut out = out.into_inner().unwrap_or_else(|e| e.into_inner());
+            let retry_alone = retry_alone.into_inner().unwrap_or_else(|e| e.into_inner());
+            if !retry_alone.is_empty() && !self.ctx.expired() && !gate.was_stopped() {
+                crate::handles::drain_waiting();
+                let place = &gate.places(1)[0];
+                for fam in retry_alone {
+                    crate::handles::clear_fd_exhausted();
+                    let res = refresh(fam, place);
+                    if crate::handles::take_fd_exhausted() {
+                        gate.mark_fd_exhausted();
+                        break;
+                    }
+                    out.insert(fam, res);
+                }
+            }
+            out
         };
+        if gate.was_fd_exhausted() {
+            return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+        }
         let linked = gate.newly_linked();
+        if gate.was_fd_exhausted() {
+            return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+        }
         let mut verified = Vec::with_capacity(found.len());
         let mut seen: HashSet<(String, String)> = HashSet::new();
         for f in found {
@@ -949,11 +994,25 @@ impl Engine<'_> {
                     own.push((c, job.clone(), left));
                 }
             });
+            if gate.was_fd_exhausted() {
+                return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+            }
             #[cfg(test)]
             the_last_check_begins();
             let mut own: Vec<_> = own.into_iter().flatten().flatten().flatten().collect();
             if !own.is_empty() && gate.family_needs_fresh(family) {
-                let Some((convs, raw_links)) = read_again(gate, family, &gate.places(1)[0]) else {
+                let place = &gate.places(1)[0];
+                crate::handles::clear_fd_exhausted();
+                let mut refreshed = read_again(gate, family, place);
+                if crate::handles::take_fd_retry() {
+                    crate::handles::drain_waiting();
+                    crate::handles::clear_fd_exhausted();
+                    refreshed = read_again(gate, family, place);
+                    if crate::handles::take_fd_exhausted() {
+                        return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+                    }
+                }
+                let Some((convs, raw_links)) = refreshed else {
                     return Err(missing());
                 };
                 fresh_links = Some(self.allowed(raw_links));
@@ -964,6 +1023,9 @@ impl Engine<'_> {
                     .collect();
             }
             if gate.newly_linked().is_none_or(|new| new.contains(&family)) {
+                if gate.was_fd_exhausted() {
+                    return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+                }
                 return Err(missing());
             }
             own.sort_by(|a, b| (a.1.0, &a.1.1.path).cmp(&(b.1.0, &b.1.1.path)));
@@ -2934,5 +2996,120 @@ mod tests {
         let eng = Engine { settings: &settings, policy: &policy, ctx: &ctx };
         let err = eng.recent(&SearchRequest::default(), crate::config::Sort::Date).unwrap_err();
         assert_eq!(err.code, Code::Refused, "{err:?}");
+    }
+
+    /// Deterministic tests for all three silent-drop sites under `EMFILE`:
+    /// 1 = `early`, 2/3 = `check_unit_members` (T3 DB & Claude file), 4 = `newly_linked`.
+    /// Transient `EMFILE` retries alone and succeeds; persistent `EMFILE` returns one
+    /// general error for the whole request (both `search` and `show`).
+    #[test]
+    fn emfile_in_early_check_and_newly_linked_retries_then_returns_general_error() {
+        let line = json!({
+            "type": "user",
+            "sessionId": SESSION,
+            "cwd": "/w/open",
+            "timestamp": "2030-01-01T00:00:01Z",
+            "message": {"role": "user", "content": "a lantern"}
+        });
+        let asks = [
+            ("search", json!({"version": 1, "search": {"queries": ["lantern"], "limit": 10}})),
+            ("show", json!({"version": 1, "show": {"ref": format!("claude:{SESSION}"), "before": 5, "after": 5}})),
+        ];
+        // Reading numbers in `check_family_fresh` + `newly_linked`:
+        // 1 = `early` (Claude file), 2 = T3 DB check, 3 = Claude file check, 4 = `newly_linked`.
+        for (place, reading) in [("early", 1usize), ("check_db", 2), ("check_file", 3), ("newly_linked", 4)] {
+            for (kind, ask) in &asks {
+                let home = tempfile::tempdir().unwrap();
+                let _db = t3(home.path(), ".t3", &[["root", "wool"]]);
+                let file = home.path().join(".claude/projects/p").join(SESSION).with_extension("jsonl");
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, format!("{line}\n")).unwrap();
+
+                // Persistent EMFILE -> general error, never a silent drop or empty answer.
+                let resp = answer_at(reading, home.path(), ask.clone(), || {
+                    crate::db::clear_last_conn();
+                    crate::handles::drain_waiting();
+                    crate::handles::inject_emfile(100);
+                });
+                crate::handles::inject_emfile(0);
+                let resp = resp.unwrap_or_else(|| panic!("{place} ({kind}): reading {reading} was not reached"));
+                let err = resp
+                    .error
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{place} ({kind}): expected general error, got {resp:?}"));
+                assert_eq!(err.code, Code::Broken, "{place} ({kind}): {err:?}");
+                assert_eq!(err.message, crate::handles::TOO_MANY_OPEN_FILES, "{place} ({kind}): {err:?}");
+
+                // Transient EMFILE (first open fails, retry succeeds) -> full answer returned.
+                let resp_ok = answer_at(reading, home.path(), ask.clone(), || {
+                    crate::db::clear_last_conn();
+                    crate::handles::drain_waiting();
+                    crate::handles::inject_emfile(1);
+                });
+                crate::handles::inject_emfile(0);
+                let resp_ok =
+                    resp_ok.unwrap_or_else(|| panic!("{place} ({kind}): transient reading {reading} not reached"));
+                assert!(resp_ok.error.is_none(), "{place} ({kind}): transient retry failed: {:?}", resp_ok.error);
+                if *kind == "search" {
+                    let convs = &resp_ok.search.as_ref().unwrap().conversations;
+                    assert_eq!(convs.len(), 1, "{place} ({kind}): transient retry dropped conversation");
+                } else {
+                    let show = resp_ok.show.as_ref().unwrap();
+                    assert!(!show.messages.is_empty(), "{place} ({kind}): transient retry dropped messages");
+                }
+            }
+        }
+    }
+
+    /// A WAL database whose folder is read-only (no `-shm` can be created) fails with
+    /// `SQLITE_CANTOPEN` even though the database file itself is readable. It must NOT be
+    /// misclassified as FD exhaustion and must not block other healthy sources.
+    #[test]
+    fn unopenable_wal_db_in_readonly_folder_does_not_report_fd_exhaustion() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let oc_dir = home.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&oc_dir).unwrap();
+        let db_path = oc_dir.join("opencode.db");
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "pragma journal_mode = wal;
+                 create table session(id text primary key, title text, directory text, time_created integer, time_updated integer);
+                 insert into session values('s1', 't', '/w/open', 1, 1);",
+            )
+            .unwrap();
+        }
+        // Snapshot db + wal bytes, remove -shm, rewrite db + wal, then make folder read-only.
+        let db_bytes = std::fs::read(&db_path).unwrap();
+        let wal_path = oc_dir.join("opencode.db-wal");
+        let wal_bytes = if wal_path.exists() { std::fs::read(&wal_path).unwrap() } else { vec![0u8; 32] };
+        let _ = std::fs::remove_file(oc_dir.join("opencode.db-shm"));
+        std::fs::write(&db_path, &db_bytes).unwrap();
+        std::fs::write(&wal_path, &wal_bytes).unwrap();
+        std::fs::set_permissions(&oc_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(oc_dir.clone());
+
+        claude(home.path(), SESSION, "a visible lantern");
+        let ask = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 10}});
+        let mut settings = Settings::default();
+        settings.search.threads = 2;
+        let list = home.path().join("list.toml");
+        std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+        settings.serve.exclude_file = list.display().to_string();
+        settings.serve.hidden = false;
+        let env = crate::context::Env { home: home.path().to_owned(), ..Default::default() };
+        let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+        let resp = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+        assert!(resp.error.is_none(), "healthy Claude source must not fail with error: {:?}", resp.error);
+        let convs = &resp.search.as_ref().unwrap().conversations;
+        assert_eq!(convs.len(), 1, "healthy Claude session must stay visible");
     }
 }

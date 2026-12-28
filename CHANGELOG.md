@@ -24,6 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Results that are equal in score, time and id are always in the same order. Until now, it could change from one search to the next.
 - `serve` ends with an error when reading its config takes longer than 30 seconds. Until now, it could wait forever.
 - The cache of `serve` has a checksum for each transcript. Until now, one damaged byte could go unnoticed.
+- When few files may be open, threadgrep uses fewer threads. A request to `serve` that still runs out of open files ends with an error. Until now, it left out conversations without a warning.
 - With `serve.cache`, `serve` could remember the folder and the origin of a session from another file. That happened when a folder on the way to a transcript was renamed and got its old name back while `serve` read it. `serve` could then show a conversation that the exclusion list hides because of its fork. Now the cache remembers only what was read from the file that is there, and it is made again after the update.
 
 ## [0.2.0] - 2026-12-28

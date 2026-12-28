@@ -542,6 +542,73 @@ pub mod tests {
         assert!(all.iter().filter(has_database).all(|s| !s.adapter.is_one_file()));
     }
 
+    /// The system refuses to open a file: the transcript, or the list of titles beside it, at
+    /// any point of the reading. That is never remembered as a transcript in which nothing is.
+    #[test]
+    fn a_file_that_the_system_refuses_teaches_nothing() {
+        use crate::handles::{inject_emfile, inject_emfile_after};
+        let home = tempfile::tempdir().unwrap();
+        let home = &*home.path().canonicalize().unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let line =
+            |kind: &str, payload: serde_json::Value| json!({"type": kind, "payload": payload}).to_string() + "\n";
+        let said = |text: &str| {
+            let content = json!([{"type": "input_text", "text": text}]);
+            line("response_item", json!({"type": "message", "role": "user", "content": content}))
+        };
+        let meta =
+            line("session_meta", json!({"id": id, "cwd": "/w/open", "originator": "codex_cli", "source": "cli"}));
+        let tool = line("response_item", json!({"type": "function_call_output", "output": "wool ".repeat(8000)}));
+        let path = home.join(format!("sessions/2030/01/02/rollout-2030-01-02T10-00-00-{id}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, meta + &said("a lantern") + &tool + &said("a cart")).unwrap();
+        let titles = json!({"id": id, "thread_name": "the title"}).to_string() + "\n";
+        std::fs::write(home.join("session_index.jsonl"), titles).unwrap();
+        std::thread::sleep(Duration::from_millis(2100));
+        let settings = Settings::default();
+        let ctx = Ctx::new(Env { home: home.to_owned(), ..Env::default() }, None);
+        let sources = sources::configured(&settings, &ctx.env);
+        let adapter = &*sources.iter().find(|s| s.adapter.id() == "codex").unwrap().adapter;
+        let unit = unit_at(&path, home);
+        let folder = home.join("index");
+        // What a reading finds, whether it says that something is missing, and what is known then.
+        let read = |refuse: &dyn Fn()| {
+            let index = Index::open(&folder.display().to_string(), &settings, &ctx).unwrap();
+            let own = ctx.quiet(None);
+            let mut found = Vec::new();
+            refuse();
+            index.read(adapter, &unit, &Ask::default(), &own, &mut |c| found.push(c));
+            inject_emfile(0);
+            index.save(&HashSet::from([key("codex", &path)]), None).unwrap();
+            let index = Index::open(&folder.display().to_string(), &settings, &ctx).unwrap();
+            (found, own.is_clean(), index.old.get(key("codex", &path)))
+        };
+        let nothing = || {};
+        let (want, is_clean, known) = read(&nothing);
+        assert!(is_clean && want.len() == 1 && known.is_some(), "the control: {want:?}");
+        let mut refused = [0, 0];
+        for is_known in [false, true] {
+            for opens in 0..6 {
+                for count in [2, 4, 100] {
+                    std::fs::remove_dir_all(&folder).unwrap();
+                    std::fs::create_dir(&folder).unwrap();
+                    std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+                    if is_known {
+                        assert_eq!(read(&nothing).2, known);
+                    }
+                    let what = format!("{count} refused after {opens}, known before: {is_known}");
+                    let (found, is_clean, now) = read(&|| inject_emfile_after(opens, count));
+                    assert!(found == want || !is_clean, "{what}: something is missing, and nobody says so");
+                    assert!(now.is_none() || now == known, "{what}: {now:?}");
+                    refused[usize::from(is_known)] += usize::from(now.is_none());
+                    let (found, is_clean, now) = read(&nothing);
+                    assert!(found == want && is_clean && now == known, "{what}, and then: {now:?}");
+                }
+            }
+        }
+        assert!(refused.iter().all(|n| *n > 0), "the control: {refused:?}");
+    }
+
     /// What was read until then is not all that the file says.
     #[test]
     fn a_reading_that_the_time_limit_ends_is_not_remembered() {

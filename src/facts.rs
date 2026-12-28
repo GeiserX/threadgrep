@@ -507,4 +507,72 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
+
+    /// The system refuses to open a transcript once, and then `serve` reads it again alone. The
+    /// cache has what the second reading found, and not that there is nothing.
+    #[test]
+    fn a_file_that_the_system_refuses_teaches_nothing() {
+        use crate::config::Settings;
+        use crate::handles::{TOO_MANY_OPEN_FILES, inject_emfile};
+        use crate::index::tests::{before, is_waiting};
+        use crate::serve::{Options, answer};
+        use serde_json::json;
+
+        let line = |id: &str, folder: &str, fork: Option<&str>| {
+            let fork = fork.map(|id| json!({"sessionId": id, "messageUuid": "x"}));
+            json!({"type": "user", "cwd": folder, "sessionId": id, "forkedFrom": fork,
+                "message": {"role": "user", "content": "a lantern"}})
+            .to_string()
+                + "\n"
+        };
+        let homes = [false, true].map(|has_index| {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join(".claude/projects/p");
+            std::fs::create_dir_all(&project).unwrap();
+            // The origin is hidden only for the folder of its fork.
+            std::fs::write(project.join("s.jsonl"), line("s", "/w/shut", Some("origin"))).unwrap();
+            std::fs::write(project.join("origin.jsonl"), line("origin", "/w/open", None)).unwrap();
+            std::fs::write(project.join("free.jsonl"), line("free", "/w/open", None)).unwrap();
+            (has_index, dir)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        for (has_index, dir) in &homes {
+            let home = &*dir.path().canonicalize().unwrap();
+            let path = home.join(".claude/projects/p/s.jsonl");
+            let env = Env { home: home.to_owned(), ..Env::default() };
+            let ask = |settings: &Settings| {
+                let request =
+                    json!({"version": 1, "show": {"ref": "claude:origin"}, "rules": "folders = [\"/w/shut\"]\n"});
+                let options = Options { allow_caller_roots: false, allow_caller_rules: true };
+                serde_json::to_string(&answer(request.to_string().as_bytes(), settings, &options, env.clone())).unwrap()
+            };
+            let want = ask(&Settings::default());
+            assert!(want.contains("not_found"), "the control: {want}");
+            let mut settings = Settings::default();
+            if *has_index {
+                settings.serve.index = home.join("index").display().to_string();
+                assert_eq!(ask(&settings), want);
+            }
+            settings.serve.cache = home.join("cache").display().to_string();
+            let known = || {
+                let facts = Facts::open(&settings.serve.cache, &Ctx::new(env.clone(), None)).unwrap();
+                let known = facts.get("claude", &unit_at(&path, home));
+                known.map(|all| all.into_iter().map(|(c, ..)| (c.folders, c.family)).collect::<Vec<_>>())
+            };
+            // Again and again: the whole request fails, and nothing is remembered.
+            before("facts", &path, || inject_emfile(100));
+            before("facts", &path, || inject_emfile(100));
+            let got = ask(&settings);
+            inject_emfile(0);
+            assert!(got.contains(TOO_MANY_OPEN_FILES) && !is_waiting(&path), "index: {has_index}: {got}");
+            assert_eq!(known(), None);
+            // Only the first time.
+            before("facts", &path, || inject_emfile(100));
+            let got = ask(&settings);
+            assert!(got == want && !is_waiting(&path), "index: {has_index}: {got}");
+            let truth = Some(vec![(vec!["/w/shut".to_owned()], vec!["claude:origin".to_owned()])]);
+            assert_eq!(known(), truth, "index: {has_index}");
+            assert_eq!(ask(&settings), want);
+        }
+    }
 }
