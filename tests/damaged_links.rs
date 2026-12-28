@@ -283,6 +283,13 @@ fn a_database_that_is_being_written_or_locked_is_not_damaged() {
     add(&home, &db, Thread { id: "root", session: SESSION, ..Thread::default() });
     session(&home, SESSION, "a lantern");
     let is_done = AtomicBool::new(false);
+    /// Also when a search fails. The writer would go on for ever, and the test would wait for it.
+    struct Done<'a>(&'a AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
     let rules = ["--no-archive", "--no-subagents", "--exclude-file @none.toml", "--hide-parents"];
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| {
@@ -303,6 +310,7 @@ fn a_database_that_is_being_written_or_locked_is_not_damaged() {
             }
             count
         });
+        let done = Done(&is_done);
         let mut wrong = Vec::new();
         for _ in 0..5 {
             for rule in rules {
@@ -316,7 +324,7 @@ fn a_database_that_is_being_written_or_locked_is_not_damaged() {
                 wrong.push(said);
             }
         }
-        is_done.store(true, Ordering::Relaxed);
+        drop(done);
         assert!(writer.join().unwrap() > 0);
         assert!(wrong.is_empty(), "{wrong:#?}");
     });

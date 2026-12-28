@@ -351,7 +351,10 @@ fn a_caller_cannot_tell_a_source_that_is_off_from_an_unknown_one() {
 fn with_open_files(limit: u32, home: &Home, args: &[&str], ask: &str) -> Option<Value> {
     let whole = home.serve_command(args);
     let mut limited = std::process::Command::new("sh");
-    limited.args(["-c", &format!("ulimit -n {limit} && exec \"$0\" \"$@\"")]);
+    // Another test that starts a program at the same moment can leave a pipe open in this one: a
+    // Mac cannot make a pipe that no program inherits in one step. The limit would count it.
+    let close = "exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-";
+    limited.args(["-c", &format!("{close}; ulimit -n {limit} && exec \"$0\" \"$@\"")]);
     limited.arg(whole.get_program()).args(whole.get_args());
     limited.env_clear().envs(whole.get_envs().filter_map(|(k, v)| Some((k, v?))));
     let ask = home.write("ask.json", ask);
