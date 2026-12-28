@@ -6,7 +6,7 @@ use crate::handles::{self, Counted, uses_wal};
 use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::os::unix::ffi::OsStrExt;
@@ -109,12 +109,31 @@ fn uri(path: &Path, options: &str) -> String {
     out
 }
 
+thread_local! {
+    /// When the request of this thread must end, and since when it waits for a lock.
+    static WAIT: Cell<(Option<Instant>, Option<Instant>)> = const { Cell::new((None, None)) };
+}
+
+/// SQLite asks this while another program has locked the database: true to try again. Like
+/// `busy_timeout` with 5 seconds, but it never waits past the time limit of the request.
+fn wait_for_lock(tries: i32) -> bool {
+    let now = Instant::now();
+    let (deadline, since) = WAIT.get();
+    let since = since.filter(|_| tries > 0).unwrap_or(now);
+    WAIT.set((deadline, Some(since)));
+    let end = since + Duration::from_secs(5);
+    let left = deadline.map_or(end, |d| d.min(end)).saturating_duration_since(now);
+    std::thread::sleep(left.min(Duration::from_millis(1 + tries.clamp(0, 49) as u64)));
+    !left.is_zero()
+}
+
+/// The caller sets `WAIT` before.
 pub(crate) fn open(path: &Path, immutable: bool) -> Result<GuardedConn, String> {
     let uri = uri(path, if immutable { "mode=ro&immutable=1" } else { "mode=ro" });
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let (conn, _counted) = handles::connect(&uri, flags).map_err(explain)?;
-    let conn = GuardedConn { conn, _counted };
-    conn.busy_timeout(Duration::from_secs(5)).map_err(explain)?;
+    let mut conn = GuardedConn { conn, _counted };
+    conn.busy_handler(Some(wait_for_lock)).map_err(explain)?;
     conn.pragma_update(None, "query_only", true).map_err(explain)?;
     // Sorting must not write to a folder that a variable names.
     conn.pragma_update(None, "temp_store", "memory").map_err(explain)?;
@@ -159,6 +178,7 @@ fn read_file<T>(
         _ => format!("cannot be read: {}", e.kind()),
     })?;
     let log = side_file(path, "-wal");
+    WAIT.set((deadline, None));
     let mut run = |immutable: bool| -> Result<T, String> {
         let key = path.metadata().ok().map(|m| (m.dev(), m.ino()));
         // One that takes the file for unchanging must not outlive this call.
@@ -409,6 +429,7 @@ fn file_in_one_transaction<T>(
     mut work: impl FnMut(&mut Connection, (Option<FileStamp>, Option<FileStamp>), bool) -> rusqlite::Result<T>,
 ) -> Result<T, String> {
     const MAX_ATTEMPTS: usize = 4;
+    WAIT.set((deadline, None));
     for attempt in 0..MAX_ATTEMPTS {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("was not read to the end: the time limit passed".to_owned());
@@ -2444,6 +2465,12 @@ pub fn has_columns(db: &Connection, wanted: &[(&str, &[&str])]) -> rusqlite::Res
     Ok(true)
 }
 
+/// Runs `change` each time after a link was followed on this thread.
+#[cfg(test)]
+pub(crate) fn when_a_link_is_followed(change: Option<Box<dyn FnMut()>>) {
+    tests::MOVE.set(change);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2452,7 +2479,7 @@ mod tests {
 
     thread_local! {
         static WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::default();
-        static MOVE: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::default();
+        pub(super) static MOVE: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::default();
     }
 
     /// Does what a test wants each time after a link was followed.
@@ -3878,6 +3905,35 @@ mod tests {
             let done = rx.recv_timeout(Duration::from_secs(20));
             assert_eq!(done, Ok((refused, 0)), "the read hangs or ended without an answer");
         }
+    }
+
+    /// The wait for a lock ends with the time limit, and before it when the lock is gone.
+    #[test]
+    fn a_locked_database_is_waited_for_only_inside_the_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locked.sqlite");
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("create table t(a); insert into t values(1); begin exclusive").unwrap();
+        let sql = "select count(*) from t";
+        for is_check in [false, true] {
+            let start = Instant::now();
+            let deadline = Some(start + Duration::from_millis(400));
+            let result: Result<i64, String> = if is_check {
+                in_one_transaction(&path, deadline, |db, _, _| db.query_row(sql, [], |r| r.get(0)))
+            } else {
+                read(&path, deadline, |db| db.query_row(sql, [], |r| r.get(0)))
+            };
+            assert!(result.is_err());
+            let took = start.elapsed();
+            assert!((Duration::from_millis(350)..Duration::from_secs(3)).contains(&took), "{is_check}: {took:?}");
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                other.execute_batch("commit").unwrap();
+            });
+            assert_eq!(count(&path), Ok(1));
+        });
     }
 
     /// These tests count the helpers of the whole process.

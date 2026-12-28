@@ -73,6 +73,14 @@ impl Unit {
     pub fn file(&self) -> &Path {
         self.pack.as_ref().map_or(&self.path, |p| &p.file)
     }
+
+    /// The folders where the tool can have what belongs to this file: `beside`, which is made
+    /// from the real path, and the root. They differ when the file was found through a link.
+    pub fn homes(&self, beside: Option<&Path>) -> Vec<PathBuf> {
+        let root = self.root.canonicalize().unwrap_or_else(|_| self.root.clone());
+        let root = Some(root).filter(|root| !root.is_file() && Some(&**root) != beside);
+        beside.map(Path::to_owned).into_iter().chain(root).collect()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -185,13 +193,31 @@ pub trait Adapter: Send + Sync {
         false
     }
 
+    /// The tools whose conversations it can start.
+    fn can_run(&self) -> &[&str] {
+        &[]
+    }
+
+    /// The records of these conversations without a text, and the links from them, all from one
+    /// moment. It reads nothing else that belongs to them: damage there would show in the answer
+    /// that one of them matched. `None` when something could not be read.
+    fn state(&self, _unit: &Unit, _ids: &[&str], _ctx: &Ctx) -> Option<(Vec<Conversation>, Vec<Link>)> {
+        None
+    }
+
+    /// The places of damaged records that a rule needs, without their content. Only for the
+    /// person whose computer it is.
+    fn damaged(&self, _unit: &Unit, _ctx: &Ctx) -> Vec<String> {
+        vec![]
+    }
+
     /// Conversations of other tools that this tool started.
     fn links(&self, _unit: &Unit, _ctx: &Ctx) -> Vec<Link> {
         vec![]
     }
 
     /// Only the names of these [`Link`]s: the inner one and the outer one. `None` when they
-    /// cannot be read.
+    /// cannot be read. What a damaged one can be about is lost.
     fn linked(&self, _unit: &Unit, _ctx: &Ctx) -> Option<Vec<[String; 2]>> {
         Some(vec![])
     }
@@ -271,9 +297,9 @@ pub trait Adapter: Send + Sync {
         false
     }
 
-    /// True when the database of this tool also knows more about the conversations in the
-    /// files beside it. Anything else in its place then counts as a database that cannot
-    /// be read.
+    /// True when the database of this tool also knows more about conversations that have
+    /// their text in files, of this tool or of another one. Anything else in its place then
+    /// counts as a database that cannot be read.
     fn has_database_beside_files(&self) -> bool {
         false
     }
@@ -797,6 +823,15 @@ impl Configured {
         }
     }
 
+    /// Nobody can read what a database there says about conversations in files. Only a rule
+    /// depends on that.
+    fn lose_database(&self, path: &Path, ctx: &Ctx) {
+        ctx.lose_source(self.adapter.id());
+        if ctx.is_ruled {
+            ctx.warn(self.adapter.id(), "a database cannot be read: it is not a regular file", Some(path));
+        }
+    }
+
     /// Reports a folder, or something that can be one, that cannot be read.
     fn missed_folder(&self, below: &str, path: &Path, what: &str, ctx: &Ctx) {
         let id = self.adapter.id();
@@ -881,7 +916,12 @@ impl Configured {
             Ok(top) => top,
             // Most people do not have most tools. A root from the config is
             // different: somebody expects it to be there.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && place == Place::Default => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && place == Place::Default => {
+                if self.adapter.drives_others() && !ctx.is_absent(root) {
+                    self.lose_database(root, ctx);
+                }
+                return;
+            }
             Err(e) => return ctx.warn(id, format!("a root cannot be read: {}", e.kind()), Some(root)),
         };
         let is_folder = top.is_dir();
@@ -903,7 +943,8 @@ impl Configured {
             globs.iter().chain(&self.exclude).map(|pattern| glob::left(pattern, rel)).collect()
         };
         let mut folders = HashSet::from([(top.clone(), left(""))]);
-        let mut todo = vec![(top, String::new())];
+        let mut databases = HashSet::new();
+        let mut todo = vec![(top.clone(), String::new())];
         while let Some((folder, below)) = todo.pop() {
             if ctx.expired() {
                 return;
@@ -951,12 +992,18 @@ impl Configured {
                     ctx.follow(link, real);
                     Ok(path.metadata()?.file_type())
                 });
-                let is_database = is_file && self.adapter.has_database_beside_files() && rel.ends_with(".db");
+                let is_database = is_file
+                    && self.adapter.has_database_beside_files()
+                    && (rel.ends_with(".db") || rel.ends_with(".sqlite"));
                 if is_database {
                     ctx.saw(&entry.path());
+                    databases.insert(entry.path());
+                    ctx.saw(root);
                 }
-                if is_database && ctx.is_ruled && !kind.as_ref().is_ok_and(|kind| kind.is_file()) {
-                    ctx.warn(id, "a database cannot be read: it is not a regular file", Some(&path));
+                // It can also be below a link that leads nowhere.
+                let is_lost = is_database || kind.is_err() && self.adapter.drives_others();
+                if is_lost && !kind.as_ref().is_ok_and(|kind| kind.is_file()) {
+                    self.lose_database(&path, ctx);
                 }
                 match kind {
                     // Also when a link led there, or only the link has the name.
@@ -992,6 +1039,13 @@ impl Configured {
                         }
                     }
                 }
+            }
+        }
+        // What was there a moment ago in the same request cannot be read now.
+        let rel = |path: &Path| path.strip_prefix(&top).ok().map(|rel| rel.to_string_lossy().into_owned());
+        for path in ctx.seen_below(&top).into_iter().filter(|path| !databases.contains(path)) {
+            if rel(&path).is_some_and(|rel| globs.iter().any(|p| glob::matches(p, &rel))) {
+                self.lose_database(&path, ctx);
             }
         }
     }

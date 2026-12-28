@@ -113,6 +113,8 @@ pub struct Lost {
     /// Transcripts of these sources can be in a place that cannot be read. So one
     /// that another tool names and that was not found can be there.
     pub absent: BTreeSet<String>,
+    /// Nobody knows which conversations of these sources something hidden belongs to.
+    pub kin: BTreeSet<String>,
 }
 
 impl Lost {
@@ -121,6 +123,7 @@ impl Lost {
         self.sources.extend(other.sources);
         self.names.extend(other.names);
         self.absent.extend(other.absent);
+        self.kin.extend(other.kin);
     }
 }
 
@@ -269,6 +272,11 @@ impl Ctx {
             keeps: AtomicBool::new(false),
             notes: Mutex::default(),
         }
+    }
+
+    /// The same as [`Ctx::one`], for a look that sees what a rule depends on.
+    pub fn ruled(&self) -> Self {
+        Self { is_ruled: true, ..self.one() }
     }
 
     /// For one attempt to read a database, which can be thrown away. What it hears does not
@@ -434,6 +442,11 @@ impl Ctx {
         self.notes().lost.sources.insert(source.to_owned());
     }
 
+    /// A conversation of this source was not read, and it can belong to any other one of it.
+    pub fn lose_kin(&self, source: &str) {
+        self.notes().lost.kin.insert(source.to_owned());
+    }
+
     /// A folder that can hold any transcript of a source cannot be read.
     pub fn lose_absent(&self, source: &str) {
         self.notes().lost.absent.insert(source.to_owned());
@@ -456,6 +469,12 @@ impl Ctx {
     pub fn seen_in(&self, folder: &Path) -> Vec<PathBuf> {
         let there = self.there.lock().unwrap_or_else(|e| e.into_inner());
         there.iter().filter(|path| path.parent() == Some(folder)).cloned().collect()
+    }
+
+    /// The same for this folder and all folders in it.
+    pub fn seen_below(&self, folder: &Path) -> Vec<PathBuf> {
+        let there = self.there.lock().unwrap_or_else(|e| e.into_inner());
+        there.iter().filter(|path| path.starts_with(folder)).cloned().collect()
     }
 
     pub fn lost(&self) -> Lost {

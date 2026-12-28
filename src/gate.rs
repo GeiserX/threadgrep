@@ -286,6 +286,8 @@ impl<'a> Gate<'a> {
             let missed = ctx.lost();
             gate.has_holes |= missed != Lost::default();
             gate.has_unknown |= missed.unit || !missed.absent.is_empty();
+            // A damaged link that names no session.
+            gate.has_unknown |= s.adapter.drives_others() && !missed.sources.is_empty();
             if missed.unit {
                 if s.adapter.drives_others() && is_guarded {
                     return Err(unknown());
@@ -497,7 +499,7 @@ impl<'a> Gate<'a> {
         Ok(own)
     }
 
-    fn settle(&mut self, records: Vec<Record>, lost: Lost, holes: bool, has_unknown: bool) -> Result<(), Failure> {
+    fn settle(&mut self, records: Vec<Record>, mut lost: Lost, holes: bool, has_unknown: bool) -> Result<(), Failure> {
         if !self.is_guarded {
             // Folders are recorded in the conversation, so nothing else counts.
             self.families = Families::new(&records, &[], &Lost::default());
@@ -505,6 +507,11 @@ impl<'a> Gate<'a> {
         }
         if lost.unit {
             return Err(unknown());
+        }
+        // Only these rules let a conversation hide the one that started it.
+        if self.policy.exclusions().is_some() || self.policy.hide_parents {
+            self.has_unknown |= !lost.kin.is_empty();
+            lost.sources.append(&mut lost.kin);
         }
         self.has_unknown |= has_unknown;
         self.has_holes |= holes;

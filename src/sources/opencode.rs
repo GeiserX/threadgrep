@@ -88,7 +88,7 @@ impl Adapter for OpenCode {
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         if is_json(&unit.path) {
-            if let Some(c) = session_file(&unit.path, ask, ctx) {
+            if let Some(c) = session_file(unit, ask, ctx) {
                 sink(c);
             }
             return;
@@ -120,19 +120,15 @@ fn read_database_ids(unit: &Unit, ids: &[&str], ask: &Ask, ctx: &Ctx, sink: &mut
         let mut found = Found::default();
         if ids.is_empty() {
             database(db, ask, part, &mut found)?;
-            if let Some(data) = unit.path.parent() {
-                leave_to_files(db, data, ask, part, &mut found.all, |f| unit.listed.contains(f))?;
-            }
+            leave_to_files(db, unit, ask, part, &mut found.all)?;
         } else {
             for &id in ids {
                 let one = Ask { id: Some(id.to_owned()), ..ask.clone() };
                 let before = found.all.len();
                 database(db, &one, part, &mut found)?;
-                if let Some(data) = unit.path.parent()
-                    && found.all.len() > before
-                {
+                if found.all.len() > before {
                     let mut added = found.all.split_off(before);
-                    leave_to_files(db, data, &one, part, &mut added, |f| unit.listed.contains(f))?;
+                    leave_to_files(db, unit, &one, part, &mut added)?;
                     found.all.extend(added);
                 }
             }
@@ -420,15 +416,18 @@ const PROJECTED: &[&str] = &["id", "session_id", "type", "time_created", "data"]
 /// Version 2 parks messages here while it converts an older database.
 const PARKED: &str = "migration_v1_api_message";
 
+/// Whether this table has these columns. None when there is no such table.
+fn is_known(db: &Connection, table: &str, columns: &[&str]) -> rusqlite::Result<Option<bool>> {
+    let sql = "select exists(select 1 from sqlite_master where type = 'table' and name = ?1)";
+    let is_there: bool = db.query_row(sql, [table], |r| r.get(0))?;
+    is_there.then(|| db::has_columns(db, &[(table, columns)])).transpose()
+}
+
 fn database(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::Result<()> {
     let mut known = |table: &str, columns: &[&str]| -> rusqlite::Result<bool> {
-        let sql = "select exists(select 1 from sqlite_master where type = 'table' and name = ?1)";
-        if !db.query_row(sql, [table], |r| r.get(0))? {
-            return Ok(false);
-        }
-        let ok = db::has_columns(db, &[(table, columns)])?;
-        found.strange |= !ok;
-        Ok(ok)
+        let ok = is_known(db, table, columns)?;
+        found.strange |= ok == Some(false);
+        Ok(ok == Some(true))
     };
     let new = known("session_v2", SESSION)?;
     let old = known("session", SESSION)?;
@@ -659,7 +658,8 @@ fn folders<'a>(path: &'a Path, id: &str) -> Option<(PathBuf, PathBuf, &'a Path, 
 
 /// Reads one session of the JSON layouts from its own file and from the
 /// folders with its messages and their parts.
-fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
+fn session_file(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
+    let path = &unit.path;
     let id = stem(path);
     if ask.id.as_ref().is_some_and(|wanted| *wanted != id) {
         return None;
@@ -667,8 +667,16 @@ fn session_file(path: &Path, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     let (messages, parts, data, first) = folders(path, &id)?;
     // The newest copy counts. An older one does not know that the session was
     // archived or went on since.
-    let (rows, is_unsure) = in_databases(data, &id, ctx);
-    let is_older = first && data.join("storage/message").join(&id).is_dir() || rows.iter().any(|row| row.has_messages);
+    let homes = unit.homes(Some(data));
+    let mut rows = Vec::new();
+    let mut is_unsure = false;
+    for data in &homes {
+        let (found, is_lost) = in_databases(data, &id, ctx);
+        rows.extend(found);
+        is_unsure |= is_lost;
+    }
+    let is_moved = first && homes.iter().any(|data| data.join("storage/message").join(&id).is_dir());
+    let is_older = is_moved || rows.iter().any(|row| row.has_messages);
     if is_older && ctx.may_skip_copies() {
         return None;
     }
@@ -778,30 +786,50 @@ struct Row {
 }
 
 /// The row of this session in each database beside the files, and whether one of these
-/// cannot be read. That is reported when it is read as a unit.
+/// cannot be read or has unknown tables. That is reported when it is read as a unit.
 fn in_databases(data: &Path, id: &str, ctx: &Ctx) -> (Vec<Row>, bool) {
-    let names = names_in(ID, data, ctx).into_iter().filter(|n| n.starts_with("opencode") && n.ends_with(".db"));
-    names.for_each(|name| ctx.saw(&data.join(name)));
-    let read = |path: &PathBuf| db::read(path, ctx.deadline, |db| row(db, id, ctx));
-    let all: Vec<Result<Option<Row>, String>> = ctx.seen_in(data).iter().map(read).collect();
-    let is_unsure = all.iter().any(Result::is_err);
-    (all.into_iter().flatten().flatten().collect(), is_unsure)
+    // Another tool can have its database in the same folder.
+    let is_ours = |name: &str| name.starts_with("opencode") && name.ends_with(".db");
+    names_in(ID, data, ctx).iter().filter(|name| is_ours(name)).for_each(|name| ctx.saw(&data.join(name)));
+    let ours = ctx.seen_in(data).into_iter().filter(|p| p.file_name().is_some_and(|n| is_ours(&n.to_string_lossy())));
+    let mut is_unsure = false;
+    let mut rows = Vec::new();
+    for path in ours {
+        // Only what the last try has heard counts: another one can have read another file.
+        let read = db::read(&path, ctx.deadline, |db| {
+            let part = ctx.one();
+            // The old row stays beside the new one and does not know what happened since.
+            let tables = [is_known(db, "session_v2", SESSION)?, is_known(db, "session", SESSION)?];
+            let is_known = tables.contains(&Some(true)) && !tables.contains(&Some(false));
+            Ok((is_known, row(db, id, &part)?, part))
+        });
+        // Tables that nobody knows can say anything.
+        is_unsure |= !matches!(read, Ok((true, ..)));
+        if let Ok((_, row, part)) = read {
+            ctx.absorb(&part, None);
+            rows.extend(row);
+        }
+    }
+    (rows, is_unsure)
 }
 
 /// A session whose messages are only in the files comes from there. The rules still hear its row.
 fn leave_to_files(
     db: &Connection,
-    data: &Path,
+    unit: &Unit,
     ask: &Ask,
     ctx: &Ctx,
     all: &mut Vec<Conversation>,
-    reads: impl Fn(&Path) -> bool,
 ) -> rusqlite::Result<()> {
     // One look at the folders is enough for all sessions.
     let mut in_files: Option<HashSet<String>> = None;
     for c in all.iter_mut().filter(|c| c.messages.is_empty() && !c.gone) {
         if row(db, &c.id, ctx)?.is_some_and(|row| !row.has_messages) {
-            c.gone = in_files.get_or_insert_with(|| sessions_in_files(data, ask, ctx, &reads)).contains(&c.id);
+            let look = || {
+                let homes = unit.homes(unit.path.parent());
+                homes.iter().flat_map(|data| sessions_in_files(data, ask, ctx, |f| unit.listed.contains(f))).collect()
+            };
+            c.gone = in_files.get_or_insert_with(look).contains(&c.id);
         }
     }
     all.retain(|c| !c.gone || !ctx.may_skip_copies());
@@ -986,6 +1014,57 @@ mod tests {
 
     const V1_HIDDEN: [&str; 6] =
         ["Called the Read tool", "look at carts", "thinking hard", r#"{"command":"ls"}"#, "cart.json", "So far: carts"];
+
+    #[test]
+    fn a_database_of_another_tool_beside_it_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, is_unsure) in [("sessions.db", false), ("opencode-next.db", true)] {
+            std::fs::write(dir.path().join(name), "not a database").unwrap();
+            let ctx = Ctx::new(Env::default(), None);
+            ctx.saw(&dir.path().join(name));
+            assert_eq!(in_databases(dir.path(), "a", &ctx).1, is_unsure, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_table_beside_the_old_row_counts_as_unknown() {
+        for (change, is_unsure) in [("", false), ("alter table session_v2 rename column time_archived to gone", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = make(&dir.path().join("opencode.db"), &[FIRST, SECOND, change]);
+            session_row(&db, "session", "a", None, "Cart", T);
+            assert_eq!(in_databases(dir.path(), "a", &Ctx::new(Env::default(), None)).1, is_unsure, "{change}");
+        }
+    }
+
+    /// The first file does not tell what the session belongs to. The second one does.
+    #[test]
+    fn only_the_last_reading_of_a_moving_link_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for name in ["old", "new"] {
+            let db = make(&at(name), &[FIRST]);
+            session_row(&db, "session", "a", None, "Cart", T);
+            if name == "old" {
+                db.execute_batch("update session set parent_id = x'00'").unwrap();
+            }
+        }
+        let link = at("opencode.db");
+        for is_moved in [false, true] {
+            std::os::unix::fs::symlink(at("old"), at("to-old")).unwrap();
+            std::os::unix::fs::symlink(at("new"), at("to-new")).unwrap();
+            std::fs::rename(at("to-old"), &link).unwrap();
+            if is_moved {
+                let (next, link) = (at("to-new"), link.clone());
+                db::when_a_link_is_followed(Some(Box::new(move || _ = std::fs::rename(&next, &link))));
+            }
+            let ctx = Ctx::new(Env::default(), None);
+            let (rows, is_unsure) = in_databases(dir.path(), "a", &ctx);
+            db::when_a_link_is_followed(None);
+            assert_eq!((rows.len(), is_unsure), (1, false));
+            assert_eq!(ctx.lost().names.is_empty(), is_moved);
+            _ = std::fs::remove_file(at("to-new"));
+        }
+    }
 
     #[test]
     fn a_database_that_was_seen_once_counts_as_there() {

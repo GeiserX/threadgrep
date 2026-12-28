@@ -410,7 +410,7 @@ const TALKS: &str = ".aider.chat.history.md projects/**/*.jsonl **/*.messages.js
 
 /// Databases. No tool compresses them, and `tests/two_databases.rs` has their copies.
 const DATABASES: &str = "crush.db **/*.db **/*.sqlite **/*.sqlite3 data/sessions/sessions.db sessions.db
-    sessions/sessions.db .db opencode*.db statev2.sqlite userdata/state.sqlite userdata/statev2.sqlite
+    sessions/sessions.db .db .sqlite opencode*.db statev2.sqlite userdata/state.sqlite userdata/statev2.sqlite
     db/0-{channel}/db.sqlite threads/threads-db.1.mdb threads/threads.db";
 
 /// Files that say nothing about a conversation: a store in another place (`tests/settings.rs`), the name of this
@@ -431,6 +431,7 @@ const VARIABLES: &[(&str, &str, &str)] = &[
     ("crush", "REGISTRY", "a constant, and its text is checked"),
     ("crush", "data", "the folder of a project, from the registry"),
     ("goose", "DATABASE", "a constant, and its text is checked"),
+    ("goose", "folder", "the two folders with the database, whose names are checked"),
     ("gemini", "place &name file", "constants, and the names that a folder has. Their texts are checked"),
     ("gemini", "&name file_part(id", "the folder beside a conversation, where every file is checked"),
     ("kimi", "name n", "transcripts of one session"),

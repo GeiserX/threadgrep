@@ -279,3 +279,162 @@ fn a_folder_of_the_sidebar_that_leads_nowhere_hides_the_threads() {
         assert!(!is_found && !is_shown, "{rules:?}");
     }
 }
+
+/// T3 Code knows what is archived, a subagent or not typed in the sessions of the tools that
+/// it runs. A database of it that is there and cannot be read is not the same as none.
+#[test]
+fn a_database_of_t3_code_that_cannot_be_read_hides_what_it_can_run() {
+    let session = "11111111-2222-4333-8444-555555555555";
+    let at = ".t3/userdata/statev2.sqlite";
+    let mut places: Vec<(String, Break, &str)> =
+        BROKEN.iter().map(|(what, put)| ((*what).to_owned(), *put, at)).collect();
+    let nowhere = BROKEN.iter().find(|(what, _)| *what == "a link to nowhere").unwrap().1;
+    places.push(("the folder leads nowhere".into(), nowhere, ".t3/userdata"));
+    places.push(("the root leads nowhere".into(), nowhere, ".t3"));
+    let mut wrong = Vec::new();
+    for (what, put, at) in places {
+        let home = Home::new();
+        let list = home.write("list.toml", LIST);
+        std::fs::create_dir(home.path("w")).unwrap();
+        let folder = home.path("w").canonicalize().unwrap();
+        home.claude(session, folder.to_str().unwrap(), &["a lantern"]);
+        // T3 Code does not run Goose.
+        drop(goose(&home));
+        std::fs::remove_file(home.path(".local/share/goose/sessions/sessions.db")).unwrap();
+        let ask = |rules: &[&str], ask: serde_json::Value| home.serve(rules, ask.to_string().as_bytes()).0;
+        let search = json!({"version": 1, "search": {"queries": ["lantern"]}});
+        let show = |name: &str| json!({"version": 1, "show": {"ref": name}});
+        let claude = format!("claude:{session}");
+        let rules: [&[&str]; 5] = [
+            &["--no-archive"],
+            &["--no-subagents"],
+            &["--no-hidden"],
+            &["--only-under", folder.to_str().unwrap()],
+            &["--exclude-file", list.to_str().unwrap()],
+        ];
+        for rules in rules {
+            let found = ask(rules, search.clone()).to_string();
+            assert!(found.contains(&claude) && !found.contains("could not be read"), "{rules:?}: {found}");
+        }
+        std::fs::create_dir_all(home.path(at).parent().unwrap()).unwrap();
+        put(&home.path(at));
+        for (number, rules) in rules.into_iter().enumerate() {
+            let (found, shown) = (ask(rules, search.clone()), ask(rules, show(&claude)));
+            let is_right = if number == 4 {
+                found["error"]["code"] == "broken" && shown["error"]["code"] == "broken"
+            } else {
+                let found = found.to_string();
+                let is_other_there = rules[0] == "--only-under" || found.contains("goose:s1");
+                !found.contains(&claude)
+                    && is_other_there
+                    && found.contains("was left out")
+                    && shown["error"].is_object()
+            };
+            if !is_right || shown.to_string().contains("a lantern") {
+                wrong.push(format!("{what}, {rules:?}: {found} {shown}"));
+            }
+        }
+        // Without a rule about it, nothing is left out.
+        assert!(ask(&[], search.clone()).to_string().contains(&claude), "{what}");
+        assert!(ask(&[], show(&claude))["show"].is_object(), "{what}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Tables from another version can say anything. An old Zed has no archive, so it is not here.
+#[test]
+fn a_database_with_unknown_tables_counts_as_one_that_cannot_be_read() {
+    for (tool, make, at) in TOOLS.into_iter().filter(|(tool, ..)| *tool != "zed") {
+        let home = Home::new();
+        let list = home.write("list.toml", LIST);
+        home.claude("11111111-2222-4333-8444-555555555555", "/w", &["another lantern"]);
+        drop(make(&home));
+        std::fs::remove_file(home.path(at)).unwrap();
+        Connection::open(home.path(at)).unwrap().execute_batch("create table notes(id text)").unwrap();
+        for rules in [&["--no-archive"][..], &["--no-subagents"], &["--exclude-file", list.to_str().unwrap()]] {
+            let (is_found, is_shown, warnings) = asked(&home, tool, rules);
+            assert!(!is_found && !is_shown && warnings.contains("was left out"), "{tool}, {rules:?}: {warnings}");
+        }
+        let (is_found, is_shown, _) = asked(&home, tool, &[]);
+        assert!(is_found && is_shown, "{tool}");
+    }
+}
+
+/// The folder with the text, or the file itself, is a link to another disk. The database that
+/// knows what is archived stays in the folder of the tool.
+#[test]
+fn a_linked_text_is_known_by_the_database_of_the_tool() {
+    const MARKS: [(&str, &str, &str); 4] = [
+        ("zed", ".local/share/zed/threads", "update sidebar_threads set archived = 1"),
+        ("zed", ".local/share/zed/threads/threads.db", "update sidebar_threads set archived = 1"),
+        ("opencode", ".local/share/opencode/storage", "update session set time_archived = 1"),
+        (
+            "goose",
+            ".local/share/goose/sessions/s1.jsonl",
+            "insert into sessions values('s1', 'Cart', 'Cart', '/w', '2030-01-02');
+             insert into messages values(1, 's1', 'user', '[{\"type\": \"text\", \"text\": \"a lantern\"}]', 1893456000);",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (tool, at, mark) in MARKS {
+        let (_, make, database) = TOOLS.into_iter().find(|t| t.0 == tool).unwrap();
+        let home = Home::new();
+        home.claude("11111111-2222-4333-8444-555555555555", "/w", &["another lantern"]);
+        let db = make(&home);
+        let far = home.path("far/away").join(std::path::Path::new(at).file_name().unwrap());
+        std::fs::create_dir_all(far.parent().unwrap()).unwrap();
+        std::fs::rename(home.path(at), &far).unwrap();
+        std::os::unix::fs::symlink(&far, home.path(at)).unwrap();
+        let open = asked(&home, tool, &["--no-archive"]);
+        db.execute_batch(mark).unwrap();
+        let archived = asked(&home, tool, &["--no-archive"]);
+        std::fs::remove_file(home.path(database)).unwrap();
+        std::fs::write(home.path(database), "not a database").unwrap();
+        let lost = asked(&home, tool, &["--no-archive"]);
+        if !open.0 || !open.1 || archived.0 || archived.1 || lost.0 || lost.1 {
+            wrong.push(format!("{at}: open {open:?}, archived {archived:?}, lost {lost:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The database of OpenCode has the session without its text, so there is one conversation.
+#[test]
+fn a_session_beside_a_linked_database_is_one_conversation() {
+    let home = Home::new();
+    let _db = opencode(&home);
+    let list = home.write("list.toml", LIST);
+    for rules in [&[][..], &["--no-archive"], &["--exclude-file", list.to_str().unwrap()]] {
+        for reference in ["opencode:s1", "opencode:s1@m1"] {
+            let shown = home.serve(rules, json!({"version": 1, "show": {"ref": reference}}).to_string().as_bytes()).0;
+            assert!(shown.to_string().contains("a lantern"), "{rules:?}: {shown}");
+        }
+    }
+}
+
+/// The warning for a caller says that this command names what could not be read.
+#[test]
+fn the_overview_names_what_a_rule_could_not_check() {
+    let at = ".t3/userdata/statev2.sqlite";
+    let tools = TOOLS.into_iter().chain([("t3code", t3 as fn(&Home) -> Connection, at)]);
+    let mut wrong = Vec::new();
+    for (tool, make, at) in tools {
+        for (what, put) in BROKEN {
+            let home = Home::new();
+            drop(make(&home));
+            std::fs::remove_file(home.path(at)).unwrap();
+            put(&home.path(at));
+            let said = home.json(&["sources"])["warnings"].to_string();
+            if !said.contains(at.rsplit('/').next().unwrap()) {
+                wrong.push(format!("{tool}, {what}: {said}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let home = Home::new();
+    let row = "insert into orchestration_v2_projection_provider_threads values('root', cast(x'ff' as text),
+        '{\"nativeThreadRef\": {\"nativeId\": \"any\"}}')";
+    t3(&home).execute_batch(row).unwrap();
+    let said = home.json(&["sources"])["warnings"].to_string();
+    assert!(said.contains("(table orchestration_v2_projection_provider_threads)"), "{said}");
+}
