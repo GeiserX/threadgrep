@@ -108,9 +108,10 @@ fn soft_nofile() -> Option<u64> {
     getrlimit(Resource::RLIMIT_NOFILE).ok().map(|(soft, _)| soft)
 }
 
-/// The highest soft limit that anything here has seen. It is looked at before SQLite opens a
-/// database, so no database has a number above it. On Linux, another program can lower the limit
-/// of this one while it runs, and the files that are open keep their numbers.
+/// The highest soft limit that anything here has seen. On Linux, another program can change the
+/// limit of this one while it runs, and the files that are open keep their numbers. It is looked at
+/// before and after SQLite opens a database. So a database has a number above it only when the
+/// limit goes up and down again during that one opening.
 fn highest_nofile() -> u64 {
     static HIGHEST: AtomicU64 = AtomicU64::new(0);
     let soft = soft_nofile().unwrap_or(u64::MAX);
@@ -324,7 +325,9 @@ pub fn connect(uri: &str, flags: OpenFlags) -> rusqlite::Result<(Connection, Cou
     let open = || {
         let _opening = OPENING.read().unwrap_or_else(|e| e.into_inner());
         highest_nofile();
-        Connection::open_with_flags(uri, flags)
+        let opened = Connection::open_with_flags(uri, flags);
+        highest_nofile();
+        opened
     };
     match open() {
         Ok(conn) => Ok((conn, counted)),
