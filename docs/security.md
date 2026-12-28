@@ -262,6 +262,7 @@ What cannot be read cannot be checked. With an exclusion list, `serve` then hide
 - A link that leads nowhere hides the conversation whose file or folder it should be. When it has the place of no conversation, it hides nothing. The databases in the next line are an exception.
 - Zed, OpenCode and Goose have a database that knows more about a conversation than the file or database with its text. It can say that the conversation is archived, or give it another title or folder. When there is something with the name of this database and it cannot be read, the conversations are hidden. This also holds for a folder, a pipe or a link that leads nowhere in its place. `--no-archive`, `--no-subagents` and `--only-under` do the same without a list. When there is nothing with that name, nothing is hidden. A plain file that is missing at the moment when `serve` looks counts as nothing.
 - When the folder `threads` of Zed or `storage` of OpenCode is itself a link, `serve` does not find the database beside it. `--no-archive` then does not hide an archived conversation. For Zed, a list also misses a word or a folder that only this database has. To name the real folder in the config does not help. Make the whole data folder of the tool the link instead, or put a link to the database beside the real folder: `db` beside `threads`, or `opencode.db` beside `storage`.
+- The database of T3 Code counts as not there when there is a folder, a link that leads nowhere or a link in a circle in its place. A session of another tool, such as Claude Code, that is hidden only because of its thread in T3 Code, for the title or because the thread is archived, is then shown. This can also happen while another program changes a link to that database. With `--no-archive` and no list, the session is also shown when the database is empty or `serve` may not read it.
 - A database that is reached through a hard link is not supported, because SQLite keeps its log beside the name that the writer used.
 - When a folder of Claude Code belongs to one session and cannot be read, that session is hidden. When it is the folder of a project, nobody knows which sessions are in it. The sessions in other folders stay visible. A thread of T3 Code is hidden when its session is not found anywhere, because it can be in that folder.
 - For the other tools, a folder that cannot be read hides all conversations of the tool. So does a file whose name does not tell the conversation.
@@ -280,7 +281,7 @@ If the T3 Code database cannot be read at the very end of a request with an excl
 
 - The list is missing, cannot be read, has a mistake or has no rule.
 - The time limit passes before everything is checked.
-- The database of T3 Code cannot be read. It says which conversations of other tools belong together, so nobody can know what to hide. A database that is not there at all stops the search only in [strict mode](#strict-mode).
+- The database of T3 Code is a file that cannot be read. It says which conversations of other tools belong together, so nobody can know what to hide. A database that is not there at all stops the search only in [strict mode](#strict-mode).
 
 ### Forks
 
