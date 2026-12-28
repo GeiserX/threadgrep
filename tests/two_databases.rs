@@ -132,6 +132,42 @@ const T3: &str = "create table projection_projects(project_id text primary key, 
         role text, created_at text, payload_json text);
     create table orchestration_v2_projection_provider_threads(thread_id text, driver text, payload_json text);";
 
+/// Records that are equal in score, time and id come from several databases, which are read at
+/// the same time. The same search gives the same answer each time, in the same order.
+#[test]
+fn equal_records_are_always_in_the_same_order() {
+    let home = Home::new();
+    let roots = ["a", "b", "c", "d"];
+    home.config(&format!("[sources.t3code]\nroots = {:?}\n", roots.map(|root| format!("~/{root}"))));
+    for root in roots {
+        let path = home.path(root).join("userdata/statev2.sqlite");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(T3).unwrap();
+        db.execute("insert into projection_projects values('p', ?1)", [format!("/w/{root}")]).unwrap();
+        for id in 0..8 {
+            let id = format!("t{id}");
+            let sql = "insert into orchestration_v2_projection_threads values(?1, 'p', 'cart', null, null, '{}')";
+            db.execute(sql, [&id]).unwrap();
+            // In two of them it starts with the same message, so these are one conversation.
+            let text = json!({"text": format!("a lantern {}", if root < "c" { "in" } else { root })}).to_string();
+            let sql = "insert into orchestration_v2_projection_messages
+                 values(?1, ?1, 'user', '2030-01-02T10:00:00Z', ?2)";
+            db.execute(sql, [&id, &text]).unwrap();
+        }
+    }
+    let list = home.write("exclude.toml", RULES).display().to_string();
+    let ask = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 9}}).to_string();
+    let checked: &[&str] = &["--exclude-file", &list];
+    for args in [&[][..], checked] {
+        let first = home.serve_raw(args, ask.as_bytes()).out;
+        assert_eq!(first.matches("a lantern").count(), 9, "{first}");
+        for _ in 0..40 {
+            assert_eq!(home.serve_raw(args, ask.as_bytes()).out, first, "{args:?}");
+        }
+    }
+}
+
 /// Two databases have a thread with the same id, for the same session. What a rule takes away
 /// in one of them, the session does not show from the other one.
 #[test]

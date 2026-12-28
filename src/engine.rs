@@ -774,7 +774,10 @@ impl Engine<'_> {
         }
         found = verified;
         // The text of some can have changed, and their scores with it.
-        found.sort_by(|a, b| best_first((a.score, a.newest, &a.reference), (b.score, b.newest, &b.reference)));
+        fn place(f: &Found) -> Rank<'_> {
+            (f.score, f.newest, &f.reference, (&f.mark, f.archived, &f.file))
+        }
+        found.sort_by(|a, b| best_first(place(a), place(b)));
         name_apart(&mut found, &marks);
         let warnings = self.warnings();
         if !self.policy.totals {
@@ -1457,10 +1460,15 @@ fn weights(messages: u64, exact: &[u64], near: &[u64], s: &Scoring) -> Vec<(f64,
     both.map(|(&e, &n)| if e == 0 && n > 0 { (weigh(n), weigh(n) * s.typo_weight) } else { (weigh(e), 0.0) }).collect()
 }
 
-/// The order of an answer: by score, then the newest, then by source and by id.
-fn best_first(a: (f64, (i64, usize), &str), b: (f64, (i64, usize), &str)) -> std::cmp::Ordering {
-    let ((x, (latest_a, source_a), id_a), (y, (latest_b, source_b), id_b)) = (a, b);
-    y.total_cmp(&x).then(latest_b.cmp(&latest_a)).then(source_a.cmp(&source_b)).then_with(|| id_a.cmp(id_b))
+/// The order of an answer: by score, then the newest, then by source and by id. Several
+/// records can have the same id. Then their first message decides, and a live one is before its
+/// copy in an archive. The file comes last, so that the order never depends on the threads.
+type Rank<'a> = (f64, (i64, usize), &'a str, (&'a str, bool, &'a std::path::Path));
+
+fn best_first(a: Rank, b: Rank) -> std::cmp::Ordering {
+    let ((x, (latest_a, source_a), id_a, record_a), (y, (latest_b, source_b), id_b, record_b)) = (a, b);
+    let by_place = y.total_cmp(&x).then(latest_b.cmp(&latest_a)).then(source_a.cmp(&source_b));
+    by_place.then_with(|| (id_a, record_a).cmp(&(id_b, record_b)))
 }
 
 fn score(
@@ -1484,8 +1492,11 @@ fn score(
         })
         .collect();
     scored.sort_by(|(a, x), (b, y)| {
-        let place = |t: &Talk| (t.head.latest, t.head.source);
-        best_first((x.score, place(a), &a.head.id), (y.score, place(b), &b.head.id))
+        fn place(t: &Talk, score: f64) -> Rank<'_> {
+            let h = &t.head;
+            (score, (h.latest, h.source), &h.id, (&h.mark, h.archived, &h.file))
+        }
+        best_first(place(a, x.score), place(b, y.score))
     });
     let found = scored.into_iter().map(|(talk, scored)| {
         let Talk { head, mut matches, .. } = talk;
