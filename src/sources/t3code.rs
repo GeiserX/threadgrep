@@ -115,7 +115,7 @@ impl Adapter for T3Code {
             state.linked.extend(linked.iter().map(|[inner, _]| inner.clone()));
             is_read?;
             #[cfg(test)]
-            crate::engine::the_second_reading_begins();
+            crate::engine::begins(crate::engine::BETWEEN);
             let outer = linked.iter().filter(|[inner, _]| names.contains(inner)).map(|[_, outer]| outer);
             let ids = outer.chain(names).filter_map(|name| name.strip_prefix(ID)?.strip_prefix(':'));
             // Also without any conversation, or a warning would tell that one was found.
@@ -905,6 +905,7 @@ fn scan_messages<T: Default + Send>(
     for pieces in &message_pieces(path, ctx)? {
         let next = AtomicUsize::new(0);
         let work = || {
+            db::wait_with(ctx);
             let mut own = Vec::new();
             while !ctx.expired()
                 && let Some(range) = pieces.get(next.fetch_add(1, Ordering::Relaxed))

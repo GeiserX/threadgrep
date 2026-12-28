@@ -579,6 +579,7 @@ impl Engine<'_> {
             let (own, helpers) = (take_fd_flags(), ctx.take_fd_flags());
             (own.0 || helpers.0, own.1 || helpers.1)
         };
+        crate::db::wait_with(self.ctx);
         let before = self.ctx.copy_warnings();
         clear_fd_exhausted();
         flags(self.ctx);
@@ -808,6 +809,8 @@ impl Engine<'_> {
         if gate.has_unknown || gate.has_holes && self.policy.totals {
             self.ctx.note("search", UNCHECKED, None, 1);
         }
+        #[cfg(test)]
+        begins(FIRST_CHECK);
         let second = self.filter(request, &links, &all, false);
         let scoring = &request.scoring;
         let mut marks: HashMap<String, HashSet<u64>> = HashMap::new();
@@ -917,6 +920,24 @@ impl Engine<'_> {
         if gate.was_stopped() || self.ctx.expired() {
             return Err(Failure::new(Code::Broken, LATE));
         }
+        #[cfg(test)]
+        begins(SECOND_TRY);
+        // Before the second try. After it, the time of this would depend on what matches.
+        let can_read = gate.can_read(|i| second.wants(i));
+        // Some could not be read at the first try. This is the second one, and it has no third.
+        let mut unread = gate.take_unread();
+        if !unread.is_empty() {
+            let checked = gate.check(
+                &unread,
+                || Part::new(matcher, kept()),
+                |(source, unit), c, left, part| second.take(*source, unit, c, left, matcher, part),
+            );
+            for talk in checked.into_iter().flatten().flatten().flat_map(|part| part.talks) {
+                names.extend(talk.head.keys.iter().cloned());
+                passed.push(talk);
+            }
+            gate.take_unread();
+        }
         // The other records of these conversations add a link or a command.
         passed.extend(heap.into_iter().filter_map(|next| match next.what {
             Candidate::Checked(talk) if talk.head.keys.iter().any(|k| names.contains(k)) => Some(*talk),
@@ -935,7 +956,7 @@ impl Engine<'_> {
         }
         self.ctx.note("search", UNDATED, None, undated);
         #[cfg(test)]
-        the_last_check_begins();
+        begins(LAST_CHECK);
         // If the queue ran out before we had enough hits, we checked every
         // candidate. With few visible matches, USUAL_SIZE can give rare words
         // almost the same weight as common ones. Only use the messages that
@@ -973,8 +994,8 @@ impl Engine<'_> {
             entries.retain(|e| wanted.contains(&name_of(e)));
             Some(entries)
         };
-        let places = gate.places(to_refresh.len());
-        let fresh: HashMap<usize, Option<Vec<Found>>> = if let [place] = &places[..] {
+        let mut places = gate.places(to_refresh.len());
+        let mut fresh: HashMap<usize, Option<Vec<Found>>> = if let [place] = &places[..] {
             let mut out = HashMap::with_capacity(to_refresh.len());
             for fam in to_refresh {
                 crate::handles::clear_fd_exhausted();
@@ -996,7 +1017,7 @@ impl Engine<'_> {
             let out = Mutex::new(HashMap::with_capacity(to_refresh.len()));
             let retry_alone: Mutex<Vec<usize>> = Mutex::default();
             std::thread::scope(|scope| {
-                for place in places {
+                for place in places.drain(..) {
                     scope.spawn(|| {
                         let own = place;
                         while !self.ctx.expired() && !gate.was_stopped() {
@@ -1032,12 +1053,23 @@ impl Engine<'_> {
         if gate.was_fd_exhausted() {
             return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
         }
+        places.clear();
+        for family in gate.take_unread() {
+            unread.push(family);
+            crate::handles::clear_fd_exhausted();
+            fresh.insert(family, refresh(family, &gate.places(1)[0]));
+            if crate::handles::take_fd_exhausted() {
+                gate.mark_fd_exhausted();
+            }
+        }
         let linked = gate.newly_linked();
+        let is_same = unread.is_empty() || gate.is_same(|i| second.wants(i));
         if gate.was_fd_exhausted() {
             return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
         }
         // Asked in every search, so this does not tell that something was found.
-        if linked.is_none() && !self.ctx.expired() {
+        let is_whole = can_read && linked.is_some();
+        if !is_whole && !self.ctx.expired() {
             self.ctx.note("search", UNCHECKED, None, 1);
         }
         let mut verified = Vec::with_capacity(found.len());
@@ -1049,7 +1081,7 @@ impl Engine<'_> {
                 }
                 continue;
             };
-            if linked.as_ref().is_none_or(|new| new.contains(&family)) {
+            if linked.as_ref().is_none_or(|new| new.contains(&family)) || !is_same && unread.contains(&family) {
                 continue;
             }
             if !gate.family_needs_fresh(family) {
@@ -1078,7 +1110,7 @@ impl Engine<'_> {
         let warnings = self.warnings();
         if !self.policy.totals {
             // These would tell that something hidden is there, or when it changes.
-            let searched = Coverage { totals_withheld: true, warnings, ..Coverage::default() };
+            let searched = Coverage { incomplete: !is_whole, totals_withheld: true, warnings, ..Coverage::default() };
             return Ok(SearchAnswer { conversations: found, searched });
         }
         let searched = gate.jobs.iter().map(|(i, _)| *i).collect::<std::collections::BTreeSet<_>>();
@@ -1095,6 +1127,7 @@ impl Engine<'_> {
                 conversations: sources.iter().map(|s| s.conversations).sum(),
                 messages: sources.iter().map(|s| s.messages).sum(),
                 sources,
+                incomplete: !is_whole,
                 excluded: gate.excluded,
                 warnings,
                 ..Coverage::default()
@@ -1154,24 +1187,58 @@ impl Engine<'_> {
         if early.is_some() {
             another_program_writes();
         }
-        let mut first = None;
-        for (name, message) in split.into_iter().chain([(whole, None)]) {
-            let read = unmarked(name).map(|(name, mark)| (name, Some(mark))).into_iter().chain([(name, None)]);
-            for (name, mark) in read {
-                match self.show_message(request, gate.as_ref(), early.as_ref(), name, mark, message) {
-                    Err(e) if e.code == Code::NotFound => first = first.or(Some(e)),
-                    other => return other,
+        let look = || {
+            let mut first = None;
+            for (name, message) in split.into_iter().chain([(whole, None)]) {
+                let read = unmarked(name).map(|(name, mark)| (name, Some(mark))).into_iter().chain([(name, None)]);
+                for (name, mark) in read {
+                    match self.show_message(request, gate.as_ref(), early.as_ref(), name, mark, message) {
+                        Err(e) if e.code == Code::NotFound => first = first.or(Some(e)),
+                        other => return other,
+                    }
                 }
             }
+            Err(first.unwrap_or_else(|| Failure::new(Code::NotFound, "no such conversation here")))
+        };
+        let is_missing = |shown: &Result<_, Failure>| {
+            shown.as_ref().is_err_and(|e| e.code == Code::NotFound || e.message == UNCHECKED)
+        };
+        #[cfg(test)]
+        begins(FIRST_CHECK);
+        let mut shown = look();
+        if !is_missing(&shown) {
+            return shown;
         }
         // The same for each name, or the answer would tell that this one is there.
+        if let Some(gate) = gate.as_ref().filter(|_| self.policy.is_guarded()) {
+            #[cfg(test)]
+            begins(SECOND_TRY);
+            let can_read = gate.can_read(|_| true);
+            if !gate.take_unread().is_empty() {
+                shown = look();
+                if !is_missing(&shown) && gate.is_same(|_| true) {
+                    return shown;
+                }
+                // Only a conversation that is there has a second try, so its error says nothing.
+                shown = Err(Failure::new(Code::NotFound, NOT_FOR_YOU));
+            }
+            if gate.was_fd_exhausted() {
+                return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+            }
+            if self.ctx.expired() || gate.was_stopped() {
+                return Err(Failure::new(Code::Broken, LATE));
+            }
+            if !can_read {
+                return Err(unchecked());
+            }
+        }
         if !self.can_look_again(gate.as_ref(), early.as_ref()) {
             if gate.is_some_and(|g| g.was_fd_exhausted()) {
                 return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
             }
             return Err(unchecked());
         }
-        Err(first.unwrap_or_else(|| Failure::new(Code::NotFound, "no such conversation here")))
+        shown
     }
 
     /// Whether what T3 Code runs can be read at the end of a request. When the time is up, the
@@ -1244,7 +1311,7 @@ impl Engine<'_> {
                 return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
             }
             #[cfg(test)]
-            the_last_check_begins();
+            begins(LAST_CHECK);
             let mut own: Vec<_> = own.into_iter().flatten().flatten().flatten().collect();
             if !own.is_empty() && gate.family_needs_fresh(family) {
                 let place = &gate.places(1)[0];
@@ -2270,7 +2337,7 @@ pub fn join_hosts_for<T>(mut all: Vec<T>, sort: crate::config::Sort, found: impl
 }
 
 #[cfg(test)]
-pub use tests::{a_step_ends, another_program_writes, the_last_check_begins, the_second_reading_begins};
+pub use tests::{BETWEEN, FIRST_CHECK, LAST_CHECK, SECOND_TRY, a_step_ends, another_program_writes, begins};
 
 #[cfg(test)]
 mod tests {
@@ -2294,9 +2361,13 @@ mod tests {
 
     /// In place of the number of a reading: when everything was checked once, and nobody has
     /// asked yet what needs a last check. It does not depend on how often something is read.
-    const BEGINS: usize = usize::MAX;
+    pub const LAST_CHECK: usize = usize::MAX;
+    /// After the survey, and before anything is checked.
+    pub const FIRST_CHECK: usize = usize::MAX - 1;
+    /// After the first check, and before anyone asks which databases can be read.
+    pub const SECOND_TRY: usize = usize::MAX - 2;
     /// Between the two readings of the last look at T3 Code, which must be one moment.
-    const BETWEEN: usize = usize::MAX - 1;
+    pub const BETWEEN: usize = usize::MAX - 3;
 
     pub fn a_step_ends() -> rusqlite::Result<()> {
         let Some(left) = STEPS.get() else { return Ok(()) };
@@ -2304,16 +2375,8 @@ mod tests {
         if left == 0 { Err(rusqlite::Error::InvalidQuery) } else { Ok(()) }
     }
 
-    pub fn the_last_check_begins() {
-        begins(BEGINS);
-    }
-
-    pub fn the_second_reading_begins() {
-        begins(BETWEEN);
-    }
-
-    fn begins(moment: usize) {
-        if let Some((_, write)) = WRITE.with_borrow_mut(|write| write.take_if(|(reading, _)| *reading == moment)) {
+    pub fn begins(moment: usize) {
+        if let Some((_, write)) = WRITE.with_borrow_mut(|write| write.take_if(|(at, _)| *at == moment)) {
             write();
         }
     }
@@ -4207,7 +4270,7 @@ mod tests {
             } else {
                 json!({"version": 1, "search": {"queries": ["lantern"]}})
             };
-            let got = format!("{:?}", answer_at(BEGINS, home, ask, write).expect("nothing was checked"));
+            let got = format!("{:?}", answer_at(LAST_CHECK, home, ask, write).expect("nothing was checked"));
             if got.contains("a lantern") != (place == "nowhere") {
                 wrong.push(format!("{place}, show: {is_show}"));
             }
@@ -4768,5 +4831,243 @@ mod tests {
         assert!(resp.error.is_none(), "healthy Claude source must not fail with error: {:?}", resp.error);
         let convs = &resp.search.as_ref().unwrap().conversations;
         assert_eq!(convs.len(), 1, "healthy Claude session must stay visible");
+    }
+
+    const OPENCODE_AT: &str = ".local/share/opencode/opencode.db";
+    const T3_AT: &str = ".t3/userdata/statev2.sqlite";
+
+    /// Three sessions of OpenCode. One is visible, and two have a word of the list: in the output
+    /// of a tool, which only the check reads, or in a text.
+    fn opencode_with_a_hidden_word(home: &Path) -> PathBuf {
+        let path = home.join(OPENCODE_AT);
+        let db = open(path.clone());
+        db.execute_batch(
+            r#"create table session(id text primary key, parent_id text, directory text, title text,
+                   time_created integer, time_updated integer, time_archived integer);
+               create table message(id text primary key, session_id text, time_created integer, data text);
+               create table part(id text primary key, message_id text, session_id text, time_created integer,
+                   data text);"#,
+        )
+        .unwrap();
+        let text = |text: &str| json!({"type": "text", "text": text}).to_string();
+        let output = json!({"type": "tool", "tool": "bash", "callID": "c", "state":
+            {"status": "completed", "input": {"command": "ls"}, "output": "Juniper Bay"}});
+        let all = [
+            ("open", vec![text("a lantern")]),
+            ("tool", vec![text("an orchid"), output.to_string()]),
+            ("text", vec![text("a violet at Juniper Bay")]),
+        ];
+        for (id, parts) in all {
+            db.execute("insert into session values(?1, null, '/w/open', 'cart', 1, 1, null)", [id]).unwrap();
+            let user = r#"{"role":"user","time":{"created":1893578400000}}"#;
+            db.execute("insert into message values(?1, ?1, 1, ?2)", [id, user]).unwrap();
+            for (n, part) in parts.iter().enumerate() {
+                db.execute("insert into part values(?1 || ?2, ?1, ?1, ?2, ?3)", (id, n as i64, part)).unwrap();
+            }
+        }
+        path
+    }
+
+    /// Answers with a list of the word above, on this thread alone.
+    fn ask_with_list(home: &Path, ask: &serde_json::Value) -> crate::protocol::Response {
+        let list = home.join("list.toml");
+        std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+        let mut settings = Settings::default();
+        settings.search.threads = 1;
+        settings.serve.exclude_file = list.display().to_string();
+        let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+        let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+        let mut ask = ask.clone();
+        ask["version"] = json!(1);
+        crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env)
+    }
+
+    fn search_for(word: &str) -> serde_json::Value {
+        json!({"search": {"queries": [word]}})
+    }
+
+    /// The names in an answer to a search, and whether it says that something is missing.
+    fn found_and_told(answer: &crate::protocol::Response) -> (Vec<String>, bool) {
+        let search = answer.search.as_ref().unwrap_or_else(|| panic!("{answer:?}"));
+        let is_told = search.searched.warnings.iter().any(|w| w.message == UNCHECKED);
+        assert_eq!(search.searched.incomplete, is_told, "{answer:?}");
+        (search.conversations.iter().map(|c| c.reference.clone()).collect(), is_told)
+    }
+
+    /// Another program locks the database when the first check begins, for this many
+    /// milliseconds or until the answer.
+    fn lock_for(path: &Path, millis: Option<u64>) {
+        let path = path.to_owned();
+        let write = move || {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("begin exclusive").unwrap();
+            // Without a time, the program that has the lock ends after the test.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(millis.unwrap_or(20_000)));
+                drop(db);
+            });
+        };
+        WRITE.set(Some((FIRST_CHECK, Box::new(write))));
+    }
+
+    /// Whether the answer says that something is missing depends on the lock, and not on what
+    /// matches. What is hidden is never shown.
+    #[test]
+    fn a_warning_about_a_lock_does_not_depend_on_what_matches() {
+        const SHORT: Option<u64> = Some(1500);
+        let words = ["lantern", "orchid", "violet", "nothing"];
+        let run = |millis: Option<u64>, word: &str| {
+            let home = tempfile::tempdir().unwrap();
+            let path = opencode_with_a_hidden_word(home.path());
+            lock_for(&path, millis);
+            let (found, is_told) = found_and_told(&ask_with_list(home.path(), &search_for(word)));
+            assert!(WRITE.take().is_none(), "nothing was locked");
+            let is_visible = word == "lantern";
+            // After 5 seconds nobody waits any more, so either can happen near that.
+            if !millis.is_some_and(|ms| (4500..=5100).contains(&ms)) {
+                assert_eq!(is_told, millis != SHORT, "{word}, {millis:?}");
+            }
+            let wanted = if is_visible { vec!["opencode:open".to_owned()] } else { vec![] };
+            assert!(found == wanted || found.is_empty() && is_told, "{word}, {millis:?}: {found:?}, {is_told}");
+        };
+        let show = |millis: Option<u64>| {
+            let answers = ["open", "tool", "text", "nobody"].map(|id| {
+                std::thread::spawn(move || {
+                    let home = tempfile::tempdir().unwrap();
+                    lock_for(&opencode_with_a_hidden_word(home.path()), millis);
+                    let shown = ask_with_list(home.path(), &json!({"show": {"ref": format!("opencode:{id}")}}));
+                    shown.error.map(|e| (e.code, e.message))
+                })
+            });
+            let [open, hidden @ ..] = answers.map(|t| t.join().unwrap());
+            let same = if millis == SHORT { (Code::NotFound, NOT_FOR_YOU) } else { (Code::Broken, UNCHECKED) };
+            let same = Some((same.0, same.1.to_owned()));
+            assert_eq!(open, same.clone().filter(|_| millis != SHORT), "{millis:?}");
+            assert!(hidden.iter().all(|e| *e == same), "{millis:?}: {hidden:?}");
+        };
+        std::thread::scope(|scope| {
+            for millis in [SHORT, Some(4500), Some(5000), Some(5100), Some(7000), None] {
+                for word in words {
+                    scope.spawn(move || run(millis, word));
+                }
+            }
+            for millis in [SHORT, Some(7000), None] {
+                scope.spawn(move || show(millis));
+            }
+        });
+    }
+
+    /// Another program puts this file in the place of the database when `from` begins, and the
+    /// database is back when `to` begins.
+    fn is_broken_between(path: PathBuf, from: usize, to: usize) {
+        let away = path.with_extension("away");
+        let write = move || {
+            std::fs::rename(&path, &away).unwrap();
+            std::fs::write(&path, "this is no database, and longer than the header of one: ".repeat(9)).unwrap();
+            WRITE.set(Some((to, Box::new(move || std::fs::rename(&away, &path).unwrap()))));
+        };
+        WRITE.set(Some((from, Box::new(write))));
+    }
+
+    #[test]
+    fn a_database_that_can_be_read_again_is_checked_once_more() {
+        for (word, wanted) in [("lantern", vec!["opencode:open"]), ("orchid", vec![]), ("nothing", vec![])] {
+            let home = tempfile::tempdir().unwrap();
+            is_broken_between(opencode_with_a_hidden_word(home.path()), FIRST_CHECK, SECOND_TRY);
+            let (found, is_told) = found_and_told(&ask_with_list(home.path(), &search_for(word)));
+            assert!(WRITE.take().is_none());
+            assert_eq!(found, wanted, "{word}");
+            assert!(!is_told, "{word}");
+        }
+        for (id, wanted) in [("open", None), ("tool", Some(Code::NotFound)), ("nobody", Some(Code::NotFound))] {
+            let home = tempfile::tempdir().unwrap();
+            is_broken_between(opencode_with_a_hidden_word(home.path()), FIRST_CHECK, SECOND_TRY);
+            let answer = ask_with_list(home.path(), &json!({"show": {"ref": format!("opencode:{id}")}}));
+            assert_eq!((WRITE.take().is_none(), answer.error.map(|e| e.code)), (true, wanted), "{id}");
+        }
+        // In the last check: 0 is its first try, 1 reads the texts of OpenCode, and 2 can be the
+        // rest of this try or the second one.
+        for (broken, at) in [("the texts", OPENCODE_AT), ("the thread", T3_AT)] {
+            let home = tempfile::tempdir().unwrap();
+            opencode_with_a_hidden_word(home.path());
+            let db = t3(home.path(), ".t3", &[["root", "wool"]]);
+            let link = json!({"nativeThreadRef": {"nativeId": "open"}}).to_string();
+            let sql = "update orchestration_v2_projection_provider_threads set driver = 'opencode', payload_json = ?1";
+            db.execute(sql, [link]).unwrap();
+            drop(db);
+            let search = search_for("lantern");
+            let (wanted, _) = found_and_told(&ask_with_list(home.path(), &search));
+            assert_eq!(wanted, ["opencode:open"], "the control");
+            is_broken_between(home.path().join(at), LAST_CHECK, if at == T3_AT { 3 } else { 2 });
+            assert_eq!(found_and_told(&ask_with_list(home.path(), &search)), (wanted, false), "{broken}");
+            assert!(WRITE.take().is_none());
+        }
+    }
+
+    /// The second try has read it, and then another program puts a new file in its place.
+    #[test]
+    fn a_second_try_counts_only_for_the_file_from_the_start() {
+        let show = json!({"show": {"ref": "opencode:open"}});
+        for (is_replaced, ask) in
+            [false, true].into_iter().flat_map(|r| [(r, search_for("lantern")), (r, show.clone())])
+        {
+            let home = tempfile::tempdir().unwrap();
+            let path = opencode_with_a_hidden_word(home.path());
+            let (away, copy) = (path.with_extension("away"), path.with_extension("copy"));
+            std::fs::copy(&path, &copy).unwrap();
+            let write = move || {
+                std::fs::rename(&path, &away).unwrap();
+                std::fs::write(&path, "no database, and longer than the header of one. ".repeat(9)).unwrap();
+                let back = move || {
+                    std::fs::rename(&away, &path).unwrap();
+                    let replace: Write = Box::new(move || std::fs::rename(&copy, &path).unwrap());
+                    WRITE.set(is_replaced.then_some((LAST_CHECK, replace)));
+                };
+                WRITE.set(Some((SECOND_TRY, Box::new(back))));
+            };
+            WRITE.set(Some((FIRST_CHECK, Box::new(write))));
+            let answer = ask_with_list(home.path(), &ask);
+            assert!(WRITE.take().is_none());
+            if answer.search.is_some() {
+                assert_eq!(
+                    found_and_told(&answer),
+                    (vec!["opencode:open".to_owned(); usize::from(!is_replaced)], false)
+                );
+            } else {
+                let error = answer.error.map(|e| (e.code, e.message));
+                assert_eq!(error, is_replaced.then(|| (Code::NotFound, NOT_FOR_YOU.to_owned())));
+            }
+        }
+    }
+
+    /// The survey knows only what was in the old file.
+    #[test]
+    fn a_database_that_is_another_file_at_the_end_is_told_whatever_matches() {
+        for word in ["lantern", "orchid", "violet", "nothing"] {
+            let home = tempfile::tempdir().unwrap();
+            let path = opencode_with_a_hidden_word(home.path());
+            let write = move || {
+                let copy = path.with_extension("copy");
+                std::fs::copy(&path, &copy).unwrap();
+                std::fs::rename(&copy, &path).unwrap();
+            };
+            WRITE.set(Some((FIRST_CHECK, Box::new(write))));
+            let (found, is_told) = found_and_told(&ask_with_list(home.path(), &search_for(word)));
+            assert_eq!(found.len(), usize::from(word == "lantern"), "{word}");
+            assert!(is_told, "{word}");
+        }
+    }
+
+    /// Only the databases of the sources in the request count, with those that they depend on.
+    #[test]
+    fn a_locked_database_of_another_source_is_not_told() {
+        for (source, wanted) in [("claude", false), ("opencode", true)] {
+            let home = tempfile::tempdir().unwrap();
+            session(home.path(), ".claude/projects/p", SESSION, "a lantern");
+            lock_for(&opencode_with_a_hidden_word(home.path()), None);
+            let mut ask = search_for("nothing");
+            ask["search"]["sources"] = json!([source]);
+            assert_eq!(found_and_told(&ask_with_list(home.path(), &ask)), (vec![], wanted), "{source}");
+        }
     }
 }

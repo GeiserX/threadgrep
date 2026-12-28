@@ -280,7 +280,11 @@ Some parts of a database, such as its tool calls, are read only for conversation
 
 When only few files may be open, `serve` works with fewer threads. If it still runs out of open files, it tries that part once more alone, or the whole request when there are restrictions without an exclusion list. If that fails too, the whole request ends with the error `too many files are open to check safely; ask again`. That error can also show [that something hidden matches](#what-the-caller-learns). `ulimit -n` shows the limit of the shell that starts `serve`, and `ulimit -n 1024` raises it.
 
-With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, `serve` reads a conversation again before it returns it. If a database cannot be read at that moment, of T3 Code or of any other tool, conversations can be missing from the answer without a warning. This can happen when another program has locked the database. `show` can then say that there is no such conversation. Nothing hidden is shown.
+When another program has locked a database, `serve` waits for it. With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, it waits at most 5 seconds in the whole request, and it tries a conversation once more when one of its databases could not be read. Before this second try, every request reads a little of each database that it needs. When that fails, or when another file is in the place of a database by then, a search warns that some data could not be read and has `incomplete: true`. `show` gives the same error for every conversation that it does not return. This does not depend on what matches.
+
+In rare cases, a conversation is still missing without a warning, and `show` says that there is no such conversation. It happens when a lock begins after this reading and lasts longer than `serve` still waits, or when a database is replaced after it. Nothing hidden is shown.
+
+With an exclusion list, a damaged database can lose conversations without a warning, in the worst case all of that database. To check one, close the tool and copy the database. Copy the file that ends with `-wal` too if there is one, because the newest data can be in it. Then run `sqlite3 <copy> "PRAGMA quick_check"`. Any line other than `ok` means damage.
 
 `serve` refuses every request, without a search, in these cases:
 

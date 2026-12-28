@@ -438,3 +438,24 @@ fn the_overview_names_what_a_rule_could_not_check() {
     let said = home.json(&["sources"])["warnings"].to_string();
     assert!(said.contains("(table orchestration_v2_projection_provider_threads)"), "{said}");
 }
+
+/// The sidebar of Zed is not one of its stores, so no list of these names it.
+#[test]
+fn a_locked_database_beside_a_store_is_told_whatever_matches() {
+    let answers = ["a lantern", "nowhere"].map(|word| {
+        std::thread::spawn(move || {
+            let home = Home::new();
+            let list = home.write("list.toml", LIST);
+            let sidebar = zed(&home);
+            let search = json!({"version": 1, "search": {"queries": [word]}}).to_string();
+            let ask = || home.serve(&["--exclude-file", list.to_str().unwrap()], search.as_bytes()).0;
+            assert_eq!(ask()["search"]["searched"]["incomplete"], false);
+            // With a log, a lock keeps nobody from reading.
+            sidebar.execute_batch("pragma journal_mode = delete; begin exclusive").unwrap();
+            ask()["search"].take()
+        })
+    });
+    let [found, none] = answers.map(|t| t.join().unwrap());
+    assert_eq!(found["searched"]["incomplete"], true, "{found}");
+    assert_eq!(found, none);
+}

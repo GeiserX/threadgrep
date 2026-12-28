@@ -7,6 +7,7 @@
 
 use crate::config::Settings;
 use crate::context::{Ctx, Lost};
+use crate::db::{InodeKey, file_key};
 use crate::engine::{Engine, Job};
 use crate::exclude::{Exclusions, Helper, Left, Spare};
 use crate::facts::{Before, Facts};
@@ -19,7 +20,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use unicode_normalization::UnicodeNormalization;
 
 /// Fresh conversations and live link metadata read from one single-transaction
@@ -124,6 +125,11 @@ pub struct Gate<'a> {
     /// Jobs checked via `hear_all`, whose shown conversations must be re-checked
     /// and re-read in one single transaction before any text is returned.
     told_jobs: Mutex<HashSet<usize>>,
+    /// The databases that can speak for more than one conversation, each with its source and
+    /// the file that it was at the start. Some tools have one more, which no source lists.
+    databases: Vec<(Option<usize>, PathBuf, Option<InodeKey>)>,
+    /// Families that did not pass, and one of their databases could not be read.
+    unread: Mutex<HashSet<usize>>,
 }
 
 fn unknown() -> Failure {
@@ -255,9 +261,12 @@ impl<'a> Gate<'a> {
             excluded: 0,
             counts: BTreeMap::new(),
             told_jobs: Mutex::default(),
+            databases: vec![],
+            unread: Mutex::default(),
         };
         gate.quiet.is_ruled = is_guarded;
         gate.quiet.db_cache = Some(Arc::default());
+        crate::db::wait_with(&gate.quiet);
         crate::handles::clear_fd_exhausted();
         for (i, s) in gate.all.iter().enumerate() {
             let ctx = gate.quiet.one();
@@ -312,6 +321,8 @@ impl<'a> Gate<'a> {
             return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
         }
         gate.jobs.sort_by_key(|(_, u)| std::cmp::Reverse(u.size));
+        let shared = gate.jobs.iter().filter(|(source, unit)| gate.is_shared(*source, unit));
+        gate.databases = shared.map(|(i, u)| (Some(*i), u.path.clone(), file_key(&u.path))).collect();
         Ok(gate)
     }
 
@@ -463,6 +474,7 @@ impl<'a> Gate<'a> {
         std::thread::scope(|scope| {
             for _ in 0..self.threads.min(self.jobs.len()).max(1) {
                 scope.spawn(|| {
+                    crate::db::wait_with(&quiet);
                     let mut own = new();
                     let mut records = Vec::new();
                     loop {
@@ -505,6 +517,21 @@ impl<'a> Gate<'a> {
         self.mentioned = mentioned.into_inner().unwrap_or_else(|e| e.into_inner());
         if let Some(facts) = self.facts.take() {
             facts.save();
+        }
+        for path in self.quiet.seen_below(Path::new("/")) {
+            if !self.databases.iter().any(|(_, known, _)| *known == path) {
+                self.databases.push((None, path.clone(), file_key(&path)));
+            }
+        }
+        // The survey has said what one means that nobody can read, and it is no database at all
+        // when it is a folder or has only the name of one. A lock and a new file are different.
+        for (source, path, file) in std::mem::take(&mut self.databases) {
+            let Some(read) = self.read_a_little(&path) else {
+                return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+            };
+            if read.map_or_else(|why| why == crate::db::IS_LOCKED, |()| true) || file_key(&path) != file {
+                self.databases.push((source, path, file));
+            }
         }
         let (parts, lost, holes, has_unknown) = results.into_inner().unwrap_or_else(|e| e.into_inner());
         let (records, own): (Vec<Vec<Record>>, Vec<T>) = parts.into_iter().unzip();
@@ -839,6 +866,7 @@ impl<'a> Gate<'a> {
             std::thread::scope(|scope| {
                 for place in places {
                     scope.spawn(|| {
+                        crate::db::wait_with(&self.quiet);
                         let _place = place;
                         while let Some((at, job, ids)) = grouped.get(next.fetch_add(1, Ordering::Relaxed)) {
                             if closed[*at].load(Ordering::Relaxed) {
@@ -918,6 +946,9 @@ impl<'a> Gate<'a> {
                 }
             }
         }
+        for (family, _) in families.iter().zip(&closed).filter(|(_, closed)| !closed.load(Ordering::Relaxed)) {
+            self.unread().remove(family);
+        }
         let done = done.into_iter().map(|d| d.into_inner().unwrap_or_else(|e| e.into_inner()));
         done.zip(closed).map(|(d, closed)| (!closed.load(Ordering::Relaxed)).then_some(d)).collect()
     }
@@ -987,6 +1018,7 @@ impl<'a> Gate<'a> {
     ///
     /// The thread that calls it has its place already: see [`Self::places`].
     pub fn check_family_fresh(&self, family: usize, _place: &Helper) -> Option<FreshFamily> {
+        crate::db::wait_with(&self.quiet);
         let grouped = self.family_work(&[family]);
         let files = self.files(family);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1133,6 +1165,7 @@ impl<'a> Gate<'a> {
                 Some((k, link))
             })
             .collect();
+        self.unread().remove(&family);
         Some((out_convs, live))
     }
 
@@ -1210,6 +1243,7 @@ impl<'a> Gate<'a> {
         let mut ctx = self.quiet.quiet(None);
         ctx.checked = files.clone();
         crate::handles::clear_fd_exhausted();
+        crate::db::take_unread();
         let mut take = |mut c: Conversation| {
             self.add_projects(&mut c);
             let known = all.entry(c.id).or_default();
@@ -1220,6 +1254,10 @@ impl<'a> Gate<'a> {
             }
         };
         sources::read_family(&*self.all[*source].adapter, unit, &ids, &self.ask(), &ctx, &mut take, &mut vec![]);
+        let is_unread = crate::db::take_unread();
+        if is_unread {
+            self.unread().insert(family);
+        }
         let (real, retry) = crate::handles::take_fd_flags();
         let (ctx_real, ctx_retry) = ctx.take_fd_flags();
         if real || ctx_real {
@@ -1230,7 +1268,7 @@ impl<'a> Gate<'a> {
             crate::handles::mark_cantopen_thread();
             return None;
         }
-        Some(all)
+        (!is_unread).then_some(all)
     }
 
     /// What a check reads.
@@ -1275,6 +1313,60 @@ impl<'a> Gate<'a> {
         self.members.get(&family).is_some_and(|own| own.iter().any(|(j, i)| *j == job && i == id))
     }
 
+    fn unread(&self) -> MutexGuard<'_, HashSet<usize>> {
+        self.unread.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The families to try once more, because one of their databases could not be read.
+    pub fn take_unread(&self) -> Vec<usize> {
+        self.unread().drain().collect()
+    }
+
+    /// The databases that can say something about these sources, whatever matches.
+    fn databases_of(&self, wants: impl Fn(usize) -> bool) -> impl Iterator<Item = (&PathBuf, Option<InodeKey>)> {
+        let drivers = || self.jobs.iter().map(|(i, _)| &self.all[*i].adapter).filter(|a| a.drives_others());
+        let counts = move |i: usize| {
+            let own = &self.all[i].adapter;
+            wants(i) || own.drives_others() || drivers().any(|a| a.can_run().contains(&own.id()))
+        };
+        let all = self.databases.iter().filter(move |(source, ..)| source.is_none_or(&counts));
+        all.map(|(_, path, file)| (path, *file))
+    }
+
+    /// Whether each of these is still the file that it was at the start. The families and the
+    /// links come from that one.
+    pub fn is_same(&self, wants: impl Fn(usize) -> bool) -> bool {
+        self.databases_of(wants).all(|(path, file)| file_key(path) == file)
+    }
+
+    /// Whether each of these can be read and is the same. Every request asks it, so the caller
+    /// may know the answer.
+    pub fn can_read(&self, wants: impl Fn(usize) -> bool) -> bool {
+        let mut can_all = true;
+        for (path, file) in self.databases_of(wants) {
+            let Some(read) = self.read_a_little(path) else { return false };
+            can_all &= read.is_ok() && file_key(path) == file;
+        }
+        can_all
+    }
+
+    /// Reads a little of a database, and once more when the system refuses to open a file.
+    /// `None` when it does so again.
+    fn read_a_little(&self, path: &Path) -> Option<Result<(), String>> {
+        crate::handles::clear_fd_exhausted();
+        let read = crate::db::read_a_little(path, self.quiet.deadline);
+        if !crate::handles::take_fd_retry() {
+            return Some(read);
+        }
+        crate::handles::drain_waiting();
+        let read = crate::db::read_a_little(path, self.quiet.deadline);
+        if crate::handles::take_fd_exhausted() {
+            self.quiet.mark_fd_exhausted();
+            return None;
+        }
+        Some(read)
+    }
+
     /// True when the time limit ended a check.
     pub fn was_stopped(&self) -> bool {
         self.quiet.was_stopped()
@@ -1301,6 +1393,7 @@ impl<'a> Gate<'a> {
         fresh_links: Option<&mut Vec<Link>>,
     ) -> bool {
         let (source, unit) = &self.jobs[job];
+        crate::db::take_unread();
         let ok = self.check_unit_members(
             (family, files, cancel),
             *source,
@@ -1312,22 +1405,24 @@ impl<'a> Gate<'a> {
             visit,
             fresh_links,
         );
-        if !ok {
-            return false;
+        let is_clear = ok
+            && self.older[*source].get(&unit.path).into_iter().flatten().all(|older_unit| {
+                self.check_unit_members(
+                    (family, files, cancel),
+                    *source,
+                    job,
+                    older_unit,
+                    ids,
+                    None,
+                    override_links,
+                    None,
+                    None,
+                )
+            });
+        if !is_clear && crate::db::take_unread() {
+            self.unread().insert(family);
         }
-        self.older[*source].get(&unit.path).into_iter().flatten().all(|older_unit| {
-            self.check_unit_members(
-                (family, files, cancel),
-                *source,
-                job,
-                older_unit,
-                ids,
-                None,
-                override_links,
-                None,
-                None,
-            )
-        })
+        is_clear
     }
 
     /// `visit` gets each conversation, and whether it may be shown itself.
