@@ -59,7 +59,7 @@ The serving side sets these, with flags or in the `[serve]` section of its own c
 | `--only-login LOGIN` | `logins` | Only conversations of this [login](#logins). Can be repeated |
 | `--login-of FILE` | `login_of` | Says which login a conversation belongs to |
 | `--allow-caller-rules` | | Let a request bring [rules of its own](#rules-that-come-with-a-request) |
-| | `cache = "FOLDER"` | Remember [where transcripts belong](#a-faster-answer). Off by default |
+| | `cache = "FOLDER"` | Remember [where transcripts belong](#a-faster-answer). Off by default. Leave it off in 0.2.0 if you use restrictions |
 | `--max-seconds N` | `max_seconds` | End every request after this time. The default is 50 |
 | | `totals = true` | Tell the caller [how much was searched and left out](#what-the-caller-learns). Off by default |
 | | `max_results` | Most conversations in one answer. The default is 100 |
@@ -344,6 +344,8 @@ The list has the format of the [exclusion list](#exclusion-list). It goes over s
 **Allow this only for a caller that you trust with more than the results.** A conversation disappears when a word of the caller's list is in it, also when that word is in tool text or in a message that the caller may not see. By trying words one at a time, a caller can find out which words are there.
 
 ## A faster answer
+
+**In 0.2.0, leave `cache` off if you use restrictions.** If a folder that holds transcripts is renamed and gets its old name back while `serve` reads it, the cache can remember incomplete facts. A conversation that your rules should hide can then be shown until its transcript changes. If you turned the cache on, remove `cache` from `[serve]` and delete the file `facts.json` in that folder. `serve` is slower without it. The next version fixes this.
 
 `serve` must know which subagents and forks belong to which conversation, so it reads all transcripts for each request. With many gigabytes that takes most of the time. If you set `cache` in the `[serve]` section to a folder, `serve` keeps a file there and reads only the transcripts of Claude Code and Codex that are new or changed.
 
