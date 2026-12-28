@@ -59,7 +59,7 @@ The serving side sets these, with flags or in the `[serve]` section of its own c
 | `--only-login LOGIN` | `logins` | Only conversations of this [login](#logins). Can be repeated |
 | `--login-of FILE` | `login_of` | Says which login a conversation belongs to |
 | `--allow-caller-rules` | | Let a request bring [rules of its own](#rules-that-come-with-a-request) |
-| | `cache = "FOLDER"` | Remember [where transcripts belong](#a-faster-answer). Off by default. Leave it off in 0.2.0 if you use restrictions |
+| | `cache = "FOLDER"` | Remember [where transcripts belong](#a-faster-answer). Off by default |
 | | `index = "FOLDER"` | Remember [which lines a search needs](search-index.md). Off by default |
 | `--max-seconds N` | `max_seconds` | End every request after this time. The default is 50 |
 | | `totals = true` | Tell the caller [how much was searched and left out](#what-the-caller-learns). Off by default |
@@ -346,7 +346,9 @@ The list has the format of the [exclusion list](#exclusion-list). It goes over s
 
 ## A faster answer
 
-**In 0.2.0, leave `cache` off if you use restrictions.** If a folder that holds transcripts is renamed and gets its old name back while `serve` reads it, the cache can remember incomplete facts. A conversation that your rules should hide can then be shown until its transcript changes. If you turned the cache on, remove `cache` from `[serve]`, also in a file that the command names with `--config`. If the command in `authorized_keys` has `--set serve.cache=FOLDER`, remove that too. Then delete `facts.json` in the cache folder. `serve` is slower without it. The next version fixes this.
+**In 0.2.0, leave `cache` off if you use restrictions.** That version can remember wrong facts when a folder that holds transcripts is renamed and gets its old name back while `serve` reads it. A conversation that your rules should hide can then be shown until its transcript changes. Later versions do not have this fault, and they do not use what 0.2.0 remembered.
+
+To turn the cache off in 0.2.0, remove `cache` from `[serve]`, also in a file that the command names with `--config`. If the command in `authorized_keys` has `--set serve.cache=FOLDER`, remove that too. Then delete `facts.json` in the cache folder. `serve` is slower without it.
 
 `serve` must know which subagents and forks belong to which conversation, so it reads all transcripts for each request. With many gigabytes that takes most of the time. If you set `cache` in the `[serve]` section to a folder, `serve` keeps a file there and reads only the transcripts of Claude Code and Codex that are new or changed.
 

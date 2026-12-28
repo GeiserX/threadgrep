@@ -54,7 +54,7 @@ impl Picked {
     pub fn open(path: &Path, ctx: &Ctx) -> io::Result<Self> {
         let Some(picks) = &ctx.picks else {
             let file = lines::file(path)?;
-            if ctx.is_noted {
+            if ctx.is_noted || ctx.is_survey {
                 ctx.opened(State::new(&file.file()?.metadata()?));
             }
             return Ok(Self::All(Lines::new(lines::read(file, ctx.guard())?, ctx.max_line)));
@@ -69,6 +69,7 @@ impl Picked {
         if State::new(&file.file()?.metadata()?) != picks.state || lines::is_compressed(&start) {
             return Err(changed());
         }
+        ctx.opened(picks.state);
         let (picks, deadline) = (picks.clone(), ctx.deadline);
         Ok(Self::Some(Box::new(Chosen {
             file,

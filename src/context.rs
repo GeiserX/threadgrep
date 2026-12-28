@@ -142,7 +142,7 @@ struct Notes {
     left_out: Option<&'static str>,
     /// The lines that told something, and the length of the longest line.
     picks: (Vec<Pick>, u64),
-    /// The files that were read for the index, as they were when they were opened.
+    /// The files that were read for the index or the survey, as they were when they were opened.
     opened: Vec<State>,
 }
 
@@ -312,6 +312,7 @@ impl Ctx {
         to.files.extend(from.files);
         to.named.extend(from.named);
         to.followed.extend(from.followed);
+        to.opened.extend(from.opened);
         to.left_out = from.left_out.or(to.left_out);
         for w in part.warnings() {
             self.report.add(&w.source, w.message, w.example.as_deref().map(Path::new), w.count);
