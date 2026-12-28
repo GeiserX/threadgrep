@@ -2,6 +2,7 @@
 
 use crate::facts::{Stamp, is_settled, stamp};
 use crate::handles::Direct;
+use crate::index::Pick;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::Metadata;
@@ -72,6 +73,9 @@ pub struct Lines {
     reader: Box<dyn BufRead + Send>,
     buf: Vec<u8>,
     number: u64,
+    /// Where the last line begins and where the next one does.
+    place: (u64, u64),
+    longest: u64,
     max: usize,
 }
 
@@ -86,6 +90,11 @@ pub enum Line<'a> {
     TooLong {
         number: u64,
     },
+}
+
+/// Whether [`open`] would unpack a file that begins like this.
+pub fn is_compressed(magic: &[u8; 4]) -> bool {
+    matches!(magic, [0x1f, 0x8b, ..] | [0x28, 0xb5, 0x2f, 0xfd])
 }
 
 /// A file or a folder at the moment when it was opened, before anything was read.
@@ -136,7 +145,11 @@ pub fn is_unchanged(first: &[Opened], second: &[Opened]) -> bool {
 /// Opens a file, choosing the decompressor from its first bytes and not from
 /// its name, so that a renamed file still reads.
 pub fn open(path: &Path, guard: Guard) -> io::Result<Box<dyn BufRead + Send>> {
-    let mut file = opened(path, || {
+    read(file(path)?, guard)
+}
+
+pub fn file(path: &Path) -> io::Result<Direct> {
+    opened(path, || {
         // Asked first, because to open a pipe waits until somebody writes into it.
         if !path.metadata()?.is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
@@ -145,7 +158,10 @@ pub fn open(path: &Path, guard: Guard) -> io::Result<Box<dyn BufRead + Send>> {
         let file = Direct::open(path)?;
         let meta = file.file()?.metadata()?;
         Ok((file, meta))
-    })?;
+    })
+}
+
+pub fn read(mut file: Direct, guard: Guard) -> io::Result<Box<dyn BufRead + Send>> {
     let mut magic = [0u8; 4];
     let mut have = 0;
     while have < 4 {
@@ -172,7 +188,18 @@ impl Lines {
     }
 
     pub fn new(reader: Box<dyn BufRead + Send>, max: usize) -> Self {
-        Self { reader, buf: SPARE.take(), number: 0, max }
+        Self { reader, buf: SPARE.take(), number: 0, place: (0, 0), longest: 0, max }
+    }
+
+    /// The number and the place of the last line, for the index.
+    pub fn last(&self) -> Pick {
+        Pick { number: self.number, at: self.place.0, len: self.place.1 - self.place.0 }
+    }
+
+    /// The length of the longest line so far. This includes the lines that are left out for
+    /// their length or because they are blank: with a smaller limit, each of them is reported.
+    pub fn longest(&self) -> u64 {
+        self.longest
     }
 
     /// The next non-empty line, or `None` at the end of the file.
@@ -180,6 +207,7 @@ impl Lines {
         loop {
             self.buf.clear();
             let (mut ended, mut too_long, mut any) = (false, false, false);
+            self.place.0 = self.place.1;
             loop {
                 let chunk = match self.reader.fill_buf() {
                     Ok(chunk) => chunk,
@@ -204,6 +232,7 @@ impl Lines {
                     self.buf.extend_from_slice(&chunk[..take]);
                 }
                 self.reader.consume(used);
+                self.place.1 += used as u64;
                 if ended {
                     break;
                 }
@@ -212,6 +241,7 @@ impl Lines {
                 return Ok(None);
             }
             self.number += 1;
+            self.longest = self.longest.max(self.place.1 - self.place.0 - u64::from(ended));
             let number = self.number;
             if too_long {
                 return Ok(Some(Line::TooLong { number }));

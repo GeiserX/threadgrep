@@ -5,6 +5,7 @@ use crate::config::Settings;
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::glob;
+use crate::index::{self, Picked};
 use crate::lines::{self, Guard, Line, Lines};
 use crate::model::Conversation;
 use crate::pack::{self, Pack};
@@ -435,6 +436,9 @@ pub fn read_family(
 /// Reads one unit. All reading goes through here, because an adapter does not
 /// know about packs.
 pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+    if let Some(index) = ctx.index.as_ref().filter(|_| index::serves(adapter, unit, ask, ctx)) {
+        return index.read(adapter, unit, ask, ctx, sink);
+    }
     let Some(packed) = unit.pack.as_ref().filter(|p| p.open.is_none()) else {
         let mut ids: Vec<String> = Vec::new();
         adapter.read(unit, ask, ctx, &mut |c| {
@@ -715,7 +719,10 @@ impl Configured {
                     .and_then(|entries| entries.map(|e| Ok(e?.file_name())).collect::<std::io::Result<Vec<_>>>());
                 match names {
                     Ok(names) => next.extend(
-                        names.iter().filter(|n| glob::matches(&pattern, &n.to_string_lossy())).map(|n| folder.join(n)),
+                        names
+                            .iter()
+                            .filter(|n| glob::matches(&pattern, &n.to_string_lossy()) && !is_index(folder, n))
+                            .map(|n| folder.join(n)),
                     ),
                     Err(e) if is_absent(&e) => {}
                     Err(e) => {
@@ -873,6 +880,10 @@ impl Configured {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && place == Place::Default => return,
             Err(e) => return ctx.warn(id, format!("a root cannot be read: {}", e.kind()), Some(root)),
         };
+        let is_folder = top.is_dir();
+        if index::is_reserved(root, is_folder) || index::is_reserved(&top, is_folder) {
+            return;
+        }
         if top != root {
             ctx.follow(root.to_owned(), top.clone());
         }
@@ -940,6 +951,9 @@ impl Configured {
                     ctx.warn(id, "a database cannot be read: it is not a regular file", Some(&path));
                 }
                 match kind {
+                    // Also when a link led there, or only the link has the name.
+                    Ok(kind) if index::is_reserved(&path, kind.is_dir()) => {}
+                    Ok(kind) if kind.is_dir() && index::is_reserved(Path::new(&rel), true) => {}
                     Ok(kind) if kind.is_dir() => {
                         if may_contain && folders.insert((path.clone(), left(&rel))) {
                             todo.push((path, rel));
@@ -1032,7 +1046,12 @@ impl<T: Clone> Listing<T> {
     }
 }
 
-/// The names in a folder. That it does not exist is normal.
+/// Whether this is the folder of an index, or a link to a folder that has its name.
+fn is_index(folder: &Path, n: impl AsRef<Path>) -> bool {
+    index::is_reserved(n.as_ref(), true) && folder.join(n).is_dir()
+}
+
+/// The names in a folder, without that of an index. That it does not exist is normal.
 pub fn names_in(source: &str, folder: &Path, ctx: &Ctx) -> Vec<String> {
     // Without the state, the error comes again below.
     _ = lines::opened(folder, || Ok(((), folder.metadata()?)));
@@ -1040,7 +1059,7 @@ pub fn names_in(source: &str, folder: &Path, ctx: &Ctx) -> Vec<String> {
         std::fs::read_dir(folder)?.map(|e| Ok(e?.file_name().to_string_lossy().into_owned())).collect()
     };
     match read() {
-        Ok(names) => names,
+        Ok(names) => names.into_iter().filter(|n| !is_index(folder, n)).collect(),
         Err(e) => {
             if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
                 ctx.warn(source, format!("a folder cannot be read: {}", e.kind()), Some(folder));
@@ -1281,8 +1300,11 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
     let path = Some(unit.path.as_path());
     let open = unit.pack.as_ref().and_then(|p| p.open.clone());
     let opened = match open {
-        Some(pack) => Ok(Lines::new(Box::new(std::io::BufReader::with_capacity(1 << 18, pack)), ctx.max_line)),
-        None => Lines::open(&unit.path, ctx.max_line, ctx.guard()),
+        Some(pack) => {
+            let pack = Box::new(std::io::BufReader::with_capacity(1 << 18, pack));
+            Ok(Picked::All(Lines::new(pack, ctx.max_line)))
+        }
+        None => Picked::open(&unit.path, ctx),
     };
     let mut lines = match opened {
         Ok(lines) => lines,
@@ -1311,6 +1333,7 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
             }
             Ok(Some(Line::TooLong { .. })) => long += 1,
             Ok(Some(Line::Text { number, bytes, ended })) => {
+                let is_first = is_empty;
                 is_empty &= bytes.trim_ascii().is_empty();
                 let read = if is_json {
                     crate::json::with_record(bytes, |text| each(number, text))
@@ -1323,6 +1346,13 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
                     None if ended => bad += 1,
                     None => half += 1,
                 }
+                if ctx.is_noted
+                    && let Some(line) = lines.last()
+                {
+                    ctx.picked(line, is_first);
+                }
+                #[cfg(test)]
+                crate::index::tests::meanwhile("line", &unit.path);
             }
             Err(e) => {
                 let why = lines::why(&e);
@@ -1337,6 +1367,9 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
     if let Some(pack) = unit.pack.as_ref().and_then(|p| p.open.as_ref()).filter(|_| bad + half > 0) {
         // Nobody is still writing it, so this is damage.
         pack.fail();
+    }
+    if let Some(longest) = lines.longest().filter(|_| ctx.is_noted) {
+        ctx.measured(longest);
     }
     ctx.done(&unit.path);
     ctx.warn_many(source, "lines are not valid records and were skipped", path, bad);

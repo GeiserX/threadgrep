@@ -351,6 +351,8 @@ impl<'a> Gate<'a> {
                         }
                         let own_first = records.len();
                         let before = facts.and_then(|_| Before::new(&unit.path));
+                        #[cfg(test)]
+                        crate::index::tests::meanwhile("facts", &unit.path);
                         let mut learned = Vec::new();
                         sources::read(&**adapter, unit, &ask, &ctx, &mut |mut c| {
                             let (mut earliest, mut latest) = (None::<i64>, None::<i64>);
@@ -374,6 +376,8 @@ impl<'a> Gate<'a> {
                                 visit(job, c, left, &mut own);
                             }
                         });
+                        #[cfg(test)]
+                        crate::index::tests::meanwhile("put", &unit.path);
                         if let Some(facts) = facts {
                             facts.put(adapter.id(), unit, before, learned, &ctx);
                         }

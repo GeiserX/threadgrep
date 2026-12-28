@@ -257,6 +257,48 @@ fn config_list_and_shell_completions_work() {
     }
 }
 
+/// `threadgrep index build delete` is a search, and `config init list` is an error.
+#[test]
+fn completions_offer_no_second_command_after_another_one() {
+    let home = Home::new();
+    // What the shell offers for the last of these words.
+    let bash = r#"source "$0"; COMP_WORDS=("$@"); COMP_CWORD=$(($# - 1)); _threadgrep; echo "${COMPREPLY[@]}""#;
+    // In place of the functions of zsh that find the words and show what is offered.
+    let zsh = r#"_arguments() { state=args; line=("${(@)all[2,-1]}"); words=("${(@)all[2,-1]}"); CURRENT=$#words }
+        _values() { shift; print -r -- "$@" }
+        all=("$@"); source "$0""#;
+    for (shell, script) in [("bash", bash), ("zsh", zsh)] {
+        let file = home.write(shell, home.run(&["config", "completions", shell]).out);
+        let offered = |words: &[&str]| {
+            let mut run = std::process::Command::new(shell);
+            run.arg(if shell == "zsh" { "-fc" } else { "-c" }).arg(script).arg(&file).arg("threadgrep").args(words);
+            let out = run.output().unwrap();
+            assert!(out.stderr.is_empty(), "{shell}, {words:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().split_whitespace().map(str::to_owned).collect::<Vec<_>>()
+        };
+        if std::process::Command::new(shell).args(["-c", ":"]).output().is_err() {
+            assert!(shell == "zsh" && !cfg!(target_os = "macos"), "there is no {shell}");
+            continue;
+        }
+        for (first, some) in [("index", "delete"), ("config", "list")] {
+            let seconds: Vec<_> = offered(&[first, ""]).into_iter().filter(|w| !w.starts_with('-')).collect();
+            assert!(seconds.len() > 2 && seconds.iter().any(|w| w == some), "{shell}, {first}: {seconds:?}");
+            for second in seconds.iter().filter(|second| *second != "completions") {
+                let after = offered(&[first, second, ""]);
+                assert!(!after.iter().any(|w| seconds.contains(w)), "{shell}, {first} {second}: {after:?}");
+            }
+        }
+        assert!(offered(&["config", "init", ""]).contains(&"--force".to_owned()), "{shell}");
+        if shell == "bash" {
+            assert_eq!(offered(&["index", "d"]), ["delete"]);
+            assert_eq!(offered(&["index", "build", "d"]), Vec::<String>::new());
+        }
+    }
+    let fish = home.run(&["config", "completions", "fish"]).out;
+    let line = fish.lines().find(|line| line.contains("-a 'delete'")).unwrap();
+    assert!(line.contains("_from index; and not __fish_seen_subcommand_from state build delete'"), "{line}");
+}
+
 #[test]
 fn no_match_explains_active_filters_and_suggests_options() {
     let home = dated_home();
@@ -556,6 +598,24 @@ fn every_set_counts_around_a_command_of_two_words() {
             assert!(shown.contains(line), "{args:?}: {line} is not in {shown}");
         }
     }
+
+    home.claude("one", "/w/shop", &["a lantern"]);
+    let [own, served] = ["index.folder", "serve.index"].map(|key| format!("{key}={}", home.path(key).display()));
+    let is_there = || ["index.folder", "serve.index"].map(|f| home.path(f).join(".threadgrep-index").exists());
+    for (action, there) in [("build", true), ("state", true), ("delete", false)] {
+        for args in [
+            &["--set", &own, "index", "--set", &served, action][..],
+            &["--set", &own, "index", action, "--set", &served],
+            &["index", "--set", &own, action, "--set", &served],
+        ] {
+            if action == "delete" {
+                run(&["--set", &own, "--set", &served, "index", "build"]);
+            }
+            let out = run(args);
+            assert!(!out.contains(": off"), "{args:?}: {out}");
+            assert_eq!(is_there(), [there; 2], "{args:?}");
+        }
+    }
 }
 
 /// One of the two values would be ignored without a word. On one side it was always an error.
@@ -570,13 +630,15 @@ fn a_flag_with_one_value_is_refused_on_both_sides() {
         ("--format", ["json", "text"]),
         ("--color", ["never", "always"]),
     ];
-    let commands: [&[&str]; 9] = [
+    let commands: [&[&str]; 11] = [
         &["search", "lantern"],
         &["lantern"],
         &["recent"],
         &["show", "claude:one"],
         &["resume", "claude:one", "--print"],
         &["sources"],
+        &["index", "state"],
+        &["index", "build"],
         &["config", "show"],
         &["config", "list"],
         &["config", "check"],
@@ -595,7 +657,7 @@ fn a_flag_with_one_value_is_refused_on_both_sides() {
             run(&[flag, a], command, &[flag, a]),
             run(&[&glued_a], command, &[&glued_b]),
         ];
-        if let [word @ "config", more] = command {
+        if let [word @ ("index" | "config"), more] = command {
             both.push(run(&[word, flag, a], &[more], &[flag, b]));
             both.push(run(&[flag, a], &[word, flag, b], &[more]));
         }

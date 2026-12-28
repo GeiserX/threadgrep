@@ -18,6 +18,7 @@ mod common;
 use common::{Home, claude};
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -35,6 +36,8 @@ struct Mode {
     dir: PathBuf,
     /// A changed byte in it must be noticed. The cache of today notices only what is no JSON.
     has_checksum: bool,
+    /// It holds no text, and is never made in a folder that is searched.
+    is_index: bool,
 }
 
 fn modes(base: &Path) -> Vec<Mode> {
@@ -44,9 +47,11 @@ fn modes(base: &Path) -> Vec<Mode> {
     let env = |name| std::env::var(name).unwrap_or_default();
     let mode = |name, args: &str, fill: &str, has_checksum| {
         let dir = base.join(name);
-        Mode { name, args: words(args, &dir), fill: words(fill, &dir), dir, has_checksum }
+        let is_index = args.contains("index");
+        Mode { name, args: words(args, &dir), fill: words(fill, &dir), dir, has_checksum, is_index }
     };
-    let mut all = vec![mode("cache", "--set serve.cache={dir}", "", false)];
+    let mut all =
+        vec![mode("cache", "--set serve.cache={dir}", "", false), mode("index", "--set serve.index={dir}", "", true)];
     let own = env("THREADGREP_CONDITIONS");
     if !own.is_empty() {
         all.push(mode("own", &own, &env("THREADGREP_CONDITIONS_FILL"), true));
@@ -110,9 +115,29 @@ impl Rig {
         self.found(rules, more);
         let found = self.found(rules, more);
         for m in &self.modes {
-            assert!(size(&m.dir) > 0, "the control: {} remembers nothing", m.name);
+            let is_full = |f: &PathBuf| f.metadata().is_ok_and(|m| m.len() > 0);
+            let has_any = if m.is_index { !entries(&m.dir).is_empty() } else { files(&m.dir).iter().any(is_full) };
+            assert!(has_any, "the control: {} remembers nothing", m.name);
+        }
+        // A database is never in an index.
+        if found.iter().any(|id| id.starts_with("claude:")) {
+            self.reuses(rules, more, &found);
         }
         found
+    }
+
+    /// Makes sure that a search believes an index: one that knows no lines finds less.
+    fn reuses(&self, rules: &str, more: &[&str], found: &[String]) {
+        let list = self.list(rules);
+        let args = [&["--exclude-file", list.as_str()], more].concat();
+        for m in self.modes.iter().filter(|m| m.is_index) {
+            let file = m.dir.join(".threadgrep-index/lines.index");
+            let good = std::fs::read(&file).unwrap();
+            std::fs::write(&file, without_lines(&good)).unwrap();
+            let less = ids(&self.with(m, &args, &search(json!({}))));
+            std::fs::write(&file, good).unwrap();
+            assert!(less.len() < found.len(), "the control: {} is not used: {less:?} {found:?}", m.name);
+        }
     }
 
     fn agent(&self, name: &str, folder: &str, said: &[&str]) -> PathBuf {
@@ -156,8 +181,35 @@ fn files(dir: &Path) -> Vec<PathBuf> {
     if dir.is_dir() { common::snapshot(dir).into_iter().map(|(path, _)| path).collect() } else { vec![] }
 }
 
-fn size(dir: &Path) -> u64 {
-    files(dir).iter().map(|f| f.metadata().map_or(0, |m| m.len())).sum()
+/// What an index says about each transcript, by the key of the transcript.
+fn entries(dir: &Path) -> BTreeMap<u64, Vec<u8>> {
+    let bytes = std::fs::read(dir.join(".threadgrep-index/lines.index")).unwrap_or_default();
+    let number = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    let (mut out, mut at) = (BTreeMap::new(), 24);
+    while at < bytes.len() {
+        let end = at + 24 + number(at + 16) as usize;
+        assert!(out.insert(number(at), bytes[at..end].to_vec()).is_none(), "a transcript is in it twice");
+        at = end;
+    }
+    out
+}
+
+/// The same index with good checksums, whose entries name no line of their transcripts.
+fn without_lines(good: &[u8]) -> Vec<u8> {
+    let step = |h: u64, b: &u8| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+    let sum =
+        |parts: [&[u8]; 2]| parts.iter().fold(0xcbf2_9ce4_8422_2325, |h, part| step(part.iter().fold(h, step), &0xff));
+    let (mut out, mut at) = (good[..24].to_vec(), 24);
+    while at < good.len() {
+        let len = u64::from_le_bytes(good[at + 16..at + 24].try_into().unwrap()) as usize;
+        let (key, body) = (&good[at..at + 8], &good[at + 24..at + 24 + len]);
+        assert_eq!(good[at + 8..at + 16], sum([key, body]).to_le_bytes(), "the control: this is the checksum");
+        // The state of the file, and the length of its longest line.
+        let end = 57 + body[56..].iter().position(|b| *b < 0x80).unwrap();
+        out.extend([key, &sum([key, &body[..end]]).to_le_bytes(), &(end as u64).to_le_bytes(), &body[..end]].concat());
+        at += 24 + len;
+    }
+    out
 }
 
 fn holds(dir: &Path, word: &str) -> bool {
@@ -478,6 +530,7 @@ fn a_changed_rule_counts_at_once() {
     for _ in 0..2 {
         let found = rig.found(WORD, &[]);
         assert!(!has(&found, "bay") && has(&found, "shut"), "{found:?}");
+        rig.reuses(WORD, &[], &found);
         let found = rig.found("folders = [\"/w/shut\"]\n", &[]);
         assert!(has(&found, "bay") && !has(&found, "shut"), "{found:?}");
         let found = rig.found("[[terms]]\npatterns = [\"juniper.bay\"]\n", &[]);
@@ -947,6 +1000,8 @@ fn only_this_account_can_read_a_memory() {
             .args(["-c", "umask 0; exec \"$0\" \"$@\"", program, "serve", "--home", home])
             .args(&m.args)
             .args(["--exclude-file", &rig.list(BOTH)])
+            .env_clear()
+            .env("HOME", home)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
@@ -1020,20 +1075,24 @@ fn requests_at_the_same_time_do_not_mix() {
 #[test]
 fn deleted_conversations_leave_no_bytes_behind() {
     let rig = small();
-    // The cache of today holds folders and ids, an index also the words.
+    // The cache of today holds folders and ids. An index has only numbers, so its entries count.
     let gone = rig.home.claude("gone-quillfeather", "/w/marzipan", &["a lantern and a wombatparade"]);
     let agent = rig.agent("sprocketry", "/w/open", &["a lantern"]);
     rig.warm(OTHER, &[]);
-    for m in &rig.modes {
-        assert!(holds(&m.dir, "quillfeather") && holds(&m.dir, "marzipan"), "the control: {}", m.name);
+    let old: Vec<_> = rig.modes.iter().map(|m| entries(&m.dir)).collect();
+    for (m, old) in rig.modes.iter().zip(&old) {
+        let has_names = holds(&m.dir, "quillfeather") && holds(&m.dir, "marzipan");
+        assert_eq!((has_names, old.len()), if m.is_index { (false, 7) } else { (true, 0) }, "the control: {}", m.name);
     }
     std::fs::remove_file(&gone).unwrap();
     std::fs::remove_file(&agent).unwrap();
     rig.found(OTHER, &[]);
-    for m in &rig.modes {
+    for (m, old) in rig.modes.iter().zip(&old) {
         for word in ["quillfeather", "marzipan", "wombatparade", "sprocketry"] {
             assert!(!holds(&m.dir, word), "{} still has {word}", m.name);
         }
+        let new = entries(&m.dir);
+        assert!(new.len() == old.len().saturating_sub(2) && new.iter().all(|(key, entry)| old[key] == *entry));
     }
 }
 
@@ -1075,9 +1134,15 @@ fn a_memory_is_not_a_conversation() {
     let inside = rig.home.path(".claude/projects/p");
     rig.modes = modes(&inside);
     let before = rig.found(BOTH, &[]);
-    assert_eq!(rig.warm(BOTH, &[]), before);
+    settle();
+    (0..2).for_each(|_| assert_eq!(rig.found(BOTH, &[]), before));
     for m in &rig.modes {
-        assert!(m.dir.starts_with(&inside) && size(&m.dir) > 0);
+        assert!(m.dir.starts_with(&inside));
+        if m.is_index {
+            assert!(!m.dir.exists(), "{} is made in the folder of another tool", m.name);
+            continue;
+        }
+        assert!(!files(&m.dir).is_empty(), "the control: {} remembers nothing", m.name);
         for file in files(&m.dir) {
             let id = format!("claude:{}", file.file_stem().unwrap().to_str().unwrap());
             let v: Value = serde_json::from_str(

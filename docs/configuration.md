@@ -2,7 +2,7 @@
 
 You can search without a config file. Run `threadgrep config check` to see its path. The default is `~/.config/threadgrep/config.toml`. If you set `XDG_CONFIG_HOME`, look under `$XDG_CONFIG_HOME/threadgrep/`. Use `--config FILE` or `THREADGREP_CONFIG` to choose another file.
 
-Run `threadgrep config init` to write a commented config file to that path (pass `--profile fast` to uncomment a default profile, or `--force` to overwrite an existing file). A new file can be read only by you. An existing one keeps its permissions, and a symbolic link stays a link. Run `threadgrep config example` to print the [settings](config.example.toml) without writing a file, or `threadgrep config list [FILTER]` to see every setting with its default, environment variable and meaning.
+Run `threadgrep config init` to write a commented config file to that path (pass `--profile fast` to uncomment a default profile, or `--force` to overwrite an existing file). A new file can be read only by you. An existing one keeps its permissions, and a symbolic link stays a link. `--force` also removes the limits for `threadgrep serve` in that file. If other computers search this one, keep a copy, or set these limits as flags in the forced command. Run `threadgrep config example` to print the [settings](config.example.toml) without writing a file, or `threadgrep config list [FILTER]` to see every setting with its default, environment variable and meaning.
 
 ```sh
 threadgrep config init     # write a commented config file
@@ -144,6 +144,10 @@ languages = ["en", "es"]
 ```
 
 An `[[archives]]` section adds old conversations that were moved away from their tool. [Archive folders](archives.md) lists what each tool allows.
+
+## Faster searches
+
+`index.folder` names a folder in which threadgrep makes its own one for [the search index](search-index.md). It is off by default.
 
 ## Clues in different messages
 

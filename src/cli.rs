@@ -4,11 +4,12 @@ use crate::config::{self, Archived, Color, Format, Group, Host, Loaded, Override
 use crate::context::{Ctx, Env};
 use crate::engine::{Engine, join_hosts_for};
 use crate::exclude::Exclusions;
+use crate::index::Index;
 use crate::logins::Logins;
 use crate::output::{self, HostReport, JSON_VERSION, Placed, Results, SortedPool, Survey};
 use crate::policy::Policy;
 use crate::protocol::{Code, Failure, Request, SearchRequest, ShowRequest, VERSION};
-use crate::{gate, remote, serve, sources};
+use crate::{gate, remote, serve, sources, time};
 use clap::{Args, Parser, Subcommand};
 use std::collections::BTreeMap;
 use std::fs::{OpenOptions, Permissions};
@@ -16,6 +17,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use toml::Value;
 
@@ -80,6 +82,11 @@ enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Build, look at or delete the index that makes searches faster. It is off by default
+    Index {
+        #[command(subcommand)]
+        action: IndexAction,
+    },
     /// Answer one JSON request on stdin. For ssh; see docs/security.md
     Serve(ServeArgs),
 }
@@ -89,6 +96,16 @@ enum Shell {
     Bash,
     Zsh,
     Fish,
+}
+
+#[derive(Clone, Copy, Subcommand)]
+enum IndexAction {
+    /// Say where it is, how large it is and when it was written
+    State,
+    /// Read every transcript now, and not during the next search
+    Build,
+    /// Delete it. The next search makes a new one unless the setting is empty
+    Delete,
 }
 
 #[derive(Subcommand)]
@@ -105,7 +122,7 @@ enum ConfigAction {
     Example,
     /// Write a commented config file to the default or --config path
     Init {
-        /// Overwrite an existing config file
+        /// Overwrite an existing config file, also its limits for `threadgrep serve`
         #[arg(long)]
         force: bool,
     },
@@ -356,6 +373,7 @@ fn with_default_command(args: Vec<String>) -> Vec<String> {
             (_, n @ 1..) => i += n,
             ("-h" | "--help" | "-V" | "--version", _) => return args,
             (a, _) if COMMANDS.contains(&a) => return args,
+            ("index", _) if is_index_command(&args[i + 1..]) => return args,
             _ => break,
         }
     }
@@ -400,6 +418,27 @@ fn given_twice(args: &[String]) -> Option<String> {
     let single = root.get_arguments().filter(|arg| matches!(arg.get_action(), clap::ArgAction::Set));
     let mut flags = single.filter_map(|arg| Some(format!("--{}", arg.get_long()?)));
     flags.find(|flag| every(flag, args).len() > 1)
+}
+
+/// `index` is a word that people search for, and was no command before. So it is one only
+/// with one of its actions or a question for help, and nothing else.
+fn is_index_command(rest: &[String]) -> bool {
+    let (mut words, mut i) = (Vec::new(), 0);
+    while let Some(arg) = rest.get(i) {
+        match global(arg) {
+            0 => {
+                words.push(arg.as_str());
+                i += 1;
+            }
+            n => i += n,
+        }
+    }
+    let is_action = |word: &str| ["build", "state", "delete"].contains(&word);
+    match words[..] {
+        [one] => is_action(one) || ["help", "-h", "--help"].contains(&one),
+        [action, "-h" | "--help"] | ["help", action] => is_action(action),
+        _ => false,
+    }
 }
 
 pub fn main() -> ExitCode {
@@ -538,6 +577,7 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
         }
         Command::Resume(a) => resume_cmd(&a, &load(flags)?.settings, &env),
         Command::Sources => Ok(survey(&load(flags)?.settings, &env)),
+        Command::Index { action } => Ok(index(action, &load(flags)?.settings, &env)),
         Command::Config { action } => match action {
             ConfigAction::Example => Ok((0, config::EXAMPLE.to_owned())),
             ConfigAction::Show { saved } => {
@@ -702,6 +742,12 @@ fn completions(shell: Shell) -> String {
     let top_subs = sub_names(&root);
     let search_flags: Vec<String> = root.find_subcommand("search").map(long_flags).unwrap_or_default();
     let profiles = config::BUILTIN_PROFILES.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(" ");
+    // `config:show` and all others with a second word. After it, no other one can follow.
+    let both_words: Vec<String> = root
+        .get_subcommands()
+        .flat_map(|c| sub_names(c).into_iter().map(move |second| format!("{}:{second}", c.get_name())))
+        .collect();
+    let both_words = both_words.join("|");
 
     match shell {
         Shell::Bash => {
@@ -739,11 +785,8 @@ fn completions(shell: Shell) -> String {
             out.push_str("\tesac\n\tlocal cmd=\"\" sub=\"\"\n\tfor w in \"${COMP_WORDS[@]:1:COMP_CWORD-1}\"; do\n");
             out.push_str("\t\tif [ -z \"$cmd\" ]; then\n\t\t\tcase \"$w\" in\n");
             out.push_str(&format!("\t\t\t\t{}) cmd=\"$w\" ;;\n", top_subs.join("|")));
-            out.push_str(
-                "\t\t\tesac\n\t\telif [ -z \"$sub\" ] && [ \"$cmd\" = \"config\" ]; then\n\t\t\tcase \"$w\" in\n",
-            );
-            let config_subs = root.find_subcommand("config").map(sub_names).unwrap_or_default();
-            out.push_str(&format!("\t\t\t\t{}) sub=\"$w\" ;;\n", config_subs.join("|")));
+            out.push_str("\t\t\tesac\n\t\telif [ -z \"$sub\" ]; then\n\t\t\tcase \"$cmd:$w\" in\n");
+            out.push_str(&format!("\t\t\t\t{both_words}) sub=\"$w\" ;;\n"));
             out.push_str("\t\t\tesac\n\t\tfi\n\tdone\n\tcase \"$cmd:$sub\" in\n");
             for sub in root.get_subcommands() {
                 let sname = sub.get_name();
@@ -796,17 +839,25 @@ fn completions(shell: Shell) -> String {
                 }
             }
             out.push_str("    '1:command:->cmd' \\\n    '*::arg:->args'\n");
-            out.push_str(
-                "  case $state in\n    cmd) _describe 'command' commands ;;\n    args)\n      case $line[1] in\n",
-            );
+            out.push_str("  case $state in\n    cmd) _describe 'command' commands ;;\n    args)\n");
+            // Here `words` begins with the command.
+            out.push_str("      local w sub=\"\"\n      for w in \"${(@)words[2,CURRENT-1]}\"; do\n");
+            out.push_str("        [[ -z $sub ]] && case \"$line[1]:$w\" in\n");
+            out.push_str(&format!("          {both_words}) sub=$w ;;\n"));
+            out.push_str("        esac\n      done\n      case \"$line[1]:$sub\" in\n");
+            let mut offer = |name: &str, second: &str, words: Vec<String>| {
+                // `_values` without any is an error.
+                if !words.is_empty() {
+                    out.push_str(&format!("        {name}:{second}) _values 'options' {} ;;\n", words.join(" ")));
+                } else {
+                    out.push_str(&format!("        {name}:{second}) ;;\n"));
+                }
+            };
             for sub in root.get_subcommands() {
-                let words = sub_names(sub)
-                    .into_iter()
-                    .chain(long_flags(sub))
-                    .chain(sub.get_subcommands().flat_map(long_flags))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                out.push_str(&format!("        {}) _values 'options' {words} ;;\n", sub.get_name()));
+                for nested in sub.get_subcommands() {
+                    offer(sub.get_name(), nested.get_name(), long_flags(nested));
+                }
+                offer(sub.get_name(), "*", sub_names(sub).into_iter().chain(long_flags(sub)).collect());
             }
             out.push_str("      esac\n      ;;\n  esac\n}\n\n_threadgrep \"$@\"\n");
             out
@@ -820,13 +871,14 @@ fn completions(shell: Shell) -> String {
                     sub.get_name(),
                     about
                 ));
+                let seconds = sub_names(sub).join(" ");
                 for nested in sub.get_subcommands() {
                     let nabout = nested.get_about().map(|s| s.to_string()).unwrap_or_default().replace('\'', "\\'");
                     out.push_str(&format!(
-                        "complete -c threadgrep -n '__fish_seen_subcommand_from {}' -a '{}' -d '{}'\n",
+                        "complete -c threadgrep -n '__fish_seen_subcommand_from {}; and not \
+                         __fish_seen_subcommand_from {seconds}' -a '{}' -d '{nabout}'\n",
                         sub.get_name(),
                         nested.get_name(),
-                        nabout
                     ));
                     for arg in nested.get_arguments() {
                         if let Some(long) = arg.get_long() {
@@ -938,12 +990,17 @@ fn search(a: &SearchArgs, loaded: &Loaded, env: &Env, config: Option<&str>) -> R
     let (own, others) = std::thread::scope(|scope| {
         let others = scope.spawn(|| remote::ask_each(settings, env, &pairs));
         let own = plan.local_name.as_ref().map(|_| {
-            let ctx = context(settings, env);
+            let mut ctx = context(settings, env);
+            ctx.index = Index::start(&settings.index.folder, settings, &ctx);
             // An empty list would mean every source.
             match unknown {
                 Some(why) if known.is_empty() => Err(Failure::new(Code::Refused, why)),
-                _ => Engine { settings, policy: &Policy::default(), ctx: &ctx }
-                    .search(&SearchRequest { sources: known, ..plan.request.clone() }),
+                _ => {
+                    let engine = Engine { settings, policy: &Policy::default(), ctx: &ctx };
+                    let found = engine.search(&SearchRequest { sources: known, ..plan.request.clone() });
+                    engine.keep_index();
+                    found
+                }
             }
         });
         let failed = |_| {
@@ -1318,6 +1375,65 @@ fn claude_cleanup_notes(found: &[crate::engine::Inventory]) -> Vec<String> {
     notes
 }
 
+/// What was not deleted. A name can hold anything, so it is quoted.
+fn stays(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let some: Vec<String> = names.iter().take(SHOWN).map(|n| format!("{n:?}")).collect();
+    match names.len() {
+        0 => String::new(),
+        n if n > SHOWN => {
+            format!(". Not deleted, because threadgrep did not make it: {} and {} more", some.join(", "), n - SHOWN)
+        }
+        _ => format!(". Not deleted, because threadgrep did not make it: {}", some.join(", ")),
+    }
+}
+
+/// The index of the user's own searches and the one of `serve`.
+fn index(action: IndexAction, settings: &Settings, env: &Env) -> (u8, String) {
+    let (mut code, mut out) = (0, String::new());
+    for (name, folder) in [("index.folder", &settings.index.folder), ("serve.index", &settings.serve.index)] {
+        if folder.is_empty() {
+            out.push_str(&format!("{name}: off\n"));
+            continue;
+        }
+        let mut ctx = context(settings, env);
+        // This is not a search, so its time limit does not count.
+        ctx.deadline = None;
+        let done = match action {
+            IndexAction::State => Ok(vec![]),
+            IndexAction::Delete => Index::delete(folder, settings, &ctx),
+            IndexAction::Build => Index::open(folder, settings, &ctx).map(Arc::new).and_then(|made| {
+                ctx.index = Some(made.clone());
+                let engine = Engine { settings, policy: &Policy::default(), ctx: &ctx };
+                engine.build_index(&made).map(|()| vec![]).map_err(|e| e.to_string())
+            }),
+        };
+        let left = done.as_ref().map_or(String::new(), |names| stays(names));
+        let state = done.and_then(|_| Index::status(folder, settings, &ctx)).map(|s| match s.holds {
+            Some((files, bytes, at)) => {
+                let (file, kb) = (s.file.display(), bytes.div_ceil(1024));
+                format!("{file}: {files} transcripts, {kb} KB, written {}", time::minute(at))
+            }
+            None if s.is_taken => {
+                // After that command, it is known that it did not help.
+                let advice = match action {
+                    IndexAction::Delete => "",
+                    _ => ". To delete it, run `threadgrep index delete`",
+                };
+                let file = s.file.display();
+                format!("{file}: no index that this program can use, and something else is in its place{advice}")
+            }
+            None => format!("{}: no index that this program can use", s.file.display()),
+        });
+        code = if state.is_err() { NOTHING } else { code };
+        out.push_str(&format!(
+            "{name}: {}{left}\n",
+            state.unwrap_or_else(|why| format!("{folder}/{}: {why}", crate::index::OWN))
+        ));
+    }
+    (code, out)
+}
+
 fn survey(settings: &Settings, env: &Env) -> (u8, String) {
     let ctx = context(settings, env);
     let found = Engine { settings, policy: &Policy::default(), ctx: &ctx }.inventory();
@@ -1481,5 +1597,49 @@ fields = { text = "text", role = "role" }"#,
         assert_eq!(run(&["show", "x"]), "t show x");
         assert_eq!(run(&["--help"]), "t --help");
         assert_eq!(run(&[]), "t");
+    }
+
+    /// People search for this word, and could do so before there was a command with this name.
+    #[test]
+    fn index_is_a_word_to_search_for() {
+        let is_search = |args: &str| {
+            let given = || std::iter::once("t").chain(args.split_whitespace()).map(String::from).collect::<Vec<_>>();
+            let with = with_default_command(given());
+            (with != given()).then(|| assert!(with.contains(&"search".to_owned()), "{with:?}")).is_some()
+        };
+        for args in [
+            "index",
+            "--json index",
+            "index --json",
+            "index --days 3",
+            "--days 3 index build",
+            "index of the shop",
+            "index state of the shop",
+            "index build --days 3",
+            "index build state",
+            "index rebuild",
+            "index help me",
+            "index --set build",
+        ] {
+            assert!(is_search(args), "{args}");
+        }
+        for args in [
+            "index build",
+            "index state",
+            "index delete",
+            "index help",
+            "index help build",
+            "index --help",
+            "index -h",
+            "index build --help",
+            "--json index state",
+            "--set a=b index --config c --color=never state --json",
+        ] {
+            assert!(!is_search(args), "{args}");
+            assert!(!matches!(
+                Cli::try_parse_from(std::iter::once("t").chain(args.split_whitespace())),
+                Err(e) if e.use_stderr()
+            ));
+        }
     }
 }

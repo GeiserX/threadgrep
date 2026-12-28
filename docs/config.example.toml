@@ -124,6 +124,12 @@
 # The largest answer to accept from another computer.
 #: answer_mb = 16
 
+# An index makes repeated searches on this computer faster. It holds no text. See
+# docs/search-index.md. `serve` does not use this one.
+[index]
+# threadgrep makes a folder of its own, `.threadgrep-index`, in this one. Empty: none.
+#: folder = ""
+
 [ssh]
 #: program = "ssh"
 # More options for every host, as separate words.
@@ -162,6 +168,9 @@
 # A folder where `serve` remembers which transcripts are subagents, and where they
 # belong, so that it does not read them again while they do not change. Empty: none.
 #: cache = ""
+# An index makes repeated requests faster. It holds no text. threadgrep makes a folder of
+# its own for it in this one. Empty: none. See docs/search-index.md.
+#: index = ""
 # Only conversations of these logins. * stands for any text. An unknown login is
 # not allowed. `login_of` is a file with lines such as "claude:<id> me@example.com"
 # or "~/.claude-work work". It can also be a command that prints such lines, as in

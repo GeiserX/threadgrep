@@ -324,18 +324,42 @@ fn what_is_remembered_is_private_and_holds_no_text() {
     assert_eq!(left.len(), 1);
 }
 
+/// The file with the checksums that belong to what is in it.
+fn sealed(text: &str) -> String {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Sealed {
+        sum: u64,
+        entry: Box<serde_json::value::RawValue>,
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Stored {
+        head: String,
+        files: std::collections::BTreeMap<String, Sealed>,
+    }
+    let mut all: Stored = serde_json::from_str(text).unwrap();
+    for (key, file) in &mut all.files {
+        let step = |h: u64, b: &u8| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+        let parts = [all.head.as_bytes(), key.as_bytes(), file.entry.get().as_bytes()];
+        file.sum = parts.iter().fold(0xcbf2_9ce4_8422_2325, |h, part| step(part.iter().fold(h, step), &0xff));
+    }
+    serde_json::to_string(&all).unwrap()
+}
+
 #[test]
 fn a_memory_that_cannot_be_trusted_is_not_used() {
     let r = remembered();
     assert_eq!(r.found(), 2);
     let good = std::fs::read_to_string(r.file()).unwrap();
     let folder = |name: &str| r.home.path(name).canonicalize().unwrap().display().to_string();
-    let forged = good.replace(&folder("open"), &folder("shut"));
-    assert_ne!(good, forged);
+    let damaged = good.replace(&folder("open"), &folder("shut"));
+    assert_ne!(good, damaged);
+    let forged = sealed(&damaged);
     let write = |text: &str, mode| {
         std::fs::write(r.file(), text).unwrap();
         std::fs::set_permissions(r.file(), std::fs::Permissions::from_mode(mode)).unwrap();
     };
+    write(&damaged, 0o600);
+    assert_eq!(r.found(), 2, "the checksums are those of something else");
     write(&forged, 0o600);
     assert_eq!(r.found(), 1, "the control: this file is believed");
     // Others could have written it.
@@ -345,7 +369,7 @@ fn a_memory_that_cannot_be_trusted_is_not_used() {
     write(&forged, 0o644);
     assert_eq!(r.found(), 2);
     // From another version of the program.
-    write(&forged.replacen("\"head\":\"", "\"head\":\"0", 1), 0o600);
+    write(&sealed(&forged.replacen("\"head\":\"", "\"head\":\"0", 1)), 0o600);
     assert_eq!(r.found(), 2);
     for bad in ["", "{", &good[..good.len() / 2], "[]"] {
         write(bad, 0o600);

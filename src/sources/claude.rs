@@ -344,6 +344,9 @@ impl Adapter for Claude {
         records(ID, unit, ctx, |number, line| {
             let r: Record = serde_json::from_str(line).ok()?;
             let kind = json::cow(r.kind)?;
+            let known =
+                |c: &Conversation| (c.messages.len(), c.folders.len(), c.family.len(), c.driven, c.parent.is_some());
+            let before = (known(&c), titles.len(), scripted, by_hand);
             // A session that began as a copy keeps the id of its origin in the
             // records that it took over, or names it in a field.
             let fork = r.forked_from.and_then(|f| serde_json::from_str::<ForkedFrom>(f.get()).ok());
@@ -385,6 +388,9 @@ impl Adapter for Claude {
                 // It says what the whole session is about, not one message.
                 "pr-link" => ctx.hear(line, Spot::About),
                 _ => {}
+            }
+            if (known(&c), titles.len(), scripted, by_hand) != before {
+                ctx.keep();
             }
             Some(())
         });

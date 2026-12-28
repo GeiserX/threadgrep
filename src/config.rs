@@ -20,6 +20,7 @@ pub struct Settings {
     pub language: Language,
     pub output: Output,
     pub limits: Limits,
+    pub index: Index,
     pub ssh: Ssh,
     pub serve: Serve,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -42,6 +43,7 @@ impl Default for Settings {
             language: Language::default(),
             output: Output::default(),
             limits: Limits::default(),
+            index: Index::default(),
             ssh: Ssh::default(),
             serve: Serve::default(),
             profiles: BTreeMap::new(),
@@ -183,6 +185,14 @@ impl Settings {
             suggest_kind("saved search", name, &choices)
         }
     }
+}
+
+/// The index for searches on this computer by its own user. `serve` has another one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Index {
+    /// Empty means none.
+    pub folder: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -632,6 +642,8 @@ pub struct Serve {
     pub worktrees: Vec<String>,
     /// A folder where facts about unchanged transcripts are kept. Empty means none.
     pub cache: String,
+    /// A folder for the index of `serve`. Empty means none.
+    pub index: String,
     /// Patterns for the logins that a caller may see. Empty means all.
     pub logins: Vec<String>,
     /// Says which login a conversation belongs to.
@@ -686,6 +698,7 @@ impl Default for Serve {
             totals: false,
             worktrees: vec![],
             cache: String::new(),
+            index: String::new(),
             logins: vec![],
             login_of: LoginOf::default(),
             variables: vec![],
@@ -1177,6 +1190,7 @@ fn validate_all_profiles(
 pub const SETTING_DOCS: &[(&str, &str)] = &[
     ("name", "Name of this computer in results and when skipping its own [[hosts]] entry."),
     ("profile", "Default search profile (fast, balanced, thorough, or a custom profile name)."),
+    ("index.folder", "Folder for the index of your own searches; empty disables."),
     ("language.extra_stop_words", "Additional common words to ignore in search queries."),
     ("language.keep_words", "Words to keep in queries even if they are in a stop-word list."),
     ("language.languages", "Stop-word languages to apply (auto, en, es, fr, de, pt, it; empty disables)."),
@@ -1227,6 +1241,7 @@ pub const SETTING_DOCS: &[(&str, &str)] = &[
     ("serve.exclude_file", "Path to an exclusion rules file enforced on every `serve` request."),
     ("serve.hidden", "Allow remote callers to see injected instructions, thinking, and tool text."),
     ("serve.hide_parents", "Hide a parent conversation when a subagent is hidden by folder, origin, or login."),
+    ("serve.index", "Folder for the index of `serve`; empty disables."),
     ("serve.login_of", "File or command mapping conversations or roots to login names."),
     ("serve.logins", "Only allow remote callers to see conversations belonging to these logins."),
     ("serve.max_results", "Maximum conversations `serve` returns in one response."),
@@ -1883,6 +1898,11 @@ impl Loaded {
         }
         if !(s.serve.cache.is_empty() || s.serve.cache.starts_with(['/', '~'])) {
             bad("serve.cache", "must start with / or ~".into());
+        }
+        for (key, folder) in [("index.folder", &s.index.folder), ("serve.index", &s.serve.index)] {
+            if !(folder.is_empty() || folder.starts_with(['/', '~'])) {
+                bad(key, "must start with / or ~".into());
+            }
         }
         if s.serve.worktrees.iter().any(|path| !path.starts_with(['/', '~'])) {
             bad("serve.worktrees", "each folder must start with / or ~".into());

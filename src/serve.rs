@@ -8,6 +8,7 @@ use crate::config::{Loaded, Settings};
 use crate::context::{Ctx, Env};
 use crate::engine::Engine;
 use crate::exclude::Exclusions;
+use crate::index::Index;
 use crate::logins::COMMAND_TIME;
 use crate::policy::Policy;
 use crate::protocol::{ArchiveRoot, Code, Request, Response, VERSION};
@@ -279,11 +280,15 @@ pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) ->
             r.hits = r.hits.clamp(1, 50);
             r.snippet_chars = r.snippet_chars.clamp(20, 2000);
             r.title_chars = r.title_chars.clamp(10, 1000);
-            let ctx = context(r.seconds);
+            let mut ctx = context(r.seconds);
             if ctx.expired() {
                 return Response::failure(Code::Broken, "the time limit ended the search early");
             }
-            match (Engine { settings, policy: &policy, ctx: &ctx }).search(&r) {
+            ctx.index = Index::start(&settings.serve.index, settings, &ctx);
+            let engine = Engine { settings, policy: &policy, ctx: &ctx };
+            let found = engine.search(&r);
+            engine.keep_index();
+            match found {
                 Ok(found) => Response { search: Some(found), ..Response::new() },
                 Err(e) => Response { error: Some(e), ..Response::new() },
             }
