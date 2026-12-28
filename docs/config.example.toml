@@ -16,6 +16,10 @@
 # What to call this computer in results. When one config file is shared by
 # several computers, each one skips the [[hosts]] entry with its own name.
 #: name = "laptop"
+# Default search profile: fast, balanced, thorough, or a custom one below.
+# Order of precedence: defaults, file, profile, variables, flags.
+# `threadgrep serve` never uses a profile.
+#: profile = "balanced"
 
 [search]
 # Conversations to print, and messages to print for each.
@@ -23,6 +27,9 @@
 #: hits = 3
 # Only messages of the last N days. 0 means all.
 #: days = 0
+# Only messages from this UTC date or time onward, or up to it. Empty means no bound.
+#: since = "2030-01-01"
+#: until = "2030-01-31"
 # any, user or assistant.
 #: role = "any"
 # Archived conversations: include, exclude or only.
@@ -88,10 +95,21 @@
 #: keep_words = ["will"]
 
 [output]
-# text or json.
+# text, json or compact.
 #: format = "text"
 # auto, always or never.
 #: color = "auto"
+# Order results by score, date (newest first) or oldest.
+#: sort = "score"
+# Group text results by none, host, source or folder.
+#: group = "none"
+# Custom one-line format per conversation using {score}, {host}, {ref},
+# {source}, {title}, {folder}, {date}, {hits}, {link}, {resume}, {snippet}.
+# Empty uses the default layout.
+#: template = "{score}\t{host}\t{ref}\t{title}"
+# Parts to print in text results: score, host, title, ref, folder, hits,
+# resume, read, coverage. Empty prints all.
+#: columns = ["score", "host", "title", "ref", "folder", "hits", "resume", "read", "coverage"]
 #: snippet_chars = 260
 #: title_chars = 100
 # Messages that `threadgrep show` prints before and after a hit.
@@ -157,6 +175,22 @@
 #: max_seconds = 50
 #: max_results = 100
 #: request_kb = 64
+
+# Named profiles override settings from the file above. A profile can inherit
+# from a built-in profile (fast, balanced, thorough) or another custom profile.
+# Profiles cannot touch [serve], sources, custom tools, archives or hosts.
+#: [profiles.deep]
+#: extends = "thorough"
+#: [profiles.deep.search]
+#: limit = 25
+#: days = 30
+
+# Named saved searches, run with `threadgrep --saved <name>`.
+#: [searches.recent]
+#: queries = ["cart empty"]
+#: profile = "fast"
+#: days = 7
+#: only_sources = ["claude"]
 
 # One section for each source you want to change. `threadgrep sources` lists
 # their names.

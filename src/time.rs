@@ -135,6 +135,25 @@ pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
+/// Subtracts whole calendar months from a UTC timestamp, clamping to the last
+/// day of the target month when the starting day does not exist there.
+pub(crate) fn subtract_months(ms: i64, months: i64) -> i64 {
+    let (y, m, d) = civil_from_days(ms.div_euclid(DAY_MS));
+    let total = y * 12 + (m - 1) - months;
+    let ny = total.div_euclid(12);
+    let nm = total.rem_euclid(12) + 1;
+    let max_d = match nm {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (ny.rem_euclid(4) == 0 && ny.rem_euclid(100) != 0) || ny.rem_euclid(400) == 0;
+            if leap { 29 } else { 28 }
+        }
+        _ => unreachable!(),
+    };
+    days_from_civil(ny, nm, d.min(max_d)) * DAY_MS + ms.rem_euclid(DAY_MS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

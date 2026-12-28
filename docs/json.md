@@ -89,6 +89,7 @@ raise SystemExit(run.returncode)
 
 | Field | Meaning |
 | --- | --- |
+| `sorted` | Present only when ordered by `date` or `oldest`: `by` (`date` or `oldest`), `pool` (the per-computer score pool size), and `full` (`true` when at least one computer returned `pool` matches) |
 | `conversations` | The best conversations, best first. When `serve` checks [what belongs together](security.md#what-the-caller-learns), it chooses them from a limited number of candidates. A conversation that would rank just inside the limit can then be missing |
 | `ref` | The name for `threadgrep show`: `source:id`, or `source:id@message` for a hit. When several conversations have one id, `~` and eight characters follow the id |
 | `folder` | The first folder that the conversation ran in |

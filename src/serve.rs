@@ -12,11 +12,15 @@ use crate::logins::COMMAND_TIME;
 use crate::policy::Policy;
 use crate::protocol::{ArchiveRoot, Code, Request, Response, VERSION};
 use std::io::{Read, Write};
-use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// How long the caller has to send its request.
 const REQUEST_TIME: Duration = Duration::from_secs(10);
+
+/// Default fixed limit for reading and validating the serving-side config before
+/// `serve.max_seconds` is known. Replaced as soon as config loading finishes.
+pub const CONFIG_READ_SECONDS: u64 = 30;
 
 pub struct Options {
     pub allow_caller_roots: bool,
@@ -25,15 +29,128 @@ pub struct Options {
     pub allow_caller_rules: bool,
 }
 
-/// Always writes an answer. The exit code is 0 when the request was handled.
-pub fn run(loaded: Result<Loaded, String>, options: &Options, env: Env) -> u8 {
+struct WatchState {
+    deadline: Instant,
+    phase1: bool,
+    done: bool,
+}
+
+/// Single process-wide deadline watchdog for `threadgrep serve`.
+/// Phase 1 (reading config): fixed `CONFIG_READ_SECONDS` (30 s, unaffected by `--max-seconds`).
+/// If Phase 1 expires, writes a fixed structured error with a short hard-kill fallback so an
+/// unread stdout pipe cannot hang the process.
+/// Phase 2 (after config load): `serve.max_seconds` plus time for the request and for the
+/// command of `serve.login_of`, measured from process start. Stays armed until the answer is
+/// written and flushed, so an unread stdout pipe still terminates the process on time.
+pub struct Watchdog {
+    shared: Arc<(Mutex<WatchState>, Condvar)>,
+}
+
+impl Watchdog {
+    pub fn start(started: Instant, initial_limit: Duration) -> Self {
+        Self::start_with(started, initial_limit, |phase1| {
+            if phase1 {
+                // Hard end so a blocked stdout pipe cannot hang the process.
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(2));
+                    std::process::exit(3);
+                });
+                let response = Response::failure(Code::Broken, "the config could not be read in time");
+                let code = write_response_to(&response, &mut std::io::stdout().lock());
+                std::process::exit(i32::from(code));
+            }
+            std::process::exit(3);
+        })
+    }
+
+    fn start_with(started: Instant, initial_limit: Duration, on_expire: impl FnOnce(bool) + Send + 'static) -> Self {
+        let shared = Arc::new((
+            Mutex::new(WatchState { deadline: started + initial_limit, phase1: true, done: false }),
+            Condvar::new(),
+        ));
+        let bg = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let (lock, cvar) = &*bg;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.done {
+                    return;
+                }
+                let now = Instant::now();
+                if now >= state.deadline {
+                    let phase1 = state.phase1;
+                    state.done = true;
+                    drop(state);
+                    on_expire(phase1);
+                    return;
+                }
+                let wait = state.deadline.saturating_duration_since(now);
+                let (guard, _) = cvar.wait_timeout(state, wait).unwrap_or_else(|e| e.into_inner());
+                state = guard;
+            }
+        });
+        Self { shared }
+    }
+
+    pub fn replace(&self, deadline: Instant) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.done {
+            state.deadline = deadline;
+            state.phase1 = false;
+            cvar.notify_all();
+        }
+    }
+
+    pub fn disarm(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.done = true;
+        cvar.notify_all();
+    }
+
+    fn finish(&self, response: &Response) -> u8 {
+        self.finish_to(response, &mut std::io::stdout().lock())
+    }
+
+    fn finish_to(&self, response: &Response, out: &mut dyn Write) -> u8 {
+        // Keep the watchdog armed until the answer is written AND flushed,
+        // so a caller that stops reading stdout cannot hang the process.
+        let code = write_response_to(response, out);
+        self.disarm();
+        code
+    }
+}
+
+/// Phase 2 watchdog deadline measured from `started`, with time for the request and for the
+/// command of `serve.login_of`.
+pub fn phase2_deadline(started: Instant, max_seconds: u64) -> Instant {
+    started + REQUEST_TIME + COMMAND_TIME + Duration::from_secs(max_seconds.saturating_add(5))
+}
+
+fn write_response_to(response: &Response, writer: &mut dyn Write) -> u8 {
+    let failed = response.error.is_some();
+    let mut out = serde_json::to_vec(response).unwrap_or_default();
+    out.push(b'\n');
+    if writer.write_all(&out).and_then(|()| writer.flush()).is_err() {
+        return 3;
+    }
+    u8::from(failed) * 2
+}
+
+/// Always writes an answer, sharing one [`Watchdog`] started before config loading
+/// so the configured `serve.max_seconds` replaces the initial config-read limit.
+/// The exit code is 0 when the request was handled.
+pub fn run_with_watchdog(
+    loaded: Result<Loaded, String>,
+    options: &Options,
+    env: Env,
+    started: Instant,
+    watchdog: &Watchdog,
+) -> u8 {
     let seconds = loaded.as_ref().map_or(0, |l| l.settings.serve.max_seconds);
-    // The last resort, also when the caller does not read the answer.
-    let end = REQUEST_TIME + COMMAND_TIME + Duration::from_secs(seconds.saturating_add(5));
-    std::thread::spawn(move || {
-        std::thread::sleep(end);
-        std::process::exit(3);
-    });
+    // Replace the pre-config limit with the configured deadline measured from process start.
+    watchdog.replace(phase2_deadline(started, seconds));
     let response = match loaded {
         Ok(loaded) => match read_request(loaded.settings.serve.request_kb * 1024) {
             Ok(bytes) => answer(&bytes, &loaded.settings, options, env),
@@ -43,14 +160,7 @@ pub fn run(loaded: Result<Loaded, String>, options: &Options, env: Env) -> u8 {
         // quote the config. `threadgrep config check` shows it over there.
         Err(_) => Response::failure(Code::Broken, "the config of the serving side is not valid"),
     };
-    let failed = response.error.is_some();
-    let mut out = serde_json::to_vec(&response).unwrap_or_default();
-    out.push(b'\n');
-    let mut stdout = std::io::stdout().lock();
-    if stdout.write_all(&out).and_then(|()| stdout.flush()).is_err() {
-        return 3;
-    }
-    u8::from(failed) * 2
+    watchdog.finish(&response)
 }
 
 /// Reads one line, or everything up to the end of the input.
@@ -83,6 +193,7 @@ fn read_request(max: usize) -> Result<Vec<u8>, String> {
 }
 
 pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) -> Response {
+    let started = Instant::now();
     #[derive(serde::Deserialize)]
     struct Version {
         version: u32,
@@ -132,7 +243,7 @@ pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) ->
         // How far a check gets in a short time would tell about what is hidden.
         let asked = asked.filter(|_| !policy.is_guarded());
         let seconds = asked.unwrap_or(u64::MAX).clamp(1, settings.serve.max_seconds);
-        Some(Instant::now() + Duration::from_secs(seconds))
+        Some(started + Duration::from_secs(seconds))
     };
     let context = |asked| {
         let mut ctx = Ctx::new(env.clone(), deadline(asked));
@@ -158,6 +269,9 @@ pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) ->
             r.snippet_chars = r.snippet_chars.clamp(20, 2000);
             r.title_chars = r.title_chars.clamp(10, 1000);
             let ctx = context(r.seconds);
+            if ctx.expired() {
+                return Response::failure(Code::Broken, "the time limit ended the search early");
+            }
             match (Engine { settings, policy: &policy, ctx: &ctx }).search(&r) {
                 Ok(found) => Response { search: Some(found), ..Response::new() },
                 Err(e) => Response { error: Some(e), ..Response::new() },
@@ -168,11 +282,76 @@ pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) ->
                 return roots_refused();
             }
             let ctx = context(r.seconds);
+            if ctx.expired() {
+                return Response::failure(Code::Broken, "the time limit ended the search early");
+            }
             match (Engine { settings, policy: &policy, ctx: &ctx }).show(&r) {
                 Ok(shown) => Response { show: Some(shown), ..Response::new() },
                 Err(e) => Response { error: Some(e), ..Response::new() },
             }
         }
         _ => Response::failure(Code::BadRequest, "ask for either \"search\" or \"show\""),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn watchdog_phase1_is_30s_and_replace_extends_deadline() {
+        assert_eq!(CONFIG_READ_SECONDS, 30);
+
+        // Phase 1 fires with phase1=true when not replaced in time.
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        let _w = Watchdog::start_with(started, Duration::from_millis(60), move |phase1| {
+            let _ = tx.send(phase1);
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_millis(500)).ok(), Some(true), "phase 1 watchdog did not fire");
+
+        // Phase 2 `replace` extends the deadline past Phase 1 and sets phase1=false.
+        let (tx2, rx2) = mpsc::channel();
+        let started = Instant::now();
+        let w2 = Watchdog::start_with(started, Duration::from_millis(40), move |phase1| {
+            let _ = tx2.send(phase1);
+        });
+        w2.replace(started + Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(rx2.try_recv().is_err(), "replace did not extend phase 1 deadline");
+        assert_eq!(
+            rx2.recv_timeout(Duration::from_millis(500)).ok(),
+            Some(false),
+            "phase 2 should fire with phase1=false"
+        );
+        w2.disarm();
+    }
+
+    #[test]
+    fn watchdog_stays_armed_while_writing_and_flushing_response() {
+        struct SlowWriter(Duration);
+        impl Write for SlowWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                std::thread::sleep(self.0);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_bg = Arc::clone(&fired);
+        let started = Instant::now();
+        let w = Watchdog::start_with(started, Duration::from_millis(40), move |_| {
+            fired_bg.store(true, Ordering::SeqCst);
+        });
+        w.replace(started + Duration::from_millis(40));
+        let mut slow = SlowWriter(Duration::from_millis(120));
+        let response = Response::failure(Code::Broken, "the config could not be read in time");
+        let code = w.finish_to(&response, &mut slow);
+        assert_eq!(code, 2);
+        assert!(fired.load(Ordering::SeqCst), "watchdog was disarmed before writing and flushing finished");
     }
 }

@@ -251,9 +251,7 @@ fn assert_byte_parity(ref_bin: Option<&Path>, cur_bin: &Path, home: &Path, args:
     }
 }
 
-#[test]
-fn parity_against_reference_binary() {
-    let ref_bin = std::env::var("THREADGREP_REF_BIN").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+fn run_parity(ref_bin: Option<&Path>) {
     let cur_bin = PathBuf::from(env!("CARGO_BIN_EXE_threadgrep"));
     let total_stores: usize = std::env::var("THREADGREP_PARITY_STORES").ok().and_then(|s| s.parse().ok()).unwrap_or(24);
     let seeds: usize = std::env::var("THREADGREP_PARITY_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
@@ -300,15 +298,8 @@ fn parity_against_reference_binary() {
             for (name, req) in &reqs {
                 let req_str = req.to_string() + "\n";
                 let label = format!("seed={seed:#x} store={idx} {name}");
-                assert_byte_parity(ref_bin.as_deref(), &cur_bin, dir.path(), &base_args, &req_str, &label);
-                assert_byte_parity(
-                    ref_bin.as_deref(),
-                    &cur_bin,
-                    dir.path(),
-                    &totals_args,
-                    &req_str,
-                    &format!("{label} totals"),
-                );
+                assert_byte_parity(ref_bin, &cur_bin, dir.path(), &base_args, &req_str, &label);
+                assert_byte_parity(ref_bin, &cur_bin, dir.path(), &totals_args, &req_str, &format!("{label} totals"));
                 // Cold then warm cache check: must match base_args byte for byte
                 let _ = fs::remove_dir_all(dir.path().join("cache"));
                 let (c1, out1) = run_serve_raw(&cur_bin, dir.path(), &cached_args, req_str.as_bytes());
@@ -323,8 +314,24 @@ fn parity_against_reference_binary() {
     }
     eprintln!(
         "parity ok: {checked_stores} stores across {seeds} seeds, {checked_requests} requests (ref={})",
-        ref_bin.as_ref().map_or("self", |p| p.to_str().unwrap_or("?"))
+        ref_bin.map_or("self", |p| p.to_str().unwrap_or("?"))
     );
+}
+
+#[test]
+fn cache_matches_uncached_byte_for_byte() {
+    run_parity(None);
+}
+
+#[test]
+#[ignore = "needs THREADGREP_REF_BIN"]
+fn parity_against_reference_binary() {
+    let ref_bin = std::env::var("THREADGREP_REF_BIN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .expect("THREADGREP_REF_BIN must be set to a reference binary");
+    run_parity(Some(&ref_bin));
 }
 
 #[test]

@@ -7,6 +7,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - With an exclusion list, `serve` checks one long transcript with several threads. Until now, one thread did all of it while the others waited. If such a transcript has a text with too many levels of escapes, it is read a second time. The conversation is hidden if one of its files changes until then, or changed less than 2 seconds before.
+- `threadgrep recent` and `threadgrep resume` are now subcommands; to search for the literal word `recent` or `resume`, use `threadgrep search recent` or `threadgrep search resume`.
+- `--color` before and after the command is an error now, as it is for `--config`. Until now, the first one was ignored. The same goes for the new `--profile` and `--format`.
+- When a search finds no match (and no host withholds totals under `serve`), text output now explains which active filters excluded results and suggests helpful flags such as `--include-hidden` and `--subagents`.
+
+### Added
+
+- Named profiles (`fast`, `balanced`, `thorough`, plus custom `[profiles.<name>]` with `extends`, `--profile` and `THREADGREP_PROFILE`). `threadgrep serve` never uses profiles, and any `[serve]` key inside a profile is refused.
+- `threadgrep config init`, `threadgrep config list [FILTER]`, `threadgrep config completions <bash|zsh|fish>`, and nearest-name suggestions for mistyped settings.
+- `search.since` and `search.until` in config (accepting ISO dates and plain relative dates such as `yesterday`, `today`, `7d`, `3 days ago`), `[searches.<name>]` saved searches (`--saved`), `output.sort` (`--sort score|date|oldest`), `output.group` (`--group`), `output.format = "compact"`, `output.template`, and `output.columns`.
+- `threadgrep recent` to browse recent conversations without a query, `threadgrep resume REF [--print]`, bare/prefix id resolution in `show` and `resume`, excerpt match highlighting following `--color`, no-match filter diagnostics, mistyped-command hints, and a read-only Claude Code `cleanupPeriodDays` hint in `threadgrep sources`.
 
 ### Fixed
 

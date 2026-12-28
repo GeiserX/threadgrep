@@ -1,14 +1,14 @@
 //! The command line.
 
-use crate::config::{self, Archived, Color, Format, Host, Loaded, Override, RoleFilter, Settings};
+use crate::config::{self, Archived, Color, Format, Group, Host, Loaded, Override, RoleFilter, Settings, Sort};
 use crate::context::{Ctx, Env};
-use crate::engine::{Engine, join_hosts};
+use crate::engine::{Engine, join_hosts_for};
 use crate::exclude::Exclusions;
 use crate::logins::Logins;
-use crate::output::{self, HostReport, JSON_VERSION, Placed, Results, Survey};
+use crate::output::{self, HostReport, JSON_VERSION, Placed, Results, SortedPool, Survey};
 use crate::policy::Policy;
 use crate::protocol::{Code, Failure, Request, SearchRequest, ShowRequest, VERSION};
-use crate::{gate, remote, serve, sources, time};
+use crate::{gate, remote, serve, sources};
 use clap::{Args, Parser, Subcommand};
 use std::io::Write;
 use std::path::PathBuf;
@@ -42,12 +42,18 @@ struct Global {
     /// Read this config file instead of ~/.config/threadgrep/config.toml
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<String>,
+    /// Use a named profile (built-in: fast, balanced, thorough)
+    #[arg(long, global = true, value_name = "NAME")]
+    profile: Option<String>,
     /// Change any setting for this run, for example --set scoring.typos=false
     #[arg(long = "set", global = true, value_name = "KEY=VALUE")]
     set: Vec<String>,
     /// Print JSON for search, show or sources
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "format")]
     json: bool,
+    /// Output format (text, json, or compact)
+    #[arg(long, global = true, value_name = "FORMAT")]
+    format: Option<Format>,
     /// Colour the text
     #[arg(long, global = true, value_name = "WHEN")]
     color: Option<Color>,
@@ -57,8 +63,12 @@ struct Global {
 enum Command {
     /// Find conversations. Give several wordings of one topic for better results
     Search(SearchArgs),
+    /// Browse recent conversations without a search word
+    Recent(RecentArgs),
     /// Print the messages around a hit
     Show(ShowArgs),
+    /// Run or print the command that resumes a conversation
+    Resume(ResumeArgs),
     /// Say what can be searched on this computer and what cannot be read
     #[command(alias = "doctor")]
     Sources,
@@ -71,21 +81,53 @@ enum Command {
     Serve(ServeArgs),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
 #[derive(Subcommand)]
 enum ConfigAction {
     /// Check the config file, the environment and the flags
     Check,
     /// Print every setting with its value and where it comes from
-    Show,
+    Show {
+        /// Apply a saved search from [searches.<NAME>] before showing values
+        #[arg(long, value_name = "NAME")]
+        saved: Option<String>,
+    },
     /// Print a commented example config
     Example,
+    /// Write a commented config file to the default or --config path
+    Init {
+        /// Overwrite an existing config file
+        #[arg(long)]
+        force: bool,
+    },
+    /// List every setting with its default, environment variable and meaning
+    #[command(alias = "keys")]
+    List {
+        /// Only show settings matching this text
+        #[arg(value_name = "FILTER")]
+        filter: Option<String>,
+    },
+    /// Print shell completion script for bash, zsh or fish
+    Completions {
+        /// Target shell
+        shell: Shell,
+    },
 }
 
 #[derive(Args)]
 struct SearchArgs {
     /// Wordings of the topic, each in quotes
-    #[arg(required = true, value_name = "WORDING")]
+    #[arg(required_unless_present = "saved", value_name = "WORDING")]
     queries: Vec<String>,
+    /// Run a saved search from [searches.<NAME>] in the config
+    #[arg(long, value_name = "NAME")]
+    saved: Option<String>,
     /// Search this computer only
     #[arg(long, conflicts_with = "host")]
     local: bool,
@@ -99,11 +141,17 @@ struct SearchArgs {
     #[arg(long, value_name = "N", conflicts_with = "since")]
     days: Option<u32>,
     /// Only messages from this UTC date or time on, for example 2030-01-31
-    #[arg(long, value_name = "DATE", value_parser = date)]
-    since: Option<i64>,
+    #[arg(long, value_name = "DATE", value_parser = valid_date)]
+    since: Option<String>,
     /// Include this UTC date. With a time, stop just before it
-    #[arg(long, value_name = "DATE", value_parser = last_day)]
-    until: Option<i64>,
+    #[arg(long, value_name = "DATE", value_parser = valid_date)]
+    until: Option<String>,
+    /// Order results by relevance score, date (newest first), or oldest
+    #[arg(long, value_name = "ORDER")]
+    sort: Option<Sort>,
+    /// Group text results by host, source, or folder
+    #[arg(long, value_name = "BY")]
+    group: Option<Group>,
     /// Use a name from `threadgrep sources`, such as claude. Can be repeated
     #[arg(long, value_name = "SOURCE")]
     source: Vec<String>,
@@ -134,6 +182,43 @@ struct SearchArgs {
 }
 
 #[derive(Args)]
+struct RecentArgs {
+    /// Only conversations with messages in the last N days
+    #[arg(long, value_name = "N", conflicts_with = "since")]
+    days: Option<u32>,
+    /// Only messages from this UTC date or time on, for example 2030-01-31
+    #[arg(long, value_name = "DATE", value_parser = valid_date)]
+    since: Option<String>,
+    /// Include this UTC date. With a time, stop just before it
+    #[arg(long, value_name = "DATE", value_parser = valid_date)]
+    until: Option<String>,
+    /// Use a name from `threadgrep sources`, such as claude. Can be repeated
+    #[arg(long, value_name = "SOURCE")]
+    source: Vec<String>,
+    /// Only conversations in this folder: a path, or a folder name on the way
+    #[arg(long, value_name = "FOLDER")]
+    folder: Vec<String>,
+    /// Leave out this folder. Replaces search.exclude_folders for this run
+    #[arg(long, value_name = "FOLDER")]
+    exclude_folder: Vec<String>,
+    /// Archived conversations
+    #[arg(long, value_name = "WHAT")]
+    archived: Option<Archived>,
+    /// Also include subagents and headless runs
+    #[arg(long, alias = "agents")]
+    subagents: bool,
+    /// Also include the conversation that this command runs in
+    #[arg(long)]
+    include_current: bool,
+    /// Number of conversations to print
+    #[arg(long, value_name = "N")]
+    limit: Option<usize>,
+    /// Group text results by host, source, or folder
+    #[arg(long, value_name = "BY")]
+    group: Option<Group>,
+}
+
+#[derive(Args)]
 struct ShowArgs {
     /// source:id or source:id@message, as printed by a search
     #[arg(value_name = "REF")]
@@ -147,6 +232,19 @@ struct ShowArgs {
     /// Also print injected instructions, thinking and tool text
     #[arg(long)]
     include_hidden: bool,
+}
+
+#[derive(Args)]
+struct ResumeArgs {
+    /// source:id, bare id, or a clear beginning of an id
+    #[arg(value_name = "REF")]
+    reference: String,
+    /// The computer that has it (prints the command instead of running it)
+    #[arg(long, value_name = "NAME")]
+    host: Option<String>,
+    /// Print the shell-quoted resume command without running it
+    #[arg(long)]
+    print: bool,
 }
 
 #[derive(Args)]
@@ -203,25 +301,58 @@ struct ServeArgs {
     allow_caller_rules: bool,
 }
 
-fn date(text: &str) -> Result<i64, String> {
-    time::parse(text).ok_or_else(|| "write it as 2030-01-31 or 2030-01-31T15:00".into())
+fn valid_date(text: &str) -> Result<String, String> {
+    date(text)?;
+    Ok(text.to_owned())
 }
 
-fn last_day(text: &str) -> Result<i64, String> {
-    Ok(date(text)? + if text.trim().len() == 10 { time::DAY_MS } else { 0 })
+fn date(text: &str) -> Result<i64, String> {
+    config::parse_date(text, false).ok_or_else(|| "write it as 2030-01-31, 2030-01-31T15:00, yesterday, or 7d".into())
+}
+
+const COMMANDS: [&str; 9] = ["search", "recent", "show", "resume", "sources", "doctor", "config", "serve", "help"];
+
+/// If the first positional word of an implicit search looks like a mistyped or
+/// rival subcommand, returns a short hint to print on stderr while still searching.
+fn command_hint(word: &str) -> Option<String> {
+    if word.is_empty() || !word.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+        return None;
+    }
+    let known_rivals: &[(&str, &str)] = &[
+        ("list", "For recent conversations run `threadgrep recent`, or `threadgrep sources` to list stores."),
+        ("ls", "For recent conversations run `threadgrep recent`, or `threadgrep sources` to list stores."),
+        ("open", "Use `threadgrep show REF` to read or `threadgrep resume REF` to continue a conversation."),
+        ("find", "Use `threadgrep \"words\"` or `threadgrep search \"words\"`."),
+        ("grep", "Use `threadgrep \"words\"` or `threadgrep search \"words\"`."),
+        ("status", "Run `threadgrep sources` to check stores or `threadgrep config check` for settings."),
+        ("init", "Run `threadgrep config init` to create a config file."),
+        ("check", "Run `threadgrep config check` to validate your config."),
+        ("version", "Run `threadgrep --version` to print the version."),
+    ];
+    if let Some((_, msg)) = known_rivals.iter().find(|(k, _)| *k == word) {
+        return Some(format!("hint: searching for \"{word}\". {msg}"));
+    }
+    if word.len() >= 4 {
+        let max = if word.len() <= 5 { 1 } else { 2 };
+        let best = COMMANDS
+            .iter()
+            .filter_map(|c| crate::text::distance(word, c, max).map(|d| (d, *c)))
+            .min_by_key(|(d, _)| *d);
+        if let Some((_, cmd)) = best {
+            return Some(format!("hint: searching for \"{word}\". Did you mean `threadgrep {cmd}`?"));
+        }
+    }
+    None
 }
 
 /// Puts `search` in front of a command line that starts with a wording.
 fn with_default_command(args: Vec<String>) -> Vec<String> {
-    let commands = ["search", "show", "sources", "doctor", "config", "serve", "help"];
     let mut i = 1;
     while let Some(arg) = args.get(i) {
-        match arg.as_str() {
-            "--config" | "--set" | "--color" => i += 2,
-            "--json" => i += 1,
-            "-h" | "--help" | "-V" | "--version" => return args,
-            a if a.starts_with("--config=") || a.starts_with("--set=") || a.starts_with("--color=") => i += 1,
-            a if commands.contains(&a) => return args,
+        match (arg.as_str(), global(arg)) {
+            (_, n @ 1..) => i += n,
+            ("-h" | "--help" | "-V" | "--version", _) => return args,
+            (a, _) if COMMANDS.contains(&a) => return args,
             _ => break,
         }
     }
@@ -230,6 +361,16 @@ fn with_default_command(args: Vec<String>) -> Vec<String> {
         args.insert(i.min(args.len()), "search".into());
     }
     args
+}
+
+/// How many arguments a flag has that every command takes, with the flag. 0 for all others.
+fn global(arg: &str) -> usize {
+    match arg {
+        "--config" | "--profile" | "--set" | "--format" | "--color" => 2,
+        "--json" => 1,
+        a if ["--config=", "--profile=", "--set=", "--format=", "--color="].iter().any(|flag| a.starts_with(flag)) => 1,
+        _ => 0,
+    }
 }
 
 /// Every value of this flag, in the order of the command line. When some are before a command
@@ -248,21 +389,48 @@ fn every(flag: &str, args: &[String]) -> Vec<String> {
     all
 }
 
+/// A flag with one value that stands before the command and after it. One value would be
+/// ignored, with every rule in that file or profile. On one side, clap refuses it by itself.
+fn given_twice(args: &[String]) -> Option<String> {
+    use clap::CommandFactory;
+    let root = Cli::command();
+    let single = root.get_arguments().filter(|arg| matches!(arg.get_action(), clap::ArgAction::Set));
+    let mut flags = single.filter_map(|arg| Some(format!("--{}", arg.get_long()?)));
+    flags.find(|flag| every(flag, args).len() > 1)
+}
+
 pub fn main() -> ExitCode {
-    let args = with_default_command(std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect());
-    let (set, configs) = (every("--set", &args), every("--config", &args));
+    let raw: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    let args = with_default_command(raw.clone());
+    let implicit_search = args.len() > raw.len();
+    let (set, twice) = (every("--set", &args), given_twice(&args));
     let cli = match Cli::try_parse_from(args) {
-        // One of them would be ignored, with every rule in it.
-        Ok(_) if configs.len() > 1 => {
-            eprintln!("threadgrep: --config can be given only once, before or after the command");
-            return ExitCode::from(USAGE);
+        Ok(cli) => {
+            let why = match twice {
+                Some(flag) => Some(format!("{flag} can be given only once, before or after the command")),
+                None if cli.global.json && cli.global.format.is_some() => {
+                    Some("--json cannot be used with --format".into())
+                }
+                None => None,
+            };
+            if let Some(why) = why {
+                eprintln!("threadgrep: {why}");
+                return ExitCode::from(USAGE);
+            }
+            Cli { global: Global { set, ..cli.global }, ..cli }
         }
-        Ok(cli) => Cli { global: Global { set, ..cli.global }, ..cli },
         Err(e) => {
             let _ = e.print();
             return ExitCode::from(if e.use_stderr() { USAGE } else { 0 });
         }
     };
+    if implicit_search
+        && let Command::Search(ref a) = cli.command
+        && let Some(first) = a.queries.first()
+        && let Some(hint) = command_hint(first)
+    {
+        eprintln!("threadgrep: {hint}");
+    }
     let (code, text) = run(cli, Env::real()).unwrap_or_else(|why| {
         eprintln!("threadgrep: {why}");
         (USAGE, String::new())
@@ -301,7 +469,8 @@ impl Flags {
 
 fn flags(global: &Global) -> Result<Flags, String> {
     let mut flags = Flags(global.set.iter().map(|s| config::parse_set(s)).collect::<Result<_, _>>()?);
-    flags.word(global.json.then_some(Format::Json), "output.format", "--json");
+    flags.word(global.profile.as_deref(), "profile", "--profile");
+    flags.word(global.json.then_some(Format::Json).or(global.format), "output.format", "--format");
     flags.word(global.color, "output.color", "--color");
     Ok(flags)
 }
@@ -317,10 +486,16 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
         Ok::<Loaded, String>(loaded)
     };
     match cli.command {
-        Command::Search(a) => {
+        Command::Search(mut a) => {
             flags.on(a.local, "search.local", true, "--local");
             flags.on(a.all_hosts, "search.local", false, "--all-hosts");
-            flags.word(a.days.map(i64::from), "search.days", "--days");
+            if let Some(days) = a.days {
+                flags.put("search.days", i64::from(days), "--days");
+            }
+            flags.word(a.since.as_deref(), "search.since", "--since");
+            flags.word(a.until.as_deref(), "search.until", "--until");
+            flags.word(a.sort, "output.sort", "--sort");
+            flags.word(a.group, "output.group", "--group");
             flags.list(&a.source, "search.only_sources", "--source");
             flags.list(&whole_paths(&a.folder)?, "search.folders", "--folder");
             flags.list(&whole_paths(&a.exclude_folder)?, "search.exclude_folders", "--exclude-folder");
@@ -330,17 +505,58 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             flags.on(a.include_hidden, "search.hidden", true, "--include-hidden");
             flags.on(a.include_current, "search.current", true, "--include-current");
             flags.word(a.limit.map(|n| n as i64), "search.limit", "--limit");
-            search(&a, &load(flags)?.settings, &env, path)
+            let mut loaded = config::load_with_saved(&env, path, a.saved.as_deref(), &a.host, &flags.0, true)?;
+            if loaded.settings.name.is_empty() {
+                loaded.settings.name = "this computer".into();
+            }
+            if let Some(saved_name) = a.saved.as_deref()
+                && let Some(saved) = loaded.settings.searches.get(saved_name)
+                && a.queries.is_empty()
+            {
+                a.queries = saved.queries.clone();
+            }
+            if a.queries.is_empty() {
+                return Err("give at least one wording, or set `queries` in the saved search".into());
+            }
+            search(&a, &loaded, &env, path)
+        }
+        Command::Recent(a) => {
+            if let Some(days) = a.days {
+                flags.put("search.days", i64::from(days), "--days");
+            }
+            flags.word(a.since.as_deref(), "search.since", "--since");
+            flags.word(a.until.as_deref(), "search.until", "--until");
+            flags.list(&a.source, "search.only_sources", "--source");
+            flags.list(&whole_paths(&a.folder)?, "search.folders", "--folder");
+            flags.list(&whole_paths(&a.exclude_folder)?, "search.exclude_folders", "--exclude-folder");
+            flags.word(a.archived, "search.archived", "--archived");
+            flags.on(a.subagents, "search.subagents", true, "--subagents");
+            flags.on(a.include_current, "search.current", true, "--include-current");
+            flags.word(a.limit.map(|n| n as i64), "search.limit", "--limit");
+            flags.word(a.group, "output.group", "--group");
+            let loaded = load(flags)?;
+            recent(&loaded, &env, path)
         }
         Command::Show(a) => {
             flags.word(a.context.map(|n| n as i64), "output.context", "--context");
             flags.on(a.include_hidden, "search.hidden", true, "--include-hidden");
             show(&a, &load(flags)?.settings, &env)
         }
+        Command::Resume(a) => resume_cmd(&a, &load(flags)?.settings, &env),
         Command::Sources => Ok(survey(&load(flags)?.settings, &env)),
         Command::Config { action } => match action {
             ConfigAction::Example => Ok((0, config::EXAMPLE.to_owned())),
-            ConfigAction::Show => Ok((0, config::load(&env, path, &flags.0, true)?.show())),
+            ConfigAction::Show { saved } => {
+                Ok((0, config::load_with_saved(&env, path, saved.as_deref(), &[], &flags.0, true)?.show()))
+            }
+            ConfigAction::Init { force } => init_config(&env, path, force, cli.global.profile.as_deref()),
+            ConfigAction::List { filter } => {
+                let as_json = load(flags).map_or(cli.global.json || cli.global.format == Some(Format::Json), |l| {
+                    l.settings.output.format == Format::Json
+                });
+                Ok((0, config::list_settings(filter.as_deref(), as_json)))
+            }
+            ConfigAction::Completions { shell } => Ok((0, completions(shell))),
             ConfigAction::Check => {
                 let loaded = config::load(&env, path, &flags.0, true)?;
                 let mut out = String::new();
@@ -367,6 +583,10 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             }
         },
         Command::Serve(a) => {
+            let started = Instant::now();
+            if cli.global.profile.is_some() || flags.0.iter().any(|(k, _, _)| k == "profile") {
+                return Err("--profile cannot be used with serve".into());
+            }
             flags.list(&a.only_under, "serve.only_under", "--only-under");
             flags.list(&a.only_source, "serve.sources", "--only-source");
             flags.on(a.no_archive, "serve.archive", false, "--no-archive");
@@ -379,10 +599,13 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             flags.word(a.login_of.as_ref(), "serve.login_of", "--login-of");
             flags.word(a.max_seconds.map(|n| n as i64), "serve.max_seconds", "--max-seconds");
             flags.list(&a.variable, "serve.variables", "--variable");
+            // Single watchdog measured from process start: fixed 30s while reading config
+            // (--max-seconds does not change Phase 1), replaced by configured `serve.max_seconds` once loaded.
+            let watchdog = serve::Watchdog::start(started, Duration::from_secs(serve::CONFIG_READ_SECONDS));
             // From here on, nothing that the caller can set decides where to look.
             let account = Env::of_account(a.home);
             let loaded = account.clone().ok_or_else(|| "the home folder of this account is not known".to_owned());
-            let loaded = loaded.and_then(|own| config::load(&own, path, &flags.0, false));
+            let loaded = loaded.and_then(|own| config::load_for_serve(&own, path, &flags.0));
             let mut own = account.unwrap_or_default();
             if let Ok(l) = &loaded {
                 own.keep(&l.settings.serve.variables, &env);
@@ -391,11 +614,221 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
                 && a.allow_caller_roots
                 && l.settings.serve.is_restricted()
             {
+                watchdog.disarm();
                 return Err("--allow-caller-roots cannot be used together with a restriction".into());
             }
             let options =
                 serve::Options { allow_caller_roots: a.allow_caller_roots, allow_caller_rules: a.allow_caller_rules };
-            Ok((serve::run(loaded, &options, own), String::new()))
+            Ok((serve::run_with_watchdog(loaded, &options, own, started, &watchdog), String::new()))
+        }
+    }
+}
+
+fn init_config(env: &Env, path: Option<&str>, force: bool, profile: Option<&str>) -> Result<(u8, String), String> {
+    let chosen = path.or_else(|| env.var("THREADGREP_CONFIG"));
+    let file = chosen.map_or_else(|| config::default_path(env), |p| env.expand(p));
+    if file.exists() && !force {
+        return Err(format!("{} already exists. Pass --force to overwrite it", file.display()));
+    }
+    let mut content = config::EXAMPLE.to_owned();
+    if let Some(p) = profile {
+        if !config::is_builtin_profile(p) {
+            let names: Vec<&str> = config::BUILTIN_PROFILES.iter().map(|(n, _)| *n).collect();
+            return Err(format!("--profile: there is no built-in profile \"{p}\". Known: {}", names.join(", ")));
+        }
+        content = content.replacen("#: profile = \"balanced\"", &format!("profile = \"{p}\""), 1);
+    }
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    std::fs::write(&file, content).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok((
+        0,
+        format!(
+            "Wrote {}\nRun `threadgrep config check` to validate it, or `threadgrep config show` to inspect effective values.\n",
+            file.display()
+        ),
+    ))
+}
+
+fn completions(shell: Shell) -> String {
+    use clap::CommandFactory;
+    let root = Cli::command();
+    let long_flags = |c: &clap::Command| -> Vec<String> {
+        c.get_arguments().filter_map(|a| a.get_long().map(|l| format!("--{l}"))).collect()
+    };
+    let sub_names =
+        |c: &clap::Command| -> Vec<String> { c.get_subcommands().map(|s| s.get_name().to_owned()).collect() };
+    let global_flags = long_flags(&root);
+    let top_subs = sub_names(&root);
+    let search_flags: Vec<String> = root.find_subcommand("search").map(long_flags).unwrap_or_default();
+    let profiles = config::BUILTIN_PROFILES.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(" ");
+
+    match shell {
+        Shell::Bash => {
+            let mut out = String::from(
+                "# bash completion for threadgrep\n\
+                 _threadgrep() {\n\
+                 \tlocal cur prev words cword\n\
+                 \tcur=\"${COMP_WORDS[COMP_CWORD]}\"\n\
+                 \tprev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n\
+                 \tcase \"$prev\" in\n",
+            );
+            out.push_str(&format!(
+                "\t\t--profile) COMPREPLY=( $(compgen -W \"{profiles}\" -- \"$cur\") ); return ;;\n"
+            ));
+            let mut seen_vals = std::collections::BTreeSet::new();
+            fn collect_values(c: &clap::Command, seen: &mut std::collections::BTreeSet<String>, out: &mut String) {
+                for a in c.get_arguments() {
+                    if let Some(long) = a.get_long() {
+                        let vals: Vec<String> =
+                            a.get_possible_values().iter().map(|v| v.get_name().to_owned()).collect();
+                        if !vals.is_empty() && seen.insert(long.to_owned()) {
+                            out.push_str(&format!(
+                                "\t\t--{long}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return ;;\n",
+                                vals.join(" ")
+                            ));
+                        }
+                    }
+                }
+                for sub in c.get_subcommands() {
+                    collect_values(sub, seen, out);
+                }
+            }
+            collect_values(&root, &mut seen_vals, &mut out);
+            out.push_str("\t\tcompletions) COMPREPLY=( $(compgen -W \"bash zsh fish\" -- \"$cur\") ); return ;;\n");
+            out.push_str("\tesac\n\tlocal cmd=\"\" sub=\"\"\n\tfor w in \"${COMP_WORDS[@]:1:COMP_CWORD-1}\"; do\n");
+            out.push_str("\t\tif [ -z \"$cmd\" ]; then\n\t\t\tcase \"$w\" in\n");
+            out.push_str(&format!("\t\t\t\t{}) cmd=\"$w\" ;;\n", top_subs.join("|")));
+            out.push_str(
+                "\t\t\tesac\n\t\telif [ -z \"$sub\" ] && [ \"$cmd\" = \"config\" ]; then\n\t\t\tcase \"$w\" in\n",
+            );
+            let config_subs = root.find_subcommand("config").map(sub_names).unwrap_or_default();
+            out.push_str(&format!("\t\t\t\t{}) sub=\"$w\" ;;\n", config_subs.join("|")));
+            out.push_str("\t\t\tesac\n\t\tfi\n\tdone\n\tcase \"$cmd:$sub\" in\n");
+            for sub in root.get_subcommands() {
+                let sname = sub.get_name();
+                for nested in sub.get_subcommands() {
+                    let nname = nested.get_name();
+                    let all = long_flags(nested)
+                        .into_iter()
+                        .chain(global_flags.iter().cloned())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    out.push_str(&format!(
+                        "\t\t{sname}:{nname}) COMPREPLY=( $(compgen -W \"{all}\" -- \"$cur\") ) ;;\n"
+                    ));
+                }
+                let all = sub_names(sub)
+                    .into_iter()
+                    .chain(long_flags(sub))
+                    .chain(global_flags.iter().cloned())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push_str(&format!("\t\t{sname}:*) COMPREPLY=( $(compgen -W \"{all}\" -- \"$cur\") ) ;;\n"));
+            }
+            let top = top_subs.iter().chain(&search_flags).chain(&global_flags).cloned().collect::<Vec<_>>().join(" ");
+            out.push_str(&format!(
+                "\t\t*) COMPREPLY=( $(compgen -W \"{top}\" -- \"$cur\") ) ;;\n\tesac\n}}\ncomplete -F _threadgrep threadgrep\n"
+            ));
+            out
+        }
+        Shell::Zsh => {
+            let mut out = String::from("#compdef threadgrep\n\n_threadgrep() {\n  local -a commands\n  commands=(\n");
+            for sub in root.get_subcommands() {
+                let about = sub.get_about().map(|s| s.to_string()).unwrap_or_default().replace('\'', "'\\''");
+                out.push_str(&format!("    '{}:{}'\n", sub.get_name(), about));
+            }
+            out.push_str("  )\n  _arguments -C \\\n");
+            for arg in root.get_arguments() {
+                if let Some(long) = arg.get_long() {
+                    let help = arg.get_help().map(|s| s.to_string()).unwrap_or_default().replace('\'', "'\\''");
+                    if long == "profile" {
+                        out.push_str(&format!("    '--{long}[{help}]:profile:({profiles})' \\\n"));
+                    } else {
+                        let vals: Vec<String> =
+                            arg.get_possible_values().iter().map(|v| v.get_name().to_owned()).collect();
+                        if !vals.is_empty() {
+                            out.push_str(&format!("    '--{long}[{help}]:value:({})' \\\n", vals.join(" ")));
+                        } else {
+                            out.push_str(&format!("    '--{long}[{help}]' \\\n"));
+                        }
+                    }
+                }
+            }
+            out.push_str("    '1:command:->cmd' \\\n    '*::arg:->args'\n");
+            out.push_str(
+                "  case $state in\n    cmd) _describe 'command' commands ;;\n    args)\n      case $line[1] in\n",
+            );
+            for sub in root.get_subcommands() {
+                let words = sub_names(sub)
+                    .into_iter()
+                    .chain(long_flags(sub))
+                    .chain(sub.get_subcommands().flat_map(long_flags))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push_str(&format!("        {}) _values 'options' {words} ;;\n", sub.get_name()));
+            }
+            out.push_str("      esac\n      ;;\n  esac\n}\n\n_threadgrep \"$@\"\n");
+            out
+        }
+        Shell::Fish => {
+            let mut out = String::from("# fish completion for threadgrep\n");
+            for sub in root.get_subcommands() {
+                let about = sub.get_about().map(|s| s.to_string()).unwrap_or_default().replace('\'', "\\'");
+                out.push_str(&format!(
+                    "complete -c threadgrep -n '__fish_use_subcommand' -a '{}' -d '{}'\n",
+                    sub.get_name(),
+                    about
+                ));
+                for nested in sub.get_subcommands() {
+                    let nabout = nested.get_about().map(|s| s.to_string()).unwrap_or_default().replace('\'', "\\'");
+                    out.push_str(&format!(
+                        "complete -c threadgrep -n '__fish_seen_subcommand_from {}' -a '{}' -d '{}'\n",
+                        sub.get_name(),
+                        nested.get_name(),
+                        nabout
+                    ));
+                    for arg in nested.get_arguments() {
+                        if let Some(long) = arg.get_long() {
+                            let help = arg.get_help().map(|s| s.to_string()).unwrap_or_default().replace('\'', "\\'");
+                            out.push_str(&format!(
+                                "complete -c threadgrep -n '__fish_seen_subcommand_from {}' -l {long} -d '{help}'\n",
+                                nested.get_name()
+                            ));
+                        }
+                    }
+                }
+                for arg in sub.get_arguments() {
+                    if let Some(long) = arg.get_long() {
+                        let help = arg.get_help().map(|s| s.to_string()).unwrap_or_default().replace('\'', "\\'");
+                        let vals: Vec<String> =
+                            arg.get_possible_values().iter().map(|v| v.get_name().to_owned()).collect();
+                        let vals_flag =
+                            if vals.is_empty() { String::new() } else { format!(" -xa '{}'", vals.join(" ")) };
+                        let cond = if sub.get_name() == "search" {
+                            String::new()
+                        } else {
+                            format!(" -n '__fish_seen_subcommand_from {}'", sub.get_name())
+                        };
+                        out.push_str(&format!("complete -c threadgrep{cond} -l {long}{vals_flag} -d '{help}'\n"));
+                    }
+                }
+            }
+            for arg in root.get_arguments() {
+                if let Some(long) = arg.get_long() {
+                    let help = arg.get_help().map(|s| s.to_string()).unwrap_or_default().replace('\'', "\\'");
+                    let vals: Vec<String> = if long == "profile" {
+                        config::BUILTIN_PROFILES.iter().map(|(n, _)| (*n).to_owned()).collect()
+                    } else {
+                        arg.get_possible_values().iter().map(|v| v.get_name().to_owned()).collect()
+                    };
+                    let vals_flag = if vals.is_empty() { String::new() } else { format!(" -xa '{}'", vals.join(" ")) };
+                    out.push_str(&format!("complete -c threadgrep -l {long}{vals_flag} -d '{help}'\n"));
+                }
+            }
+            out.push_str("complete -c threadgrep -n '__fish_seen_subcommand_from completions' -xa 'bash zsh fish'\n");
+            out
         }
     }
 }
@@ -421,14 +854,6 @@ fn context(settings: &Settings, env: &Env) -> Ctx {
     ctx.max_unpacked = settings.limits.unpacked_mb << 20;
     ctx.threads = settings.search.workers();
     ctx
-}
-
-/// The conversation that this command runs in, as each tool names it.
-fn current(env: &Env) -> Vec<String> {
-    [("T3CODE_THREAD_ID", "t3code"), ("CLAUDE_CODE_SESSION_ID", "claude"), ("CODEX_THREAD_ID", "codex")]
-        .iter()
-        .filter_map(|(var, source)| Some(format!("{source}:{}", env.var(var)?)))
-        .collect()
 }
 
 /// The computers to ask: whether this one is among them, and the others.
@@ -458,66 +883,51 @@ fn places<'a>(settings: &'a Settings, asked: &[String], local: bool) -> Result<(
     Ok((true, if local { vec![] } else { others.collect() }))
 }
 
-fn search(a: &SearchArgs, settings: &Settings, env: &Env, config: Option<&str>) -> Result<(u8, String), String> {
-    let s = &settings.search;
-    let mut skip = s.exclude_conversations.clone();
-    if !s.current {
-        skip.extend(current(env));
-    }
-    let days = (s.days > 0).then(|| time::now() - i64::from(s.days) * time::DAY_MS);
-    let request = SearchRequest {
-        queries: a.queries.clone(),
-        since: a.since.or(days),
-        until: a.until,
-        sources: s.only_sources.clone(),
-        folders: s.folders.clone(),
-        exclude_folders: s.exclude_folders.clone(),
-        exclude_conversations: skip,
-        role: s.role,
-        archived: s.archived,
-        subagents: s.subagents,
-        hidden: s.hidden,
-        limit: s.limit,
-        hits: s.hits,
-        snippet_chars: settings.output.snippet_chars,
-        title_chars: settings.output.title_chars,
-        seconds: None,
-        scoring: settings.scoring.clone(),
-        language: settings.language.clone(),
-        archives: vec![],
-    };
-    let (here, hosts) = places(settings, &a.host, s.local)?;
-    crate::engine::check(&request)?;
-    let wire = Request { version: VERSION, rules: None, search: Some(request.clone()), show: None };
+fn search(a: &SearchArgs, loaded: &Loaded, env: &Env, config: Option<&str>) -> Result<(u8, String), String> {
+    let settings = &loaded.settings;
+    let plan = loaded.plan_search(&a.queries, env)?;
+    crate::engine::check(&plan.request)?;
+    let wire = Request { version: VERSION, rules: None, search: Some(plan.request.clone()), show: None };
     // Another computer can have a source of its own, and judges the name itself.
-    let (known, unknown): (Vec<_>, Vec<_>) = s.only_sources.iter().cloned().partition(|id| settings.is_source(id));
+    let (known, unknown): (Vec<_>, Vec<_>) =
+        plan.request.sources.iter().cloned().partition(|id| settings.is_source(id));
     let unknown = unknown.first().map(|id| settings.suggest_source(id));
-    if let (true, Some(why)) = (hosts.is_empty(), &unknown) {
+    if let (true, Some(why)) = (plan.remotes.is_empty(), &unknown) {
         return Err(format!("--source: {why}"));
     }
+    let pairs: Vec<(&Host, &Request)> = plan.remotes.iter().map(|h| (h, &wire)).collect();
     let (own, others) = std::thread::scope(|scope| {
-        let others = scope.spawn(|| remote::ask_all(settings, env, &hosts, &wire));
-        let own = here.then(|| {
+        let others = scope.spawn(|| remote::ask_each(settings, env, &pairs));
+        let own = plan.local_name.as_ref().map(|_| {
             let ctx = context(settings, env);
             // An empty list would mean every source.
             match unknown {
                 Some(why) if known.is_empty() => Err(Failure::new(Code::Refused, why)),
                 _ => Engine { settings, policy: &Policy::default(), ctx: &ctx }
-                    .search(&SearchRequest { sources: known, ..request.clone() }),
+                    .search(&SearchRequest { sources: known, ..plan.request.clone() }),
             }
         });
-        let failed =
-            |_| hosts.iter().map(|_| Err(Failure::new(Code::Broken, "threadgrep failed while asking it"))).collect();
+        let failed = |_| {
+            plan.remotes.iter().map(|_| Err(Failure::new(Code::Broken, "threadgrep failed while asking it"))).collect()
+        };
         (own, others.join().unwrap_or_else(failed))
     });
     let mut reports = Vec::new();
     let mut all: Vec<Placed> = Vec::new();
-    let answers = own.into_iter().map(|r| (settings.name.as_str(), false, r)).chain(
-        hosts.iter().zip(others).map(|(h, r)| (h.name.as_str(), true, r.and_then(|r| r.search.ok_or_else(empty)))),
+    let mut hit_pool = false;
+    let local_name = plan.local_name.as_deref().unwrap_or(settings.name.as_str());
+    let answers = own.into_iter().map(|r| (local_name, false, r)).chain(
+        plan.remotes
+            .iter()
+            .zip(others)
+            .map(|(h, r)| (h.name.as_str(), true, r.and_then(|r| r.search.ok_or_else(empty)))),
     );
     for (host, remote, answer) in answers {
         match answer {
             Ok(answer) => {
+                if plan.global_sort != Sort::Score && answer.conversations.len() >= plan.request.limit {
+                    hit_pool = true;
+                }
                 all.extend(answer.conversations.into_iter().map(|found| Placed { host: host.into(), remote, found }));
                 reports.push(HostReport {
                     host: host.into(),
@@ -540,8 +950,8 @@ fn search(a: &SearchArgs, settings: &Settings, env: &Env, config: Option<&str>) 
             }),
         }
     }
-    let mut found = join_hosts(all, |p: &Placed| (&p.found, p.remote));
-    found.truncate(s.limit);
+    let mut found = join_hosts_for(all, plan.global_sort, |p: &Placed| (&p.found, p.remote));
+    found.truncate(plan.global_limit);
     let code = if !reports.iter().any(|r| r.ok) {
         NOTHING
     } else if found.is_empty() {
@@ -549,7 +959,76 @@ fn search(a: &SearchArgs, settings: &Settings, env: &Env, config: Option<&str>) 
     } else {
         HITS
     };
-    let results = Results { version: JSON_VERSION, queries: a.queries.clone(), conversations: found, hosts: reports };
+    let sorted = (plan.global_sort != Sort::Score).then_some(SortedPool {
+        by: plan.global_sort,
+        pool: plan.request.limit,
+        full: hit_pool,
+    });
+    let results =
+        Results { version: JSON_VERSION, queries: a.queries.clone(), sorted, conversations: found, hosts: reports };
+    let problems = output::host_problems(&results.hosts);
+    if !problems.is_empty() {
+        eprint!("{problems}");
+    }
+    if settings.output.format != Format::Json
+        && !output::has_coverage_footer(settings)
+        && let Some(note) = output::pool_note(&results)
+    {
+        eprint!("{note}");
+    }
+    Ok((code, output::results(&results, settings, config)))
+}
+
+fn recent(loaded: &Loaded, env: &Env, config: Option<&str>) -> Result<(u8, String), String> {
+    let settings = &loaded.settings;
+    let s = &settings.search;
+    if let Some(bad) = s.only_sources.iter().find(|id| !settings.is_source(id)) {
+        return Err(format!("--source: {}", settings.suggest_source(bad)));
+    }
+    let plan = loaded.plan_search(&[], env)?;
+    let local_name = if settings.name.is_empty() { "this computer" } else { settings.name.as_str() };
+    let ctx = context(settings, env);
+    let answer = Engine { settings, policy: &Policy::default(), ctx: &ctx }.recent(&plan.request, plan.global_sort);
+    let mut found = Vec::new();
+    let report = match answer {
+        Ok(ans) => {
+            found.extend(ans.conversations.into_iter().map(|f| Placed {
+                host: local_name.to_owned(),
+                remote: false,
+                found: f,
+            }));
+            HostReport {
+                host: local_name.to_owned(),
+                ok: true,
+                reason: None,
+                code: None,
+                warnings: vec![],
+                coverage: Some(ans.searched),
+            }
+        }
+        Err(e) if e.code == Code::BadRequest => return Err(e.message),
+        Err(e) => HostReport {
+            host: local_name.to_owned(),
+            ok: false,
+            reason: Some(e.message),
+            code: Some(e.code),
+            warnings: e.warnings,
+            coverage: None,
+        },
+    };
+    let code = if !report.ok {
+        NOTHING
+    } else if found.is_empty() {
+        NO_HITS
+    } else {
+        HITS
+    };
+    let results =
+        Results { version: JSON_VERSION, queries: vec![], sorted: None, conversations: found, hosts: vec![report] };
+    let problems = output::host_problems(&results.hosts);
+    if !problems.is_empty() {
+        eprint!("{problems}");
+    }
     Ok((code, output::results(&results, settings, config)))
 }
 
@@ -557,31 +1036,155 @@ fn empty() -> Failure {
     Failure::new(Code::Broken, "the answer has no result in it")
 }
 
-fn show(a: &ShowArgs, settings: &Settings, env: &Env) -> Result<(u8, String), String> {
-    let around = settings.output.context;
-    let request = ShowRequest {
-        reference: a.reference.clone(),
+/// Resolves a bare id or prefix (`abc1` or `claude:abc1`, with optional `@msg`)
+/// against visible local conversations.
+fn resolve_reference(reference: &str, settings: &Settings, env: &Env) -> Result<Option<String>, String> {
+    let (base, msg) = reference.split_once('@').map_or((reference, None), |(b, m)| (b, Some(m)));
+    let (want_source, want_id) = base.split_once(':').map_or((None, base), |(s, id)| (Some(s), id));
+    if want_id.is_empty() {
+        return Ok(None);
+    }
+    let s = &settings.search;
+    let ctx = context(settings, env);
+    let ask = sources::Ask { hidden: s.hidden, subagents: s.subagents, ..sources::Ask::default() };
+    let mut seen = std::collections::HashSet::new();
+    let mut exact: Vec<(String, String)> = Vec::new();
+    let mut prefix: Vec<(String, String)> = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+
+    for source in &sources::configured(settings, env) {
+        if !source.enabled {
+            continue;
+        }
+        if let Some(ws) = want_source
+            && source.adapter.id() != ws
+        {
+            continue;
+        }
+        for unit in &source.units(&ctx, &mut seen) {
+            if ctx.expired() {
+                break;
+            }
+            sources::read(&*source.adapter, unit, &ask, &ctx, &mut |conv| {
+                if conv.gone {
+                    return;
+                }
+                match s.archived {
+                    Archived::Include => {}
+                    Archived::Exclude if conv.archived => return,
+                    Archived::Only if !conv.archived => return,
+                    _ => {}
+                }
+                if !s.subagents && (conv.subagent || conv.driven) {
+                    return;
+                }
+                let is_exact = conv.id == want_id;
+                let is_prefix = !is_exact && conv.id.starts_with(want_id);
+                if !is_exact && !is_prefix {
+                    return;
+                }
+                let key = conv.key();
+                if !seen_keys.insert(key.clone()) {
+                    return;
+                }
+                let title = conv
+                    .title
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| conv.messages.iter().find(|m| !m.hidden).map(|m| m.text.as_str()))
+                    .unwrap_or("");
+                let label = crate::text::shorten(&crate::text::clean_line(title), 60);
+                if is_exact {
+                    exact.push((key, label));
+                } else {
+                    prefix.push((key, label));
+                }
+            });
+        }
+    }
+    let with_msg = |k: String| match msg {
+        Some(m) => format!("{k}@{m}"),
+        None => k,
+    };
+    let ambiguous = |list: &[(String, String)]| {
+        let mut lines = vec![format!(
+            "\"{}\" matches {} conversations. Choose one:",
+            crate::text::clean_line(reference),
+            list.len()
+        )];
+        for (k, t) in list.iter().take(20) {
+            if t.is_empty() {
+                lines.push(format!("  {}", crate::text::clean_line(k)));
+            } else {
+                lines.push(format!("  {}  {t}", crate::text::clean_line(k)));
+            }
+        }
+        lines.join("\n")
+    };
+    if exact.len() == 1 {
+        Ok(Some(with_msg(exact.remove(0).0)))
+    } else if exact.len() > 1 {
+        Err(ambiguous(&exact))
+    } else if prefix.len() == 1 {
+        Ok(Some(with_msg(prefix.remove(0).0)))
+    } else if prefix.len() > 1 {
+        Err(ambiguous(&prefix))
+    } else {
+        Ok(None)
+    }
+}
+
+fn fetch_show(
+    reference: &str,
+    host: &[String],
+    around: usize,
+    settings: &Settings,
+    env: &Env,
+) -> Result<(String, bool, Result<crate::protocol::ShowAnswer, Failure>), String> {
+    let (_, hosts) = places(settings, host, true)?;
+    let mut resolved = reference.to_owned();
+    if hosts.is_empty()
+        && !reference.contains(':')
+        && let Some(full) = resolve_reference(reference, settings, env)?
+    {
+        resolved = full;
+    }
+    let make_req = |r: String| ShowRequest {
+        reference: r,
         before: around,
         after: around,
         hidden: settings.search.hidden,
         seconds: None,
         archives: vec![],
     };
-    let (_, hosts) = places(settings, a.host.as_slice(), true)?;
-    let (name, answer) = match hosts.first() {
-        Some(host) => {
-            let wire = Request { version: VERSION, rules: None, search: None, show: Some(request) };
-            let answer = remote::ask(settings, env, host, &wire).and_then(|r| r.show.ok_or_else(empty));
-            (host.name.as_str(), answer)
+    match hosts.first() {
+        Some(h) => {
+            let wire = Request { version: VERSION, rules: None, search: None, show: Some(make_req(resolved)) };
+            let answer = remote::ask(settings, env, h, &wire).and_then(|r| r.show.ok_or_else(empty));
+            Ok((h.name.clone(), true, answer))
         }
         None => {
             let ctx = context(settings, env);
             let engine = Engine { settings, policy: &Policy::default(), ctx: &ctx };
-            (settings.name.as_str(), engine.show(&request))
+            let mut answer = engine.show(&make_req(resolved.clone()));
+            if let Err(ref e) = answer
+                && e.code == Code::NotFound
+                && resolved == reference
+                && reference.contains(':')
+                && let Some(full) = resolve_reference(reference, settings, env)?
+            {
+                answer = engine.show(&make_req(full));
+            }
+            Ok((settings.name.clone(), false, answer))
         }
-    };
+    }
+}
+
+fn show(a: &ShowArgs, settings: &Settings, env: &Env) -> Result<(u8, String), String> {
+    let (name, is_remote, answer) =
+        fetch_show(&a.reference, a.host.as_slice(), settings.output.context, settings, env)?;
     match answer {
-        Ok(shown) => Ok((HITS, output::shown(name, !hosts.is_empty(), &shown, settings))),
+        Ok(shown) => Ok((HITS, output::shown(&name, is_remote, &shown, settings))),
         Err(e) => {
             eprintln!("threadgrep: {name}: {}", crate::text::clean_line(&e.message));
             let code = match e.code {
@@ -594,9 +1197,104 @@ fn show(a: &ShowArgs, settings: &Settings, env: &Env) -> Result<(u8, String), St
     }
 }
 
+fn resume_cmd(a: &ResumeArgs, settings: &Settings, env: &Env) -> Result<(u8, String), String> {
+    let (name, is_remote, answer) = fetch_show(&a.reference, a.host.as_slice(), 0, settings, env)?;
+    let shown = match answer {
+        Ok(shown) => shown,
+        Err(e) => {
+            eprintln!("threadgrep: {name}: {}", crate::text::clean_line(&e.message));
+            let code = match e.code {
+                Code::NotFound => NO_HITS,
+                Code::BadRequest => USAGE,
+                _ => NOTHING,
+            };
+            return Ok((code, String::new()));
+        }
+    };
+    let Some(resume) = shown.resume else {
+        return Err("this conversation has no resume command".into());
+    };
+    if a.print || is_remote {
+        if let Some(file) = shown.unpack.as_deref() {
+            eprintln!("threadgrep: unpack {} before running this command", crate::text::clean_line(file));
+        }
+        return Ok((HITS, format!("{}\n", output::command(&resume))));
+    }
+    if shown.unpack.is_some() {
+        return Err("cannot run resume directly on a compressed transcript; unpack it first (use --print)".into());
+    }
+    let Some((prog, args)) = resume.argv.split_first() else {
+        return Err("the resume command is empty".into());
+    };
+    if prog.is_empty() || prog.contains('\0') || args.iter().any(|x| x.contains('\0')) {
+        return Err("the resume command contains an invalid argument".into());
+    }
+    // Never pass transcript text to a shell: invoke argv directly.
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(args);
+    if let Some(folder) = &resume.folder {
+        let dir = std::path::Path::new(folder);
+        if !dir.is_dir() {
+            return Err(format!("resume folder does not exist: {}", crate::text::clean_line(folder)));
+        }
+        cmd.current_dir(dir);
+    }
+    for (k, v) in &resume.env {
+        let may_start = |c: char| c.is_ascii_alphabetic() || c == '_';
+        if k.starts_with(may_start) && k.chars().all(|c| may_start(c) || c.is_ascii_digit()) && !v.contains('\0') {
+            cmd.env(k, v);
+        }
+    }
+    let status = cmd.status().map_err(|e| format!("cannot start {}: {e}", crate::text::clean_line(prog)))?;
+    let code = status.code().unwrap_or(1).clamp(0, 255) as u8;
+    Ok((code, String::new()))
+}
+
+fn claude_cleanup_notes(found: &[crate::engine::Inventory]) -> Vec<String> {
+    let mut notes = Vec::new();
+    let Some(claude) = found.iter().find(|i| i.source == "claude" && i.enabled && i.files > 0) else {
+        return notes;
+    };
+    let mut seen = std::collections::HashSet::new();
+    for root in &claude.roots {
+        let canon = std::fs::canonicalize(root).unwrap_or_else(|_| std::path::PathBuf::from(root));
+        if !seen.insert(canon) {
+            continue;
+        }
+        let settings_path = std::path::Path::new(root).join("settings.json");
+        let parsed = match std::fs::read_to_string(&settings_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+            Err(_) => None,
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => Some(v.get("cleanupPeriodDays").cloned()),
+                Err(_) => None,
+            },
+        };
+        let Some(days_val) = parsed else {
+            continue;
+        };
+        match days_val {
+            None => notes.push(format!(
+                "Claude Code deletes sessions older than 30 days by default ({}). To keep them longer, add \"cleanupPeriodDays\": 99999 to that file.",
+                settings_path.display()
+            )),
+            Some(v) if v.as_u64().is_some_and(|n| (1..=90).contains(&n)) => {
+                let n = v.as_u64().unwrap();
+                notes.push(format!(
+                    "Claude Code is set to delete sessions after {n} days ({}). To keep them longer, raise \"cleanupPeriodDays\" in that file.",
+                    settings_path.display()
+                ));
+            }
+            _ => {}
+        }
+    }
+    notes
+}
+
 fn survey(settings: &Settings, env: &Env) -> (u8, String) {
     let ctx = context(settings, env);
     let found = Engine { settings, policy: &Policy::default(), ctx: &ctx }.inventory();
+    let notes = claude_cleanup_notes(&found);
     let mut unreadable: Vec<(String, String, String)> = Vec::new();
     for adapter in sources::builtin() {
         for (path, why) in adapter.unreadable(env) {
@@ -617,6 +1315,7 @@ fn survey(settings: &Settings, env: &Env) -> (u8, String) {
         unreadable,
         warnings: ctx.warnings(),
         hosts: settings.hosts.iter().filter(|h| h.name != settings.name).map(|h| h.name.clone()).collect(),
+        notes,
     };
     (code, output::survey(&survey, settings))
 }
@@ -629,6 +1328,18 @@ mod tests {
     fn the_command_line_is_consistent() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    /// Without it, the word after such a flag would be taken for the command.
+    #[test]
+    fn every_flag_of_all_commands_is_known_in_front_of_one() {
+        use clap::{ArgAction, CommandFactory};
+        for arg in Cli::command().get_arguments() {
+            let flag = format!("--{}", arg.get_long().unwrap());
+            let takes_one = matches!(arg.get_action(), ArgAction::Set | ArgAction::Append);
+            assert_eq!(global(&flag), if takes_one { 2 } else { 1 }, "{flag}");
+            assert_eq!(global(&format!("{flag}=x")), usize::from(takes_one), "{flag}=x");
+        }
     }
 
     #[test]
