@@ -78,7 +78,7 @@ The caller controls the bytes on standard input. threadgrep treats them as data:
 - If a tool keeps its data in another folder, write the folder in the config of this computer, under `roots`. You can also let one variable count with `--variable`. Then make sure that your ssh server does not accept that variable from callers.
 - A search in a source that is not allowed is refused, and `show` answers at once that there is nothing. A filter for a folder that is not allowed finds nothing.
 - `show` gives the same answer for a conversation that does not exist and for one that the caller may not see. With a restriction, it reads the whole source first in both cases. The time can still differ, and also the answer when the computer runs out of open files, see [below](#what-the-caller-learns).
-- Conversations that a rule leaves out are dropped before anything is counted, so scores do not depend on them.
+- Conversations that a rule leaves out are dropped before anything is counted, so scores do not depend on them. A conversation that is left out only at the end of the request was allowed at its start, and it still counts in the scores and totals of that answer.
 - When a restriction is set, warnings do not contain paths.
 - The config of the serving side can name archive folders. A caller can name some only when `serve` runs with `--allow-caller-roots`, and that flag cannot be combined with a restriction.
 - A request must arrive within 10 seconds.
