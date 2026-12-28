@@ -64,7 +64,8 @@ pub struct Unit {
     /// Set when it lies in a `.tar.gz`. `path` then goes on inside of it.
     pub pack: Option<Packed>,
     /// The real path of each file that was found together with it, for an adapter that
-    /// [looks beside](Adapter::looks_beside) the file. What is not here is not read.
+    /// [looks beside](Adapter::looks_beside) the file. What is not here is not read. A database
+    /// that is a link is also here with the path of the link.
     pub listed: Arc<HashSet<PathBuf>>,
 }
 
@@ -999,6 +1000,7 @@ impl Configured {
                 if is_database {
                     ctx.saw(&entry.path());
                     databases.insert(entry.path());
+                    out.listed.insert(entry.path());
                     ctx.saw(root);
                 }
                 // It can also be below a link that leads nowhere.

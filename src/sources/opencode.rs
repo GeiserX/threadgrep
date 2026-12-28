@@ -671,7 +671,7 @@ fn session_file(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     let mut rows = Vec::new();
     let mut is_unsure = false;
     for data in &homes {
-        let (found, is_lost) = in_databases(data, &id, ctx);
+        let (found, is_lost) = in_databases(data, &id, &unit.listed, ctx);
         rows.extend(found);
         is_unsure |= is_lost;
     }
@@ -787,11 +787,13 @@ struct Row {
 
 /// The row of this session in each database beside the files, and whether one of these
 /// cannot be read or has unknown tables. That is reported when it is read as a unit.
-fn in_databases(data: &Path, id: &str, ctx: &Ctx) -> (Vec<Row>, bool) {
-    // Another tool can have its database in the same folder.
-    let is_ours = |name: &str| name.starts_with("opencode") && name.ends_with(".db");
-    names_in(ID, data, ctx).iter().filter(|name| is_ours(name)).for_each(|name| ctx.saw(&data.join(name)));
-    let ours = ctx.seen_in(data).into_iter().filter(|p| p.file_name().is_some_and(|n| is_ours(&n.to_string_lossy())));
+fn in_databases(data: &Path, id: &str, listed: &HashSet<PathBuf>, ctx: &Ctx) -> (Vec<Row>, bool) {
+    // Another tool can have its database in the same folder. One with another name is ours when
+    // the config names it, so that this source has found it.
+    let has_our_name = |name: &str| name.starts_with("opencode") && name.ends_with(".db");
+    let is_ours = |p: &PathBuf| listed.contains(p) || p.file_name().is_some_and(|n| has_our_name(&n.to_string_lossy()));
+    names_in(ID, data, ctx).iter().filter(|name| has_our_name(name)).for_each(|name| ctx.saw(&data.join(name)));
+    let ours = ctx.seen_in(data).into_iter().filter(is_ours);
     let mut is_unsure = false;
     let mut rows = Vec::new();
     for path in ours {
@@ -1022,7 +1024,7 @@ mod tests {
             std::fs::write(dir.path().join(name), "not a database").unwrap();
             let ctx = Ctx::new(Env::default(), None);
             ctx.saw(&dir.path().join(name));
-            assert_eq!(in_databases(dir.path(), "a", &ctx).1, is_unsure, "{name}");
+            assert_eq!(in_databases(dir.path(), "a", &HashSet::new(), &ctx).1, is_unsure, "{name}");
         }
     }
 
@@ -1032,7 +1034,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let db = make(&dir.path().join("opencode.db"), &[FIRST, SECOND, change]);
             session_row(&db, "session", "a", None, "Cart", T);
-            assert_eq!(in_databases(dir.path(), "a", &Ctx::new(Env::default(), None)).1, is_unsure, "{change}");
+            assert_eq!(
+                in_databases(dir.path(), "a", &HashSet::new(), &Ctx::new(Env::default(), None)).1,
+                is_unsure,
+                "{change}"
+            );
         }
     }
 
@@ -1058,7 +1064,7 @@ mod tests {
                 db::when_a_link_is_followed(Some(Box::new(move || _ = std::fs::rename(&next, &link))));
             }
             let ctx = Ctx::new(Env::default(), None);
-            let (rows, is_unsure) = in_databases(dir.path(), "a", &ctx);
+            let (rows, is_unsure) = in_databases(dir.path(), "a", &HashSet::new(), &ctx);
             db::when_a_link_is_followed(None);
             assert_eq!((rows.len(), is_unsure), (1, false));
             assert_eq!(ctx.lost().names.is_empty(), is_moved);
