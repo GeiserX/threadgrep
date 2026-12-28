@@ -1166,9 +1166,11 @@ impl<'a> Gate<'a> {
         };
         // With one thread in the settings nobody can help, so it hears each line in order.
         let mut got = read((self.threads > 1).then(|| self.spare.clone()));
-        if got.0.is_in_doubt() {
+        if got.0.is_in_doubt() && !cancel.load(Ordering::Relaxed) {
+            let hits = got.0.hits();
             drop(got);
             got = read(None);
+            got.0.add_hits(hits);
         }
         let (ctx, found, links_out) = got;
         if let Some(out) = fresh_links {
@@ -1511,8 +1513,9 @@ mod tests {
     }
 
     /// Says how often it reads a file whose name begins with `long`. A file with `said` in its
-    /// name is short, but its messages are long.
-    struct Talker(Arc<AtomicUsize>);
+    /// name is short, but its messages are long. After each check, a long file gets the second
+    /// text, if there is one.
+    struct Talker(Arc<AtomicUsize>, Option<String>);
 
     impl Adapter for Talker {
         fn id(&self) -> &str {
@@ -1531,6 +1534,9 @@ mod tests {
             let name = sources::stem(&unit.path);
             self.0.fetch_add(usize::from(name.starts_with("long")), Ordering::Relaxed);
             sources::records("claude", unit, ctx, |_, _| Some(()));
+            if let Some(next) = self.1.as_ref().filter(|_| ctx.checks() && name.starts_with("long")) {
+                std::fs::write(&unit.path, next).unwrap();
+            }
             let mut c = Conversation::new("claude", name.as_str());
             c.add_folder("/usr");
             let wool = "wool ".repeat(if name.contains("said") { crate::exclude::LONG / 50 } else { 1 });
@@ -1543,6 +1549,20 @@ mod tests {
     /// was heard before and does not count in their folder. `new` is asked before each check.
     /// Gives how many were clear, and how often the long one was read.
     fn talk(files: &[(&str, String)], threads: usize, new: impl Fn(&Gate) + Sync) -> (usize, usize) {
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\nfolders = [\"/w/elsewhere\"]\n";
+        let (clear, _, times) = talk_with(rules, None, files, threads, new);
+        (clear, times)
+    }
+
+    /// The same with this list, and with another text for the long file after the first check.
+    /// Also gives how many messages are left, of 20 in each file.
+    fn talk_with(
+        rules: &str,
+        next: Option<String>,
+        files: &[(&str, String)],
+        threads: usize,
+        new: impl Fn(&Gate) + Sync,
+    ) -> (usize, usize, usize) {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap();
         let folder = home.join(".claude/projects/p");
@@ -1551,7 +1571,7 @@ mod tests {
             std::fs::write(folder.join(format!("{name}.jsonl")), text).unwrap();
         }
         let list = home.join("list.toml");
-        std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]\nfolders = [\"/w/elsewhere\"]\n").unwrap();
+        std::fs::write(&list, rules).unwrap();
         let serve = Serve { exclude_file: list.display().to_string(), ..Serve::default() };
         let mut settings = Settings { serve, ..Settings::default() };
         settings.search.threads = threads;
@@ -1563,14 +1583,19 @@ mod tests {
         let mut gate = Gate::new(&engine, None).unwrap();
         let read = Arc::new(AtomicUsize::new(0));
         let all = Arc::get_mut(&mut gate.all).unwrap();
-        all.iter_mut().find(|s| s.adapter.id() == "claude").unwrap().adapter = Box::new(Talker(read.clone()));
+        all.iter_mut().find(|s| s.adapter.id() == "claude").unwrap().adapter = Box::new(Talker(read.clone(), next));
         gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
         let families: Vec<usize> =
             files.iter().map(|(name, _)| gate.family(&format!("claude:{name}")).unwrap()).collect();
         read.store(0, Ordering::Relaxed);
-        let clear = gate.check(&families, || new(&gate), |_, _, _, _| ()).into_iter().flatten().count();
+        let new = || {
+            new(&gate);
+            0
+        };
+        let left = gate.check(&families, new, |_, c, _, n| *n += c.messages.len());
         assert_eq!(gate.spare.left(), threads as isize, "every place was given back");
-        (clear, read.load(Ordering::Relaxed))
+        let clear: Vec<Vec<usize>> = left.into_iter().flatten().collect();
+        (clear.len(), clear.iter().flatten().sum(), read.load(Ordering::Relaxed))
     }
 
     fn progress(text: &str) -> String {
@@ -1613,6 +1638,38 @@ mod tests {
                 let got = talk(&[("long", text.clone())], threads, |_| ());
                 assert_eq!(got, (clear, times), "{what}, {threads} threads");
             }
+        }
+    }
+
+    /// A long file with a text that nobody can read, which changes before the second reading.
+    /// The words of the first one still count, and only after the second one.
+    #[test]
+    fn a_word_counts_also_when_it_is_gone_in_the_second_reading() {
+        let deep = format!("hello %{}3Athere", "25".repeat(80));
+        let wool = progress(&"wool ".repeat(crate::exclude::LONG / 40)).repeat(9);
+        let both = serde_json::json!({"type": "progress", "data": ["Juniper Bay", deep]}).to_string() + "\n";
+        let (before, after) = (format!("{wool}{both}"), format!("{wool}{}", progress(&deep)));
+        let word = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        // Nobody finds this one, so the text is not clear also after the first word.
+        let other = "[[terms]]\nwords = [\"Copper Kettle\"]\n";
+        for (what, rules, first, next, messages, times) in [
+            ("everywhere", format!("{word}{other}"), &before, &wool, 0, 1),
+            ("in this folder", format!("{word}folders = [\"/usr\"]\n{other}"), &before, &wool, 0, 2),
+            ("in another folder", format!("{word}folders = [\"/w\"]\n{other}"), &before, &wool, 20, 2),
+            ("only messages", format!("{word}hide = \"messages\"\n{other}"), &before, &wool, 19, 2),
+            ("no word", other.to_owned(), &after, &wool, 20, 2),
+            // Known too early, the word would hide that the text is still there.
+            (
+                "the text stays",
+                format!("{word}folders = [\"/w\"]\n"),
+                &format!("{}{after}", progress("Juniper Bay")),
+                &after,
+                0,
+                2,
+            ),
+        ] {
+            let got = talk_with(&rules, Some(next.clone()), &[("long", first.clone())], 3, |_| ());
+            assert_eq!(got, (messages.min(1), messages, times), "{what}");
         }
     }
 

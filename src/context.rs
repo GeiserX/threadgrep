@@ -379,10 +379,11 @@ impl Ctx {
         }
     }
 
-    fn add(&self, list: &Exclusions, notes: &mut Notes, heard: Heard) {
-        // Lines from before this record can still wait for a thread.
+    fn add(&self, list: &Exclusions, notes: &mut Notes, mut heard: Heard) {
+        // Lines from before this record can still wait for a thread. The words in it count.
         if heard.is_unclear() && self.is_shared.load(Ordering::Relaxed) {
-            return self.in_doubt.store(true, Ordering::Relaxed);
+            self.in_doubt.store(true, Ordering::Relaxed);
+            heard = heard.hits();
         }
         notes.heard.add(heard);
         if let Some(cancel) = &self.cancel
@@ -407,8 +408,8 @@ impl Ctx {
         }
     }
 
-    /// Only one thread can tell what this file says, from its first line to its last. What this
-    /// reading found counts for nothing.
+    /// Only one thread can tell what this file says, from its first line to its last. Of this
+    /// reading, only the words count that it found: see [`Ctx::hits`].
     ///
     /// A rule that has its word is not looked for again, and what nobody looks for cannot be
     /// unclear. One thread knows the words of all lines before a record. With several, some of
@@ -416,6 +417,21 @@ impl Ctx {
     /// found with one thread too, but a text can be unclear only here.
     pub fn is_in_doubt(&self) -> bool {
         self.in_doubt.load(Ordering::Relaxed)
+    }
+
+    /// The words that this reading found, in the file and by the id of a conversation.
+    pub fn hits(&self) -> (Heard, HashMap<String, Heard>) {
+        let notes = self.notes();
+        (notes.heard.hits(), notes.heard_by_id.iter().map(|(id, h)| (id.clone(), h.hits())).collect())
+    }
+
+    /// Adds the words of an earlier reading, because the file can have changed since. Only
+    /// after this reading: a rule that has its word is not looked for again, and then a text
+    /// that nobody can read would count for nothing.
+    pub fn add_hits(&self, (heard, by_id): (Heard, HashMap<String, Heard>)) {
+        let mut notes = self.notes();
+        notes.heard.add(heard);
+        by_id.into_iter().for_each(|(id, h)| notes.heard_by_id.entry(id).or_default().add(h));
     }
 
     /// This file was read to its end, and all of it was passed on.

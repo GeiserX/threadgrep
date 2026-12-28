@@ -234,6 +234,11 @@ impl Heard {
         self.is_unclear
     }
 
+    /// Only the words that were found.
+    pub fn hits(&self) -> Self {
+        Self { whole: self.whole.clone(), parts: self.parts.clone(), ..Self::default() }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.whole.is_empty() && self.parts.is_empty() && !self.is_unclear
     }
