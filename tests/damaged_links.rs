@@ -280,7 +280,7 @@ fn a_database_that_is_being_written_or_locked_is_not_damaged() {
     let home = Home::new();
     let db = store(&home);
     db.execute_batch("pragma journal_mode = wal").unwrap();
-    add(&home, &db, Thread { id: "root", session: SESSION, ..Thread::default() });
+    add(&home, &db, Thread { id: "root", session: SESSION, login: "me", ..Thread::default() });
     session(&home, SESSION, "a lantern");
     let is_done = AtomicBool::new(false);
     /// Also when a search fails. The writer would go on for ever, and the test would wait for it.
@@ -290,7 +290,16 @@ fn a_database_that_is_being_written_or_locked_is_not_damaged() {
             self.0.store(true, Ordering::Relaxed);
         }
     }
-    let rules = ["--no-archive", "--no-subagents", "--exclude-file @none.toml", "--hide-parents"];
+    let rules = [
+        "--no-archive",
+        "--no-subagents",
+        "--no-hidden",
+        "--only-under @open",
+        "--exclude-file @none.toml",
+        "--strict",
+        "--only-login me --login-of @logins",
+        "--hide-parents",
+    ];
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| {
             let mut count = 0;
@@ -305,18 +314,28 @@ fn a_database_that_is_being_written_or_locked_is_not_damaged() {
                     db.execute(&sql, ["{bad"]).unwrap();
                     db.execute(&format!("update {table} set payload_json = substr(payload_json, 5)"), []).unwrap();
                 }
+                // T3 Code names the conversation only when the other tool has started it.
+                let later =
+                    format!("json_set(payload_json, '$.nativeThreadRef', json('null')) where thread_id = '{id}'");
+                db.execute(&format!("update {LINKS} set payload_json = {later}"), []).unwrap();
                 db.execute_batch("commit").unwrap();
+                let named = json!({"nativeThreadRef": {"nativeId": id}}).to_string();
+                db.execute(&format!("update {LINKS} set payload_json = ?1 where thread_id = ?2"), [&named, &id])
+                    .unwrap();
                 count += 1;
             }
             count
         });
         let done = Done(&is_done);
         let mut wrong = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..3 {
             for rule in rules {
                 let (names, said) = search(&home, rule, &["claude"]);
                 if said != "[]" || names != [format!("claude:{SESSION}")] {
                     wrong.push(format!("{rule}: {names:?} {said}"));
+                }
+                if !is_shown(&home, rule, &format!("claude:{SESSION}")) {
+                    wrong.push(format!("{rule}: not shown alone"));
                 }
             }
             let said = home.json(&["sources"])["warnings"].to_string();

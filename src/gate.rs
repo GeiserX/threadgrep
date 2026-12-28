@@ -533,6 +533,7 @@ impl<'a> Gate<'a> {
         let told = records.iter().flat_map(|r| &r.names).chain(pairs.iter().flatten());
         pairs.extend(other_forms(told.chain(self.mentioned.keys()).chain(&lost.names)));
         self.families = Families::new(&records, &pairs, &lost);
+        self.lost = lost;
         let barred = self.barred(&records, &pairs);
         self.families.open.retain(|name| !barred.contains(name.as_str()));
         let mut out = HashSet::new();
@@ -1171,6 +1172,12 @@ impl<'a> Gate<'a> {
                 }
             }
         }
+        // What is damaged only now can be a new link too.
+        let lost = self.quiet.lost();
+        if !lost.sources.is_subset(&self.lost.sources) {
+            return None;
+        }
+        new.extend(lost.names.difference(&self.lost.names).filter_map(|name| self.families.of(name)));
         Some(new)
     }
 

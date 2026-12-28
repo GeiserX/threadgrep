@@ -2872,16 +2872,20 @@ mod tests {
         }
     }
 
-    /// A hidden thread can take over a conversation in the same moment in which its own row gets
-    /// damaged. Its new link still tells that nobody checked the two together.
+    /// A hidden thread can take over a conversation in the same moment in which its own row or the
+    /// new link gets damaged. Nobody has checked the two together then.
     #[test]
     fn a_damaged_thread_that_takes_over_a_conversation_hides_it() {
         const THREADS: &str = "orchestration_v2_projection_threads";
+        const LINKS: &str = "orchestration_v2_projection_provider_threads";
         let other = SESSION.replace("001", "777");
         let damages = [
             String::new(),
             format!("update {THREADS} set payload_json = '{{bad'"),
             format!("alter table {THREADS} rename column payload_json to other"),
+            format!("update {LINKS} set driver = cast(driver as blob)"),
+            format!("update {LINKS} set thread_id = cast(thread_id as blob)"),
+            format!("update {LINKS} set payload_json = '{{bad'"),
         ];
         let writes = std::iter::once(None).chain(damages.into_iter().map(Some));
         let mut wrong = Vec::new();
@@ -2893,14 +2897,14 @@ mod tests {
                 let home = tempfile::tempdir().unwrap();
                 let home = home.path();
                 let db = t3(home, ".t3", &[["root", "wool"]]);
-                db.execute_batch("delete from orchestration_v2_projection_provider_threads").unwrap();
+                db.execute_batch(&format!("delete from {LINKS}")).unwrap();
                 session(home, ".claude/projects/p", SESSION, "a lantern");
                 session(home, ".claude/projects/p", &other, "a lantern alone");
                 let link = json!({"nativeThreadRef": {"nativeId": SESSION}});
                 let sql = write.as_ref().map(|damage| {
                     format!(
                         "update {THREADS} set title = 'Juniper Bay';
-                         insert into orchestration_v2_projection_provider_threads values('root', 'claudeAgent', '{link}');
+                         insert into {LINKS} values('root', 'claudeAgent', '{link}');
                          {damage};"
                     )
                 });
@@ -2913,13 +2917,70 @@ mod tests {
                 if is_shown != write.is_none() {
                     wrong.push(format!("{write:?} {ask}: {shown:?}"));
                 }
-                assert!(
-                    said.show.is_some() || said.error.is_some() || shown.contains(&format!("claude:{other}").as_str()),
-                    "{write:?}"
-                );
+                // The other one stays, or the answer says why nothing can be checked.
+                let is_told = format!("{said:?}").contains(UNCHECKED);
+                let has_other = shown.contains(&format!("claude:{other}").as_str());
+                assert!(said.show.is_some() || said.error.is_some() || has_other || is_told, "{write:?}: {said:?}");
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// What was damaged all the time hides what it can be about, and nothing more.
+    #[test]
+    fn damage_from_before_the_request_is_not_new_at_its_end() {
+        const THREADS: &str = "orchestration_v2_projection_threads";
+        const LINKS: &str = "orchestration_v2_projection_provider_threads";
+        for damage in [
+            String::new(),
+            format!("update {THREADS} set payload_json = '{{bad'"),
+            format!("update {THREADS} set thread_id = cast(thread_id as blob)"),
+            format!("update {LINKS} set driver = cast(driver as blob)"),
+            format!("update {LINKS} set thread_id = cast(thread_id as blob)"),
+            format!("update {LINKS} set payload_json = '{{bad'"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let db = t3(home, ".t3", &[["root", "a lantern"]]);
+            db.execute_batch(&damage).unwrap();
+            session(home, ".claude/projects/p", SESSION, "a lantern");
+            // T3 Code does not run this tool.
+            let said = json!({"type": "user", "sessionId": "alone", "message": {"role": "user", "parts": [{"text": "a lantern"}]}});
+            let file = home.join(".qwen/projects/p/chats/alone.jsonl");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, said.to_string()).unwrap();
+            let ask = json!({"version": 1, "search": {"queries": ["lantern"]}});
+            let found = answer(home, ask, || ()).search.unwrap();
+            let is_there = |name: &str| names(&found).contains(&name);
+            assert!(is_there("qwen:alone"), "{damage}: {found:?}");
+            assert_eq!(is_there(&format!("claude:{SESSION}")), damage.is_empty(), "{damage}");
+            let ask = json!({"version": 1, "show": {"ref": "qwen:alone"}});
+            assert!(answer(home, ask, || ()).show.is_some(), "{damage}");
+        }
+    }
+
+    /// A tool call is read only for a conversation that matches. A warning about it would tell
+    /// that something hidden is there.
+    #[test]
+    fn damage_that_only_a_match_shows_gives_no_warning() {
+        for (record, shown) in [(r#"{"output": "wool"}"#, 1), (r#"{"output": "wo"#, 0)] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let db = t3(home, ".t3", &[["root", "a lantern"], ["other", "a cart"]]);
+            db.execute_batch(
+                "create table orchestration_v2_projection_tool_calls(id text primary key, thread_id text, payload_json text)",
+            )
+            .unwrap();
+            db.execute("insert into orchestration_v2_projection_tool_calls values('c', 'root', ?1)", [record]).unwrap();
+            let [there, nowhere] = ["lantern", "nothing"].map(|word| {
+                let ask = json!({"version": 1, "search": {"queries": [word]}});
+                let found = answer(home, ask, || ()).search.unwrap();
+                let told: Vec<_> = found.searched.warnings.iter().map(|w| (w.message.clone(), w.count)).collect();
+                (names(&found).len(), told)
+            });
+            assert_eq!((there.0, nowhere.0), (shown, 0), "{record}");
+            assert_eq!(there.1, nowhere.1, "{record}");
+        }
     }
 
     /// The first reading fails on the title of this thread, and the late one does not need it.
