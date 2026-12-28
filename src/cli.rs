@@ -10,8 +10,10 @@ use crate::policy::Policy;
 use crate::protocol::{Code, Failure, Request, SearchRequest, ShowRequest, VERSION};
 use crate::{gate, remote, serve, sources};
 use clap::{Args, Parser, Subcommand};
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs::{OpenOptions, Permissions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use toml::Value;
@@ -627,8 +629,9 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
 fn init_config(env: &Env, path: Option<&str>, force: bool, profile: Option<&str>) -> Result<(u8, String), String> {
     let chosen = path.or_else(|| env.var("THREADGREP_CONFIG"));
     let file = chosen.map_or_else(|| config::default_path(env), |p| env.expand(p));
+    let exists = || format!("{} already exists. Pass --force to overwrite it", file.display());
     if file.exists() && !force {
-        return Err(format!("{} already exists. Pass --force to overwrite it", file.display()));
+        return Err(exists());
     }
     let mut content = config::EXAMPLE.to_owned();
     if let Some(p) = profile {
@@ -641,7 +644,10 @@ fn init_config(env: &Env, path: Option<&str>, force: bool, profile: Option<&str>
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    std::fs::write(&file, content).map_err(|e| format!("{}: {e}", file.display()))?;
+    put_in_place(&file, &content, force).map_err(|e| match e.kind() {
+        ErrorKind::AlreadyExists if !force => exists(),
+        _ => format!("{}: {e}", file.display()),
+    })?;
     Ok((
         0,
         format!(
@@ -649,6 +655,45 @@ fn init_config(env: &Env, path: Option<&str>, force: bool, profile: Option<&str>
             file.display()
         ),
     ))
+}
+
+/// Writes a whole file in one step, so that nobody ever reads half of it. A link stays,
+/// and the file that it leads to is written. Without `replace`, a file that is there in the
+/// moment of that step is an error.
+fn put_in_place(file: &Path, content: &str, replace: bool) -> std::io::Result<()> {
+    let mut target = file.to_owned();
+    let mut links = 0;
+    while let Ok(next) = target.read_link() {
+        links += 1;
+        if links > 40 {
+            return Err(std::io::Error::other("too many links lead from one to the next"));
+        }
+        target = target.parent().unwrap_or(Path::new("")).join(next);
+    }
+    let mode = match target.metadata() {
+        Ok(old) if !old.is_file() => return Err(std::io::Error::other("this is not a regular file")),
+        Ok(old) => {
+            // A file that nobody may write stays as it is.
+            OpenOptions::new().write(true).open(&target)?;
+            old.permissions().mode() & 0o7777
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => 0o600,
+        Err(e) => return Err(e),
+    };
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let part = target.with_file_name(format!(".{name}.{}", std::process::id()));
+    let _ = std::fs::remove_file(&part);
+    let mut out = OpenOptions::new().write(true).create_new(true).mode(mode).open(&part)?;
+    let done = out
+        .set_permissions(Permissions::from_mode(mode))
+        .and_then(|()| out.write_all(content.as_bytes()))
+        .and_then(|()| out.sync_all())
+        // Only a new link fails when the name is taken. `rename` replaces what is there.
+        .and_then(|()| if replace { std::fs::rename(&part, &target) } else { std::fs::hard_link(&part, &target) });
+    if done.is_err() || !replace {
+        let _ = std::fs::remove_file(&part);
+    }
+    done
 }
 
 fn completions(shell: Shell) -> String {

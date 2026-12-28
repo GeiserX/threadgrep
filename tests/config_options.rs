@@ -4,6 +4,9 @@
 mod common;
 
 use common::Home;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Stdio;
 
 fn dated_home() -> Home {
     let home = Home::new();
@@ -129,6 +132,100 @@ fn config_init_writes_valid_file_and_refuses_overwrite_without_force() {
     // Written file passes `config check`.
     let check = home.run(&["config", "check"]);
     assert_eq!(check.code, 0, "{check:?}");
+}
+
+/// What `config init` leaves in the folder of the config, with the rights of each file.
+fn left_in(folder: &std::path::Path) -> Vec<(String, u32)> {
+    let entries = std::fs::read_dir(folder).unwrap().map(|e| e.unwrap());
+    let one = |e: std::fs::DirEntry| {
+        (e.file_name().into_string().unwrap(), e.path().symlink_metadata().unwrap().permissions().mode() & 0o777)
+    };
+    let mut all: Vec<_> = entries.map(one).collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn config_init_replaces_the_file_in_one_step_and_keeps_its_rights() {
+    let home = Home::new();
+    home.config("# the old one\n");
+    let path = home.path(".config/threadgrep/config.toml");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+    // A program that has begun to read still gets all of the old one.
+    let mut reader = std::fs::File::open(&path).unwrap();
+    assert_eq!(home.run(&["config", "init", "--force"]).code, 0);
+    let mut text = String::new();
+    reader.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "# the old one\n");
+    assert!(std::fs::read_to_string(&path).unwrap().contains("[search]"));
+    assert_eq!(left_in(path.parent().unwrap()), [("config.toml".to_owned(), 0o664)]);
+
+    // A new one is only for its owner.
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(home.run(&["config", "init"]).code, 0);
+    assert_eq!(left_in(path.parent().unwrap()), [("config.toml".to_owned(), 0o600)]);
+}
+
+/// The step that puts the file in place fails, not only a check before it.
+#[test]
+fn only_one_of_several_config_inits_writes_the_file() {
+    for _ in 0..10 {
+        let home = Home::new();
+        let start = |_| home.command(&["config", "init"]).stderr(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let all: Vec<_> = (0..12).map(start).collect();
+        let all: Vec<_> = all.into_iter().map(|c| c.wait_with_output().unwrap()).collect();
+        assert_eq!(all.iter().filter(|o| o.status.success()).count(), 1, "{all:?}");
+        for refused in all.iter().filter(|o| !o.status.success()) {
+            let why = String::from_utf8_lossy(&refused.stderr);
+            assert!(refused.status.code() == Some(2) && why.contains("--force"), "{why}");
+        }
+        assert_eq!(left_in(&home.path(".config/threadgrep")).len(), 1);
+    }
+}
+
+#[test]
+fn config_init_writes_through_a_link_and_keeps_it() {
+    let home = Home::new();
+    let link = home.path(".config/threadgrep/config.toml");
+    let target = home.path("dotfiles/threadgrep.toml");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    // One link leads to the next, and one of them counts from its own folder.
+    std::os::unix::fs::symlink("../../dotfiles/second", &link).unwrap();
+    std::os::unix::fs::symlink(&target, home.path("dotfiles/second")).unwrap();
+    let is_kept = || link.is_symlink() && home.path("dotfiles/second").is_symlink();
+    let names = |rel: &str| left_in(&home.path(rel)).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+
+    // Without a file at its end, the file is made there.
+    assert_eq!(home.run(&["config", "init"]).code, 0);
+    assert!(is_kept() && std::fs::read_to_string(&target).unwrap().contains("[search]"));
+
+    std::fs::write(&target, "# mine\n").unwrap();
+    assert_eq!(home.run(&["config", "init"]).code, 2);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "# mine\n");
+
+    assert_eq!(home.run(&["config", "init", "--force"]).code, 0);
+    assert!(is_kept() && std::fs::read_to_string(&target).unwrap().contains("[search]"));
+    assert_eq!(names("dotfiles"), ["second", "threadgrep.toml"]);
+    assert_eq!(names(".config/threadgrep"), ["config.toml"]);
+
+    // Links that lead in a circle have no end.
+    std::fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink(&link, &target).unwrap();
+    for args in [&["config", "init"][..], &["config", "init", "--force"]] {
+        let run = home.run(args);
+        assert!(run.code == 2 && is_kept() && target.is_symlink(), "{run:?}");
+    }
+}
+
+#[test]
+fn config_init_leaves_nothing_behind_after_an_error() {
+    let home = Home::new();
+    let folder = home.path(".config/threadgrep/config.toml");
+    std::fs::create_dir_all(&folder).unwrap();
+    let run = home.run(&["config", "init", "--force"]);
+    assert!(run.code == 2 && run.err.contains("not a regular file"), "{run:?}");
+    assert_eq!(left_in(folder.parent().unwrap()).len(), 1);
 }
 
 #[test]
