@@ -69,7 +69,7 @@ pub struct Warning {
 }
 
 /// Source and message, with the count and one example.
-type Warnings = BTreeMap<(String, String), (u64, Option<String>)>;
+pub type Warnings = BTreeMap<(String, String), (u64, Option<String>)>;
 
 /// Collects problems from all threads and joins the ones that are alike.
 #[derive(Default)]
@@ -252,8 +252,8 @@ impl Ctx {
             report: self.report.clone(),
             stopped: self.stopped.clone(),
             there: self.there.clone(),
-            fd_retry: self.fd_retry.clone(),
-            fd_real: self.fd_real.clone(),
+            fd_retry: Arc::default(),
+            fd_real: Arc::default(),
             fd_exhausted: self.fd_exhausted.clone(),
             list: self.list.clone(),
             is_ruled: self.is_ruled,
@@ -334,6 +334,7 @@ impl Ctx {
         for w in part.warnings() {
             self.report.add(&w.source, w.message, w.example.as_deref().map(Path::new), w.count);
         }
+        self.absorb_fd_flags(part);
     }
 
     /// What the present line said counts for the conversation. The index remembers its place.
@@ -387,10 +388,35 @@ impl Ctx {
         self.fd_retry.store(true, Ordering::Relaxed);
     }
 
+    pub fn fd_flags(&self) -> (bool, bool) {
+        let real = self.fd_real.load(Ordering::Relaxed);
+        let retry = self.fd_retry.load(Ordering::Relaxed);
+        (real, real || retry)
+    }
+
+    pub fn absorb_fd_flags(&self, from: &Ctx) {
+        let (real, retry) = from.fd_flags();
+        if real {
+            self.mark_fd_real();
+        } else if retry {
+            self.mark_fd_retry();
+        }
+    }
+
     pub fn take_fd_flags(&self) -> (bool, bool) {
         let real = self.fd_real.swap(false, Ordering::Relaxed);
         let retry = self.fd_retry.swap(false, Ordering::Relaxed);
         (real, real || retry)
+    }
+
+    /// What the system refused to this thread counts for all who share these limits.
+    pub fn pass_on_fd_flags(&self) {
+        let (real, retry) = crate::handles::take_fd_flags();
+        if real {
+            self.mark_fd_real();
+        } else if retry {
+            self.mark_fd_retry();
+        }
     }
 
     pub fn take_fd_retry(&self) -> bool {
@@ -483,6 +509,16 @@ impl Ctx {
 
     pub fn warnings(&self) -> Vec<Warning> {
         self.report.take()
+    }
+
+    /// All warnings until now, for [`Ctx::reset_warnings`].
+    pub fn copy_warnings(&self) -> Warnings {
+        self.report.warnings.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Forgets the warnings of an attempt that counts no more.
+    pub fn reset_warnings(&self, to: Warnings) {
+        *self.report.warnings.lock().unwrap_or_else(|e| e.into_inner()) = to;
     }
 
     /// True when this pass decides about a conversation, so that everything that belongs
@@ -634,6 +670,7 @@ impl Ctx {
 
     /// Takes over what a part of the file told about a conversation of its own.
     pub fn adopt(&self, id: &str, part: &Ctx) {
+        self.absorb_fd_flags(part);
         let (heard, lost) = (part.heard(id), part.lost());
         let mut notes = self.notes();
         notes.lost.unit |= lost.unit;
@@ -645,6 +682,7 @@ impl Ctx {
 
     /// Takes over all that a file told which belongs to every conversation here.
     pub fn adopt_all(&self, part: &Ctx) {
+        self.absorb_fd_flags(part);
         let mut all = part.notes().heard.clone();
         part.notes().heard_by_id.values().for_each(|h| all.add(h.clone()));
         self.notes().heard.add(all.as_whole());
@@ -652,6 +690,7 @@ impl Ctx {
 
     /// Takes over what several conversations of a database told, or one of them.
     pub fn absorb(&self, part: &Ctx, id: Option<&str>) {
+        self.absorb_fd_flags(part);
         let (lost, heard) = {
             let part = part.notes();
             let one = |id: &str| part.heard_by_id.get(id).map(|h| (id.to_owned(), h.clone()));
@@ -719,5 +758,36 @@ impl Ctx {
 
     pub fn was_stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    /// Two worker threads that each hit a refused reading must both observe their own
+    /// retry mark rather than one stealing the other's through a shared atomic.
+    #[test]
+    fn two_worker_threads_do_not_steal_each_others_fd_retry_mark() {
+        let base = Ctx::new(Env::default(), None);
+        let ready = Arc::new(Barrier::new(2));
+        let marked = Arc::new(Barrier::new(2));
+        let got: Vec<bool> = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let ctx = base.one();
+                let ready = Arc::clone(&ready);
+                let marked = Arc::clone(&marked);
+                handles.push(s.spawn(move || {
+                    ready.wait();
+                    ctx.mark_fd_retry();
+                    marked.wait();
+                    ctx.take_fd_retry()
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(got, vec![true, true], "both threads must observe their own refused-reading mark");
     }
 }

@@ -231,12 +231,7 @@ pub fn read_each<I: Sync, T: Send>(
             }
             Ok(out)
         });
-        let (real, retry) = handles::take_fd_flags();
-        if real {
-            ctx.mark_fd_real();
-        } else if retry {
-            ctx.mark_fd_retry();
-        }
+        ctx.pass_on_fd_flags();
         res
     };
     if items.len() < 2 {
@@ -903,7 +898,7 @@ static PREFETCH_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static PREFETCH_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 thread_local! {
-    /// The system refuses the helper with this number.
+    /// The system refuses the thread with this number.
     static REFUSED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 /// The files that the helpers opened.
@@ -1109,6 +1104,15 @@ impl Drop for PrefetchDone<'_> {
     }
 }
 
+/// `Builder` gives an error when the system refuses a thread, and `spawn` panics.
+fn builder(_number: usize) -> std::thread::Builder {
+    let builder = std::thread::Builder::new();
+    // No system has room for this.
+    #[cfg(test)]
+    let builder = if REFUSED.get() == Some(_number) { builder.stack_size(1 << 50) } else { builder };
+    builder
+}
+
 /// Runs `main` alongside up to `helpers` scoped prefetch workers. Any panic in
 /// a helper is caught so the main read continues unaffected, and the helper's
 /// slot (and any bytes it releases on unwind) are returned immediately. When the system
@@ -1127,11 +1131,7 @@ fn run_scoped_prefetch<R>(
         for worker_id in 0..helpers {
             let slot = slots.take_one();
             let worker = &worker;
-            let builder = std::thread::Builder::new();
-            // No system has room for this.
-            #[cfg(test)]
-            let builder = if REFUSED.get() == Some(worker_id) { builder.stack_size(1 << 50) } else { builder };
-            let helper = builder.spawn_scoped(scope, move || {
+            let helper = builder(worker_id).spawn_scoped(scope, move || {
                 let _slot = slot;
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(worker_id)));
             });
@@ -1405,12 +1405,7 @@ pub fn listen_to_many(
                                 }
                             }
                             Err(why) => {
-                                let (real, retry) = handles::take_fd_flags();
-                                if real {
-                                    ctx.mark_fd_real();
-                                } else if retry {
-                                    ctx.mark_fd_retry();
-                                }
+                                ctx.pass_on_fd_flags();
                                 ctx.warn(source, format!("the database {why}"), Some(path));
                             }
                         }
@@ -1521,9 +1516,7 @@ pub fn listen_to_many(
                         }
                     }
                     Err(why) => {
-                        if handles::take_fd_exhausted() {
-                            ctx.mark_fd_retry();
-                        }
+                        ctx.pass_on_fd_flags();
                         had_error.store(true, Ordering::Relaxed);
                         ctx.warn(source, format!("the database {why}"), Some(path));
                     }
@@ -1592,12 +1585,7 @@ pub fn listen_to_many(
                                 }
                             }
                             Err(why) => {
-                                let (real, retry) = handles::take_fd_flags();
-                                if real {
-                                    ctx.mark_fd_real();
-                                } else if retry {
-                                    ctx.mark_fd_retry();
-                                }
+                                ctx.pass_on_fd_flags();
                                 ctx.warn(source, format!("the database {why}"), Some(path));
                             }
                         }
@@ -1915,36 +1903,23 @@ fn listen_many_on(
                 }
             } else {
                 let over_flag = AtomicBool::new(false);
-                let workers = ctx.threads.clamp(1, 8);
-                let queue = ScanQueue::new(workers, SCAN_QUEUE_ROWS, SCAN_QUEUE_BYTES);
-                let read_err = std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        let (queue, hearer, attempt, over_flag, saw_non_text) =
-                            (&queue, &hearer, &attempt, &over_flag, &saw_non_text);
-                        scope.spawn(move || {
-                            let _worker_guard = queue.worker_guard();
-                            while let Some(captured) = queue.pop() {
-                                let row_bytes = captured.bytes;
-                                if !ctx.expired()
-                                    && !over_flag.load(Ordering::Relaxed)
-                                    && !saw_non_text.load(Ordering::Relaxed)
-                                {
-                                    let part = attempt.one();
-                                    hearer.hear_captured(&captured, source, &part);
-                                    if !saw_non_text.load(Ordering::Relaxed) {
-                                        attempt.absorb(&part, None);
-                                        if left(&part) == 0 {
-                                            over_flag.store(true, Ordering::Relaxed);
-                                        }
-                                    }
-                                }
-                                drop(captured);
-                                queue.release(row_bytes);
-                            }
-                        });
+                let queue = ScanQueue::new(SCAN_QUEUE_ROWS, SCAN_QUEUE_BYTES);
+                let hear_row = |captured: &CapturedRow| {
+                    if ctx.expired() || over_flag.load(Ordering::Relaxed) || saw_non_text.load(Ordering::Relaxed) {
+                        return;
                     }
-                    let mut matched = Vec::new();
-                    let res: rusqlite::Result<()> = (|| {
+                    let part = attempt.one();
+                    hearer.hear_captured(captured, source, &part);
+                    if !saw_non_text.load(Ordering::Relaxed) {
+                        attempt.absorb(&part, None);
+                        if left(&part) == 0 {
+                            over_flag.store(true, Ordering::Relaxed);
+                        }
+                    }
+                };
+                let read_err: rusqlite::Result<()> =
+                    run_scoped_scan(&queue, ctx.threads.clamp(1, 8), hear_row, |pass_on| {
+                        let mut matched = Vec::new();
                         while let Some(row) = found.next()? {
                             if ctx.expired()
                                 || over_flag.load(Ordering::Relaxed)
@@ -1969,16 +1944,13 @@ fn listen_many_on(
                             }
                             if !matched.is_empty() && !saw_non_text.load(Ordering::Relaxed) {
                                 let captured = hearer.capture(row, std::mem::take(&mut matched))?;
-                                if !queue.push(captured) {
+                                if !pass_on(captured) {
                                     break;
                                 }
                             }
                         }
                         Ok(())
-                    })();
-                    queue.close();
-                    res
-                });
+                    });
                 read_err?;
                 is_over = over_flag.load(Ordering::Relaxed);
             }
@@ -2020,21 +1992,25 @@ fn listen_many_on(
 
 /// SQLite asks for a page of a few KB at a time, and the pages of a table lie all over
 /// the file. Read before in large pieces, they are in the memory of the system. This
-/// is only for speed, so an error here is none.
+/// is only for speed, so an error here is none. When the system refuses a thread, those
+/// that run go on, and without any the pages are read when SQLite asks for them.
 pub(crate) fn read_ahead(path: &Path, ctx: &Ctx) {
     const PIECE: usize = 4 << 20;
     let Ok(direct) = handles::Direct::open(path) else { return };
     let Ok(file) = direct.file() else { return };
     let next = AtomicU64::new(0);
     std::thread::scope(|scope| {
-        for _ in 0..ctx.threads.max(1) {
-            scope.spawn(|| {
+        for number in 0..ctx.threads.max(1) {
+            let helper = builder(number).spawn_scoped(scope, || {
                 let mut piece = vec![0; PIECE];
                 while !ctx.expired()
                     && file.read_at(&mut piece, next.fetch_add(PIECE as u64, Ordering::Relaxed)).is_ok_and(|n| n > 0)
                 {
                 }
             });
+            if helper.is_err() {
+                break;
+            }
         }
     });
 }
@@ -2276,14 +2252,14 @@ impl Drop for ScanWorkerGuard<'_> {
 }
 
 impl ScanQueue {
-    fn new(workers: usize, max_rows: usize, max_bytes: usize) -> Self {
+    fn new(max_rows: usize, max_bytes: usize) -> Self {
         Self {
             state: Mutex::new(ScanQueueState {
                 rows: VecDeque::new(),
                 bytes: 0,
                 closed: false,
                 aborted: false,
-                workers,
+                workers: 0,
             }),
             not_full: Condvar::new(),
             not_empty: Condvar::new(),
@@ -2292,7 +2268,9 @@ impl ScanQueue {
         }
     }
 
+    /// Counts a worker until the guard is dropped.
     fn worker_guard(&self) -> ScanWorkerGuard<'_> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).workers += 1;
         ScanWorkerGuard(self)
     }
 
@@ -2341,6 +2319,55 @@ impl ScanQueue {
         s.closed = true;
         self.not_empty.notify_all();
     }
+}
+
+/// Closes the queue when it is dropped, also by a panic.
+struct ScanDone<'a>(&'a ScanQueue);
+
+impl Drop for ScanDone<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Runs `main` beside up to `workers` threads that do `work` with each row that it passes on.
+/// When the system refuses a thread, those that run go on. Without any, `main` does the work.
+fn run_scoped_scan<R>(
+    queue: &ScanQueue,
+    workers: usize,
+    work: impl Fn(&CapturedRow) + Sync,
+    main: impl FnOnce(&dyn Fn(CapturedRow) -> bool) -> R,
+) -> R {
+    std::thread::scope(|scope| {
+        // Before the first worker, or one that waits would hold up a panic here for ever.
+        let _done = ScanDone(queue);
+        let work = &work;
+        let mut started = 0;
+        for worker_id in 0..workers {
+            // Counted before the first row, and not any more when the thread is refused.
+            let guard = queue.worker_guard();
+            let worker = builder(worker_id).spawn_scoped(scope, move || {
+                let _guard = guard;
+                while let Some(captured) = queue.pop() {
+                    let bytes = captured.bytes;
+                    work(&captured);
+                    drop(captured);
+                    queue.release(bytes);
+                }
+            });
+            if worker.is_err() {
+                break;
+            }
+            started += 1;
+        }
+        main(&|captured| {
+            if started > 0 {
+                return queue.push(captured);
+            }
+            work(&captured);
+            true
+        })
+    })
 }
 
 /// Passes on the texts in the rows of one table.
@@ -3486,11 +3513,12 @@ mod tests {
         let make = |n: usize| CapturedRow { ids: vec!["c1".into()], key: None, cells: vec![], bytes: n };
 
         // 1. Worker panic must wake a producer blocked on a full queue instead of hanging.
-        let q = ScanQueue::new(1, 2, 1024);
+        let q = ScanQueue::new(2, 1024);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    let _g = q.worker_guard();
+                let (q, guard) = (&q, q.worker_guard());
+                scope.spawn(move || {
+                    let _g = guard;
                     let _ = q.pop();
                     panic!("simulated worker panic");
                 });
@@ -3508,12 +3536,13 @@ mod tests {
         assert!(panicked.is_err(), "worker panic must propagate out of thread::scope");
 
         // 2. Byte budget: with 32 MiB limit, pushing a second 20 MiB row blocks until popped.
-        let q2 = ScanQueue::new(1, 64, 32 << 20);
+        let q2 = ScanQueue::new(64, 32 << 20);
         let popped = Arc::new(AtomicBool::new(false));
         let popped_w = popped.clone();
         std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let _g = q2.worker_guard();
+            let (q2, guard) = (&q2, q2.worker_guard());
+            scope.spawn(move || {
+                let _g = guard;
                 std::thread::sleep(Duration::from_millis(30));
                 let first = q2.pop().unwrap();
                 popped_w.store(true, Ordering::SeqCst);
@@ -3530,18 +3559,20 @@ mod tests {
         // 3. Two workers + two 20 MiB rows: worker 1 pops row 1 and panics without calling
         // `release` while worker 2 is still alive; producer pushing row 2 must return false
         // immediately instead of hanging on the unreleased byte budget.
-        let q3 = ScanQueue::new(2, 64, 32 << 20);
+        let q3 = ScanQueue::new(64, 32 << 20);
         let first_taken = AtomicBool::new(false);
         let panicked2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    let _g = q3.worker_guard();
+                let (q3, first_taken) = (&q3, &first_taken);
+                let guards = (q3.worker_guard(), q3.worker_guard());
+                scope.spawn(move || {
+                    let _g = guards.0;
                     let _row = q3.pop().unwrap();
                     first_taken.store(true, Ordering::SeqCst);
                     panic!("worker 1 panics before calling release");
                 });
-                scope.spawn(|| {
-                    let _g = q3.worker_guard();
+                scope.spawn(move || {
+                    let _g = guards.1;
                     while !first_taken.load(Ordering::SeqCst) {
                         std::thread::yield_now();
                     }
@@ -3554,6 +3585,84 @@ mod tests {
             });
         }));
         assert!(panicked2.is_err(), "worker 1 panic must propagate out of thread::scope");
+    }
+
+    /// Ends with an answer instead of waiting for ever, also when `main` panics.
+    #[test]
+    fn a_scan_goes_on_when_the_system_refuses_a_thread() {
+        for (refused, panics) in [(None, false), (Some(0), false), (Some(2), false), (None, true), (Some(2), true)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                REFUSED.set(refused);
+                let (queue, seen) = (ScanQueue::new(2, 1024), AtomicUsize::new(0));
+                let row = |bytes| CapturedRow { ids: vec![], key: None, cells: vec![], bytes };
+                let work = |row: &CapturedRow| {
+                    seen.fetch_add(row.bytes, Ordering::Relaxed);
+                };
+                let run = || {
+                    run_scoped_scan(&queue, 4, work, |pass_on| {
+                        assert!((1..=50).all(|bytes| pass_on(row(bytes))));
+                        assert!(!panics);
+                    })
+                };
+                let is_done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_ok();
+                let _ = tx.send((is_done, seen.into_inner()));
+            });
+            let done = rx.recv_timeout(Duration::from_secs(20));
+            assert_eq!(done, Ok((!panics, 50 * 51 / 2)), "{refused:?}, {panics}: the scan hangs or lost a row");
+        }
+    }
+
+    /// Runs itself again in a program where the system refuses every thread.
+    #[test]
+    fn reading_ahead_goes_on_when_the_system_refuses_a_thread() {
+        const FILE: &str = "THREADGREP_TEST_READ_AHEAD";
+        if let Some(file) = std::env::var_os(FILE) {
+            assert!(std::thread::Builder::new().spawn(|| ()).is_err(), "the system gives a thread");
+            read_ahead(Path::new(&file), &Ctx::new(Env::default(), None));
+            println!("went on");
+            return;
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "some pages").unwrap();
+        let own = "db::tests::reading_ahead_goes_on_when_the_system_refuses_a_thread";
+        // With one test at a time, the test runs without a thread of its own.
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([own, "--exact", "--nocapture", "--test-threads=1"])
+            .envs([(FILE, file.path().as_os_str()), ("RUST_MIN_STACK", "1125899906842624".as_ref())])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && said.contains("went on"), "{said}{}", String::from_utf8_lossy(&child.stderr));
+    }
+
+    #[test]
+    fn a_table_without_an_index_hides_the_same_when_the_system_refuses_a_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("create table events(thread_id text, body text)").unwrap();
+        let ids: HashSet<String> = (0..40).map(|n| format!("t-{n}")).collect();
+        for id in &ids {
+            let body = if id.ends_with('7') { "a note on Juniper Bay" } else { "a note" };
+            db.execute("insert into events values(?1, ?2)", [id.as_str(), body]).unwrap();
+        }
+        drop(db);
+        let owners = Owners { main: &[], columns: &["thread_id"], messages: &[], through: &[] };
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        let list = Arc::new(crate::exclude::Exclusions::load(None, Some(rules), &Env::default()).unwrap());
+        for refused in [None, Some(0), Some(2)] {
+            REFUSED.set(refused);
+            let mut ctx = Ctx::new(Env::default(), None).quiet(Some(Arc::clone(&list)));
+            ctx.threads = 4;
+            let attempt = ctx.attempt();
+            in_one_transaction(&path, None, |db, stamp, _| {
+                listen_many_on(db, stamp, "t3code", &path, &owners, &ids, &ctx, &attempt, &|_| 1)
+            })
+            .unwrap();
+            assert_eq!(attempt.surely_hidden().len(), 4, "{refused:?}");
+        }
+        REFUSED.set(None);
     }
 
     #[test]

@@ -103,7 +103,8 @@ impl Adapter for T3Code {
 
     fn state(&self, unit: &Unit, ids: &[&str], ctx: &Ctx) -> Option<(Vec<Conversation>, Vec<Link>)> {
         let ask = |id: &str| Ask { subagents: true, id: Some(id.to_owned()), ..Ask::default() };
-        let read = db::listen_and_read_many(ID, &unit.path, &OWNERS, ids, &ctx.quiet(None), |db, part| {
+        let quiet = ctx.quiet(None);
+        let read = db::listen_and_read_many(ID, &unit.path, &OWNERS, ids, &quiet, |db, part| {
             let mut own = Vec::new();
             for id in ids {
                 let Some(found) = threads_on(db, &ask(id), part)? else { return Ok(None) };
@@ -120,6 +121,7 @@ impl Adapter for T3Code {
             }
             Ok(Some((own, links)))
         });
+        ctx.absorb_fd_flags(&quiet);
         read.ok().flatten()
     }
 
@@ -872,7 +874,9 @@ fn scan_messages<T: Default + Send>(
             while !ctx.expired()
                 && let Some(range) = pieces.get(next.fetch_add(1, Ordering::Relaxed))
             {
-                own.push(read(range)?);
+                let read = read(range);
+                ctx.pass_on_fd_flags();
+                own.push(read?);
             }
             Ok(own)
         };

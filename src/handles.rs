@@ -271,17 +271,54 @@ pub(crate) fn inject_emfile_after(opens: usize, count: usize) {
     INJECT_EMFILE.set((opens, count));
 }
 
+/// A part of a path, how many files with it can still be opened, and how many are refused
+/// after them.
 #[cfg(test)]
-fn take_injected_emfile() -> bool {
+static INJECT_UNDER: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new());
+
+/// Test-only helper: refuses `count` openings under `path` on any thread, after `opens` more
+/// that succeed. Other tests run beside this one, and they have other files.
+#[cfg(test)]
+pub(crate) fn inject_emfile_under(path: &Path, opens: usize, count: usize) {
+    let path = path.display().to_string();
+    let mut all = INJECT_UNDER.lock().unwrap();
+    all.retain(|(under, ..)| *under != path);
+    all.push((path, opens, count));
+}
+
+/// Ends it, and gives what is left of it.
+#[cfg(test)]
+pub(crate) fn injected_under(path: &Path) -> (usize, usize) {
+    let path = path.display().to_string();
+    let mut all = INJECT_UNDER.lock().unwrap();
+    let at = all.iter().position(|(under, ..)| *under == path).unwrap();
+    let (_, opens, count) = all.swap_remove(at);
+    (opens, count)
+}
+
+/// `name` is a path, or the address for SQLite with that path in it.
+#[cfg(test)]
+fn take_injected_emfile(name: &str) -> bool {
     let (opens, count) = INJECT_EMFILE.get();
     INJECT_EMFILE.set(if opens > 0 { (opens - 1, count) } else { (0, count.saturating_sub(1)) });
-    opens == 0 && count > 0
+    if opens == 0 && count > 0 {
+        return true;
+    }
+    let mut all = INJECT_UNDER.lock().unwrap();
+    let Some((_, opens, count)) = all.iter_mut().find(|(under, ..)| name.contains(&**under)) else { return false };
+    if *opens > 0 {
+        *opens -= 1;
+        return false;
+    }
+    let is_refused = *count > 0;
+    *count = count.saturating_sub(1);
+    is_refused
 }
 
 /// The only way to open a file with SQLite. The count goes up first.
 pub fn connect(uri: &str, flags: OpenFlags) -> rusqlite::Result<(Connection, Counted)> {
     #[cfg(test)]
-    if take_injected_emfile() {
+    if take_injected_emfile(uri) {
         mark_fd_exhausted_thread();
         return Err(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
@@ -342,7 +379,7 @@ pub struct Direct {
 /// regular file (following links).
 fn open_regular(path: &Path) -> Result<File> {
     #[cfg(test)]
-    if take_injected_emfile() {
+    if take_injected_emfile(&path.display().to_string()) {
         return Err(Error::from_raw_os_error(Errno::EMFILE as i32));
     }
     let file = OpenOptions::new().read(true).custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits()).open(path)?;

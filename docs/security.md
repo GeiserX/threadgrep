@@ -276,7 +276,7 @@ When it is not known which conversations a folder or a file holds, the answer wa
 
 Some parts of a database, such as its tool calls, are read only for conversations that match the request. If such a part cannot be read, these conversations are left out without a warning. A warning would tell the caller that something hidden matches. Run `threadgrep sources` on the serving computer to see which file it is. Repair the file, or skip it with `exclude_files`.
 
-When only few files may be open, `serve` works with fewer threads. If it still runs out of open files while it checks something, it tries that once more alone. If that fails too, the whole request ends with the error `too many files are open to check safely; ask again`. The error is the same whether or not something is hidden. `ulimit -n` shows the limit of the shell that starts `serve`, and `ulimit -n 1024` raises it.
+When only few files may be open, `serve` works with fewer threads. If it still runs out of open files, it tries that part once more alone, or the whole request when there are restrictions without an exclusion list. If that fails too, the whole request ends with the error `too many files are open to check safely; ask again`. The error is the same whether or not something is hidden. `ulimit -n` shows the limit of the shell that starts `serve`, and `ulimit -n 1024` raises it.
 
 If the T3 Code database cannot be read at the very end of a request with an exclusion list, `--strict`, `--only-login` or `--hide-parents`, for example because another program has locked it, conversations can be missing from the answer without a warning. `show` can then say that there is no such conversation. Nothing hidden is shown.
 

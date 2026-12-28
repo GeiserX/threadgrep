@@ -290,6 +290,9 @@ impl<'a> Gate<'a> {
             gate.has_unknown |= s.adapter.drives_others() && !missed.sources.is_empty();
             if missed.unit {
                 if s.adapter.drives_others() && is_guarded {
+                    if crate::handles::take_fd_exhausted() || ctx.take_fd_real() {
+                        return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+                    }
                     return Err(unknown());
                 }
                 gate.lost.sources.insert(s.adapter.id().to_owned());
@@ -301,6 +304,9 @@ impl<'a> Gate<'a> {
             }
             gate.aliases.push(Aliases::new(led));
             gate.jobs.extend(units.into_iter().map(|u| (i, u)));
+            if ctx.take_fd_real() {
+                gate.quiet.mark_fd_real();
+            }
         }
         if crate::handles::take_fd_exhausted() || gate.quiet.take_fd_real() {
             return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
@@ -341,9 +347,16 @@ impl<'a> Gate<'a> {
             let older = self.older[*source].get(&unit.path).into_iter().flatten();
             for older in older.filter(|_| self.is_guarded) {
                 let files = ways_to(older.file(), &self.aliases[*source]);
-                sources::read(&**adapter, older, &ask, &quiet.one(), &mut |mut c| {
+                let older_ctx = quiet.one();
+                sources::read(&**adapter, older, &ask, &older_ctx, &mut |mut c| {
                     records.push(self.record(number, Some(older), &mut c, &files, true));
                 });
+                let (real, retry) = older_ctx.take_fd_flags();
+                if real {
+                    ctx.mark_fd_real();
+                } else if retry {
+                    ctx.mark_fd_retry();
+                }
             }
             let hit = if solo {
                 crate::handles::take_fd_exhausted() || ctx.take_fd_real()
@@ -846,7 +859,7 @@ impl<'a> Gate<'a> {
                                 }),
                                 None,
                             );
-                            if crate::handles::take_fd_retry() || self.quiet.take_fd_retry() {
+                            if crate::handles::take_fd_retry() {
                                 retry_families.lock().unwrap_or_else(|e| e.into_inner()).insert(*at);
                                 closed[*at].store(true, Ordering::Relaxed);
                             } else if is_clear {
@@ -889,7 +902,7 @@ impl<'a> Gate<'a> {
                         }),
                         None,
                     );
-                    if crate::handles::take_fd_exhausted() || self.quiet.take_fd_real() {
+                    if crate::handles::take_fd_exhausted() {
                         self.quiet.mark_fd_exhausted();
                         closed[at].store(true, Ordering::Relaxed);
                         break;
@@ -928,7 +941,10 @@ impl<'a> Gate<'a> {
                 owners.values().filter(|families| !families.iter().all(is_closed)).count()
             };
             let ids = owners.keys().map(|id| (*id).to_owned()).collect();
-            if self.all[*source].adapter.hear_all(unit, &ids, &ctx, &left) {
+            let is_told = self.all[*source].adapter.hear_all(unit, &ids, &ctx, &left);
+            if ctx.fd_flags().1 {
+                self.quiet.absorb_fd_flags(&ctx);
+            } else if is_told {
                 self.told_jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(job);
                 told.insert(job, ctx);
             }
@@ -1346,6 +1362,7 @@ impl<'a> Gate<'a> {
         if got.0.is_in_doubt() && !cancel.load(Ordering::Relaxed) {
             let (hits, second);
             hits = got.0.hits();
+            let (own, helpers) = (crate::handles::take_fd_flags(), got.0.take_fd_flags());
             drop(got);
             (got, second) = read(None);
             got.0.add_hits(hits);
@@ -1353,9 +1370,22 @@ impl<'a> Gate<'a> {
             // files can tell now whether it knew the words by then.
             if !lines::is_unchanged(&first, &second) {
                 cancel.store(true, Ordering::Relaxed);
+                // A file that the system refused looks like one that was not there, so this
+                // is checked once more alone.
+                if own.0 || helpers.0 {
+                    crate::handles::mark_fd_exhausted_thread();
+                } else if own.1 || helpers.1 {
+                    crate::handles::mark_cantopen_thread();
+                }
             }
         }
         let (ctx, found, links_out) = got;
+        let (ctx_real, ctx_retry) = ctx.take_fd_flags();
+        if ctx_real {
+            crate::handles::mark_fd_exhausted_thread();
+        } else if ctx_retry {
+            crate::handles::mark_cantopen_thread();
+        }
         if let Some(out) = fresh_links {
             out.extend(links_out);
         }
@@ -1895,6 +1925,15 @@ mod tests {
                 }
             })
         };
+        // The system opens the small file only later. To the comparison, it was not there.
+        let refused: Act = Box::new(|step, path, ctx| {
+            if step % 2 == 1 {
+                crate::handles::inject_emfile(if step == 1 { 2 } else { 0 });
+                let small = lines::open(&path.with_file_name("small.txt"), ctx.guard());
+                assert_eq!(small.is_err(), step == 1);
+                crate::handles::inject_emfile(0);
+            }
+        });
         // Like a database, which nobody compares: only the first reading hears the text.
         let once: Act = Box::new({
             let deep = deep.clone();
@@ -1926,6 +1965,8 @@ mod tests {
             ("another folder for a while", elsewhere.clone(), &known, swap, 0, 2),
             ("a small file stays", elsewhere.clone(), &known, small(None), 20, 2),
             ("a small file changes", elsewhere.clone(), &known, small(Some("silk")), 0, 2),
+            // It is checked again from the start, with two more readings.
+            ("a small file is refused once", elsewhere.clone(), &known, refused, 20, 4),
             ("a text that is heard once", elsewhere, &known, once, 0, 2),
         ];
         std::thread::scope(|s| {
@@ -2510,5 +2551,74 @@ mod tests {
         assert!(!gate.told_jobs.lock().unwrap().is_empty(), "hear_all should have run and recorded told_jobs");
         assert!(gate.family_needs_fresh(f1), "every family with a told job must require check_family_fresh");
         assert!(gate.family_needs_fresh(f2), "every family with a told job must require check_family_fresh");
+    }
+
+    /// A refused open inside `Gate::told()` (batched `hear_all` worker thread) must
+    /// never be lost: `Gate::check` must retry all affected families alone and return
+    /// both visible families (or `was_fd_exhausted`), never silently dropping them.
+    #[test]
+    fn told_refusal_in_helper_retries_all_families_without_silent_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let open = home.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        let rules = home.join("exclude.toml");
+        std::fs::write(&rules, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+
+        let db_path = home.join(".t3/userdata/statev2.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "create table projection_projects (project_id text primary key, workspace_root text);
+                 create table orchestration_v2_projection_threads (thread_id text primary key, project_id text, title text, archived_at text, deleted_at text, payload_json text);
+                 create table orchestration_v2_projection_messages (message_id text primary key, thread_id text, role text, created_at text, payload_json text);
+                 create table orchestration_v2_projection_provider_threads (thread_id text, driver text, payload_json text);
+                 create table notes (thread_id text, body text);",
+            )
+            .unwrap();
+            db.execute("insert into projection_projects values ('p1', ?1)", [open.display().to_string()]).unwrap();
+            for tid in ["t-1", "t-2"] {
+                db.execute(
+                    "insert into orchestration_v2_projection_threads values (?1, 'p1', 'Clean', null, null, '{}')",
+                    [tid],
+                )
+                .unwrap();
+                db.execute(
+                    "insert into orchestration_v2_projection_messages values (?1, ?2, 'user', '2030-01-02T10:00:00Z', '{\"text\":\"lantern\"}')",
+                    [format!("m-{tid}"), tid.to_owned()],
+                )
+                .unwrap();
+                db.execute("insert into notes values (?1, 'wool')", [tid]).unwrap();
+            }
+        }
+        let mut settings = Settings::default();
+        settings.search.threads = 2;
+        settings.serve.only_under = vec![open.display().to_string()];
+        settings.serve.exclude_file = rules.display().to_string();
+        settings.serve.sources = vec!["t3code".into()];
+        settings.serve.totals = false;
+
+        let env = Env { home, ..Env::default() };
+        let policy = Policy::new(&settings.serve, &env).unwrap();
+        let ctx = Ctx::new(env, None);
+        let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+        let mut gate = Gate::new(&engine, Some("t3code")).unwrap();
+        gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+
+        let f1 = gate.family("t3code:t-1").unwrap();
+        let f2 = gate.family("t3code:t-2").unwrap();
+        // Skip the main-thread `uses_wal` open in `told()` (`listen_to_many`), then refuse
+        // the worker thread's open so only the worker's `ctx` receives the refusal mark.
+        crate::db::read(&db_path, None, |_| Ok(())).unwrap();
+        crate::handles::drain_waiting();
+        crate::handles::inject_emfile_under(&db_path, 1, 2);
+        let checked = gate.check(&[f1, f2], || 0, |_, _, _, n| *n += 1);
+        assert_eq!(crate::handles::injected_under(&db_path), (0, 0), "the control: they were refused");
+        assert!(
+            checked[0].is_some() && checked[1].is_some() && !gate.was_fd_exhausted(),
+            "refusal inside told() must retry and keep both families, got checked={checked:?}, fd_exhausted={}",
+            gate.was_fd_exhausted()
+        );
     }
 }

@@ -436,7 +436,9 @@ impl Engine<'_> {
         #[cfg(test)]
         another_program_writes();
         let mut late = Late::default();
-        late.is_known = self.look_again(names, &mut late).is_some();
+        let quiet = self.ctx.quiet(None);
+        late.is_known = self.look_again(&quiet, names, &mut late).is_some();
+        self.ctx.absorb_fd_flags(&quiet);
         // Past the time limit, the answer says that it is incomplete.
         // When the first reading failed, each answer says so: whether this one fails depends on
         // what was found.
@@ -446,16 +448,17 @@ impl Engine<'_> {
         late
     }
 
-    fn look_again(&self, names: &HashSet<String>, late: &mut Late) -> Option<()> {
-        let quiet = self.ctx.quiet(None);
+    fn look_again(&self, quiet: &Ctx, names: &HashSet<String>, late: &mut Late) -> Option<()> {
         let mut all = sources::configured(self.settings, &self.ctx.env);
         all.retain(|s| s.enabled && s.adapter.drives_others());
         late.driven = all.iter().flat_map(|s| s.adapter.can_run()).map(|id| (*id).to_owned()).collect();
         late.drivers = all.iter().map(|s| s.adapter.id().to_owned()).collect();
         for s in &all {
-            for unit in s.units(&quiet, &mut HashSet::new()) {
+            for unit in s.units(quiet, &mut HashSet::new()) {
                 let part = quiet.one();
-                let linked = s.adapter.linked(&unit, &part)?;
+                let linked = s.adapter.linked(&unit, &part);
+                quiet.absorb_fd_flags(&part);
+                let linked = linked?;
                 late.lost.add(part.lost());
                 let outer = linked.iter().filter(|[inner, _]| names.contains(inner)).map(|[_, outer]| outer);
                 // Also without any conversation, or a warning would tell that one was found.
@@ -466,7 +469,7 @@ impl Engine<'_> {
                     .chain([""])
                     .collect();
                 let ids: Vec<&str> = ids.into_iter().collect();
-                let (own, links) = s.adapter.state(&unit, &ids, &quiet)?;
+                let (own, links) = s.adapter.state(&unit, &ids, quiet)?;
                 late.own.extend(own.into_iter().map(|c| ((c.key(), unit.path.clone()), c)));
                 for mut link in links.into_iter().filter(|l| !l.deleted) {
                     link.not_typed = sources::all_not_typed(late.links.get(&link.inner).into_iter().chain([&link]));
@@ -475,7 +478,7 @@ impl Engine<'_> {
             }
         }
         // Half an answer can miss a change.
-        (!quiet.expired() && !has_lost_database(&quiet, &all)).then_some(())
+        (!quiet.expired() && !has_lost_database(quiet, &all)).then_some(())
     }
 
     fn allowed(&self, mut links: HashMap<String, Link>) -> HashMap<String, Link> {
@@ -511,6 +514,7 @@ impl Engine<'_> {
             }
         }
         is_known &= !has_lost_database(&quiet, &all);
+        self.ctx.absorb_fd_flags(&quiet);
         Links { all: out, is_known, lost }
     }
 
@@ -555,8 +559,53 @@ impl Engine<'_> {
         if self.policy.is_guarded() {
             return self.search_checked(request, matcher);
         }
+        self.with_all_files(|engine| engine.search_unchecked(request, matcher, &all))
+    }
+
+    /// Runs a request that no gate checks. With restrictions, the answer cannot name what is
+    /// missing in it. So when the system refuses to open a file, all of it runs once more with
+    /// one thread, and when that fails too, the request does.
+    fn with_all_files<T>(&self, run: impl Fn(&Engine) -> Result<T, Failure>) -> Result<T, Failure> {
+        use crate::handles::{TOO_MANY_OPEN_FILES, clear_fd_exhausted, drain_waiting, take_fd_flags};
+        if !self.policy.is_restricted() || self.policy.is_guarded() {
+            return run(self);
+        }
+        let flags = |ctx: &Ctx| {
+            let (own, helpers) = (take_fd_flags(), ctx.take_fd_flags());
+            (own.0 || helpers.0, own.1 || helpers.1)
+        };
+        let before = self.ctx.copy_warnings();
+        clear_fd_exhausted();
+        flags(self.ctx);
+        let answer = run(self);
+        let (is_refused, is_doubtful) = flags(self.ctx);
+        // The survey of `show` ends with this error itself.
+        if !is_doubtful && !answer.as_ref().is_err_and(|e| e.message == TOO_MANY_OPEN_FILES) {
+            return answer;
+        }
+        let too_many = || Err(Failure::new(Code::Broken, TOO_MANY_OPEN_FILES));
+        if self.ctx.expired() {
+            return if is_refused { too_many() } else { answer };
+        }
+        drain_waiting();
+        self.ctx.reset_warnings(before);
+        let mut settings = self.settings.clone();
+        settings.search.threads = 1;
+        let mut ctx = self.ctx.one();
+        ctx.threads = 1;
+        let answer = run(&Engine { settings: &settings, policy: self.policy, ctx: &ctx });
+        // Without the time to finish, that is no whole answer either.
+        if flags(&ctx).0 || is_refused && ctx.expired() { too_many() } else { answer }
+    }
+
+    fn search_unchecked(
+        &self,
+        request: &SearchRequest,
+        matcher: &Matcher,
+        all: &[Configured],
+    ) -> Result<SearchAnswer, Failure> {
         let archived = request.archived;
-        let mut jobs = self.jobs(&all, &request.sources, archived, &request.archives);
+        let mut jobs = self.jobs(all, &request.sources, archived, &request.archives);
         let absent: Vec<Warning> = request
             .sources
             .iter()
@@ -597,7 +646,7 @@ impl Engine<'_> {
             });
         }
         let hidden = self.policy.hidden(request.hidden);
-        let filter = Filter { lost: Some(&early.lost), ..self.filter(request, links, &all, false) };
+        let filter = Filter { lost: Some(&early.lost), ..self.filter(request, links, all, false) };
         let ask = Ask { hidden, subagents: request.subagents, since, ..Ask::default() };
 
         let kept = std::sync::Arc::new(AtomicUsize::new(0));
@@ -616,6 +665,7 @@ impl Engine<'_> {
                             filter.take(*source, unit, c, Left::All, matcher, &mut part);
                         });
                     }
+                    self.ctx.pass_on_fd_flags();
                     parts.lock().unwrap_or_else(|e| e.into_inner()).push(part);
                 });
             }
@@ -1063,6 +1113,10 @@ impl Engine<'_> {
     }
 
     pub fn show(&self, request: &ShowRequest) -> Result<ShowAnswer, Failure> {
+        self.with_all_files(|engine| engine.show_once(request))
+    }
+
+    fn show_once(&self, request: &ShowRequest) -> Result<ShowAnswer, Failure> {
         // An id can contain an @ or end like a mark, so each reading is tried.
         let whole = request.reference.as_str();
         let split = whole.rsplit_once('@').map(|(name, message)| (name, Some(message)));
@@ -1096,6 +1150,9 @@ impl Engine<'_> {
         }
         // The same for each name, or the answer would tell that this one is there.
         if !self.can_look_again(gate.as_ref()) {
+            if gate.is_some_and(|g| g.was_fd_exhausted()) {
+                return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+            }
             return Err(unchecked());
         }
         Err(first.unwrap_or_else(|| Failure::new(Code::NotFound, "no such conversation here")))
@@ -3378,8 +3435,8 @@ mod tests {
         for (reading, want) in without.iter().enumerate() {
             assert_eq!(get(&index, &list, reading).as_ref(), Some(want), "a poor index, before reading {reading}");
         }
-        // Without a list there is no last check, and nothing is written.
-        assert!(get(&index, "", 0).is_none());
+        // Without a list there is no last check: only T3 Code is read before the text and after it.
+        assert!(get(&index, "", 1).is_some() && get(&index, "", 2).is_none());
         let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
         let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
         let open = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
@@ -3862,6 +3919,139 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The last look for a name that is not there: the system refuses to open a file, and that
+    /// is not data that cannot be read.
+    #[test]
+    fn a_refused_file_is_not_a_damaged_one_when_nothing_has_the_name() {
+        let ask = json!({"version": 1, "show": {"ref": "claude:nothing"}});
+        for (count, want) in [(1, "not_found"), (100, crate::handles::TOO_MANY_OPEN_FILES)] {
+            let home = tempfile::tempdir().unwrap();
+            let _db = t3(home.path(), ".t3", &[["root", "wool"]]);
+            claude(home.path(), SESSION, "a lantern");
+            let got = answer(home.path(), ask.clone(), move || {
+                crate::db::clear_last_conn();
+                crate::handles::drain_waiting();
+                crate::handles::inject_emfile(count);
+            });
+            crate::handles::inject_emfile(0);
+            let got = serde_json::to_string(&got).unwrap();
+            assert!(got.contains(want), "{count} refused: {got}");
+        }
+    }
+
+    /// Without a list, no gate checks the answer, and the last look at T3 Code decides. The
+    /// system refuses each opening in turn, on any thread, and with a list too. That is never told as something that is damaged or
+    /// not there, and nothing is left out without a word.
+    #[test]
+    fn a_refused_file_gives_the_whole_answer_or_the_error_also_without_a_list() {
+        use crate::handles::{TOO_MANY_OPEN_FILES, drain_waiting, inject_emfile_under, injected_under};
+        type Rule = fn(&mut crate::config::Serve);
+        let rules: [(&str, Rule); 5] = [
+            ("a list", |s| s.exclude_file = "~/exclude.toml".into()),
+            ("a folder", |s| s.only_under = vec!["/".into()]),
+            ("no archive", |s| s.archive = false),
+            ("no subagents", |s| s.subagents = false),
+            ("no hidden texts", |s| s.hidden = false),
+        ];
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let db = t3(home, ".t3", &[["root", "a lantern of the thread"], ["next", "wool"], ["last", "wool"]]);
+        // A list hears this too, and without an index all of the table is read.
+        db.execute_batch("create table notes(thread_id text, body text); insert into notes values('root', 'wool');")
+            .unwrap();
+        std::fs::write(home.join("exclude.toml"), "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+        claude(home, SESSION, "a lantern of the session");
+        claude(home, &SESSION.replace("001", "009"), "a lantern alone");
+        let show = |name: &str| json!({"version": 1, "show": {"ref": name}});
+        let asks = [
+            json!({"version": 1, "search": {"queries": ["lantern"], "limit": 10}}),
+            show("t3code:root"),
+            show(&format!("claude:{SESSION}")),
+        ];
+        let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+        let mut wrong = Vec::new();
+        let cases = rules.iter().flat_map(|rule| asks.iter().map(move |ask| (rule, ask)));
+        for (((name, set), ask), threads) in cases.flat_map(|case| [1, 4].map(|threads| (case, threads))) {
+            let rule = format!("{name}, {threads} threads");
+            let mut settings = Settings::default();
+            settings.search.threads = threads;
+            settings.serve.hidden = true;
+            set(&mut settings.serve);
+            let answer = |opens: usize, count: usize| {
+                crate::db::clear_last_conn();
+                drain_waiting();
+                inject_emfile_under(home, opens, count);
+                let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+                let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+                (answer, injected_under(home))
+            };
+            let want = answer(0, 0).0;
+            assert!(want.error.is_none(), "the control: {rule}, {ask}: {want:?}");
+            let want = serde_json::to_string(&want).unwrap();
+            for (count, is_transient) in [(1, true), (3, false), (10_000, false)] {
+                let mut errors = 0;
+                for opens in 0.. {
+                    let (got, left) = answer(opens, count);
+                    if left.0 > 0 || left == (0, count) {
+                        assert!(opens > 1, "the control: {rule}, {ask}: some files were refused");
+                        break;
+                    }
+                    let is_told = got.error.as_ref().is_some_and(|e| e.message == TOO_MANY_OPEN_FILES);
+                    errors += usize::from(is_told);
+                    let got = serde_json::to_string(&got).unwrap();
+                    // With a list, the first look at the stores ends the request at once.
+                    if got != want && (!is_told || is_transient && *name != "a list") {
+                        wrong.push(format!("{rule}, {ask}: {count} refused after {opens}: {got}"));
+                    }
+                }
+                assert!(errors > 0 || count < 10_000, "the control: {rule}, {ask}: some requests fail");
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    }
+
+    /// The same for a transcript that another thread reads.
+    #[test]
+    fn a_transcript_that_the_system_refuses_is_read_again_also_without_a_list() {
+        use crate::handles::{TOO_MANY_OPEN_FILES, inject_emfile};
+        use crate::index::tests::{before, is_waiting};
+        let home = tempfile::tempdir().unwrap();
+        let home = &*home.path().canonicalize().unwrap();
+        claude(home, SESSION, "a lantern of the session");
+        claude(home, &SESSION.replace("001", "009"), "a lantern alone");
+        let path = home.join(".claude/projects/p").join(SESSION).with_extension("jsonl");
+        let mut settings = Settings::default();
+        settings.search.threads = 2;
+        settings.serve.only_under = vec!["/".into()];
+        // With the index, a test can act before a file is opened.
+        settings.serve.index = home.join("index").display().to_string();
+        let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+        let answer = |settings: &Settings| {
+            let ask = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 10}}).to_string();
+            let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+            crate::serve::answer(ask.as_bytes(), settings, &options, env)
+        };
+        let want = answer(&settings);
+        assert_eq!(want.search.as_ref().unwrap().conversations.len(), 2, "the control: {want:?}");
+        before("state", &path, || inject_emfile(100));
+        let text = |answer| serde_json::to_string::<crate::protocol::Response>(&answer).unwrap();
+        assert_eq!(text(answer(&settings)), text(want));
+        assert!(!is_waiting(&path), "the control: it was refused");
+        before("state", &path, || inject_emfile(100));
+        before("state", &path, || inject_emfile(100));
+        let got = answer(&settings);
+        assert!(!is_waiting(&path), "the control: it was refused twice");
+        assert_eq!(got.error.map(|e| e.message).as_deref(), Some(TOO_MANY_OPEN_FILES));
+        // The second try has only the time that is left of the request.
+        settings.serve.max_seconds = 2;
+        let start = std::time::Instant::now();
+        before("state", &path, || inject_emfile(100));
+        before("state", &path, || std::thread::sleep(Duration::from_millis(2100)));
+        let got = answer(&settings);
+        assert!(!is_waiting(&path) && start.elapsed() < Duration::from_secs(20), "the control: it was read twice");
+        assert_eq!(got.error.map(|e| e.message).as_deref(), Some(TOO_MANY_OPEN_FILES), "{:?}", got.search);
     }
 
     /// A WAL database whose folder is read-only (no `-shm` can be created) fails with

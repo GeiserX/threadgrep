@@ -555,10 +555,11 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
 fn id_of(adapter: &dyn Adapter, unit: &Unit, ctx: &Ctx) -> Option<String> {
     adapter.id_in_name(unit).or_else(|| {
         // Whoever reads it later reports what is wrong with it.
-        let (mut ctx, mut id) = (ctx.survey(), None);
+        let (mut sub, mut id) = (ctx.survey(), None);
         // A damaged pack still tells whose it is.
-        ctx.is_ruled = true;
-        read(adapter, unit, &Ask { subagents: true, only_id: true, ..Ask::default() }, &ctx, &mut |c| id = Some(c.id));
+        sub.is_ruled = true;
+        read(adapter, unit, &Ask { subagents: true, only_id: true, ..Ask::default() }, &sub, &mut |c| id = Some(c.id));
+        ctx.absorb_fd_flags(&sub);
         id
     })
 }
@@ -754,7 +755,7 @@ impl Configured {
                     Err(e) => {
                         if crate::handles::is_fd_exhausted_io(&e) {
                             crate::handles::mark_fd_exhausted_thread();
-                            ctx.mark_fd_retry();
+                            ctx.mark_fd_real();
                         }
                         ctx.warn(self.adapter.id(), format!("a folder cannot be read: {}", e.kind()), Some(folder));
                     }
@@ -954,7 +955,7 @@ impl Configured {
                 Err(e) => {
                     if crate::handles::is_fd_exhausted_io(&e) {
                         crate::handles::mark_fd_exhausted_thread();
-                        ctx.mark_fd_retry();
+                        ctx.mark_fd_real();
                     }
                     self.missed_folder(&below, &folder, &format!("a folder cannot be read: {}", e.kind()), ctx);
                     continue;
@@ -1125,7 +1126,7 @@ pub fn names_in(source: &str, folder: &Path, ctx: &Ctx) -> Vec<String> {
         Err(e) => {
             if crate::handles::is_fd_exhausted_io(&e) {
                 crate::handles::mark_fd_exhausted_thread();
-                ctx.mark_fd_retry();
+                ctx.mark_fd_real();
             }
             if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
                 ctx.warn(source, format!("a folder cannot be read: {}", e.kind()), Some(folder));
