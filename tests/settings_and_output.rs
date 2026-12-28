@@ -577,6 +577,42 @@ fn a_saved_search_can_name_this_computer() {
     assert!(run.out.contains("claude:s1"), "{}", run.out);
 }
 
+/// Results call a computer without a name like this. Another one can really have that name.
+#[test]
+fn a_host_called_like_this_computer_is_asked() {
+    let (here, there) = (Home::new(), Home::new());
+    here.claude("near", "/work/shop", &["lantern"]);
+    there.claude("far", "/work/shop", &["lantern"]);
+    let ssh = here.write(
+        "fake-ssh.sh",
+        format!(
+            "#!/bin/sh\nexec '{}' serve --home '{}'\n",
+            env!("CARGO_BIN_EXE_threadgrep"),
+            there.dir.path().display()
+        ),
+    );
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config =
+        format!("[ssh]\nprogram = \"{}\"\n[[hosts]]\nname = \"this computer\"\nssh = \"far\"\n", ssh.display());
+    here.config(&config);
+    let refs = |args: &[&str]| -> Vec<String> {
+        let found = here.json(args);
+        let all = found["conversations"].as_array().unwrap_or_else(|| panic!("{found:#}"));
+        let mut refs: Vec<String> = all.iter().map(|c| c["ref"].as_str().unwrap().to_owned()).collect();
+        refs.sort();
+        refs
+    };
+    assert_eq!(refs(&["lantern"]), ["claude:far", "claude:near"]);
+    assert_eq!(refs(&["--host", "this computer", "lantern"]), ["claude:far"]);
+    assert_eq!(refs(&["--local", "lantern"]), ["claude:near"]);
+    assert_eq!(here.run(&["show", "--host", "this computer", "claude:far"]).code, 0);
+    assert_eq!(here.run(&["show", "claude:near"]).code, 0);
+
+    // With that name in the config, the entry is the one of this computer.
+    here.config(&format!("name = \"this computer\"\n{config}"));
+    assert_eq!(refs(&["lantern"]), ["claude:near"]);
+}
+
 #[test]
 fn the_copy_that_date_sort_keeps_does_not_depend_on_the_limit() {
     let local = Home::new();

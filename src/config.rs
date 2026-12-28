@@ -141,7 +141,26 @@ fn suggest(id: &str, choices: &[&str]) -> String {
     suggest_kind("source", id, choices)
 }
 
+/// What results call this computer when `name` is empty.
+const UNNAMED: &str = "this computer";
+
 impl Settings {
+    /// The name of this computer in results. Another one can have the same name, so
+    /// [`Self::is_here`] decides where to look.
+    pub fn shown_name(&self) -> &str {
+        if self.name.is_empty() { UNNAMED } else { &self.name }
+    }
+
+    /// Whether this name of a computer means this one. A `[[hosts]]` entry that is called
+    /// like a computer without a name is still another computer.
+    pub fn is_here(&self, name: &str) -> bool {
+        if self.name.is_empty() {
+            name == UNNAMED && !self.hosts.iter().any(|h| h.name == name)
+        } else {
+            name == self.name
+        }
+    }
+
     fn sources(&self) -> Vec<&str> {
         crate::sources::ids().into_iter().chain(self.custom.keys().map(String::as_str)).collect()
     }
@@ -1786,17 +1805,17 @@ impl Loaded {
     /// Resolves the complete execution plan for a search: destinations, one
     /// [`SearchRequest`] for every computer, and global result ordering.
     pub fn plan_search(&self, queries: &[String], env: &Env) -> Result<SearchPlan, String> {
-        let local_name = if self.settings.name.is_empty() { "this computer" } else { &self.settings.name };
         let (here, remotes): (bool, Vec<Host>) = match &self.destination {
             Destination::LocalOnly => (true, vec![]),
             Destination::All => {
-                (true, self.settings.hosts.iter().filter(|h| h.enabled && h.name != local_name).cloned().collect())
+                let others = self.settings.hosts.iter().filter(|h| h.enabled && !self.settings.is_here(&h.name));
+                (true, others.cloned().collect())
             }
             Destination::Hosts(names) => {
                 let mut hosts = Vec::new();
                 let mut here = false;
                 for name in names {
-                    if name == local_name {
+                    if self.settings.is_here(name) {
                         here = true;
                     } else {
                         let host = self.settings.hosts.iter().find(|h| h.name == *name);
@@ -1821,7 +1840,13 @@ impl Loaded {
         let global_sort = self.settings.output.sort;
         let global_limit = self.settings.search.limit;
         let request = build_target_request(queries, &self.settings, global_sort, env);
-        Ok(SearchPlan { global_sort, global_limit, request, local_name: here.then(|| local_name.to_owned()), remotes })
+        Ok(SearchPlan {
+            global_sort,
+            global_limit,
+            request,
+            local_name: here.then(|| self.settings.shown_name().to_owned()),
+            remotes,
+        })
     }
 
     /// Values that have the right type and still make no sense.
@@ -1968,9 +1993,8 @@ impl Loaded {
                 bad(&format!("{key}.days"), format!("{days} is out of range. Use 0 to 100000"));
             }
             if let Some(hosts) = &saved.hosts {
-                let local_name = if s.name.is_empty() { "this computer" } else { s.name.as_str() };
                 for h in hosts {
-                    if h != local_name && !s.hosts.iter().any(|x| x.name == *h) {
+                    if !s.is_here(h) && !s.hosts.iter().any(|x| x.name == *h) {
                         bad(&format!("{key}.hosts"), format!("there is no host named \"{h}\" in [[hosts]]"));
                     }
                 }

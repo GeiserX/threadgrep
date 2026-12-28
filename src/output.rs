@@ -518,7 +518,7 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
         out.push_str(&coverage(&r.hosts, &paint));
         for h in &r.hosts {
             if h.code == Some(Code::NothingToSearch) {
-                let place = if h.host == settings.name { "here".to_owned() } else { format!("on {}", h.host) };
+                let place = if settings.is_here(&h.host) { "here".to_owned() } else { format!("on {}", h.host) };
                 let _ = writeln!(out, "Run `threadgrep sources` {place} to check the data folders.");
             }
         }
@@ -698,7 +698,7 @@ pub fn survey(s: &Survey, settings: &Settings) -> String {
         let _ = writeln!(out, "{}", paint.warn(&format!("CANNOT READ: {name}: {} {why}", clean_line(path))));
     }
     for w in &s.warnings {
-        let _ = writeln!(out, "{}", paint.warn(&warning(&settings.name, w)));
+        let _ = writeln!(out, "{}", paint.warn(&warning(settings.shown_name(), w)));
     }
     for note in &s.notes {
         let _ = writeln!(out, "\nNOTE: {}", clean_line(note));

@@ -480,13 +480,7 @@ fn flags(global: &Global) -> Result<Flags, String> {
 fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
     let mut flags = flags(&cli.global)?;
     let path = cli.global.config.as_deref();
-    let load = |flags: Flags| {
-        let mut loaded = config::load(&env, path, &flags.0, true)?;
-        if loaded.settings.name.is_empty() {
-            loaded.settings.name = "this computer".into();
-        }
-        Ok::<Loaded, String>(loaded)
-    };
+    let load = |flags: Flags| config::load(&env, path, &flags.0, true);
     match cli.command {
         Command::Search(mut a) => {
             flags.on(a.local, "search.local", true, "--local");
@@ -507,10 +501,7 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             flags.on(a.include_hidden, "search.hidden", true, "--include-hidden");
             flags.on(a.include_current, "search.current", true, "--include-current");
             flags.word(a.limit.map(|n| n as i64), "search.limit", "--limit");
-            let mut loaded = config::load_with_saved(&env, path, a.saved.as_deref(), &a.host, &flags.0, true)?;
-            if loaded.settings.name.is_empty() {
-                loaded.settings.name = "this computer".into();
-            }
+            let loaded = config::load_with_saved(&env, path, a.saved.as_deref(), &a.host, &flags.0, true)?;
             if let Some(saved_name) = a.saved.as_deref()
                 && let Some(saved) = loaded.settings.searches.get(saved_name)
                 && a.queries.is_empty()
@@ -907,7 +898,7 @@ fn places<'a>(settings: &'a Settings, asked: &[String], local: bool) -> Result<(
         let mut hosts = Vec::new();
         let mut here = false;
         for name in asked {
-            if *name == settings.name {
+            if settings.is_here(name) {
                 here = true;
             } else {
                 let host = settings.hosts.iter().find(|h| h.name == *name);
@@ -924,7 +915,7 @@ fn places<'a>(settings: &'a Settings, asked: &[String], local: bool) -> Result<(
         return Ok((here, hosts));
     }
     // One config file can serve all computers: each skips its own entry.
-    let others = settings.hosts.iter().filter(|h| h.enabled && h.name != settings.name);
+    let others = settings.hosts.iter().filter(|h| h.enabled && !settings.is_here(&h.name));
     Ok((true, if local { vec![] } else { others.collect() }))
 }
 
@@ -960,7 +951,7 @@ fn search(a: &SearchArgs, loaded: &Loaded, env: &Env, config: Option<&str>) -> R
     let mut reports = Vec::new();
     let mut all: Vec<Placed> = Vec::new();
     let mut hit_pool = false;
-    let local_name = plan.local_name.as_deref().unwrap_or(settings.name.as_str());
+    let local_name = plan.local_name.as_deref().unwrap_or(settings.shown_name());
     let answers = own.into_iter().map(|r| (local_name, false, r)).chain(
         plan.remotes
             .iter()
@@ -1031,7 +1022,7 @@ fn recent(loaded: &Loaded, env: &Env, config: Option<&str>) -> Result<(u8, Strin
         return Err(format!("--source: {}", settings.suggest_source(bad)));
     }
     let plan = loaded.plan_search(&[], env)?;
-    let local_name = if settings.name.is_empty() { "this computer" } else { settings.name.as_str() };
+    let local_name = settings.shown_name();
     let ctx = context(settings, env);
     let answer = Engine { settings, policy: &Policy::default(), ctx: &ctx }.recent(&plan.request, plan.global_sort);
     let mut found = Vec::new();
@@ -1220,7 +1211,7 @@ fn fetch_show(
             {
                 answer = engine.show(&make_req(full));
             }
-            Ok((settings.name.clone(), false, answer))
+            Ok((settings.shown_name().to_owned(), false, answer))
         }
     }
 }
@@ -1359,7 +1350,7 @@ fn survey(settings: &Settings, env: &Env) -> (u8, String) {
         sources: found,
         unreadable,
         warnings: ctx.warnings(),
-        hosts: settings.hosts.iter().filter(|h| h.name != settings.name).map(|h| h.name.clone()).collect(),
+        hosts: settings.hosts.iter().filter(|h| !settings.is_here(&h.name)).map(|h| h.name.clone()).collect(),
         notes,
     };
     (code, output::survey(&survey, settings))
