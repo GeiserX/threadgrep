@@ -101,6 +101,18 @@ pub enum Place {
     Archive,
 }
 
+/// What a tool that drives others says about some conversations.
+#[derive(Default)]
+pub struct State {
+    /// What its damaged records can be about.
+    pub lost: Lost,
+    /// Each conversation of another tool that has a link, whether somebody asked for it or not.
+    pub linked: Vec<String>,
+    /// The records without a text, and the links from them. `None` when something could not be
+    /// read. The rest is then what was found before that.
+    pub found: Option<(Vec<Conversation>, Vec<Link>)>,
+}
+
 /// One tool drives another. The other tool's own record is then the same
 /// conversation.
 #[derive(Clone, Debug)]
@@ -202,14 +214,9 @@ pub trait Adapter: Send + Sync {
     /// The records of these conversations (`source:id`) and of those that run them, without a
     /// text, the links from them, and what every damaged record can be about. All is from one
     /// moment. It loses nothing else that belongs to them: damage there would show in the answer
-    /// that one of them matched. `None` when something could not be read.
-    fn state(
-        &self,
-        _unit: &Unit,
-        _names: &HashSet<String>,
-        _ctx: &Ctx,
-    ) -> Option<(Vec<Conversation>, Vec<Link>, Lost)> {
-        None
+    /// that one of them matched. What was found is kept, also when a later step fails.
+    fn state(&self, _unit: &Unit, _names: &HashSet<String>, _ctx: &Ctx) -> State {
+        State::default()
     }
 
     /// The places of damaged records that a rule needs, without their content. Only for the

@@ -2,8 +2,8 @@
 //! Format: `apps/server/src/persistence/Migrations/055_OrchestrationV2.ts` and
 //! later migrations in <https://github.com/pingdotgg/t3code>.
 
-use super::{Adapter, Ask, Link, Unit};
-use crate::context::{Ctx, Env, Lost};
+use super::{Adapter, Ask, Link, State, Unit};
+use crate::context::{Ctx, Env};
 use crate::db;
 use crate::json;
 use crate::model::{Conversation, Message, Role};
@@ -101,13 +101,19 @@ impl Adapter for T3Code {
         &["claude", "codex", "gemini", "opencode"]
     }
 
-    fn state(&self, unit: &Unit, names: &HashSet<String>, ctx: &Ctx) -> Option<(Vec<Conversation>, Vec<Link>, Lost)> {
+    fn state(&self, unit: &Unit, names: &HashSet<String>, ctx: &Ctx) -> State {
+        let mut state = State::default();
         let ask = |id: &str| Ask { subagents: true, id: Some(id.to_owned()), ..Ask::default() };
         let quiet = ctx.quiet(None);
         // Without a list it hears nothing, so it needs no ids.
         let read = db::listen_and_read_many(ID, &unit.path, &OWNERS, &[], &quiet, |db, part| {
             let all = part.one();
-            let linked = linked_on(db, &all)?;
+            let mut linked = Vec::new();
+            let is_read = linked_on(db, &all, &mut linked);
+            // Kept also when a later step fails.
+            state.lost.add(all.lost());
+            state.linked.extend(linked.iter().map(|[inner, _]| inner.clone()));
+            is_read?;
             #[cfg(test)]
             crate::engine::the_second_reading_begins();
             let outer = linked.iter().filter(|[inner, _]| names.contains(inner)).map(|[_, outer]| outer);
@@ -118,20 +124,28 @@ impl Adapter for T3Code {
             for id in &ids {
                 let Some(found) = threads_on(db, &ask(id), part)? else { return Ok(None) };
                 own.extend(found);
+                #[cfg(test)]
+                crate::engine::a_step_ends()?;
             }
             let mut links = links_on(db, &ids, &HashMap::new(), part)?;
             // Like `links`: the turns count only where the thread runs a conversation.
             let runs = links.iter().filter(|l| !l.subagent && !l.deleted).filter_map(|l| l.outer.split_once(':'));
             let runs: Vec<String> = runs.map(|(_, id)| id.to_owned()).collect::<BTreeSet<_>>().into_iter().collect();
             let runs: Vec<&str> = runs.iter().map(String::as_str).collect();
+            #[cfg(test)]
+            crate::engine::a_step_ends()?;
             let (_, not_typed) = messages_on(db, part, &runs, "and role = 'user'")?;
+            #[cfg(test)]
+            crate::engine::a_step_ends()?;
             for link in &mut links {
                 link.not_typed = not_typed.get(&link.outer).cloned().unwrap_or_default();
             }
-            Ok(Some((own, links, all.lost())))
+            let linked = linked.into_iter().map(|[inner, _]| inner).collect();
+            Ok(Some(State { lost: all.lost(), linked, found: Some((own, links)) }))
         });
         ctx.absorb_fd_flags(&quiet);
-        read.ok().flatten()
+        // An attempt that was repeated counts only when the last one failed too.
+        read.ok().flatten().unwrap_or(state)
     }
 
     fn link(&self) -> Option<&str> {
@@ -220,7 +234,11 @@ impl Adapter for T3Code {
     }
 
     fn linked(&self, unit: &Unit, ctx: &Ctx) -> Option<Vec<[String; 2]>> {
-        db::read(&unit.path, ctx.deadline, |db| linked_on(db, ctx)).ok()
+        let read = |db: &mut rusqlite::Connection| {
+            let mut out = Vec::new();
+            linked_on(db, ctx, &mut out).map(|()| out)
+        };
+        db::read(&unit.path, ctx.deadline, read).ok()
     }
 
     fn damaged(&self, unit: &Unit, ctx: &Ctx) -> Vec<String> {
@@ -533,10 +551,15 @@ fn damage(db: &rusqlite::Connection, ids: Option<&[&str]>, ctx: &Ctx) -> rusqlit
 }
 
 /// The names of both ends of every link. What a damaged row can be about is lost.
-fn linked_on(db: &rusqlite::Connection, ctx: &Ctx) -> rusqlite::Result<Vec<[String; 2]>> {
+/// Both are kept when a later step fails.
+fn linked_on(db: &rusqlite::Connection, ctx: &Ctx, out: &mut Vec<[String; 2]>) -> rusqlite::Result<()> {
+    #[cfg(test)]
+    crate::engine::a_step_ends()?;
     damage(db, None, ctx)?;
+    #[cfg(test)]
+    crate::engine::a_step_ends()?;
     if !db::has_columns(db, &[(NATIVE, &["thread_id", "driver", "payload_json"]), (THREADS, &["thread_id"])])? {
-        return Ok(vec![]);
+        return Ok(());
     }
     // The same join as in `links`, or an old link would look like a new one. A link whose
     // thread is damaged counts too: it can be a new one.
@@ -546,14 +569,15 @@ fn linked_on(db: &rusqlite::Connection, ctx: &Ctx) -> rusqlite::Result<Vec<[Stri
          where typeof(n.thread_id) = 'text' and typeof(n.driver) = 'text' and typeof(native) = 'text'"
     ))?;
     let mut rows = stmt.query([])?;
-    let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         if let Some(source) = ours(&row.get::<_, String>(0)?) {
             let (native, thread): (String, String) = (row.get(1)?, row.get(2)?);
             out.push([format!("{source}:{native}"), format!("{ID}:{thread}")]);
         }
+        #[cfg(test)]
+        crate::engine::a_step_ends()?;
     }
-    Ok(out)
+    Ok(())
 }
 
 fn links_on(

@@ -34,8 +34,8 @@ const UNDATED: &str = "messages have no date, so the date filter left them out";
 
 /// Does not say how many or which: that can come from what the caller may not see.
 pub const UNCHECKED: &str = "some data could not be read to check what may be shown. Conversations that it can belong to \
-                         were left out, but a change during this request can be missing. `threadgrep sources` on that \
-                         computer names it";
+                         were left out, but a change during this request can be missing. Ask again, or look at \
+                         `threadgrep sources` on that computer";
 
 const NOT_FOR_YOU: &str = "no such conversation here, or it may not be shown, or the time was too short";
 
@@ -456,15 +456,20 @@ impl Engine<'_> {
         late
     }
 
+    /// What was found is kept, also when a later step or another database fails.
     fn look_again(&self, quiet: &Ctx, names: &HashSet<String>, late: &mut Late) -> Option<()> {
         let mut all = sources::configured(self.settings, &self.ctx.env);
         all.retain(|s| s.enabled && s.adapter.drives_others());
         late.driven = all.iter().flat_map(|s| s.adapter.can_run()).map(|id| (*id).to_owned()).collect();
         late.drivers = all.iter().map(|s| s.adapter.id().to_owned()).collect();
+        let (mut is_known, mut linked) = (true, Vec::new());
         for s in &all {
             for unit in s.units(quiet, &mut HashSet::new()) {
-                let (own, links, lost) = s.adapter.state(&unit, names, quiet)?;
-                late.lost.add(lost);
+                let state = s.adapter.state(&unit, names, quiet);
+                late.lost.add(state.lost);
+                linked.extend(state.linked);
+                is_known &= state.found.is_some();
+                let (own, links) = state.found.unwrap_or_default();
                 late.own.extend(own.into_iter().map(|c| ((c.key(), unit.path.clone()), c)));
                 for mut link in links.into_iter().filter(|l| !l.deleted) {
                     link.not_typed = sources::all_not_typed(late.links.get(&link.inner).into_iter().chain([&link]));
@@ -472,8 +477,13 @@ impl Engine<'_> {
                 }
             }
         }
-        // Half an answer can miss a change.
-        (!quiet.expired() && !has_lost_database(quiet, &all)).then_some(())
+        // Half an answer can miss a change. Nobody knows then what a link allows, so what it leads
+        // to is lost. That is every link: this look also counts for results that come later.
+        let is_known = is_known && !quiet.expired() && !has_lost_database(quiet, &all);
+        if !is_known {
+            late.lost.names.extend(linked);
+        }
+        is_known.then_some(())
     }
 
     fn allowed(&self, mut links: HashMap<String, Link>) -> HashMap<String, Link> {
@@ -1108,7 +1118,12 @@ impl Engine<'_> {
     }
 
     pub fn show(&self, request: &ShowRequest) -> Result<ShowAnswer, Failure> {
-        self.with_all_files(|engine| engine.show_once(request))
+        let said = self.with_all_files(|engine| engine.show_once(request));
+        // The last look is not whole then. Each name gets this, or it would tell which one is there.
+        if self.policy.needs_late_look() && self.ctx.expired() {
+            return Err(Failure::new(Code::Broken, LATE));
+        }
+        said
     }
 
     fn show_once(&self, request: &ShowRequest) -> Result<ShowAnswer, Failure> {
@@ -2255,20 +2270,23 @@ pub fn join_hosts_for<T>(mut all: Vec<T>, sort: crate::config::Sort, found: impl
 }
 
 #[cfg(test)]
-pub use tests::{another_program_writes, the_last_check_begins, the_second_reading_begins};
+pub use tests::{a_step_ends, another_program_writes, the_last_check_begins, the_second_reading_begins};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::Connection;
     use serde_json::json;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     type Write = Box<dyn FnOnce()>;
 
     thread_local! {
         static WRITE: RefCell<Option<(usize, Write)>> = RefCell::default();
+        /// How many steps of the last look at T3 Code still work.
+        static STEPS: Cell<Option<usize>> = Cell::default();
         /// The databases of this test are in WAL mode. Each one has a connection here that keeps
         /// its log alive, as T3 Code does while it runs.
         static LOGS: RefCell<Option<Vec<(PathBuf, Connection)>>> = RefCell::default();
@@ -2279,6 +2297,12 @@ mod tests {
     const BEGINS: usize = usize::MAX;
     /// Between the two readings of the last look at T3 Code, which must be one moment.
     const BETWEEN: usize = usize::MAX - 1;
+
+    pub fn a_step_ends() -> rusqlite::Result<()> {
+        let Some(left) = STEPS.get() else { return Ok(()) };
+        STEPS.set(Some(left.saturating_sub(1)));
+        if left == 0 { Err(rusqlite::Error::InvalidQuery) } else { Ok(()) }
+    }
 
     pub fn the_last_check_begins() {
         begins(BEGINS);
@@ -2880,7 +2904,7 @@ mod tests {
         ("hidden", |s| s.serve.hidden = false),
     ];
 
-    fn serve_with(home: &Path, set: Rule, ask: serde_json::Value) -> crate::protocol::Response {
+    fn serve_with(home: &Path, set: impl Fn(&mut Settings), ask: serde_json::Value) -> crate::protocol::Response {
         let mut settings = Settings::default();
         settings.search.threads = 1;
         set(&mut settings);
@@ -2972,6 +2996,266 @@ mod tests {
             }
             assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         });
+    }
+
+    /// A new link, and a later step that fails: a missing column, an error, or another database.
+    /// What was known by then still hides, and the answer does not tell it.
+    #[test]
+    fn the_last_look_keeps_what_it_found_when_it_fails() {
+        let other = SESSION.replace("001", "777");
+        let link = json!({"nativeThreadRef": {"nativeId": SESSION}});
+        let runs = format!(
+            "insert into {LINKS} values('root', 'claudeAgent', '{link}');
+             update {THREADS} set archived_at = '2030-01-02';"
+        );
+        let fails = [
+            format!("alter table {THREADS} rename column title to other;"),
+            "drop table projection_projects;
+             create view projection_projects as select project_id, workspace_root from nowhere;"
+                .into(),
+        ];
+        // What was found, and whether each of the two conversations is still visible.
+        let all_found = [
+            (String::new(), [true, true]),
+            (runs.clone(), [false, true]),
+            (format!("{runs} update {THREADS} set payload_json = '{{bad';"), [false, true]),
+            (format!("insert into {LINKS} values('root', 'claudeAgent', '{{bad');"), [false, false]),
+        ];
+        let mut wrong = Vec::new();
+        for (rule, set) in LATE_RULES {
+            // The database that fails, and the one where something was found.
+            for (failed, known) in [("one", "one"), ("one", "two"), ("two", "one")] {
+                for (fail, (found, visible)) in fails.iter().flat_map(|fail| all_found.iter().map(move |f| (fail, f))) {
+                    let ask = |ask: serde_json::Value| {
+                        let home = tempfile::tempdir().unwrap();
+                        let home = home.path();
+                        let roots: BTreeSet<&str> = [failed, known].into();
+                        let mut dbs: HashMap<&str, Connection> =
+                            roots.iter().map(|root| (*root, t3(home, root, &[["root", "wool"]]))).collect();
+                        dbs.values().for_each(|db| db.execute_batch(&format!("delete from {LINKS}")).unwrap());
+                        session(home, ".claude/projects/p", SESSION, "a lantern");
+                        session(home, ".claude/projects/p", &other, "a kettle");
+                        let (found, fail) = (found.clone(), fail.clone());
+                        let write = move || {
+                            dbs[known].execute_batch(&found).unwrap();
+                            dbs.remove(failed).unwrap().execute_batch(&fail).unwrap();
+                        };
+                        WRITE.set(Some((1, Box::new(write))));
+                        let set = |s: &mut Settings| {
+                            set(s);
+                            s.sources.entry("t3code".into()).or_default().roots =
+                                roots.iter().map(|root| home.join(root).display().to_string()).collect();
+                        };
+                        let said = serve_with(home, set, ask);
+                        assert!(WRITE.take().is_none(), "there was no last look: {said:?}");
+                        said
+                    };
+                    let place = format!("{rule}, {failed} fails with {fail} and {known} has {found}");
+                    let search = |word: &str| {
+                        let found = ask(json!({"search": {"queries": [word], "sources": ["claude"]}})).search.unwrap();
+                        let told: Vec<_> =
+                            found.searched.warnings.iter().map(|w| (w.count, w.message.clone())).collect();
+                        assert_eq!(told, [(1, UNCHECKED.to_owned())], "{place}, {word}");
+                        !found.conversations.is_empty()
+                    };
+                    let show = |name: &str| {
+                        let said = ask(json!({"show": {"ref": format!("claude:{name}")}}));
+                        let failure = said.error.map(|e| (e.code, e.message));
+                        assert!(failure.is_none() || failure == Some((Code::Broken, UNCHECKED.to_owned())), "{place}");
+                        said.show.is_some()
+                    };
+                    assert_eq!([search("nothing"), show("nobody")], [false, false], "{place}");
+                    let got = [[search("lantern"), search("kettle")], [show(SESSION), show(&other)]];
+                    if got != [*visible, *visible] {
+                        wrong.push(format!("{place}: {got:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// What T3 Code runs is missing then, also when nothing about it changed: nobody knows whether
+    /// it did.
+    #[test]
+    fn a_last_look_that_fails_at_any_step_leaves_out_what_has_a_link() {
+        struct End;
+        impl Drop for End {
+            fn drop(&mut self) {
+                STEPS.set(None);
+            }
+        }
+        let _end = End;
+        let id = |i: usize| SESSION.replace("001", &format!("{i:03}"));
+        let names_of = |all: &[usize]| all.iter().map(|i| format!("claude:{}", id(*i))).collect::<BTreeSet<_>>();
+        let threads: Vec<String> = (1..=12).map(|i| format!("root-{i}")).collect();
+        let threads: Vec<[&str; 2]> = threads.iter().map(|id| [id.as_str(), "wool"]).collect();
+        let old: Vec<usize> = (1..=12).collect();
+        // The new link is the first one that is read. The damage is looked for before that.
+        let link = json!({"nativeThreadRef": {"nativeId": id(500)}});
+        let takes = format!(
+            "insert into {THREADS} values('new', 'p', 'cart', '2030-01-02', null, '{{}}');
+             insert into {LINKS}(rowid, thread_id, driver, payload_json) values(-1, 'new', 'claudeAgent', '{link}');"
+        );
+        for (rule, set) in LATE_RULES {
+            for steps in 0..99 {
+                let home = tempfile::tempdir().unwrap();
+                let home = home.path();
+                let db = t3(home, ".t3", &threads);
+                for i in old.iter().copied().chain([500, 777]) {
+                    session(home, ".claude/projects/p", &id(i), "a lantern");
+                }
+                let takes = takes.clone();
+                let write = move || {
+                    db.execute_batch(&takes).unwrap();
+                    STEPS.set(Some(steps));
+                };
+                let ask = json!({"queries": ["lantern"], "sources": ["claude"], "limit": 50});
+                let found = plain(home, set, ask, Box::new(write));
+                STEPS.set(None);
+                let shown: BTreeSet<String> = names(&found).into_iter().map(str::to_owned).collect();
+                let told: Vec<_> = found.searched.warnings.iter().map(|w| w.message.as_str()).collect();
+                if told.is_empty() {
+                    let new: &[usize] = if rule == "archive" { &[] } else { &[500] };
+                    assert_eq!(shown, names_of(&[&old[..], &[777], new].concat()), "{rule}: nothing failed");
+                    assert!(steps > 2 * old.len(), "{rule}: only {steps} steps");
+                    break;
+                }
+                assert!(told == [UNCHECKED] && steps < 98, "{rule}, {steps}: {told:?}");
+                // Before the first link is read, nobody knows of the new one.
+                let new: &[usize] = if steps < 2 { &[500] } else { &[] };
+                assert_eq!(shown, names_of(&[&[777], new].concat()), "{rule}, {steps}");
+            }
+        }
+    }
+
+    /// When a result is left out, the next one takes its place, and the look that failed is not
+    /// repeated. What it knew counts for that one too.
+    #[test]
+    fn a_last_look_that_fails_counts_for_the_next_results_too() {
+        let ids = [SESSION.to_owned(), SESSION.replace("001", "002"), SESSION.replace("001", "003")];
+        for (rule, set) in LATE_RULES {
+            for (failed, known) in [("one", "two"), ("two", "one")] {
+                // The first two get a link to an archived thread.
+                for is_linked in [true, false] {
+                    let home = tempfile::tempdir().unwrap();
+                    let home = home.path();
+                    let [broken, good] =
+                        [failed, known].map(|root| t3(home, root, &[["root", "wool"], ["next", "wool"]]));
+                    for db in [&broken, &good] {
+                        db.execute_batch(&format!("delete from {LINKS}")).unwrap();
+                    }
+                    ids.iter().for_each(|id| session(home, ".claude/projects/p", id, "a lantern"));
+                    let takes = ["root", "next"].iter().zip(&ids).map(|(thread, id)| {
+                        let link = json!({"nativeThreadRef": {"nativeId": id}});
+                        format!("insert into {LINKS} values('{thread}', 'claudeAgent', '{link}');")
+                    });
+                    let takes = takes.collect::<String>() + &format!("update {THREADS} set archived_at = '2030-01-02'");
+                    let write = move || {
+                        if is_linked {
+                            good.execute_batch(&takes).unwrap();
+                        }
+                        broken.execute_batch(&format!("alter table {THREADS} rename column title to other")).unwrap();
+                    };
+                    let set = |s: &mut Settings| {
+                        set(s);
+                        let roots = ["one", "two"].map(|root| home.join(root).display().to_string());
+                        s.sources.entry("t3code".into()).or_default().roots = roots.to_vec();
+                    };
+                    let ask = json!({"queries": ["lantern"], "sources": ["claude"], "limit": 1});
+                    let found = plain(home, set, ask, Box::new(write));
+                    let first = if is_linked { &ids[2] } else { &ids[0] };
+                    assert_eq!(names(&found), [format!("claude:{first}")], "{rule}, {failed} fails");
+                    let told: Vec<_> = found.searched.warnings.iter().map(|w| w.message.as_str()).collect();
+                    assert_eq!(told, [UNCHECKED], "{rule}, {failed} fails");
+                }
+            }
+        }
+    }
+
+    /// The last look is not whole then, so nobody knows whether the conversation may be shown.
+    #[test]
+    fn show_says_when_the_time_ends_during_the_last_look() {
+        let ask = |set: Rule, name: &str, sql: &str| {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let db = t3(home, ".t3", &[["root", "wool"]]);
+            session(home, ".claude/projects/p", SESSION, "a lantern");
+            session(home, ".claude/projects/p", &SESSION.replace("001", "777"), "a kettle");
+            let sql = sql.to_owned();
+            let write = move || {
+                db.execute_batch(&sql).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+            };
+            WRITE.set(Some((1, Box::new(write))));
+            let limit = |s: &mut Settings| {
+                set(s);
+                s.serve.max_seconds = 1;
+            };
+            let said = serve_with(home, limit, json!({"show": {"ref": name}}));
+            assert!(WRITE.take().is_none(), "there was no last look: {said:?}");
+            assert!(said.show.is_none(), "{name}: {said:?}");
+            said.error.map(|e| (e.code, e.message))
+        };
+        let archive = format!("update {THREADS} set archived_at = '2030-01-02'");
+        let id = |number: &str| format!("claude:{}", SESSION.replace("001", number));
+        std::thread::scope(|scope| {
+            for (rule, set) in LATE_RULES {
+                for (name, sql) in [(id("001"), ""), (id("001"), &archive), (id("777"), ""), (id("999"), "")] {
+                    let ask = &ask;
+                    scope.spawn(move || {
+                        assert_eq!(
+                            ask(set, &name, sql),
+                            Some((Code::Broken, LATE.to_owned())),
+                            "{rule}, {name}, {sql}"
+                        );
+                    });
+                }
+            }
+        });
+    }
+
+    /// A database without a log is read again when it changes meanwhile. Only the last reading
+    /// counts, or all of them when that one failed.
+    #[test]
+    fn a_last_look_that_is_repeated_counts_the_last_answer() {
+        let link = json!({"nativeThreadRef": {"nativeId": SESSION}});
+        let damaged = format!(
+            "insert into {LINKS} values('root', 'claudeAgent', '{link}');
+             update {THREADS} set archived_at = '2030-01-02', payload_json = '{{bad';"
+        );
+        let fail = format!("alter table {THREADS} rename column title to other;");
+        let works = format!("alter table {THREADS} rename column other to title;");
+        let repair = format!("update {THREADS} set archived_at = null, payload_json = '{{}}';");
+        let gone = format!("{repair} delete from {LINKS};");
+        for (first, second, is_visible, is_told) in [
+            (format!("{damaged}{fail}"), format!("{repair}{works}"), true, false),
+            (damaged.clone(), repair.clone(), true, false),
+            (damaged.clone(), format!("{gone}{fail}"), false, true),
+            (String::new(), format!("{damaged}{fail}"), false, true),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let path = home.join(".t3/userdata/statev2.sqlite");
+            let db = t3(home, ".t3", &[["root", "wool"]]);
+            db.execute_batch(&format!("delete from {LINKS}; pragma journal_mode = wal;")).unwrap();
+            drop(db);
+            session(home, ".claude/projects/p", SESSION, "a lantern");
+            let place = format!("{first} and then {second}");
+            let write = move || {
+                Connection::open(&path).unwrap().execute_batch(&first).unwrap();
+                assert!(!path.with_extension("sqlite-wal").exists(), "the control: it is read without a lock");
+                let write = move || Connection::open(&path).unwrap().execute_batch(&second).unwrap();
+                WRITE.set(Some((BETWEEN, Box::new(write))));
+            };
+            let ask = json!({"queries": ["lantern"], "sources": ["claude"]});
+            let found = plain(home, |s| s.serve.archive = false, ask, Box::new(write));
+            assert_eq!(
+                [!names(&found).is_empty(), !found.searched.warnings.is_empty()],
+                [is_visible, is_told],
+                "{place}"
+            );
+        }
     }
 
     /// The warning must be the same whether something matched or not, and whether it is hidden.
