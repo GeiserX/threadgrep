@@ -278,7 +278,7 @@ Some parts of a database, such as its tool calls, are read only for conversation
 
 When only few files may be open, `serve` works with fewer threads. If it still runs out of open files, it tries that part once more alone, or the whole request when there are restrictions without an exclusion list. If that fails too, the whole request ends with the error `too many files are open to check safely; ask again`. The error is the same whether or not something is hidden. `ulimit -n` shows the limit of the shell that starts `serve`, and `ulimit -n 1024` raises it.
 
-If the T3 Code database cannot be read at the very end of a request with an exclusion list, `--strict`, `--only-login` or `--hide-parents`, for example because another program has locked it, conversations can be missing from the answer without a warning. `show` can then say that there is no such conversation. Nothing hidden is shown.
+With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, `serve` reads a conversation again before it returns it. If a database cannot be read at that moment, of T3 Code or of any other tool, conversations can be missing from the answer without a warning. This can happen when another program has locked the database. `show` can then say that there is no such conversation. Nothing hidden is shown.
 
 `serve` refuses every request, without a search, in these cases:
 
