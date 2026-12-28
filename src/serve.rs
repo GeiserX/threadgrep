@@ -40,7 +40,7 @@ struct WatchState {
 /// If Phase 1 expires, writes a fixed structured error with a short hard-kill fallback so an
 /// unread stdout pipe cannot hang the process.
 /// Phase 2 (after config load): `serve.max_seconds` plus time for the request and for the
-/// command of `serve.login_of`, measured from process start. Stays armed until the answer is
+/// command of `serve.login_of`, measured from the end of phase 1. Stays armed until the answer is
 /// written and flushed, so an unread stdout pipe still terminates the process on time.
 pub struct Watchdog {
     shared: Arc<(Mutex<WatchState>, Condvar)>,
@@ -94,7 +94,7 @@ impl Watchdog {
 
     /// False when the time was over before. The other thread then writes the answer.
     #[must_use]
-    pub fn replace(&self, deadline: Instant) -> bool {
+    fn replace(&self, deadline: Instant) -> bool {
         let (lock, cvar) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !state.done {
@@ -103,6 +103,15 @@ impl Watchdog {
             cvar.notify_all();
         }
         !state.done
+    }
+
+    /// Phase 2: the config was read, however long that took. From now on, there is time for the
+    /// request, for the command of `serve.login_of` and for the answer. False as for
+    /// [`Self::replace`].
+    #[must_use]
+    fn config_was_read(&self, max_seconds: u64) -> bool {
+        let time = REQUEST_TIME + COMMAND_TIME + Duration::from_secs(max_seconds.saturating_add(5));
+        self.replace(Instant::now() + time)
     }
 
     /// False when the time was over before, as for [`Self::replace`].
@@ -135,12 +144,6 @@ pub fn wait_for_the_end() -> ! {
     }
 }
 
-/// Phase 2 watchdog deadline measured from `started`, with time for the request and for the
-/// command of `serve.login_of`.
-pub fn phase2_deadline(started: Instant, max_seconds: u64) -> Instant {
-    started + REQUEST_TIME + COMMAND_TIME + Duration::from_secs(max_seconds.saturating_add(5))
-}
-
 fn write_response_to(response: &Response, writer: &mut dyn Write) -> u8 {
     let failed = response.error.is_some();
     let mut out = serde_json::to_vec(response).unwrap_or_default();
@@ -154,16 +157,9 @@ fn write_response_to(response: &Response, writer: &mut dyn Write) -> u8 {
 /// Always writes an answer, sharing one [`Watchdog`] started before config loading
 /// so the configured `serve.max_seconds` replaces the initial config-read limit.
 /// The exit code is 0 when the request was handled.
-pub fn run_with_watchdog(
-    loaded: Result<Loaded, String>,
-    options: &Options,
-    env: Env,
-    started: Instant,
-    watchdog: &Watchdog,
-) -> u8 {
+pub fn run_with_watchdog(loaded: Result<Loaded, String>, options: &Options, env: Env, watchdog: &Watchdog) -> u8 {
     let seconds = loaded.as_ref().map_or(0, |l| l.settings.serve.max_seconds);
-    // Replace the pre-config limit with the configured deadline measured from process start.
-    if !watchdog.replace(phase2_deadline(started, seconds)) {
+    if !watchdog.config_was_read(seconds) {
         wait_for_the_end();
     }
     let response = match loaded {
@@ -343,6 +339,21 @@ mod tests {
         w2.disarm();
     }
 
+    /// A config on a slow disk takes no time away from the request, nor from the error that
+    /// says that it is not valid.
+    #[test]
+    fn the_time_for_the_request_starts_when_the_config_was_read() {
+        for max_seconds in [0, 50] {
+            let started = Instant::now() - Duration::from_secs(29);
+            let slow = Watchdog::start_with(started, Duration::from_secs(CONFIG_READ_SECONDS + 30), |_| {});
+            let before = Instant::now();
+            assert!(slow.config_was_read(max_seconds));
+            let left = slow.shared.0.lock().unwrap().deadline.saturating_duration_since(before);
+            assert!(left >= REQUEST_TIME + COMMAND_TIME + Duration::from_secs(max_seconds + 5), "{left:?}");
+            slow.disarm();
+        }
+    }
+
     /// Both would write an answer when reading the config fails at the end of its time.
     #[test]
     fn nothing_is_answered_after_the_watchdog_has_answered() {
@@ -356,7 +367,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let options = Options { allow_caller_roots: false, allow_caller_rules: false };
-            let _ = tx.send(run_with_watchdog(Err("bad".into()), &options, Env::default(), started, &late));
+            let _ = tx.send(run_with_watchdog(Err("bad".into()), &options, Env::default(), &late));
         });
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "a second answer was written");
     }

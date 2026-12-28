@@ -593,8 +593,8 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             flags.word(a.login_of.as_ref(), "serve.login_of", "--login-of");
             flags.word(a.max_seconds.map(|n| n as i64), "serve.max_seconds", "--max-seconds");
             flags.list(&a.variable, "serve.variables", "--variable");
-            // Single watchdog measured from process start: fixed 30s while reading config
-            // (--max-seconds does not change Phase 1), replaced by configured `serve.max_seconds` once loaded.
+            // Reading the config has a fixed 30 s from the start of the process, which --max-seconds
+            // does not change. After that, `serve.max_seconds` counts.
             let watchdog = serve::Watchdog::start(started, Duration::from_secs(serve::CONFIG_READ_SECONDS));
             // From here on, nothing that the caller can set decides where to look.
             let account = Env::of_account(a.home);
@@ -615,7 +615,7 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
             }
             let options =
                 serve::Options { allow_caller_roots: a.allow_caller_roots, allow_caller_rules: a.allow_caller_rules };
-            Ok((serve::run_with_watchdog(loaded, &options, own, started, &watchdog), String::new()))
+            Ok((serve::run_with_watchdog(loaded, &options, own, &watchdog), String::new()))
         }
     }
 }
