@@ -1595,6 +1595,23 @@ mod tests {
         }
     }
 
+    /// Only a file that several threads listen to can need a second reading. In every other one
+    /// each line is heard after the lines before it.
+    #[test]
+    fn a_text_that_nobody_can_read_needs_a_second_reading_only_in_a_long_file() {
+        let deep = progress(&format!("hello %{}3Athere", "25".repeat(80)));
+        let wool = progress(&"wool ".repeat(crate::exclude::LONG / 40)).repeat(9);
+        let word = progress("Juniper Bay");
+        for (what, text, clear, times) in [
+            ("short", deep.clone(), 0, 1),
+            ("short, after the word", format!("{word}{deep}"), 1, 1),
+            ("long", format!("{wool}{deep}"), 0, 2),
+            ("long, after the word", format!("{word}{wool}{deep}"), 1, 2),
+        ] {
+            assert_eq!(talk(&[("long", text)], 3, |_| ()), (clear, times), "{what}");
+        }
+    }
+
     /// Something can change between the survey and the check. A conversation that was
     /// judged by its folder or its login then hides what came out of it.
     #[test]

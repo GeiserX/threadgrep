@@ -177,8 +177,10 @@ pub struct Ctx {
     pub db_cache: Option<Arc<crate::db::RequestCache>>,
     /// The threads that may help to listen to a long file.
     pub spare: Option<Arc<Spare>>,
-    /// A text had too many levels of escapes while other threads could help. That ends this
-    /// reading and nothing else: see [`Ctx::is_in_doubt`].
+    /// Other threads can listen to the present file now, so its lines are not heard in order.
+    is_shared: AtomicBool,
+    /// A text had too many levels of escapes at such a moment. That ends this reading and
+    /// nothing else: see [`Ctx::is_in_doubt`].
     in_doubt: AtomicBool,
     notes: Mutex<Notes>,
 }
@@ -203,6 +205,7 @@ impl Ctx {
             outer: None,
             db_cache: None,
             spare: None,
+            is_shared: AtomicBool::new(false),
             in_doubt: AtomicBool::new(false),
             notes: Mutex::default(),
         }
@@ -228,6 +231,7 @@ impl Ctx {
             outer: self.outer.clone(),
             db_cache: self.db_cache.clone(),
             spare: None,
+            is_shared: AtomicBool::new(false),
             in_doubt: AtomicBool::new(false),
             notes: Mutex::default(),
         }
@@ -377,7 +381,7 @@ impl Ctx {
 
     fn add(&self, list: &Exclusions, notes: &mut Notes, heard: Heard) {
         // Lines from before this record can still wait for a thread.
-        if heard.is_unclear() && self.spare.is_some() {
+        if heard.is_unclear() && self.is_shared.load(Ordering::Relaxed) {
             return self.in_doubt.store(true, Ordering::Relaxed);
         }
         notes.heard.add(heard);
@@ -394,7 +398,10 @@ impl Ctx {
         match (&self.list, &self.spare) {
             (Some(list), Some(spare)) if size >= exclude::LONG as u64 => {
                 let add = |heard: Heard| self.add(list, &mut self.notes(), heard);
-                list.listen_beside(spare, &add, read)
+                self.is_shared.store(true, Ordering::Relaxed);
+                let out = list.listen_beside(spare, &add, read);
+                self.is_shared.store(false, Ordering::Relaxed);
+                out
             }
             _ => read(&mut |number, line| self.hear(line, Spot::Line(number))),
         }
