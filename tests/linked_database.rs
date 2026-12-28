@@ -147,3 +147,89 @@ fn the_rules_count_for_what_is_only_in_the_log_of_a_linked_database() {
     }
     assert!(wrong.is_empty(), "shown although the log says that they are hidden: {wrong:?}");
 }
+
+type Break = fn(&std::path::Path);
+
+/// What can be in the place of a database that nobody can read.
+const BROKEN: [(&str, Break); 8] = [
+    ("no database", |at| std::fs::write(at, "hello ".repeat(2000)).unwrap()),
+    ("no byte", |at| std::fs::write(at, "").unwrap()),
+    ("half a file", |at| std::fs::write(at, b"SQLite format 3\0\x10\0\x01\x01\0\x40\x20\x20half").unwrap()),
+    ("no right to read", |at| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(at, "").unwrap();
+        std::fs::set_permissions(at, PermissionsExt::from_mode(0)).unwrap();
+    }),
+    ("a folder", |at| std::fs::create_dir(at).unwrap()),
+    ("a pipe", |at| assert!(std::process::Command::new("mkfifo").arg(at).status().unwrap().success())),
+    ("a link to nowhere", |at| std::os::unix::fs::symlink("/nowhere/x", at).unwrap()),
+    ("a link in a circle", |at| std::os::unix::fs::symlink(at, at).unwrap()),
+];
+
+type Tool = (&'static str, fn(&Home) -> Connection, &'static str);
+
+const TOOLS: [Tool; 3] = [
+    ("zed", zed, ".local/share/zed/db/0-stable/db.sqlite"),
+    ("opencode", opencode, ".local/share/opencode/opencode.db"),
+    ("goose", goose, ".local/share/goose/sessions/sessions.db"),
+];
+
+/// Whether a search and `show` give the conversation, and what the search says beside it.
+fn asked(home: &Home, tool: &str, rules: &[&str]) -> (bool, bool, String) {
+    let ask = |ask: serde_json::Value| home.serve(rules, ask.to_string().as_bytes()).0;
+    let found = ask(json!({"version": 1, "search": {"queries": ["lantern"]}}));
+    let reference = if tool == "zed" { "zed:z1".into() } else { format!("{tool}:s1") };
+    let shown = ask(json!({"version": 1, "show": {"ref": reference}}));
+    let is_shown = shown.to_string().contains("a lantern");
+    assert!(is_shown || shown["error"]["code"] == "not_found", "{shown}");
+    // The one in another tool stays.
+    assert!(found.to_string().contains("another lantern"), "{found}");
+    (found.to_string().contains("a lantern"), is_shown, found["search"]["searched"]["warnings"].to_string())
+}
+
+/// The database beside the text knows what is archived and what the user called it. When it
+/// is there and cannot be read, nobody knows whether a rule hides the conversation.
+#[test]
+fn a_database_that_cannot_be_read_hides_what_it_knows_more_about() {
+    let mut wrong = Vec::new();
+    for (tool, make, at) in TOOLS {
+        for (what, put) in BROKEN {
+            let home = Home::new();
+            let list = home.write("list.toml", LIST);
+            home.claude("11111111-2222-4333-8444-555555555555", "/w", &["another lantern"]);
+            drop(make(&home));
+            std::fs::remove_file(home.path(at)).unwrap();
+            let without = ["--no-archive", "--no-subagents"].map(|rule| asked(&home, tool, &[rule]));
+            assert!(without.iter().all(|w| w.0 && w.1 && w.2 == "[]"), "{tool}: {without:?}");
+            put(&home.path(at));
+            for rules in [&["--no-archive"][..], &["--no-subagents"], &["--exclude-file", list.to_str().unwrap()]] {
+                let (is_found, is_shown, warnings) = asked(&home, tool, rules);
+                if is_found || is_shown || !warnings.contains("that it can belong to was left out") {
+                    wrong.push(format!("{tool}, {what}, {rules:?}: {is_found} {is_shown} {warnings}"));
+                }
+            }
+            // Without a rule about it, nothing is left out.
+            for rules in [&[][..], &["--no-hidden"]] {
+                let (is_found, is_shown, _) = asked(&home, tool, rules);
+                assert!(is_found && is_shown, "{tool}, {what}, {rules:?}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Zed keeps its sidebar in another folder, which can be a link to a disk that is not there.
+#[test]
+fn a_folder_of_the_sidebar_that_leads_nowhere_hides_the_threads() {
+    let home = Home::new();
+    let list = home.write("list.toml", LIST);
+    home.claude("11111111-2222-4333-8444-555555555555", "/w", &["another lantern"]);
+    drop(zed(&home));
+    let folder = home.path(".local/share/zed/db");
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::os::unix::fs::symlink("/nowhere/db", folder).unwrap();
+    for rules in [&["--no-archive"][..], &["--exclude-file", list.to_str().unwrap()]] {
+        let (is_found, is_shown, _) = asked(&home, "zed", rules);
+        assert!(!is_found && !is_shown, "{rules:?}");
+    }
+}

@@ -115,7 +115,7 @@ impl Adapter for Zed {
 impl Zed {
     fn read_ids(&self, unit: &Unit, ids: &[&str], ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let path = Some(unit.path.as_path());
-        let sidebar = sidebar(&unit.path, ctx);
+        let (sidebar, is_unsure) = sidebar(&unit.path, ctx);
         let result = db::listen_and_read_many(ID, &unit.path, &OWNERS, ids, ctx, |db, part| {
             let mut all: Vec<Conversation> = Vec::new();
             let mut trouble = Trouble::default();
@@ -147,6 +147,7 @@ impl Zed {
         ctx.note(ID, "threads have an unknown version, so something in them may be missing", path, trouble.versions);
         ctx.note(ID, "messages are not in a known form and were skipped", path, trouble.messages);
         for mut c in all {
+            c.is_unsure = is_unsure;
             if let Some(entry) = sidebar.get(&c.id) {
                 c.archived = entry.archived;
                 c.titles.extend(entry.titles.iter().chain(&c.title).cloned());
@@ -193,12 +194,14 @@ fn title(given: Option<String>) -> Option<String> {
 /// What the sidebars of the installed release channels say about the threads.
 /// All channels share the threads. A channel archives most of what it finds on
 /// its first start, so a thread counts as archived only when all of them agree.
-fn sidebar(threads: &Path, ctx: &Ctx) -> HashMap<String, Entry> {
+/// Also tells whether one of them is there and cannot be read.
+fn sidebar(threads: &Path, ctx: &Ctx) -> (HashMap<String, Entry>, bool) {
     let mut out: HashMap<String, Entry> = HashMap::new();
-    let Some(data) = threads.parent().and_then(Path::parent) else { return out };
+    let mut is_unsure = false;
+    let Some(data) = threads.parent().and_then(Path::parent) else { return (out, false) };
     for channel in ["stable", "preview", "nightly", "dev"] {
         let path = data.join(format!("db/0-{channel}/db.sqlite"));
-        if matches!(path.try_exists(), Ok(false)) {
+        if ctx.is_absent(&path) {
             continue;
         }
         let read = db::read(&path, ctx.deadline, |db| {
@@ -249,14 +252,17 @@ fn sidebar(threads: &Path, ctx: &Ctx) -> HashMap<String, Entry> {
                     entry.folders.extend(new.folders);
                 }
             }
-            Err(why) => ctx.warn(
-                ID,
-                format!("which threads are archived is not known: the sidebar database {why}"),
-                Some(&path),
-            ),
+            Err(why) => {
+                is_unsure = true;
+                // A link that leads nowhere counts only for a rule.
+                if ctx.is_ruled || !matches!(path.try_exists(), Ok(false)) {
+                    let what = format!("which threads are archived is not known: the sidebar database {why}");
+                    ctx.warn(ID, what, Some(&path));
+                }
+            }
         }
     }
-    out
+    (out, is_unsure)
 }
 
 /// A column as text. Another type reads as missing, so that one damaged row

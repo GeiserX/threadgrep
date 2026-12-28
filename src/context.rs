@@ -155,6 +155,8 @@ pub struct Ctx {
     pub threads: usize,
     report: Arc<Report>,
     stopped: Arc<AtomicBool>,
+    /// Databases that some look in this request has seen, also when they are gone by now.
+    there: Arc<Mutex<BTreeSet<PathBuf>>>,
     list: Option<Arc<Exclusions>>,
     /// Some rule that looks at more than one record is active in this request. Then
     /// nothing may be skipped without a reason that has a name: see [`Ctx::leave_out`].
@@ -186,6 +188,7 @@ impl Ctx {
             threads: 1,
             report: Arc::default(),
             stopped: Arc::default(),
+            there: Arc::default(),
             list: None,
             is_ruled: false,
             is_survey: false,
@@ -208,6 +211,7 @@ impl Ctx {
             threads: self.threads,
             report: self.report.clone(),
             stopped: self.stopped.clone(),
+            there: self.there.clone(),
             list: self.list.clone(),
             is_ruled: self.is_ruled,
             is_survey: self.is_survey,
@@ -286,6 +290,25 @@ impl Ctx {
     /// A folder that can hold any transcript of a source cannot be read.
     pub fn lose_absent(&self, source: &str) {
         self.notes().lost.absent.insert(source.to_owned());
+    }
+
+    /// There is a database with this name, whatever it is and whether it can be read.
+    pub fn saw(&self, path: &Path) {
+        self.there.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned());
+    }
+
+    /// True when nothing in this request has seen a database there.
+    pub fn is_absent(&self, path: &Path) -> bool {
+        if !crate::db::is_absent(path) {
+            self.saw(path);
+        }
+        !self.there.lock().unwrap_or_else(|e| e.into_inner()).contains(path)
+    }
+
+    /// The databases in this folder that something in this request has seen.
+    pub fn seen_in(&self, folder: &Path) -> Vec<PathBuf> {
+        let there = self.there.lock().unwrap_or_else(|e| e.into_inner());
+        there.iter().filter(|path| path.parent() == Some(folder)).cloned().collect()
     }
 
     pub fn lost(&self) -> Lost {

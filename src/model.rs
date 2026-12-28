@@ -68,6 +68,9 @@ pub struct Conversation {
     /// It recorded one more folder, and nobody knows which one.
     pub lost_folder: bool,
     pub archived: bool,
+    /// Another database knows more about it, such as that it is archived, and that one
+    /// cannot be read.
+    pub is_unsure: bool,
     pub subagent: bool,
     /// Another program started it, although a person can have typed in it.
     pub driven: bool,

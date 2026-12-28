@@ -38,6 +38,8 @@ pub enum Refusal {
     /// The conversation does not say in which folder it ran.
     UnknownFolder,
     Outside,
+    /// What decides about it could not be read.
+    Unsure,
 }
 
 impl Policy {
@@ -119,7 +121,9 @@ impl Policy {
         if self.no_archive && conversation.archived {
             return Err(Refusal::Archived);
         }
-        self.check_folders(conversation)
+        self.check_folders(conversation)?;
+        let is_asked = self.no_archive || self.no_subagents || !self.under.is_empty();
+        if is_asked && conversation.is_unsure { Err(Refusal::Unsure) } else { Ok(()) }
     }
 
     pub fn check_folders(&self, conversation: &Conversation) -> Result<(), Refusal> {
@@ -178,6 +182,25 @@ mod tests {
         let mut c = Conversation::new("claude", "1");
         folders.iter().for_each(|f| c.add_folder(f.to_str().unwrap()));
         c
+    }
+
+    #[test]
+    fn what_is_not_sure_breaks_each_rule_that_asks_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let sure = talk(&[&base]);
+        let unsure = Conversation { is_unsure: true, ..sure.clone() };
+        let rules = [
+            (Serve { archive: false, ..Serve::default() }, Err(Refusal::Unsure)),
+            (Serve { subagents: false, ..Serve::default() }, Err(Refusal::Unsure)),
+            (Serve { only_under: vec![base.display().to_string()], ..Serve::default() }, Err(Refusal::Unsure)),
+            (Serve { hidden: false, ..Serve::default() }, Ok(())),
+            (Serve::default(), Ok(())),
+        ];
+        for (serve, answer) in rules {
+            let policy = Policy::new(&serve, &Env::default()).unwrap();
+            assert_eq!((policy.check(&sure), policy.check(&unsure)), (Ok(()), answer), "{serve:?}");
+        }
     }
 
     #[test]
