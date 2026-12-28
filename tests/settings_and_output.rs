@@ -516,6 +516,36 @@ fn a_template_keeps_tabs_and_quoted_spaces() {
     assert!(cols[1].contains("'/work/two  spaces'"), "resume path lost double space: {:?}", cols[1]);
 }
 
+/// What the output calls a conversation goes back into `show`, as in the example with `fzf`.
+#[test]
+fn a_printed_name_leads_to_its_own_conversation_or_to_none() {
+    let home = Home::new();
+    let ids = ["a b", "a  b", "a   b", "a\tb", "a\nb", "a\u{202e}b"];
+    for id in ids {
+        home.claude(id, "/work/shop", &[&format!("lantern {id:?}")]);
+    }
+    let run = home.run(&["--limit", "10", "--set", "output.template={ref}\t{title}", "lantern"]);
+    assert_eq!((run.code, run.out.lines().count()), (0, ids.len()), "{run:?}");
+    for line in run.out.lines() {
+        let (name, title) = line.split_once('\t').unwrap();
+        let shown = home.run(&["show", name]);
+        if title.ends_with("\"a b\"") {
+            continue;
+        }
+        assert!(name.contains('\u{fffd}') && shown.code == 1 && shown.out.is_empty(), "{line:?}: {shown:?}");
+    }
+    for id in ["a b", "a  b", "a   b"] {
+        let name = format!("claude:{id}");
+        assert!(run.out.lines().any(|line| line.starts_with(&format!("{name}\t"))), "{run:?}");
+        let shown = home.run(&["show", &name]);
+        assert!(shown.code == 0 && shown.out.contains(&format!("lantern {id:?}")), "{shown:?}");
+    }
+    // The other formats print the same name.
+    let text = home.run(&["--limit", "10", "lantern"]).out;
+    let compact = home.run(&["--limit", "10", "--format", "compact", "lantern"]).out;
+    assert!(text.contains("show 'claude:a  b@1'") && compact.contains("claude:a  b"), "{text}\n{compact}");
+}
+
 #[test]
 fn sources_gives_one_hint_for_each_claude_folder_and_none_for_damaged_settings() {
     let home = Home::new();

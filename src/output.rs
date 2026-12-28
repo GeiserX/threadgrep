@@ -224,6 +224,14 @@ fn argument(word: &str) -> String {
     shell_quote(&clean(word).replace(['\n', '\t'], " "))
 }
 
+/// The name of a conversation, to copy into `show`. Its spaces stay. A character that cannot be
+/// printed or that ends the line becomes one that says so, because without it the name could be
+/// that of another conversation.
+pub fn reference(name: &str) -> String {
+    let can_print = |c: char| !matches!(c, '\n' | '\t') && !clean(c.encode_utf8(&mut [0; 4])).is_empty();
+    name.chars().map(|c| if can_print(c) { c } else { char::REPLACEMENT_CHARACTER }).collect()
+}
+
 /// The command as one line for a POSIX shell.
 pub fn command(resume: &Resume) -> String {
     let mut out = String::new();
@@ -292,7 +300,7 @@ fn render_template(template: &str, p: &Placed, sort: crate::config::Sort) -> Str
                 let _ = write!(out, "{:.2}", f.score);
             }
             "host" => out.push_str(&clean_line(&p.host)),
-            "ref" => out.push_str(&clean_line(&f.reference)),
+            "ref" => out.push_str(&reference(&f.reference)),
             "source" => out.push_str(&clean_line(&f.source)),
             "title" => out.push_str(&clean_line(&f.title)),
             "folder" => out.push_str(&f.folder.as_deref().map(clean_line).unwrap_or_default()),
@@ -439,7 +447,7 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
                     out,
                     "{:.2}  {host}  {}  {}  {}",
                     found.score,
-                    paint.dim(&clean_line(&found.reference)),
+                    paint.dim(&reference(&found.reference)),
                     when(date),
                     title(&found.title, None, &paint),
                 );
@@ -467,7 +475,7 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
             }
             let mut meta_parts = Vec::new();
             if show("ref") {
-                meta_parts.push(clean_line(&found.reference));
+                meta_parts.push(reference(&found.reference));
             }
             if show("folder")
                 && let Some(f) = found.folder.as_deref()
@@ -502,7 +510,7 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
                 && let Some(h) = found.hits.first()
             {
                 let on = if *remote { format!("--host {} ", shell_quote(host)) } else { String::new() };
-                let line = format!("{read} {on}{}", argument(&h.reference));
+                let line = format!("{read} {on}{}", shell_quote(&reference(&h.reference)));
                 let _ = writeln!(out, "      {}", paint.dim(&line));
             }
         }
@@ -614,7 +622,7 @@ pub fn shown(host: &str, remote: bool, s: &ShowAnswer, settings: &Settings) -> S
     let paint = Paint::new(settings);
     let mut out = format!("{host}  {}\n", title(&s.title, s.link.as_deref(), &paint));
     let folder = s.folder.as_deref().map(|f| format!("  {}", clean_line(f))).unwrap_or_default();
-    let _ = writeln!(out, "{}", paint.dim(&format!("{}{folder}", clean_line(&s.reference))));
+    let _ = writeln!(out, "{}", paint.dim(&format!("{}{folder}", reference(&s.reference))));
     if let Some(resume) = &s.resume {
         let on = if remote { format!(" on {host}") } else { String::new() };
         let _ = writeln!(out, "{}", paint.dim(&continued(resume, s.unpack.as_deref(), &on)));

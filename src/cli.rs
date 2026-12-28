@@ -1146,7 +1146,7 @@ fn resolve_reference(reference: &str, settings: &Settings, ctx: &Ctx) -> Result<
         let what = crate::text::clean_line(reference);
         let mut lines = vec![format!("\"{what}\" matches {} conversations. Choose one:", found.len())];
         lines.extend(found.iter().take(20).map(|(full, title)| {
-            let line = format!("  {}  {title}", crate::text::clean_line(full));
+            let line = format!("  {}  {title}", output::reference(full));
             line.trim_end().to_owned()
         }));
         return Err(lines.join("\n"));
