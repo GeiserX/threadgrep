@@ -158,7 +158,7 @@ const BROKEN: [(&str, Break); 8] = [
     ("no right to read", |at| {
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(at, "").unwrap();
-        std::fs::set_permissions(at, PermissionsExt::from_mode(0)).unwrap();
+        std::fs::set_permissions(at, PermissionsExt::from_mode(0o000)).unwrap();
     }),
     ("a folder", |at| std::fs::create_dir(at).unwrap()),
     ("a pipe", |at| assert!(std::process::Command::new("mkfifo").arg(at).status().unwrap().success())),
