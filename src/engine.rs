@@ -226,6 +226,8 @@ struct Links {
 struct Late {
     /// False when one of their databases could not be read.
     is_known: bool,
+    /// The same at the start, and nothing was damaged since then.
+    is_whole: bool,
     drivers: HashSet<String>,
     /// What their damaged records can be about.
     lost: Lost,
@@ -441,10 +443,14 @@ impl Engine<'_> {
         let quiet = self.ctx.quiet(None);
         late.is_known = self.look_again(&quiet, names, &mut late).is_some();
         self.ctx.absorb_fd_flags(&quiet);
+        // What was damaged at the start has its warning already. All damage counts, not only that
+        // of what was found.
+        let is_old = late.lost.names.is_subset(&early.lost.names) && late.lost.sources.is_subset(&early.lost.sources);
+        late.is_whole = early.is_known && late.is_known && (is_old || !self.policy.needs_links());
         // Past the time limit, the answer says that it is incomplete.
         // When the first reading failed, each answer says so: whether this one fails depends on
         // what was found.
-        if !(early.is_known && late.is_known || self.ctx.expired()) {
+        if !(late.is_whole || self.ctx.expired()) {
             self.ctx.note("search", UNCHECKED, None, 1);
         }
         late
@@ -1127,18 +1133,24 @@ impl Engine<'_> {
                 Ok(gate)
             })
             .transpose()?;
+        // With a gate that checks all, the list has seen the links already.
+        let early = if self.policy.is_guarded() { None } else { Some(self.links()) };
+        #[cfg(test)]
+        if early.is_some() {
+            another_program_writes();
+        }
         let mut first = None;
         for (name, message) in split.into_iter().chain([(whole, None)]) {
             let read = unmarked(name).map(|(name, mark)| (name, Some(mark))).into_iter().chain([(name, None)]);
             for (name, mark) in read {
-                match self.show_message(request, gate.as_ref(), name, mark, message) {
+                match self.show_message(request, gate.as_ref(), early.as_ref(), name, mark, message) {
                     Err(e) if e.code == Code::NotFound => first = first.or(Some(e)),
                     other => return other,
                 }
             }
         }
         // The same for each name, or the answer would tell that this one is there.
-        if !self.can_look_again(gate.as_ref()) {
+        if !self.can_look_again(gate.as_ref(), early.as_ref()) {
             if gate.is_some_and(|g| g.was_fd_exhausted()) {
                 return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
             }
@@ -1149,15 +1161,10 @@ impl Engine<'_> {
 
     /// Whether what T3 Code runs can be read at the end of a request. When the time is up, the
     /// answer says that itself.
-    fn can_look_again(&self, gate: Option<&Gate>) -> bool {
-        let can = match gate {
-            Some(gate) if self.policy.is_guarded() => gate.newly_linked().is_some(),
-            _ if self.policy.needs_late_look() => {
-                #[cfg(test)]
-                another_program_writes();
-                let early = self.links();
-                early.is_known && self.late(&HashSet::new(), &early).is_known
-            }
+    fn can_look_again(&self, gate: Option<&Gate>, early: Option<&Links>) -> bool {
+        let can = match (gate, early) {
+            (Some(gate), None) => gate.newly_linked().is_some(),
+            (_, Some(early)) if self.policy.needs_late_look() => self.late(&HashSet::new(), early).is_whole,
             _ => true,
         };
         can || self.ctx.expired()
@@ -1167,6 +1174,7 @@ impl Engine<'_> {
         &self,
         request: &ShowRequest,
         gate: Option<&Gate>,
+        early: Option<&Links>,
         name: &str,
         mark: Option<&str>,
         message: Option<&str>,
@@ -1187,16 +1195,8 @@ impl Engine<'_> {
         let own = self.sources();
         let all = checked.map_or(&own, |g| &*g.all);
         let hidden = self.policy.hidden(request.hidden);
-        // The list has seen the links already.
-        let early = match checked {
-            Some(gate) => Links { all: self.allowed(gate.live_links()), is_known: true, lost: Lost::default() },
-            None => self.links(),
-        };
-        let links = &early.all;
-        #[cfg(test)]
-        if checked.is_none() {
-            another_program_writes();
-        }
+        let live = checked.map(|gate| self.allowed(gate.live_links())).unwrap_or_default();
+        let links = early.map_or(&live, |early| &early.all);
         // More than one when several conversations have this id.
         let mut found: Vec<(Conversation, Job, Left, u64)> = Vec::new();
         let mut take = |mut c: Conversation, job: &Job, left: Left, links: &HashMap<String, Link>| {
@@ -1312,12 +1312,12 @@ impl Engine<'_> {
         let link = fresh_links.as_ref().unwrap_or(links).get(&c.key());
         c.archived |= unit.place == Place::Archive || link.is_some_and(|l| l.archived);
         hide_not_typed(&mut c, link);
-        if checked.is_none() && self.policy.needs_late_look() {
+        if let Some(early) = early.filter(|_| self.policy.needs_late_look()) {
             let key = c.key();
-            let late = self.late(&HashSet::from([key.clone()]), &early);
-            if !late.allows(self.policy, (&key, &unit.path), &[], &early) {
-                let is_known = late.is_known || self.ctx.expired();
-                return Err(if is_known { missing() } else { unchecked() });
+            let late = self.late(&HashSet::from([key.clone()]), early);
+            if !late.allows(self.policy, (&key, &unit.path), &[], early) {
+                let is_whole = late.is_whole || self.ctx.expired();
+                return Err(if is_whole { missing() } else { unchecked() });
             }
             hide_not_typed(&mut c, late.links.get(&key));
         }
@@ -2972,6 +2972,85 @@ mod tests {
             }
             assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         });
+    }
+
+    /// The warning must be the same whether something matched or not, and whether it is hidden.
+    #[test]
+    fn damage_during_a_request_is_told_whatever_was_found() {
+        let id = |number: &str| SESSION.replace("001", number);
+        let name = |number: &str| format!("claude:{}", id(number));
+        let damage = format!("update {THREADS} set payload_json = '{{bad' where thread_id = 'root'");
+        let ask = |set: Option<Rule>, reading: usize, sql: &str, ask: &serde_json::Value| {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path();
+            let db = t3(home, ".t3", &[["root", "wool"], ["old", "wool"]]);
+            db.execute_batch(&format!("update {THREADS} set archived_at = '2030-01-02' where thread_id = 'old'"))
+                .unwrap();
+            for (number, text) in [("001", "a lantern"), ("002", "a hidden carrot"), ("777", "a kettle")] {
+                session(home, ".claude/projects/p", &id(number), text);
+            }
+            let sql = sql.to_owned();
+            WRITE.set(Some((reading, Box::new(move || db.execute_batch(&sql).unwrap()))));
+            let said = match set {
+                Some(set) => serve_with(home, set, ask.clone()),
+                // As the command of a person on this computer.
+                None => {
+                    let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+                    let ctx = Ctx::new(env, None);
+                    let engine = Engine { settings: &Settings::default(), policy: &Policy::default(), ctx: &ctx };
+                    let said = if ask["show"].is_null() {
+                        engine.search(&serde_json::from_value(ask["search"].clone()).unwrap()).map(Ok)
+                    } else {
+                        engine.show(&serde_json::from_value(ask["show"].clone()).unwrap()).map(Err)
+                    };
+                    let mut all = crate::protocol::Response::new();
+                    match said {
+                        Ok(Ok(found)) => all.search = Some(found),
+                        Ok(Err(shown)) => all.show = Some(shown),
+                        Err(why) => all.error = Some(why),
+                    }
+                    all
+                }
+            };
+            assert!(WRITE.take().is_none(), "nothing was written: {said:?}");
+            said
+        };
+        let search = |word: &str| json!({"search": {"queries": [word], "sources": ["claude"]}});
+        let show = |name: &str| json!({"show": {"ref": name}});
+        let found = |said: crate::protocol::Response| {
+            let found = said.search.unwrap();
+            let told: Vec<String> =
+                found.searched.warnings.iter().map(|w| format!("{} {}", w.count, w.message)).collect();
+            (names(&found).into_iter().map(str::to_owned).collect::<Vec<_>>(), told)
+        };
+        for (rule, set) in LATE_RULES {
+            let hidden = if rule == "archive" { vec![] } else { vec![name("002")] };
+            for (word, before, after) in [
+                ("lantern", vec![name("001")], vec![]),
+                ("carrot", hidden.clone(), hidden),
+                ("kettle", vec![name("777")], vec![name("777")]),
+                ("nothing", vec![], vec![]),
+            ] {
+                assert_eq!(found(ask(Some(set), 1, "", &search(word))), (before, vec![]), "{rule}, {word}");
+                for reading in [0, 1] {
+                    let told = vec![format!("1 {UNCHECKED}")];
+                    let got = found(ask(Some(set), reading, &damage, &search(word)));
+                    assert_eq!(got, (after.clone(), told), "{rule}, {word}, {reading}");
+                }
+            }
+            let failure =
+                |sql: &str, name: &str| ask(Some(set), 0, sql, &show(name)).error.map(|e| (e.code, e.message));
+            let missing = failure("", "claude:nobody");
+            assert_eq!(missing, Some((Code::NotFound, NOT_FOR_YOU.to_owned())));
+            assert_eq!([failure("", &name("001")), failure(&damage, &name("777"))], [None, None], "{rule}");
+            for name in [name("001"), "claude:nobody".into(), "t3code:nobody".into(), "qwen:nobody".into()] {
+                assert_eq!(failure(&damage, &name), Some((Code::Broken, UNCHECKED.to_owned())), "{rule}, {name}");
+            }
+        }
+        // Without a rule nothing is left out, so there is nothing to say.
+        assert_eq!(found(ask(None, 0, &damage, &search("lantern"))), (vec![name("001")], vec![]));
+        assert_eq!(found(ask(None, 0, &damage, &search("nothing"))), (vec![], vec![]));
+        assert!(ask(None, 0, &damage, &show(&name("001"))).show.is_some());
     }
 
     /// A hidden thread can take over a conversation in the same moment in which its own row or the
