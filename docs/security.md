@@ -260,6 +260,7 @@ What cannot be read cannot be checked. With an exclusion list, `serve` then hide
 - A damaged line, a line above `limits.line_mb` or a file that unpacks to more than `limits.unpacked_mb` hides the conversation of that file.
 - A file that cannot be opened hides the conversations that its name tells.
 - A link that leads nowhere hides the conversation whose file or folder it should be. When it has the place of no conversation, it hides nothing.
+- A database that is reached through a hard link is not supported, because SQLite keeps its log beside the name that the writer used.
 - When a folder of Claude Code belongs to one session and cannot be read, that session is hidden. When it is the folder of a project, nobody knows which sessions are in it. The sessions in other folders stay visible. A thread of T3 Code is hidden when its session is not found anywhere, because it can be in that folder.
 - For the other tools, a folder that cannot be read hides all conversations of the tool. So does a file whose name does not tell the conversation.
 - When a file that names another folder for conversations cannot be read, nobody knows what is in that folder. That hides all conversations of the tool. It can happen with the settings of Pi and Qwen Code and with the list of projects of Crush.

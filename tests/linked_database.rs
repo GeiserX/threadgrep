@@ -64,6 +64,20 @@ fn opencode(home: &Home) -> Connection {
     )
 }
 
+/// An old session file. Goose imports it into the database later.
+fn goose(home: &Home) -> Connection {
+    let head = json!({"working_dir": "/w", "description": "Cart", "message_count": 1});
+    let said = json!({"role": "user", "created": 1893456000, "content": [{"type": "text", "text": "a lantern"}]});
+    home.write(".local/share/goose/sessions/s1.jsonl", format!("{head}\n{said}\n"));
+    linked(
+        home,
+        ".local/share/goose/sessions/sessions.db",
+        "create table sessions(id text primary key, name text, description text, working_dir text, archived_at text);
+         create table messages(id integer primary key, session_id text, role text, content_json text,
+           created_timestamp integer);",
+    )
+}
+
 fn t3(home: &Home) -> Connection {
     linked(
         home,
@@ -85,11 +99,19 @@ fn t3(home: &Home) -> Connection {
 fn the_rules_count_for_what_is_only_in_the_log_of_a_linked_database() {
     type Case<'a> = (&'a str, fn(&Home) -> Connection, &'a [&'a str], &'a str);
     let list: &[&str] = &["--exclude-file", "list.toml"];
-    let cases: [Case; 6] = [
+    let cases: [Case; 8] = [
         ("zed, a word", zed, list, "update sidebar_threads set title_override = 'Juniper Bay'"),
+        ("zed, a folder", zed, list, "update sidebar_threads set folder_paths = '/w/Juniper Bay'"),
         ("zed, archived", zed, &["--no-archive"], "update sidebar_threads set archived = 1"),
         ("opencode, archived", opencode, &["--no-archive"], "update session set time_archived = 1"),
         ("opencode, a word", opencode, list, "update session set title = 'Juniper Bay'"),
+        (
+            "goose, archived",
+            goose,
+            &["--no-archive"],
+            "insert into sessions values('s1', 'Cart', 'Cart', '/w', '2030-01-02');
+             insert into messages values(1, 's1', 'user', '[{\"type\": \"text\", \"text\": \"a lantern\"}]', 1893456000);",
+        ),
         (
             "t3code, a word",
             t3,
