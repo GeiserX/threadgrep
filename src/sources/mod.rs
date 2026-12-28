@@ -1161,10 +1161,12 @@ pub fn records(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
 /// record that says that nobody asked for it.
 pub fn records_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &str) -> Option<bool>) {
     let mut beside = Beside::new(source, unit, ctx);
-    lines_while(source, unit, ctx, |number, line| {
-        ctx.hear(line, Spot::Line(number));
-        beside.look(number, line);
-        each(number, line)
+    ctx.hear_lines(unit.size, |hear| {
+        lines_while(source, unit, ctx, |number, line| {
+            hear(number, line);
+            beside.look(number, line);
+            each(number, line)
+        });
     });
     beside.hear(source, ctx);
 }

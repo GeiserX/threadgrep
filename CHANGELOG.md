@@ -4,6 +4,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- With an exclusion list, `serve` checks one long transcript with several threads. Until now, one thread did all of it while the others waited.
+
 ## [0.2.0] - 2026-12-28
 
 ### Update before you use `serve` with restrictions

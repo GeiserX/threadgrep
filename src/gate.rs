@@ -8,7 +8,7 @@
 use crate::config::Settings;
 use crate::context::{Ctx, Lost};
 use crate::engine::{Engine, Job};
-use crate::exclude::{Exclusions, Left};
+use crate::exclude::{Exclusions, Left, Spare};
 use crate::facts::{Before, Facts};
 use crate::model::{Conversation, Message};
 use crate::policy::Policy;
@@ -72,6 +72,7 @@ pub struct Gate<'a> {
     /// One conversation can decide about others.
     is_guarded: bool,
     threads: usize,
+    spare: Arc<Spare>,
     /// Its warnings go nowhere: they can come from what the caller may not see.
     quiet: Ctx,
     /// Every source that is switched on, also one that the policy leaves out:
@@ -221,6 +222,7 @@ impl<'a> Gate<'a> {
         let mut gate = Self {
             policy,
             threads: engine.threads(),
+            spare: Arc::new(Spare::new(engine.threads())),
             quiet: ctx.quiet(list.clone().filter(|l| l.needs_hidden_text())),
             list,
             is_guarded,
@@ -1009,6 +1011,7 @@ impl<'a> Gate<'a> {
         }
         #[cfg(test)]
         crate::engine::another_program_writes();
+        let _own = self.spare.work();
         let (source, unit) = &self.jobs[job];
         let mut ctx = self.quiet.quiet(None);
         ctx.checked = files.clone();
@@ -1129,34 +1132,37 @@ impl<'a> Gate<'a> {
         mut visit: Option<&mut dyn FnMut(Conversation, Left, bool)>,
         fresh_links: Option<&mut Vec<Link>>,
     ) -> bool {
+        let _own = self.spare.work();
         let adapter = &self.all[source].adapter;
-        let mut ctx = self.quiet.one();
-        ctx.is_told = told.is_some();
-        ctx.checked = files.clone();
-        ctx.cancel = Some(cancel.clone());
-        if let Some(told) = told {
-            for &id in ids {
-                ctx.absorb(told, Some(id));
-            }
-        }
         let ask = self.ask();
         let wanted: HashSet<&str> = ids.iter().copied().collect();
-        let mut found = Vec::new();
-        let mut links_out = Vec::new();
-        sources::read_family(
-            &**adapter,
-            unit,
-            ids,
-            &ask,
-            &ctx,
-            &mut |c| {
+        let read = |spare: Option<Arc<Spare>>| {
+            let mut ctx = self.quiet.one();
+            ctx.is_told = told.is_some();
+            ctx.checked = files.clone();
+            ctx.cancel = Some(cancel.clone());
+            ctx.spare = spare;
+            if let Some(told) = told {
+                for &id in ids {
+                    ctx.absorb(told, Some(id));
+                }
+            }
+            let (mut found, mut links_out) = (Vec::new(), Vec::new());
+            let mut keep = |c: Conversation| {
                 // The subagents in a pack have no other record.
                 if wanted.contains(c.id.as_str()) || unit.pack.is_some() && c.gone {
                     found.push(c);
                 }
-            },
-            &mut links_out,
-        );
+            };
+            sources::read_family(&**adapter, unit, ids, &ask, &ctx, &mut keep, &mut links_out);
+            (ctx, found, links_out)
+        };
+        let mut got = read(Some(self.spare.clone()));
+        if got.0.is_in_doubt() {
+            drop(got);
+            got = read(None);
+        }
+        let (ctx, found, links_out) = got;
         if let Some(out) = fresh_links {
             out.extend(links_out);
         }
@@ -1230,7 +1236,7 @@ impl<'a> Gate<'a> {
                 {
                     return false;
                 }
-                left = list.apply(&mut c, &titles, &ways);
+                left = list.apply_with(&self.spare, &mut c, &titles, &ways);
                 if is_aside && left != Left::All {
                     return false;
                 }
