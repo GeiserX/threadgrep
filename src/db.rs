@@ -33,9 +33,58 @@ fn behind(path: &Path) -> PathBuf {
     real.unwrap_or_else(|| path.to_owned())
 }
 
+/// For the tests, which start the real program: with this variable, a debug build writes to its
+/// error output which database could not be read, and the code of the error. An answer can be
+/// without a conversation for that reason and say nothing. A release build has none of this.
+#[cfg(debug_assertions)]
+mod reasons {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    const VARIABLE: &str = "THREADGREP_TEST_REASONS";
+
+    thread_local! {
+        static LAST: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    /// The last error of this thread. Its message can have a part of a query, so only codes.
+    pub fn note(code: String) {
+        LAST.set(Some(code));
+    }
+
+    /// Also before each database: the code of an earlier one says nothing about it.
+    pub fn take() -> Option<String> {
+        LAST.take()
+    }
+
+    /// `why` is the text for a warning. What comes after its colon can be from the database.
+    pub fn tell(path: &Path, why: &str) {
+        let code = take().unwrap_or_else(|| "no error code".to_owned());
+        if std::env::var_os(VARIABLE).is_some() {
+            let why = why.split(':').next().unwrap_or_default();
+            eprintln!("not read: {}: {why} ({code})", path.display());
+        }
+    }
+}
+
 /// Runs `work` on the file that `name` leads to, and again when a link leads to another one
 /// by then. The program that changes a link can remove the old file, or first only its log.
 fn follow<T>(
+    name: &Path,
+    deadline: Option<Instant>,
+    work: impl FnMut(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    #[cfg(debug_assertions)]
+    reasons::take();
+    let out = follow_link(name, deadline, work);
+    #[cfg(debug_assertions)]
+    if let Err(why) = &out {
+        reasons::tell(name, why);
+    }
+    out
+}
+
+fn follow_link<T>(
     name: &Path,
     deadline: Option<Instant>,
     mut work: impl FnMut(&Path) -> Result<T, String>,
@@ -217,7 +266,7 @@ fn read_file<T>(
 ) -> Result<T, String> {
     #[cfg(test)]
     tests::a_reading_fails(path)?;
-    let wal = uses_wal(path).map_err(|e| match e.kind() {
+    let wal = uses_wal(path).inspect_err(note_io).map_err(|e| match e.kind() {
         std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData => "is not a SQLite database".to_owned(),
         _ => format!("cannot be read: {}", e.kind()),
     })?;
@@ -294,8 +343,19 @@ pub fn read_each<I: Sync, T: Send>(
     Ok(out.into_iter().map(|(_, found)| found).collect())
 }
 
+/// For `reasons` alone.
+fn note_io(_e: &std::io::Error) {
+    #[cfg(debug_assertions)]
+    reasons::note(format!("{:?}, system code {:?}", _e.kind(), _e.raw_os_error()));
+}
+
 fn explain(e: rusqlite::Error) -> String {
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseCorrupt, DatabaseLocked, NotADatabase, OperationInterrupted};
+    #[cfg(debug_assertions)]
+    reasons::note(e.sqlite_error().map_or_else(
+        || "an error without a code".to_owned(),
+        |e| format!("SQLite code {}, {}", e.extended_code, rusqlite::ffi::code_to_str(e.extended_code.into())),
+    ));
     if handles::is_fd_exhausted_sqlite(&e) {
         handles::mark_fd_exhausted_thread();
     } else if handles::is_sqlite_cantopen(&e) {
@@ -477,7 +537,7 @@ fn file_in_one_transaction<T>(
         let before = stamps(path);
         #[cfg(test)]
         tests::another_program_writes();
-        let wal = uses_wal(path).map_err(|e| match e.kind() {
+        let wal = uses_wal(path).inspect_err(note_io).map_err(|e| match e.kind() {
             std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData => {
                 "is not a SQLite database".to_owned()
             }
@@ -3393,6 +3453,18 @@ pub(crate) mod tests {
         assert_eq!(count(&path), Err("is not a SQLite database".into()));
         std::fs::write(&path, "long enough but still not a database at all").unwrap();
         assert_eq!(count(&path), Err("is not a SQLite database".into()));
+    }
+
+    /// A reading can fail at first and then work. Its code must not stand beside the next database.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn the_code_of_an_error_is_only_about_its_own_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.sqlite");
+        Connection::open(&path).unwrap().execute_batch("create table t(x); insert into t values(1)").unwrap();
+        reasons::note("of another database".to_owned());
+        assert_eq!(count(&path), Ok(1));
+        assert_eq!(reasons::take(), None);
     }
 
     #[test]
