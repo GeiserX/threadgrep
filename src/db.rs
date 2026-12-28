@@ -26,8 +26,14 @@ const INDEX_CHUNK: usize = 256;
 /// Maximum distinct values of the leading column in a 2-column index before falling back to scan.
 const MAX_SKIP_SCAN_KEYS: usize = 64;
 
+/// The file that a link leads to. SQLite puts the log beside it, and not beside the link.
+fn behind(path: &Path) -> PathBuf {
+    let real = if path.is_symlink() { path.canonicalize().ok() } else { None };
+    real.unwrap_or_else(|| path.to_owned())
+}
+
 fn side_file(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
+    let mut name = behind(path).into_os_string();
     name.push(suffix);
     name.into()
 }
@@ -99,6 +105,8 @@ pub fn read<T>(
     deadline: Option<Instant>,
     mut read: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
 ) -> Result<T, String> {
+    // One file for all that follows, also when the link leads elsewhere by then.
+    let path = &*behind(path);
     let wal = uses_wal(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData => "is not a SQLite database".to_owned(),
         _ => format!("cannot be read: {}", e.kind()),
@@ -329,7 +337,7 @@ fn same_inode(path: &Path, stamp: Option<FileStamp>) -> bool {
 /// Retries if the file inode is replaced or if an `immutable` attempt sees the
 /// stamps change (including when `open` or `work` fails because the file changed).
 fn in_one_transaction<T>(
-    path: &Path,
+    name: &Path,
     deadline: Option<Instant>,
     mut work: impl FnMut(&mut Connection, (Option<FileStamp>, Option<FileStamp>), bool) -> rusqlite::Result<T>,
 ) -> Result<T, String> {
@@ -338,6 +346,7 @@ fn in_one_transaction<T>(
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("was not read to the end: the time limit passed".to_owned());
         }
+        let path = &*behind(name);
         let before = stamps(path);
         #[cfg(test)]
         tests::another_program_writes();
@@ -393,7 +402,8 @@ fn in_one_transaction<T>(
         }
         match out {
             Ok(val) => {
-                let changed = if immutable { stamps(path) != before } else { !same_inode(path, before.0) };
+                // Also when a link leads to another file by now.
+                let changed = !same_inode(name, before.0) || immutable && stamps(path) != before;
                 if !changed {
                     return Ok(val);
                 }
@@ -554,7 +564,7 @@ impl RequestCache {
         before: (Option<FileStamp>, Option<FileStamp>),
         messages: CachedMessages,
     ) {
-        let after = (file_stamp(path), file_stamp(&side_file(path, "-wal")));
+        let after = stamps(path);
         if before != after {
             return;
         }
@@ -564,7 +574,8 @@ impl RequestCache {
 
     /// Consumes cached T3 messages if the database and WAL stamps still match.
     pub fn take_t3_messages(&self, path: &Path) -> Option<CachedMessages> {
-        let key = (path.to_path_buf(), file_stamp(path), file_stamp(&side_file(path, "-wal")));
+        let (db, log) = stamps(path);
+        let key = (path.to_path_buf(), db, log);
         self.t3_messages.lock().unwrap_or_else(|e| e.into_inner()).remove(&key)
     }
 
@@ -583,7 +594,7 @@ impl RequestCache {
 
     fn get_scanned(&self, key: &ScanKey, ids: &HashSet<String>) -> Option<Arc<Ctx>> {
         let path = &key.0;
-        let (db_stamp, wal_stamp) = (file_stamp(path), file_stamp(&side_file(path, "-wal")));
+        let (db_stamp, wal_stamp) = stamps(path);
         let map = self.scanned.lock().unwrap_or_else(|e| e.into_inner());
         let (s_db, s_wal, scanned_ids, heard) = map.get(key)?;
         if *s_db == db_stamp && *s_wal == wal_stamp && ids.iter().all(|id| scanned_ids.contains(id)) {
@@ -661,6 +672,8 @@ fn schema_version(db: &Connection) -> rusqlite::Result<i64> {
 }
 
 pub fn stamps(path: &Path) -> (Option<FileStamp>, Option<FileStamp>) {
+    // Both of the same database, also when a link leads elsewhere in between.
+    let path = &*behind(path);
     (file_stamp(path), file_stamp(&side_file(path, "-wal")))
 }
 
@@ -807,6 +820,9 @@ thread_local! {
     /// The system refuses the helper with this number.
     static REFUSED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
+/// The files that the helpers opened.
+#[cfg(test)]
+static PREFETCH_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 #[cfg(test)]
 static PREFETCH_LAST_PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 
@@ -1571,6 +1587,8 @@ fn listen_many_on(
         .collect();
 
     if !indexed_plans.is_empty() {
+        // The file of this connection. A link can lead to another one by now.
+        let path = &*db.path().map_or_else(|| behind(path), PathBuf::from);
         let db_bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
         let want_helpers = if id_list.len() >= PREFETCH_MIN_IDS && db_bytes >= PREFETCH_MIN_DB_BYTES && ctx.threads > 1
         {
@@ -1606,6 +1624,8 @@ fn listen_many_on(
             |_| {
                 let immutable = uses_wal(path).unwrap_or(false) && !side_file(path, "-wal").exists();
                 let Ok(mut hdb) = open(path, immutable) else { return };
+                #[cfg(test)]
+                PREFETCH_FILES.lock().unwrap().extend(hdb.path().map(PathBuf::from));
                 // The answer waits for the end of each helper, so none waits for a lock.
                 if hdb.busy_timeout(Duration::ZERO).is_err() {
                     return;
@@ -2854,6 +2874,142 @@ mod tests {
         }
         got.sort();
         assert_eq!(got, [1, 3, 6, 7, 8, 10, 11, 12, 13, 15, 16]);
+    }
+
+    /// SQLite puts the log beside the file that a link leads to. What is only in the log is
+    /// not seen when somebody looks for it beside the link.
+    #[cfg(unix)]
+    #[test]
+    fn the_log_of_a_database_behind_a_link_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("disk")).unwrap();
+        let (path, link) = (dir.path().join("disk/a.sqlite"), dir.path().join("b.sqlite"));
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "pragma journal_mode = wal; create table t(id text, x text); pragma wal_checkpoint(truncate);",
+        )
+        .unwrap();
+        let ctx = Ctx::new(Env::default(), None);
+        let owners = Owners { main: &[], columns: &["id"], messages: &[], through: &[] };
+        for rows in 1..4 {
+            db.execute("insert into t values('a', 'x')", []).unwrap();
+            assert_eq!((count(&link), count(&path)), (Ok(rows), Ok(rows)));
+            for path in [&link, &path] {
+                let all = listen_and_read_many("x", path, &owners, &["a"], &ctx, |db, _| {
+                    db.query_row("select count(*) from t", [], |r| r.get::<_, i64>(0))
+                });
+                assert_eq!(all, Ok(rows));
+            }
+            assert!(stamps(&link).1.is_some() && stamps(&link) == stamps(&path));
+        }
+    }
+
+    /// A database with one row in the file and this many more in its log.
+    #[cfg(unix)]
+    fn with_log(path: &Path, more: usize) -> Connection {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(
+            "pragma journal_mode = wal; create table t(id text, x text);
+             insert into t values('a', 'x'); pragma wal_checkpoint(truncate);",
+        )
+        .unwrap();
+        (0..more).for_each(|_| assert_eq!(db.execute("insert into t values('a', 'x')", []).unwrap(), 1));
+        db
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_found_through_every_kind_of_link() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let _live = with_log(&at("disk/a.sqlite"), 2);
+        std::fs::create_dir(at("other")).unwrap();
+        symlink("disk/a.sqlite", at("relative")).unwrap();
+        symlink("../relative", at("other/to-a-link")).unwrap();
+        symlink("disk", at("folder")).unwrap();
+        symlink(at("folder/a.sqlite"), at("through-a-folder")).unwrap();
+        let ctx = Ctx::new(Env::default(), None);
+        let owners = Owners { main: &[], columns: &["id"], messages: &[], through: &[] };
+        let rows = |path: &Path| {
+            listen_and_read_many("x", path, &owners, &["a"], &ctx, |db, _| {
+                db.query_row("select count(*) from t", [], |r| r.get::<_, i64>(0))
+            })
+        };
+        for name in ["disk/a.sqlite", "relative", "other/to-a-link", "folder/a.sqlite", "through-a-folder"] {
+            assert_eq!((count(&at(name)), rows(&at(name))), (Ok(3), Ok(3)), "{name}");
+            assert_eq!(stamps(&at(name)), stamps(&at("disk/a.sqlite")), "{name}");
+        }
+        symlink("gone.sqlite", at("dangling")).unwrap();
+        symlink("circle", at("circle")).unwrap();
+        for name in ["dangling", "circle"] {
+            assert!(count(&at(name)).is_err() && rows(&at(name)).is_err(), "{name}");
+            assert_eq!(stamps(&at(name)), (None, None), "{name}");
+        }
+        assert!(!at("gone.sqlite").exists());
+    }
+
+    /// Another program changes the link before the snapshot, or while it is read.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_elsewhere_meanwhile_is_followed_again() {
+        use std::os::unix::fs::symlink;
+        for is_before in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (link, next) = (dir.path().join("link"), dir.path().join("next"));
+            let _live = [("one", 1), ("two", 4)].map(|(name, more)| with_log(&dir.path().join(name), more));
+            symlink(dir.path().join("one"), &link).unwrap();
+            symlink(dir.path().join("two"), &next).unwrap();
+            let at = link.clone();
+            let mut change = Some(move || std::fs::rename(&next, &at).unwrap());
+            if is_before && let Some(change) = change.take() {
+                WRITE.set(Some(Box::new(change)));
+            }
+            let mut seen = Vec::new();
+            let rows = in_one_transaction(&link, None, |db, _, _| {
+                if let Some(change) = change.take() {
+                    change();
+                }
+                seen.push(db.query_row("select count(*) from t", [], |r| r.get::<_, i64>(0))?);
+                Ok(*seen.last().unwrap())
+            });
+            assert_eq!((rows, seen), (Ok(5), vec![2, 5]), "{is_before}");
+        }
+    }
+
+    /// The link leads elsewhere when the check has begun. It stays with its own file, and so
+    /// do the helpers that read ahead for it.
+    #[cfg(unix)]
+    #[test]
+    fn the_helpers_read_the_file_that_is_checked() {
+        let _alone = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let body = |i| if i == 137 { "contains Juniper Bay here" } else { "clean text" };
+        let (path, ids, owners) = store_for_prefetch(dir.path(), body);
+        let (real, link) = (path.canonicalize().unwrap(), dir.path().join("link"));
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let _other = with_log(&dir.path().join("other"), 1);
+        let ids: HashSet<String> = ids.into_iter().collect();
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        let list = Arc::new(crate::exclude::Exclusions::load(None, Some(rules), &Env::default()).unwrap());
+        let mut ctx = Ctx::new(Env::default(), None).quiet(Some(list));
+        ctx.threads = 4;
+        let attempt = ctx.attempt();
+        PREFETCH_FILES.lock().unwrap().clear();
+        let mut is_first = true;
+        let _ = in_one_transaction(&link, None, |db, stamp, _| {
+            if !std::mem::take(&mut is_first) {
+                return Ok(None);
+            }
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("other"), &link).unwrap();
+            listen_many_on(db, stamp, "t3code", &link, &owners, &ids, &ctx, &attempt, &|_| 1)
+        });
+        assert_eq!(attempt.surely_hidden().len(), 1);
+        let opened = PREFETCH_FILES.lock().unwrap().clone();
+        assert!(!opened.is_empty() && opened.iter().all(|file| *file == real), "{opened:?}");
     }
 
     #[test]
