@@ -21,6 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - Results that are equal in score, time and id are always in the same order. Until now, it could change from one search to the next.
+- `serve` ends with an error when reading its config takes longer than 30 seconds. Until now, it could wait forever.
 
 ## [0.2.0] - 2026-12-28
 
