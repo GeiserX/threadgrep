@@ -49,11 +49,13 @@ If you only search on your own computer, or let nobody else use `serve`, the lea
 - A pipe with the name of a transcript is reported. Until now it was skipped without a word.
 - A session of Cline that continues an old task shows the messages from before, also when the folder of that task is there but empty.
 - A search in a large T3 Code database reads several threads at the same time.
+- Checking a large family of conversations in a database reads upcoming rows ahead of the check, so the disk stays busy while the single check runs.
 - A root such as `~//data`, or one that starts with a pattern, such as `chat-*`, is searched.
 - `show` finds a session of Pi whose file name has another id than the session in it.
 - An escape such as `\ud83d` that somebody typed in Aider is shown as it is.
 - Messages of Goose from the same second are shown in the right order.
 - A pipe with the name of a list, such as `session_index.jsonl` of Codex, no longer blocks a search.
+- A pipe in place of a database no longer blocks a search.
 - The excerpt of a long message shows the match when the word there is misspelled or crosses an inner border of the text. A hit always has an excerpt, also with `user_boost = 0.0`.
 - `--since` and `--until` refuse an impossible time zone such as `+00:99`.
 - A wording without a letter or digit is a usage error with `--host` too, and ends with 2. The time limit of a computer also holds when its connection stays open after the answer.
@@ -64,6 +66,7 @@ If you only search on your own computer, or let nobody else use `serve`, the lea
 
 Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not check the files beside a transcript, or older copies in another database or archive. Please update. In 0.1.0, a caller could get or notice something that the list hides in these cases:
 
+- With `--set` before and after the command, as in `threadgrep --set A=1 serve --set B=2`, the first one was ignored without a warning, also when it was a restriction. Now every `--set` counts, with every command. With `--config` on both sides, the first file was ignored in the same way. That is an error now. Check the command in `authorized_keys` if it has one of these options before the word `serve`.
 - A conversation in an allowed folder was returned although it was a fork or a subagent of one that `--only-under` keeps from the caller. Now it is hidden with an exclusion list, `--strict`, `--only-login` or `--hide-parents`. With `--only-under` alone, each conversation still counts by itself.
 - A name that was escaped four times or more, or with several kinds of escapes inside each other, was not seen. The same goes for a name with an HTML entity such as `&percnt;`, or with one that has no `;`.
 - A word in a path of 200 characters or more without a dot, or in a database text with a zero byte, was not seen.
@@ -102,6 +105,7 @@ Do not use `serve` of 0.1.0 with an exclusion list as a protection. It does not 
 - A word in a database table was not seen when SQLite generates the id column of that table, or when the name of the column has other capitals.
 - While a program wrote to its database, one check could read two states of it. A word that moved from one table to another at that moment was not seen, and the conversation could be shown.
 - While a program wrote to its database, a session that T3 Code runs could be shown with the old title of a thread that was hidden at that moment.
+- While a program wrote to its database, a session could be shown although a thread of T3 Code that had just started to run it was hidden.
 - While a program wrote to its database, a subagent could be shown although the conversation that started it was hidden at that moment.
 - With `hide = "messages"`, a message stayed visible when the word was only in an attachment, a reminder, a linked pull request or a tool result that belongs to the message.
 - A damaged record of a tool call in T3 Code was skipped, so a word in it did not hide the conversation.

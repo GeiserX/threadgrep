@@ -189,6 +189,12 @@ pub trait Adapter: Send + Sync {
         vec![]
     }
 
+    /// Only the names of these [`Link`]s: the inner one and the outer one. `None` when they
+    /// cannot be read.
+    fn linked(&self, _unit: &Unit, _ctx: &Ctx) -> Option<Vec<[String; 2]>> {
+        Some(vec![])
+    }
+
     /// Every conversation, as `source:id`, that a unit can be a part of: those in
     /// it and the one that started them. `None` when the path does not tell all
     /// of them. If such a file cannot be read, the exclusion list hides the

@@ -782,6 +782,331 @@ fn classify_table(db: &Connection, table: &str, column: &str) -> rusqlite::Resul
 const PIECES: i64 = 64;
 type Work = Option<(i64, i64)>;
 
+/// Minimum family id count and database size before `listen_many_on` spawns
+/// read-ahead helper connections to warm the OS page cache ahead of the main
+/// single-transaction read.
+const PREFETCH_MIN_IDS: usize = 64;
+const PREFETCH_MIN_DB_BYTES: u64 = 64 << 20;
+/// About what a block holds, so that small conversations do not get a query each.
+const PREFETCH_BLOCK_BYTES: u64 = 1 << 20;
+const MAX_PREFETCH_WORKERS: usize = 6;
+/// Maximum prefetched column bytes held ahead of the main transactions, for all checks of
+/// this process together.
+/// SQLite pages are roughly 3x the raw column bytes, so 128 MiB of column data keeps
+/// the file-cache footprint around a few hundred MiB.
+const PREFETCH_MAX_INFLIGHT_BYTES: usize = 128 << 20;
+/// Per-helper byte batch before updating the shared in-flight budget.
+const PREFETCH_FLUSH_BYTES: usize = 256 << 10;
+/// Secondary block lead cap when conversations are tiny or empty.
+const PREFETCH_MAX_AHEAD_BLOCKS: usize = 512;
+
+static PREFETCH_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static PREFETCH_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+thread_local! {
+    /// The system refuses the helper with this number.
+    static REFUSED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+static PREFETCH_LAST_PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Claims up to `want` prefetch helper slots from `counter` so concurrent families
+/// never exceed `MAX_PREFETCH_WORKERS` extra read-only connections.
+struct PrefetchSlots<'a> {
+    counter: &'a AtomicUsize,
+    count: usize,
+}
+
+impl PrefetchSlots<'static> {
+    fn acquire(want: usize) -> Self {
+        Self::acquire_from(&PREFETCH_ACTIVE, want)
+    }
+}
+
+impl<'a> PrefetchSlots<'a> {
+    fn acquire_from(counter: &'a AtomicUsize, want: usize) -> Self {
+        let mut got = 0;
+        while got < want {
+            let cur = counter.load(Ordering::Relaxed);
+            if cur >= MAX_PREFETCH_WORKERS {
+                break;
+            }
+            if counter.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                got += 1;
+            }
+        }
+        Self { counter, count: got }
+    }
+
+    /// Splits one slot off for a single helper thread so it is returned as soon
+    /// as that helper exits or panics.
+    fn take_one(&mut self) -> Option<Self> {
+        if self.count == 0 {
+            return None;
+        }
+        self.count -= 1;
+        Some(Self { counter: self.counter, count: 1 })
+    }
+}
+
+impl Drop for PrefetchSlots<'_> {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            self.counter.fetch_sub(self.count, Ordering::Relaxed);
+        }
+    }
+}
+
+struct PrefetchState {
+    main_pos: usize,
+    in_flight_bytes: usize,
+    peak_in_flight_bytes: usize,
+    block_bytes: Vec<usize>,
+}
+
+/// Bounds read-ahead helpers by total unconsumed column bytes (and a secondary
+/// block cap) ahead of the main single-transaction cursor.
+struct PrefetchWindow<'a> {
+    state: (Mutex<PrefetchState>, Condvar),
+    /// The bytes of all windows. Another one that frees some does not wake the helpers of
+    /// this one, so they look again after a short time.
+    total: &'a AtomicUsize,
+    done: Arc<AtomicBool>,
+    max_inflight_bytes: usize,
+    max_ahead_blocks: usize,
+}
+
+impl<'a> PrefetchWindow<'a> {
+    fn new(jobs: usize, total: &'a AtomicUsize, max_inflight_bytes: usize, max_ahead_blocks: usize) -> Self {
+        Self {
+            total,
+            state: (
+                Mutex::new(PrefetchState {
+                    main_pos: 0,
+                    in_flight_bytes: 0,
+                    peak_in_flight_bytes: 0,
+                    block_bytes: vec![0; jobs],
+                }),
+                Condvar::new(),
+            ),
+            done: Arc::new(AtomicBool::new(false)),
+            max_inflight_bytes,
+            max_ahead_blocks,
+        }
+    }
+
+    fn expired(deadline: Option<Instant>) -> bool {
+        deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    /// Advances the main cursor to `idx`, releasing all prefetched bytes up to
+    /// and including `idx`, and wakes any helpers waiting on the byte budget.
+    fn advance_main(&self, idx: usize) {
+        let mut st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = st.main_pos;
+        if idx > prev {
+            let end = idx.min(st.block_bytes.len().saturating_sub(1));
+            let mut freed = 0usize;
+            for slot in &mut st.block_bytes[(prev + 1)..=end] {
+                freed = freed.saturating_add(*slot);
+                *slot = 0;
+            }
+            self.free(&mut st, freed);
+            st.main_pos = idx;
+            self.state.1.notify_all();
+        }
+    }
+
+    fn free(&self, st: &mut PrefetchState, bytes: usize) {
+        st.in_flight_bytes -= bytes;
+        self.total.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    fn is_full(&self) -> bool {
+        self.total.load(Ordering::Relaxed) >= self.max_inflight_bytes
+    }
+
+    /// Waits until `idx` is within the block and byte lead limits, returning
+    /// `false` if reading `idx` should be skipped or stopped.
+    fn wait_for_slot(&self, idx: usize, deadline: Option<Instant>) -> bool {
+        let mut st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.done.load(Ordering::Relaxed)
+            && !Self::expired(deadline)
+            && idx > st.main_pos
+            && (idx > st.main_pos + self.max_ahead_blocks || self.is_full())
+        {
+            let (g, _) = self.state.1.wait_timeout(st, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
+            st = g;
+        }
+        !self.done.load(Ordering::Relaxed) && !Self::expired(deadline) && idx > st.main_pos
+    }
+
+    /// Accounts `bytes` read by a helper for block `idx` and pauses if the total
+    /// unconsumed bytes of all windows reached `max_inflight_bytes`.
+    fn record_bytes(&self, idx: usize, bytes: usize, deadline: Option<Instant>) -> bool {
+        let mut st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        if self.done.load(Ordering::Relaxed) || Self::expired(deadline) || idx <= st.main_pos {
+            return false;
+        }
+        if let Some(slot) = st.block_bytes.get_mut(idx) {
+            *slot += bytes;
+            st.in_flight_bytes += bytes;
+            self.total.fetch_add(bytes, Ordering::Relaxed);
+            if st.in_flight_bytes > st.peak_in_flight_bytes {
+                st.peak_in_flight_bytes = st.in_flight_bytes;
+            }
+        }
+        while !self.done.load(Ordering::Relaxed) && !Self::expired(deadline) && idx > st.main_pos && self.is_full() {
+            let (g, _) = self.state.1.wait_timeout(st, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
+            st = g;
+        }
+        !self.done.load(Ordering::Relaxed) && !Self::expired(deadline) && idx > st.main_pos
+    }
+
+    /// Releases any unconsumed bytes recorded for `idx` (used when a helper
+    /// panics mid-block so its budget is returned immediately).
+    fn release_block(&self, idx: usize) {
+        let mut st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = st.block_bytes.get_mut(idx).map(std::mem::take).unwrap_or(0);
+        if bytes > 0 {
+            self.free(&mut st, bytes);
+            self.state.1.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn peak_in_flight_bytes(&self) -> usize {
+        self.state.0.lock().unwrap_or_else(|e| e.into_inner()).peak_in_flight_bytes
+    }
+
+    #[cfg(test)]
+    fn in_flight_bytes(&self) -> usize {
+        self.state.0.lock().unwrap_or_else(|e| e.into_inner()).in_flight_bytes
+    }
+}
+
+/// The helpers are gone by then. A main read that stopped early never passed their last blocks.
+impl Drop for PrefetchWindow<'_> {
+    fn drop(&mut self) {
+        let left = self.state.0.get_mut().unwrap_or_else(|e| e.into_inner()).in_flight_bytes;
+        self.total.fetch_sub(left, Ordering::Relaxed);
+    }
+}
+
+/// Signals `done` and wakes all waiting prefetch helpers on every exit path,
+/// including panics, before `std::thread::scope` joins the helpers.
+struct PrefetchDone<'a>(&'a PrefetchWindow<'a>);
+
+impl Drop for PrefetchDone<'_> {
+    fn drop(&mut self) {
+        self.0.done.store(true, Ordering::Relaxed);
+        {
+            let _g = self.0.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        self.0.state.1.notify_all();
+    }
+}
+
+/// Runs `main` alongside up to `helpers` scoped prefetch workers. Any panic in
+/// a helper is caught so the main read continues unaffected, and the helper's
+/// slot (and any bytes it releases on unwind) are returned immediately. When the system
+/// refuses a thread, those that run go on, and `main` gets their number.
+fn run_scoped_prefetch<R>(
+    slots: &mut PrefetchSlots<'_>,
+    helpers: usize,
+    window: &PrefetchWindow,
+    worker: impl Fn(usize) + Sync,
+    main: impl FnOnce(usize) -> R,
+) -> R {
+    std::thread::scope(|scope| {
+        // Before the first helper, or one that waits would hold up a panic here for ever.
+        let _finish = PrefetchDone(window);
+        let mut started = 0;
+        for worker_id in 0..helpers {
+            let slot = slots.take_one();
+            let worker = &worker;
+            let builder = std::thread::Builder::new();
+            // No system has room for this.
+            #[cfg(test)]
+            let builder = if REFUSED.get() == Some(worker_id) { builder.stack_size(1 << 50) } else { builder };
+            let helper = builder.spawn_scoped(scope, move || {
+                let _slot = slot;
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(worker_id)));
+            });
+            if helper.is_err() {
+                break;
+            }
+            started += 1;
+        }
+        main(started)
+    })
+}
+
+/// Releases a helper's recorded bytes for `idx` if the helper unwinds mid-block.
+struct PrefetchBlockGuard<'a> {
+    window: &'a PrefetchWindow<'a>,
+    idx: usize,
+    armed: bool,
+}
+
+impl<'a> PrefetchBlockGuard<'a> {
+    fn new(window: &'a PrefetchWindow<'a>, idx: usize) -> Self {
+        Self { window, idx, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PrefetchBlockGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.window.release_block(self.idx);
+        }
+    }
+}
+
+/// Touches every column of `row` to fault leaf and overflow pages into the OS
+/// page cache and returns the approximate bytes read.
+fn prefetch_row_bytes(row: &rusqlite::Row, cols: usize) -> usize {
+    let mut bytes = 64usize;
+    for i in 0..cols {
+        if let Ok(val) = row.get_ref(i) {
+            bytes += match val {
+                ValueRef::Text(b) | ValueRef::Blob(b) => b.len(),
+                ValueRef::Integer(_) | ValueRef::Real(_) => 8,
+                ValueRef::Null => 0,
+            };
+        }
+    }
+    bytes
+}
+
+fn indexed_queries(table: &str, column: &str, plan: &TablePlan, chunk_len: usize) -> Vec<String> {
+    let ph = placeholders(chunk_len);
+    let (q_table, q_col) = (name(table), name(column));
+    match plan {
+        TablePlan::Indexed => vec![format!("select t.* from {q_table} t where t.{q_col} collate binary in ({ph})")],
+        TablePlan::IndexedTwoCol { first, can_be_null } => {
+            let q_first = name(first);
+            let mut qs = vec![format!(
+                "select t.* from {q_table} t where t.{q_first} in (\
+                 with recursive k(x) as (select min({q_first}) from {q_table} union all \
+                 select (select min({q_first}) from {q_table} where {q_first} > k.x) from k where k.x is not null) \
+                 select x from k where x is not null) and t.{q_col} collate binary in ({ph})"
+            )];
+            if *can_be_null {
+                qs.push(format!(
+                    "select t.* from {q_table} t where t.{q_first} is null and t.{q_col} collate binary in ({ph})"
+                ));
+            }
+            qs
+        }
+        TablePlan::Scan(_) | TablePlan::PerId => unreachable!(),
+    }
+}
+
 fn build_pieces(numbers: Option<RowNumbers>) -> [Vec<Work>; 2] {
     let (mut out, mut tails): (Vec<Work>, Vec<Work>) = Default::default();
     match numbers {
@@ -1236,63 +1561,176 @@ fn listen_many_on(
     };
 
     // 1. Indexed tables: query only the current batch's ids in chunks.
-    for (table, column, plan) in
-        plans.iter().filter(|(_, _, p)| matches!(p, TablePlan::Indexed | TablePlan::IndexedTwoCol { .. }))
-    {
-        for chunk in id_list.chunks(INDEX_CHUNK) {
-            if is_over || ctx.expired() {
-                break;
-            }
-            let part = attempt.one();
-            let ph = placeholders(chunk.len());
-            let (q_table, q_col) = (name(table), name(column));
-            let queries: Vec<String> = match plan {
-                TablePlan::Indexed => {
-                    vec![format!("select t.* from {q_table} t where t.{q_col} collate binary in ({ph})")]
+    // For large families on large databases, spawn a bounded number of read-only
+    // helper connections that read upcoming chunks ahead into the OS page cache
+    // and discard the rows. The answer comes strictly from `db`'s single transaction.
+    let indexed_plans: Vec<(&str, &str, &TablePlan)> = plans
+        .iter()
+        .filter(|(_, _, p)| matches!(p, TablePlan::Indexed | TablePlan::IndexedTwoCol { .. }))
+        .map(|(t, c, p)| (t.as_str(), c.as_str(), p))
+        .collect();
+
+    if !indexed_plans.is_empty() {
+        let db_bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
+        let want_helpers = if id_list.len() >= PREFETCH_MIN_IDS && db_bytes >= PREFETCH_MIN_DB_BYTES && ctx.threads > 1
+        {
+            (ctx.threads - 1).min(MAX_PREFETCH_WORKERS)
+        } else {
+            0
+        };
+        let mut slots = PrefetchSlots::acquire(want_helpers);
+        let in_a_block = id_list.len() as u64 * PREFETCH_BLOCK_BYTES / db_bytes.max(1);
+        let chunk_size = if slots.count > 0 { in_a_block.clamp(1, INDEX_CHUNK as u64) as usize } else { INDEX_CHUNK };
+        let in_chunks = |size: usize| {
+            let queries: Vec<Vec<String>> =
+                indexed_plans.iter().map(|&(t, c, p)| indexed_queries(t, c, p, size)).collect();
+            let plans = 0..indexed_plans.len();
+            let in_plan = |plan| id_list.chunks(size).map(move |chunk| (plan, chunk));
+            (queries, plans.flat_map(in_plan).collect::<Vec<(usize, &[&str])>>())
+        };
+        let chunks = in_chunks(chunk_size);
+        let (plan_queries, indexed_jobs) = &chunks;
+        let helpers = if indexed_jobs.len() >= 2 { slots.count } else { 0 };
+        let window = PrefetchWindow::new(
+            indexed_jobs.len(),
+            &PREFETCH_IN_FLIGHT,
+            PREFETCH_MAX_INFLIGHT_BYTES,
+            PREFETCH_MAX_AHEAD_BLOCKS,
+        );
+        let helper_next = AtomicUsize::new(1);
+
+        let phase1_res: rusqlite::Result<()> = run_scoped_prefetch(
+            &mut slots,
+            helpers,
+            &window,
+            |_| {
+                let immutable = uses_wal(path).unwrap_or(false) && !side_file(path, "-wal").exists();
+                let Ok(mut hdb) = open(path, immutable) else { return };
+                // The answer waits for the end of each helper, so none waits for a lock.
+                if hdb.busy_timeout(Duration::ZERO).is_err() {
+                    return;
                 }
-                TablePlan::IndexedTwoCol { first, can_be_null } => {
-                    let q_first = name(first);
-                    let mut qs = vec![format!(
-                        "select t.* from {q_table} t where t.{q_first} in (\
-                                 with recursive k(x) as (select min({q_first}) from {q_table} union all \
-                                 select (select min({q_first}) from {q_table} where {q_first} > k.x) from k where k.x is not null) \
-                                 select x from k where x is not null) and t.{q_col} collate binary in ({ph})"
-                    )];
-                    if *can_be_null {
-                        qs.push(format!(
-                                    "select t.* from {q_table} t where t.{q_first} is null and t.{q_col} collate binary in ({ph})"
-                                ));
+                let stop = Arc::clone(&window.done);
+                let deadline = ctx.deadline;
+                let _ = hdb.progress_handler(
+                    10_000,
+                    Some(move || stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d)),
+                );
+                while !window.done.load(Ordering::Relaxed) && !ctx.expired() {
+                    let idx = helper_next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(plan_idx, chunk)) = indexed_jobs.get(idx) else { break };
+                    if !window.wait_for_slot(idx, ctx.deadline) {
+                        continue;
                     }
-                    qs
-                }
-                TablePlan::Scan(_) | TablePlan::PerId => unreachable!(),
-            };
-            let chunk_res: rusqlite::Result<()> = (|| {
-                for query in &queries {
-                    let mut stmt = db.prepare_cached(query)?;
-                    let hearer = Hearer::new(&stmt, messages(table), is_main(table));
-                    let own = hearer.columns.iter().position(|c| c == column);
-                    let mut found = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
-                    while let Some(row) = found.next()? {
-                        if part.expired() {
+                    let mut block_guard = PrefetchBlockGuard::new(&window, idx);
+                    let tail_queries;
+                    let queries: &[String] = if chunk.len() == chunk_size {
+                        &plan_queries[plan_idx]
+                    } else {
+                        let (table, column, plan) = indexed_plans[plan_idx];
+                        tail_queries = indexed_queries(table, column, plan, chunk.len());
+                        &tail_queries
+                    };
+                    let mut pending_bytes = 0usize;
+                    let mut keep_going = true;
+                    // Discard all rows and ignore all errors: helpers only warm OS pages.
+                    for query in queries {
+                        if !keep_going || window.done.load(Ordering::Relaxed) || ctx.expired() {
                             break;
                         }
-                        let Some(ValueRef::Text(id)) = own.map(|i| row.get_ref(i)).transpose()? else {
+                        let Ok(mut stmt) = hdb.prepare_cached(query) else { continue };
+                        let cols = stmt.column_count();
+                        let Ok(mut rows) = stmt.query(rusqlite::params_from_iter(chunk.iter().copied())) else {
                             continue;
                         };
-                        if let Some(id) = std::str::from_utf8(id).ok().filter(|id| plain.contains(*id)) {
-                            hearer.hear(row, id, source, &part)?;
+                        while let Ok(Some(row)) = rows.next() {
+                            if window.done.load(Ordering::Relaxed) || ctx.expired() {
+                                keep_going = false;
+                                break;
+                            }
+                            pending_bytes = pending_bytes.saturating_add(prefetch_row_bytes(row, cols));
+                            if pending_bytes >= PREFETCH_FLUSH_BYTES {
+                                let batch = std::mem::take(&mut pending_bytes);
+                                if !window.record_bytes(idx, batch, ctx.deadline) {
+                                    keep_going = false;
+                                    break;
+                                }
+                            }
                         }
+                    }
+                    if keep_going && pending_bytes > 0 {
+                        let _ = window.record_bytes(idx, pending_bytes, ctx.deadline);
+                    }
+                    block_guard.disarm();
+                }
+            },
+            |started| {
+                // Without a helper, small blocks would only cost time.
+                let large = (helpers > 0 && started == 0).then(|| in_chunks(INDEX_CHUNK));
+                let chunk_size = if large.is_some() { INDEX_CHUNK } else { chunk_size };
+                let (plan_queries, indexed_jobs) = large.as_ref().unwrap_or(&chunks);
+                let mut cached_plan: Option<usize> = None;
+                let mut hearers: Vec<(Hearer, Option<usize>)> = Vec::new();
+                for (idx, &(plan_idx, chunk)) in indexed_jobs.iter().enumerate() {
+                    if is_over || ctx.expired() {
+                        break;
+                    }
+                    if started > 0 {
+                        window.advance_main(idx);
+                    }
+                    let (table, column, plan) = indexed_plans[plan_idx];
+                    let tail_queries;
+                    let queries: &[String] = if chunk.len() == chunk_size {
+                        &plan_queries[plan_idx]
+                    } else {
+                        tail_queries = indexed_queries(table, column, plan, chunk.len());
+                        &tail_queries
+                    };
+                    if cached_plan != Some(plan_idx) {
+                        hearers.clear();
+                        for query in queries {
+                            let stmt = db.prepare_cached(query)?;
+                            let hearer = Hearer::new(&stmt, messages(table), is_main(table));
+                            let own = hearer.columns.iter().position(|c| c == column);
+                            hearers.push((hearer, own));
+                        }
+                        cached_plan = Some(plan_idx);
+                    }
+                    // Only what is new: all matches so far would be looked at once for each block.
+                    let part = attempt.one();
+                    let heard: rusqlite::Result<()> = (|| {
+                        for (query, (hearer, own)) in queries.iter().zip(hearers.iter()) {
+                            let mut stmt = db.prepare_cached(query)?;
+                            let mut found = stmt.query(rusqlite::params_from_iter(chunk.iter().copied()))?;
+                            while let Some(row) = found.next()? {
+                                if part.expired() {
+                                    break;
+                                }
+                                let Some(ValueRef::Text(id)) = own.map(|i| row.get_ref(i)).transpose()? else {
+                                    continue;
+                                };
+                                if let Some(id) = std::str::from_utf8(id).ok().filter(|id| plain.contains(*id)) {
+                                    hearer.hear(row, id, source, &part)?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
+                    attempt.absorb(&part, None);
+                    heard?;
+                    if left(&part) == 0 {
+                        is_over = true;
                     }
                 }
                 Ok(())
-            })();
-            attempt.absorb(&part, None);
-            chunk_res?;
-            if left(&part) == 0 {
-                is_over = true;
-            }
+            },
+        );
+        #[cfg(test)]
+        if helpers > 0 {
+            PREFETCH_LAST_PEAK_BYTES.store(window.peak_in_flight_bytes(), Ordering::Relaxed);
         }
+        drop(slots);
+        phase1_res?;
     }
     if is_over || ctx.expired() {
         return Ok(Some(!is_over));
@@ -2882,5 +3320,427 @@ mod tests {
         .unwrap();
         assert!(saw_immutable, "first attempt on closed WAL db must be immutable");
         assert_eq!(val, 2, "must retry after stamp change in immutable mode and read updated row");
+    }
+
+    #[test]
+    fn prefetch_slots_cap_and_release() {
+        let counter = AtomicUsize::new(0);
+        let a = PrefetchSlots::acquire_from(&counter, MAX_PREFETCH_WORKERS + 4);
+        assert_eq!(a.count, MAX_PREFETCH_WORKERS);
+        let b = PrefetchSlots::acquire_from(&counter, 2);
+        assert_eq!(b.count, 0, "prefetch cap must hold across concurrent callers");
+        drop(b);
+        drop(a);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn prefetch_done_guard_wakes_waiting_helpers_on_panic() {
+        let total = AtomicUsize::new(0);
+        let window = PrefetchWindow::new(20, &total, 1024, 4);
+        let started = Instant::now();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::thread::scope(|scope| {
+                let window = &window;
+                scope.spawn(move || {
+                    // Block 10 exceeds max_ahead_blocks (4) so this waits until main wakes it.
+                    let _ = window.wait_for_slot(10, None);
+                });
+                let _finish = PrefetchDone(window);
+                std::thread::sleep(Duration::from_millis(10));
+                panic!("simulated main read panic");
+            });
+        }));
+        assert!(caught.is_err(), "panic must propagate out of scope");
+        assert!(window.done.load(Ordering::Relaxed), "guard Drop must set done");
+        assert!(started.elapsed() < Duration::from_secs(2), "waiting helper must wake promptly on panic");
+    }
+
+    #[test]
+    fn prefetch_window_bounds_bytes_in_flight_with_uneven_blocks() {
+        // Uneven block sizes: tiny blocks (4 KiB), medium (1 MiB), and giant blocks (12 MiB)
+        // against a 4 MiB byte budget across 6 helper threads.
+        let budget = 4 << 20;
+        let flush = 256 << 10;
+        let sizes: Vec<usize> = (0..40)
+            .map(|i| match i % 5 {
+                0 => 12 << 20, // giant block: 3x the whole budget
+                1 => 4 << 10,  // tiny block
+                2 => 1 << 20,  // medium block
+                3 => 8 << 10,  // tiny block
+                _ => 2 << 20,  // large block
+            })
+            .collect();
+        let total = AtomicUsize::new(0);
+        let window = PrefetchWindow::new(sizes.len(), &total, budget, PREFETCH_MAX_AHEAD_BLOCKS);
+        let helper_next = AtomicUsize::new(1);
+
+        std::thread::scope(|scope| {
+            for _ in 0..MAX_PREFETCH_WORKERS {
+                let (sizes, window, helper_next) = (&sizes, &window, &helper_next);
+                scope.spawn(move || {
+                    while !window.done.load(Ordering::Relaxed) {
+                        let idx = helper_next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&size) = sizes.get(idx) else { break };
+                        if !window.wait_for_slot(idx, None) {
+                            continue;
+                        }
+                        let mut left = size;
+                        while left > 0 {
+                            let step = left.min(flush);
+                            left -= step;
+                            if !window.record_bytes(idx, step, None) {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            let _finish = PrefetchDone(&window);
+            for idx in 0..sizes.len() {
+                window.advance_main(idx);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        // Each of the 6 helpers can flush at most one `flush` batch before pausing.
+        let hard_ceiling = budget + MAX_PREFETCH_WORKERS * flush;
+        let peak = window.peak_in_flight_bytes();
+        assert!(peak > 0, "helpers must have prefetched bytes");
+        assert!(
+            peak <= hard_ceiling,
+            "peak in-flight bytes ({peak}) exceeded budget + worker flush ceiling ({hard_ceiling})"
+        );
+        assert_eq!(window.in_flight_bytes(), 0, "all in-flight bytes must be freed after main passes every block");
+    }
+
+    #[test]
+    #[ignore = "slow: builds ~640 MiB uneven SQLite store to verify real PREFETCH_MAX_INFLIGHT_BYTES cap"]
+    fn listen_and_read_many_bounds_in_flight_bytes_on_large_uneven_store() {
+        let _alone = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uneven.sqlite");
+        let n_ids = 320usize; // 20 blocks of 16 IDs
+        let chunk_text = "alpha bravo charlie delta echo foxtrot golf hotel ".repeat(200); // ~10 KB
+        let payload = format!(r#"{{"body":"{chunk_text}"}}"#);
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "pragma journal_mode = wal;
+                 pragma synchronous = off;
+                 create table turn_items(item_id text primary key, thread_id text, payload_json text);
+                 create index idx_ti_thread on turn_items(thread_id);",
+            )
+            .unwrap();
+            let tx = db.unchecked_transaction().unwrap();
+            let mut stmt = tx.prepare("insert into turn_items values(?1, ?2, ?3)").unwrap();
+            let mut seq = 0usize;
+            // Very uneven distribution: 4 giant conversations (~90 MiB each),
+            // 16 medium conversations (~15 MiB each), and 300 tiny conversations (~10 KB each).
+            for i in 0..n_ids {
+                let id = format!("t-{i:04}");
+                let rows = if matches!(i, 20 | 85 | 150 | 240) {
+                    9_000 // ~90 MiB in one conversation
+                } else if i % 20 == 5 {
+                    1_500 // ~15 MiB
+                } else {
+                    1 // ~10 KB
+                };
+                for _ in 0..rows {
+                    seq += 1;
+                    stmt.execute(rusqlite::params![format!("i-{seq}"), &id, &payload]).unwrap();
+                }
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+        let db_bytes = path.metadata().unwrap().len();
+        assert!(db_bytes > (PREFETCH_MAX_INFLIGHT_BYTES as u64) * 2, "store must be > 2x budget: {db_bytes}");
+
+        let owners = Owners { main: &[], columns: &["thread_id"], messages: &[], through: &[] };
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        let list = Arc::new(crate::exclude::Exclusions::load(None, Some(rules), &Env::default()).unwrap());
+        let owned_ids: Vec<String> = (0..n_ids).map(|i| format!("t-{i:04}")).collect();
+        let ids: Vec<&str> = owned_ids.iter().map(String::as_str).collect();
+
+        PREFETCH_LAST_PEAK_BYTES.store(0, Ordering::Relaxed);
+        let mut ctx = Ctx::new(Env::default(), None).quiet(Some(list));
+        ctx.threads = 7; // 6 helpers
+        listen_and_read_many("t3code", &path, &owners, &ids, &ctx, |_, _| Ok(())).unwrap();
+
+        let peak = PREFETCH_LAST_PEAK_BYTES.load(Ordering::Relaxed);
+        // By design the helpers fill the budget. Each one can add one more batch before it waits,
+        // and a batch ends only after the row that fills it. The rest of a row is short.
+        let row = payload.len() + 256;
+        let ceiling = PREFETCH_MAX_INFLIGHT_BYTES + MAX_PREFETCH_WORKERS * (PREFETCH_FLUSH_BYTES + row);
+        eprintln!(
+            "uneven store: db={:.1} MiB, budget={:.1} MiB, peak_in_flight={:.2} MiB, ceiling={:.2} MiB",
+            db_bytes as f64 / (1024.0 * 1024.0),
+            PREFETCH_MAX_INFLIGHT_BYTES as f64 / (1024.0 * 1024.0),
+            peak as f64 / (1024.0 * 1024.0),
+            ceiling as f64 / (1024.0 * 1024.0),
+        );
+        assert!(peak > 0, "prefetch helpers must have run");
+        assert!(peak <= ceiling, "peak in-flight bytes ({peak}) exceeded ceiling ({ceiling})");
+        assert_eq!(PREFETCH_ACTIVE.load(Ordering::Relaxed), 0);
+    }
+
+    /// The last window counts what it holds until its end, also when nobody read that far.
+    #[test]
+    fn all_windows_share_one_budget() {
+        let total = AtomicUsize::new(0);
+        let a = PrefetchWindow::new(8, &total, 100, 4);
+        let b = PrefetchWindow::new(8, &total, 100, 4);
+        let soon = || Some(Instant::now() + Duration::from_millis(20));
+        assert!(a.record_bytes(3, 99, None) && b.wait_for_slot(1, soon()));
+        assert!(!b.record_bytes(1, 1, soon()), "both together have 100 bytes");
+        assert!(!b.wait_for_slot(2, soon()) && !a.wait_for_slot(4, soon()));
+        a.advance_main(3);
+        assert!(a.wait_for_slot(4, None) && b.wait_for_slot(2, None));
+        assert_eq!(total.load(Ordering::Relaxed), 1);
+        assert!(a.record_bytes(5, 7, None));
+        drop(a);
+        assert_eq!(total.load(Ordering::Relaxed), 1);
+        drop(b);
+        assert_eq!(total.load(Ordering::Relaxed), 0);
+    }
+
+    /// The system can refuse a thread at any time. The others wait for the main read then.
+    #[test]
+    fn a_helper_that_cannot_start_does_not_stop_the_read() {
+        for refused in [0, 1, MAX_PREFETCH_WORKERS - 1] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (counter, total) = (AtomicUsize::new(0), AtomicUsize::new(0));
+                let mut slots = PrefetchSlots::acquire_from(&counter, MAX_PREFETCH_WORKERS);
+                let window = PrefetchWindow::new(20, &total, 1024, 4);
+                REFUSED.set(Some(refused));
+                let waits = |_| {
+                    window.wait_for_slot(10, None);
+                };
+                let started = run_scoped_prefetch(&mut slots, MAX_PREFETCH_WORKERS, &window, waits, |n| n);
+                drop(slots);
+                let _ = tx.send((started, counter.load(Ordering::Relaxed)));
+            });
+            let done = rx.recv_timeout(Duration::from_secs(20));
+            assert_eq!(done, Ok((refused, 0)), "the read hangs or ended without an answer");
+        }
+    }
+
+    /// These tests count the helpers of the whole process.
+    static HELPERS: Mutex<()> = Mutex::new(());
+
+    /// A program that is about to write lets nobody begin to read. The check reads already.
+    #[test]
+    fn a_helper_that_meets_a_lock_does_not_delay_the_answer() {
+        let _alone = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let body = |i| if i == 137 { "contains Juniper Bay here" } else { "clean text" };
+        let (path, owned_ids, owners) = store_for_prefetch(dir.path(), body);
+        let other = Connection::open(&path).unwrap();
+        other.pragma_update(None, "journal_mode", "delete").unwrap();
+        other.busy_timeout(Duration::from_secs(30)).unwrap();
+        let mut other = Some(other);
+        let ids: HashSet<String> = owned_ids.into_iter().collect();
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        let list = Arc::new(crate::exclude::Exclusions::load(None, Some(rules), &Env::default()).unwrap());
+        let mut ctx = Ctx::new(Env::default(), None).quiet(Some(list));
+        ctx.threads = 4;
+        let attempt = ctx.attempt();
+        let mut writer = None;
+        let time = in_one_transaction(&path, None, |db, stamp, _| {
+            db.query_row("select count(*) from events", [], |_| Ok(()))?;
+            if let Some(other) = other.take() {
+                writer = Some(std::thread::spawn(move || other.execute("insert into events values('t-000', 'x')", [])));
+            }
+            let begins = |path| {
+                let db = open(path, false).unwrap();
+                db.busy_timeout(Duration::ZERO).unwrap();
+                db.query_row("select 1 from events", [], |_| Ok(()))
+            };
+            let start = Instant::now();
+            while begins(&path).is_ok() {
+                assert!(start.elapsed() < Duration::from_secs(20), "the writer never waits");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let start = Instant::now();
+            listen_many_on(db, stamp, "t3code", &path, &owners, &ids, &ctx, &attempt, &|_| 1)?;
+            Ok(start.elapsed())
+        })
+        .unwrap();
+        writer.unwrap().join().unwrap().unwrap();
+        assert!(time < Duration::from_secs(3), "{time:?}");
+        assert_eq!(attempt.surely_hidden(), ["t-137"]);
+    }
+
+    /// A family of thousands would otherwise be looked at once for each conversation in it.
+    #[test]
+    fn each_match_is_looked_at_once() {
+        let _alone = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let (path, owned_ids, owners) = store_for_prefetch(dir.path(), |_| "contains Juniper Bay here");
+        let ids: HashSet<String> = owned_ids.into_iter().collect();
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        let list = Arc::new(crate::exclude::Exclusions::load(None, Some(rules), &Env::default()).unwrap());
+        for refused in [None, Some(0), Some(2)] {
+            REFUSED.set(refused);
+            let mut ctx = Ctx::new(Env::default(), None).quiet(Some(Arc::clone(&list)));
+            ctx.threads = 4;
+            let looked_at = AtomicUsize::new(0);
+            let left = |part: &Ctx| {
+                looked_at.fetch_add(part.surely_hidden().len(), Ordering::Relaxed);
+                1
+            };
+            let attempt = ctx.attempt();
+            in_one_transaction(&path, None, |db, stamp, _| {
+                listen_many_on(db, stamp, "t3code", &path, &owners, &ids, &ctx, &attempt, &left)
+            })
+            .unwrap();
+            assert_eq!(attempt.surely_hidden().len(), ids.len());
+            assert_eq!(looked_at.into_inner(), ids.len(), "{refused:?}");
+        }
+        REFUSED.set(None);
+    }
+
+    /// A database that is large enough for helpers.
+    fn store_for_prefetch(dir: &Path, body: impl Fn(usize) -> &'static str) -> (PathBuf, Vec<String>, Owners<'static>) {
+        let path = dir.join("big.sqlite");
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "pragma journal_mode = wal;
+                 create table pad(b blob);
+                 insert into pad values(zeroblob(68157440));
+                 create table events(thread_id text, body text);
+                 create index idx_events_thread on events(thread_id);",
+            )
+            .unwrap();
+            let tx = db.unchecked_transaction().unwrap();
+            for i in 0..160 {
+                tx.execute("insert into events values(?1, ?2)", [&format!("t-{i:03}"), body(i)]).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert!(path.metadata().unwrap().len() >= PREFETCH_MIN_DB_BYTES);
+        let owners = Owners { main: &[], columns: &["thread_id"], messages: &[], through: &[] };
+        (path, (0..160).map(|i| format!("t-{i:03}")).collect(), owners)
+    }
+
+    #[test]
+    fn listen_and_read_many_with_prefetch_matches_single_thread_and_releases_slots() {
+        let _alone = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let body = |i| if i == 137 { "contains Juniper Bay here" } else { "clean text" };
+        let (path, owned_ids, owners) = store_for_prefetch(dir.path(), body);
+        let rules = "[[terms]]\nwords = [\"Juniper Bay\"]\n";
+        let list = Arc::new(crate::exclude::Exclusions::load(None, Some(rules), &Env::default()).unwrap());
+        let ids: Vec<&str> = owned_ids.iter().map(String::as_str).collect();
+
+        let mut single = Ctx::new(Env::default(), None).quiet(Some(Arc::clone(&list)));
+        single.threads = 1;
+        listen_and_read_many("t3code", &path, &owners, &ids, &single, |_, _| Ok(())).unwrap();
+
+        for refused in [None, Some(0), Some(1), Some(2)] {
+            REFUSED.set(refused);
+            let mut multi = Ctx::new(Env::default(), None).quiet(Some(Arc::clone(&list)));
+            multi.threads = 4;
+            listen_and_read_many("t3code", &path, &owners, &ids, &multi, |_, _| Ok(())).unwrap();
+
+            assert_eq!(single.surely_hidden(), multi.surely_hidden(), "{refused:?}");
+            assert!(multi.surely_hidden().iter().any(|s| s == "t-137"));
+            assert_eq!(PREFETCH_ACTIVE.load(Ordering::Relaxed), 0, "all prefetch slots must be released on return");
+            assert_eq!(PREFETCH_IN_FLIGHT.load(Ordering::Relaxed), 0);
+        }
+        REFUSED.set(None);
+    }
+
+    #[test]
+    fn prefetch_helper_panic_does_not_fail_read_and_releases_slot_and_bytes() {
+        let counter = AtomicUsize::new(0);
+        let mut slots = PrefetchSlots::acquire_from(&counter, 2);
+        let total = AtomicUsize::new(0);
+        let window = PrefetchWindow::new(8, &total, 4 << 20, 4);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let answer = run_scoped_prefetch(
+            &mut slots,
+            2,
+            &window,
+            |worker_id| {
+                if worker_id == 0 {
+                    let _guard = PrefetchBlockGuard::new(&window, 3);
+                    assert!(window.record_bytes(3, 1 << 20, None));
+                    let _ = tx.send(());
+                    panic!("simulated prefetch helper panic");
+                }
+            },
+            |_| {
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                // Wait briefly for helper 0's unwind to drop its slot and block guard
+                // while main is still running.
+                let start = Instant::now();
+                while (counter.load(Ordering::Relaxed) > 0 || window.in_flight_bytes() > 0)
+                    && start.elapsed() < Duration::from_secs(2)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(counter.load(Ordering::Relaxed), 0, "panicked helper must release its slot promptly");
+                assert_eq!(window.in_flight_bytes(), 0, "panicked helper must release its recorded bytes promptly");
+                42usize
+            },
+        );
+        drop(slots);
+        assert_eq!(answer, 42);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        assert_eq!(window.in_flight_bytes(), 0);
+    }
+
+    #[test]
+    fn database_replaced_by_pipe_fails_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.sqlite");
+        let pipe = dir.path().join("pipe.sqlite");
+        let target = dir.path().join("real.sqlite");
+        let link = dir.path().join("link.sqlite");
+        for p in [&path, &target] {
+            let db = Connection::open(p).unwrap();
+            db.execute_batch("pragma journal_mode = wal; create table t(v int); insert into t values(7);").unwrap();
+        }
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // Control: symlink to a regular SQLite database works.
+        assert!(uses_wal(&link).unwrap());
+        let linked_val: i64 = read(&link, None, |db| db.query_row("select v from t", [], |r| r.get(0))).unwrap();
+        assert_eq!(linked_val, 7);
+
+        // Replace live database with a pipe during a read so retry hits with_direct_file / uses_wal.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path_bg = path.clone();
+        let pipe_bg = pipe.clone();
+        let handle = std::thread::spawn(move || {
+            let mut swapped = false;
+            let res: Result<i64, String> = in_one_transaction(&path_bg, None, |db, _, _| {
+                let v: i64 = db.query_row("select v from t", [], |r| r.get(0))?;
+                if !swapped {
+                    swapped = true;
+                    std::fs::rename(&pipe_bg, &path_bg).unwrap();
+                }
+                Ok(v)
+            });
+            let _ = tx.send(res);
+        });
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(res) => {
+                handle.join().unwrap();
+                assert!(res.is_err(), "database replaced by a pipe must fail closed, got {res:?}");
+            }
+            Err(_) => {
+                // Unblock the hung open() on the pipe so the test exits cleanly instead of hanging.
+                let _unblock = std::fs::OpenOptions::new().write(true).open(&path);
+                let _ = handle.join();
+                panic!("reading a database replaced by a pipe blocked for over 3 seconds");
+            }
+        }
     }
 }

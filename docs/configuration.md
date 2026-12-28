@@ -17,6 +17,8 @@ threadgrep --set search.limit=5 "cart empty"
 THREADGREP_SEARCH_LIMIT=5 threadgrep "cart empty"
 ```
 
+`--set` can stand before and after a command such as `search` or `serve`, and every one counts. When two of them change the same setting, the last one counts. `--config` can be given only once.
+
 For a separate profile, use `threadgrep --config work.toml "cart empty"`. The `read:` command keeps `--config`. If you changed folders with `--set`, repeat those overrides with `show`.
 
 ## Leave conversations out of searches

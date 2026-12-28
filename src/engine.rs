@@ -741,6 +741,7 @@ impl Engine<'_> {
             });
             out.into_inner().unwrap_or_else(|e| e.into_inner())
         };
+        let linked = gate.newly_linked();
         let mut verified = Vec::with_capacity(found.len());
         let mut seen: HashSet<(String, String)> = HashSet::new();
         for f in found {
@@ -750,6 +751,9 @@ impl Engine<'_> {
                 }
                 continue;
             };
+            if linked.as_ref().is_none_or(|new| new.contains(&family)) {
+                continue;
+            }
             if !gate.family_needs_fresh(family) {
                 if seen.insert(name_of(&f)) {
                     verified.push(f);
@@ -915,6 +919,9 @@ impl Engine<'_> {
                     .filter(|(_, c, _)| c.key() == name && self.policy.source(source))
                     .map(|(job, c, left)| (c, job, left))
                     .collect();
+            }
+            if gate.newly_linked().is_none_or(|new| new.contains(&family)) {
+                return Err(missing());
             }
             own.sort_by(|a, b| (a.1.0, &a.1.1.path).cmp(&(b.1.0, &b.1.1.path)));
             // Only the newest link counts: the older one can say that it is archived.
@@ -1954,6 +1961,8 @@ mod tests {
             "database 1",
             "database 2",
             "empty",
+            "link",
+            "session",
             "thread",
             "opencode",
             "crush 1",
@@ -1981,6 +1990,17 @@ mod tests {
                     if case.starts_with("database") || case == "empty" {
                         dbs.push(t3(home, "second", &[["other", "a lantern"]]));
                     }
+                    // It runs another session until now.
+                    if ["link", "session"].contains(&case) {
+                        let sql = "update orchestration_v2_projection_provider_threads set payload_json = ?1";
+                        let native = json!({"nativeThreadRef": {"nativeId": second}}).to_string();
+                        dbs[0].execute(sql, [native]).unwrap();
+                        if case == "link" {
+                            say(&dbs[0], "root", "Juniper Bay");
+                        } else {
+                            add(&file, line(SESSION, "Juniper Bay", json!({})));
+                        }
+                    }
                     // This thread has no message, so only the session shows its title.
                     if case == "empty" {
                         dbs[1].execute("delete from orchestration_v2_projection_messages", []).unwrap();
@@ -2003,7 +2023,7 @@ mod tests {
                 }
                 let name = match case {
                     "database 1" => "t3code:other".to_owned(),
-                    "database 2" | "thread" => "t3code:root".to_owned(),
+                    "database 2" | "session" | "thread" => "t3code:root".to_owned(),
                     "fork" => format!("claude:{second}"),
                     "opencode" => "opencode:s1".to_owned(),
                     "crush 1" | "crush 2" => "crush:s1".to_owned(),
@@ -2030,6 +2050,12 @@ mod tests {
                             "injected" => inject(&dbs[0], new),
                             "crush 1" => dbs[0].execute_batch(&CRUSH_TURN.replace("TEXT", "Juniper Bay")).unwrap(),
                             "crush 2" => dbs[1].execute_batch(&CRUSH_TURN.replace("TEXT", "Juniper Bay")).unwrap(),
+                            "link" | "session" => {
+                                let native = json!({"nativeThreadRef": {"nativeId": SESSION}}).to_string();
+                                let sql = "insert into orchestration_v2_projection_provider_threads
+                                     values('root', 'claudeAgent', ?1)";
+                                dbs[0].execute(sql, [native]).unwrap();
+                            }
                             _ => add(&file, line(SESSION, "Juniper Bay", json!({}))),
                         }
                         match case {
@@ -2041,7 +2067,7 @@ mod tests {
                                 let sql = "update orchestration_v2_projection_threads set title = ?1";
                                 dbs[1].execute(sql, [new]).unwrap();
                             }
-                            "database 2" | "thread" => late(&dbs[0], "root"),
+                            "database 2" | "session" | "thread" => late(&dbs[0], "root"),
                             "fork" => {
                                 add(&project.join(&second).with_extension("jsonl"), line(&second, new, json!({})))
                             }
@@ -2061,8 +2087,13 @@ mod tests {
                 }
                 readings += 1;
             }
-            // Before the check, each text, and then each rule.
-            assert!(readings >= 4, "{case}: {readings}");
+            // Before the check, each text, and then each rule. Without a link, only the last look.
+            let least = match case {
+                "link" => 1,
+                "session" => 3,
+                _ => 4,
+            };
+            assert!(readings >= least, "{case}: {readings}");
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
@@ -2118,8 +2149,9 @@ mod tests {
                 let base = home.path().display().to_string();
                 Some(without_names(answer_at(reading, home.path(), ask.clone(), write)?).replace(&base, ""))
             };
-            // Before reading 1 the first text is read, then T3 Code (2), then the file again (3).
-            assert!(get(4).is_none(), "{case}: there are more readings");
+            // Before reading 1 the first text is read, then T3 Code (2), then the file again (3),
+            // and the links (4).
+            assert!(get(5).is_none(), "{case}: there are more readings");
             if *case == "gone for a moment" {
                 let got = get(1).unwrap();
                 assert!(!got.contains("a lantern"), "a text that the first reading did not see: {got}");

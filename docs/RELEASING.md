@@ -45,6 +45,12 @@ A version tag starts [the release workflow](../.github/workflows/release.yml). I
 
    `--skip writer_` leaves out five helpers, such as `external_writer_process`. They are not tests. Other tests start them as the program that writes.
 
+   The fourth one checks how much the last check reads ahead. It writes a temporary database of more than 600 MB. It must pass:
+
+   ```sh
+   cargo test --locked --lib listen_and_read_many_bounds_in_flight_bytes_on_large_uneven_store -- --ignored
+   ```
+
    `cargo test --workspace -- --ignored --list` shows all ignored tests and the helpers. If there is another one, add it here.
 6. Merge this in a pull request.
 
