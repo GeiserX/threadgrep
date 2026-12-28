@@ -77,7 +77,7 @@ The caller controls the bytes on standard input. threadgrep treats them as data:
 - The config is `.config/threadgrep/config.toml` in that home folder, unless the forced command has `--config FILE`. If you keep it elsewhere with `XDG_CONFIG_HOME`, you need that flag.
 - If a tool keeps its data in another folder, write the folder in the config of this computer, under `roots`. You can also let one variable count with `--variable`. Then make sure that your ssh server does not accept that variable from callers.
 - A search in a source that is not allowed is refused, and `show` answers at once that there is nothing. A filter for a folder that is not allowed finds nothing.
-- `show` gives the same answer for a conversation that does not exist and for one that the caller may not see. With a restriction, it reads the whole source first in both cases. The time can still differ, see [below](#what-the-caller-learns).
+- `show` gives the same answer for a conversation that does not exist and for one that the caller may not see. With a restriction, it reads the whole source first in both cases. The time can still differ, and also the answer when the computer runs out of open files, see [below](#what-the-caller-learns).
 - Conversations that a rule leaves out are dropped before anything is counted, so scores do not depend on them.
 - When a restriction is set, warnings do not contain paths.
 - The config of the serving side can name archive folders. A caller can name some only when `serve` runs with `--allow-caller-roots`, and that flag cannot be combined with a restriction.
@@ -98,6 +98,8 @@ A rule about folders or sources alone looks at each conversation by itself. The 
 With any restriction, `unpack` does not give the path of a compressed transcript, only its ending. `resume.env` still names the folder of the tool when that is not the usual one, as the config or the tool sets it.
 
 **The time of an answer can still show something.** A conversation can be hidden only by its tool text, its attachments or an older state. It is a candidate until these are read. A search for words in its visible messages, or `show` with its id, then takes longer than it would without the conversation. With many megabytes beside a transcript, that can be a large part of a second or more. Rules about folders, titles and visible messages decide earlier, and their difference is much smaller. The total time also grows with everything that is stored, hidden or not. threadgrep does not hide these differences.
+
+**The error about too many open files can do the same.** When the computer or the process runs out of open files during a request, this error can tell a caller that something hidden matches, but never what. See [when something cannot be read](#when-something-cannot-be-read).
 
 ## What belongs together
 
@@ -276,7 +278,7 @@ When it is not known which conversations a folder or a file holds, the answer wa
 
 Some parts of a database, such as its tool calls, are read only for conversations that match the request. If such a part cannot be read, these conversations are left out without a warning. A warning would tell the caller that something hidden matches. Run `threadgrep sources` on the serving computer to see which file it is. Repair the file, or skip it with `exclude_files`.
 
-When only few files may be open, `serve` works with fewer threads. If it still runs out of open files, it tries that part once more alone, or the whole request when there are restrictions without an exclusion list. If that fails too, the whole request ends with the error `too many files are open to check safely; ask again`. The error is the same whether or not something is hidden. `ulimit -n` shows the limit of the shell that starts `serve`, and `ulimit -n 1024` raises it.
+When only few files may be open, `serve` works with fewer threads. If it still runs out of open files, it tries that part once more alone, or the whole request when there are restrictions without an exclusion list. If that fails too, the whole request ends with the error `too many files are open to check safely; ask again`. That error can also show [that something hidden matches](#what-the-caller-learns). `ulimit -n` shows the limit of the shell that starts `serve`, and `ulimit -n 1024` raises it.
 
 With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, `serve` reads a conversation again before it returns it. If a database cannot be read at that moment, of T3 Code or of any other tool, conversations can be missing from the answer without a warning. This can happen when another program has locked the database. `show` can then say that there is no such conversation. Nothing hidden is shown.
 

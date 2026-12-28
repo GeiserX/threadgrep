@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 
 /// General error returned for the whole request when file handles run out even
-/// after retrying alone. Identical for hidden and visible families; names none.
+/// after retrying alone. It names no family. That it comes can still show that something
+/// hidden matches, see `docs/security.md`.
 pub const TOO_MANY_OPEN_FILES: &str = "too many files are open to check safely; ask again";
 
 /// With this many handles waiting, those that SQLite does not need are closed. A process
