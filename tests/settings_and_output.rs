@@ -202,19 +202,29 @@ fn config_check_validates_unused_profiles_and_the_hosts_of_saved_searches() {
     assert_eq!(c3.code, 2, "unknown saved host should fail config check: {c3:?}");
 }
 
+/// The same number of profiles, once in one long chain and once without a chain. Only the
+/// ratio counts, because a busy computer makes both slower.
 #[test]
 fn a_long_chain_of_profiles_is_checked_in_linear_time() {
-    let home = Home::new();
-    let mut cfg = String::from("[profiles.p0.search]\nlimit = 10\n");
-    for i in 1..1200 {
-        cfg.push_str(&format!("[profiles.p{i}]\nextends = \"p{}\"\n", i - 1));
+    let homes = [Home::new(), Home::new()];
+    for (home, is_chain) in homes.iter().zip([true, false]) {
+        let mut cfg = String::from("[profiles.p0.search]\nlimit = 10\n");
+        for i in 1..1200 {
+            cfg.push_str(&format!("[profiles.p{i}]\nextends = \"p{}\"\n", if is_chain { i - 1 } else { 0 }));
+        }
+        home.config(&cfg);
     }
-    home.config(&cfg);
-    let start = std::time::Instant::now();
-    let check = home.run(&["config", "check"]);
-    let elapsed = start.elapsed();
-    assert_eq!(check.code, 0, "{check:?}");
-    assert!(elapsed < std::time::Duration::from_millis(800), "1200-profile chain took {elapsed:?} (should be linear)");
+    let mut best = [std::time::Duration::MAX; 2];
+    for _ in 0..3 {
+        for (home, best) in homes.iter().zip(&mut best) {
+            let start = std::time::Instant::now();
+            let check = home.run(&["config", "check"]);
+            *best = start.elapsed().min(*best);
+            assert_eq!(check.code, 0, "{check:?}");
+        }
+    }
+    let [chain, flat] = best;
+    assert!(chain < flat * 5, "a chain of 1200 profiles took {chain:?}, and without a chain {flat:?}");
 }
 
 #[test]
