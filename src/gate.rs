@@ -85,6 +85,9 @@ pub struct Gate<'a> {
     older: Vec<HashMap<PathBuf, Vec<Unit>>>,
     /// By the conversation of the other tool.
     pub links: HashMap<String, Vec<Link>>,
+    /// Where each file with such links stands in the order in which they were found. When two
+    /// of them know the same session, the last one counts.
+    order: HashMap<PathBuf, usize>,
     /// For each source, where links lead to, with the places of these links.
     aliases: Vec<Aliases>,
     /// Deleted worktrees that a tool made, with the folder of their project.
@@ -231,6 +234,7 @@ impl<'a> Gate<'a> {
             jobs: vec![],
             older: vec![],
             links: HashMap::new(),
+            order: HashMap::new(),
             aliases: vec![],
             worktrees: BTreeMap::new(),
             lost: Lost::default(),
@@ -265,6 +269,9 @@ impl<'a> Gate<'a> {
                 }
             }
             if s.adapter.drives_others() {
+                for unit in &units {
+                    gate.order.insert(unit.path.clone(), gate.order.len());
+                }
                 for link in units.iter().flat_map(|u| s.adapter.links(u, &ctx)) {
                     gate.links.entry(link.inner.clone()).or_default().push(link);
                 }
@@ -979,6 +986,8 @@ impl<'a> Gate<'a> {
         }
         let mut out_convs: Vec<(Job, Conversation, Left)> = Vec::new();
         let mut fresh_links_vec: Vec<Link> = Vec::new();
+        // For each of them, the place of its database in the order of the survey.
+        let mut places: Vec<usize> = Vec::new();
         let mut outer_left: HashMap<String, Left> = HashMap::new();
         // With the session and its thread: another one can have the same title for long.
         let mut new_titles: HashSet<[String; 3]> = HashSet::new();
@@ -1033,6 +1042,7 @@ impl<'a> Gate<'a> {
             if !ok || self.was_stopped() {
                 return None;
             }
+            places.resize(fresh_links_vec.len(), self.order.get(&self.jobs[job].1.path).copied().unwrap_or(usize::MAX));
             // The session shows this title, also when its thread is not shown itself.
             if let Some(early) = early.get(&job) {
                 let known = |l: &Link| l.outer.split_once(':').and_then(|(_, id)| early.get(id));
@@ -1056,7 +1066,10 @@ impl<'a> Gate<'a> {
         // Judge driven sessions with the full link titles and folders, then strip
         // withheld titles/folders only in the returned `live` map.
         let mut by_inner: HashMap<String, Vec<Link>> = HashMap::new();
-        for link in fresh_links_vec {
+        // The databases were read by their size, which can change with each message.
+        let mut in_order: Vec<(usize, Link)> = places.into_iter().zip(fresh_links_vec).collect();
+        in_order.sort_by_key(|(place, _)| *place);
+        for (_, link) in in_order {
             by_inner.entry(link.inner.clone()).or_default().push(link);
         }
         for (job, ids) in others {

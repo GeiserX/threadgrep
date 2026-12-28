@@ -1034,7 +1034,12 @@ impl Engine<'_> {
             own.into_iter().for_each(|(c, job, left)| take(c, &job, left, links));
         } else {
             let ask = Ask { hidden, subagents: true, id: Some(id.to_owned()), ..Ask::default() };
-            let jobs = self.jobs(all, &[source.to_owned()], Archived::Include, &request.archives);
+            let mut jobs = self.jobs(all, &[source.to_owned()], Archived::Include, &request.archives);
+            // Of two databases with an equal copy the first one counts, and not the larger one.
+            // For files, the order by size stays: an archived copy can be the first by its path.
+            if jobs.first().is_some_and(|(i, _)| all[*i].adapter.drives_others()) {
+                jobs.sort_by(|a, b| (a.0, &a.1.path).cmp(&(b.0, &b.1.path)));
+            }
             // Some adapters look into the file for it.
             let in_time = jobs.iter().take_while(|_| !self.ctx.expired());
             for job in in_time.filter(|(i, u)| all[*i].adapter.may_hold(u, id)) {
