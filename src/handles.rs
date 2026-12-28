@@ -394,6 +394,8 @@ mod tests {
                 }
             });
             assert_eq!(lost, 0, "the lock was lost");
+            // The others can be done before the first look above. A lost lock does not come back.
+            assert!(!other.may_write(), "the lock was lost");
             drop(db);
         });
     }
