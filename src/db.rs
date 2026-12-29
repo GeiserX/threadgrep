@@ -99,6 +99,9 @@ fn follow_link<T>(
             UNREAD.set(UNREAD.get() || result.is_err());
             return result;
         }
+        // This try does not count, and neither does its error.
+        #[cfg(debug_assertions)]
+        reasons::take();
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("was not read to the end: the time limit passed".to_owned());
         }
@@ -3477,6 +3480,44 @@ pub(crate) mod tests {
         reasons::note("of another database".to_owned());
         assert_eq!(count(&path), Ok(1));
         assert_eq!(reasons::take(), None);
+    }
+
+    /// When the link changed meanwhile, a try counts for nothing. Its code must not stand beside
+    /// what is said in the end.
+    #[cfg(unix)]
+    #[test]
+    #[cfg(debug_assertions)]
+    fn the_code_of_a_try_that_does_not_count_is_forgotten() {
+        use std::os::unix::fs::symlink;
+        let ends = [
+            (1, None, "the next try failed without a code"),
+            (1, Some(Instant::now()), "was not read to the end: the time limit passed"),
+            (usize::MAX, None, "changed while it was being checked"),
+        ];
+        for (changes, deadline, why) in ends {
+            let dir = tempfile::tempdir().unwrap();
+            let link = dir.path().join("link");
+            ["one", "two"].iter().for_each(|name| std::fs::write(dir.path().join(name), "").unwrap());
+            symlink(dir.path().join("one"), &link).unwrap();
+            let (folder, mut turn) = (dir.path().to_owned(), 0);
+            MOVE.set(Some(Box::new(move || {
+                if turn < changes {
+                    turn += 1;
+                    symlink(folder.join(if turn % 2 == 1 { "two" } else { "one" }), folder.join("next")).unwrap();
+                    std::fs::rename(folder.join("next"), folder.join("link")).unwrap();
+                }
+            })));
+            let mut tries = 0;
+            let said = follow_link(&link, deadline, |_| -> Result<(), String> {
+                tries += 1;
+                if tries <= changes {
+                    reasons::note("of a try that does not count".to_owned());
+                }
+                Err("the next try failed without a code".to_owned())
+            });
+            MOVE.set(None);
+            assert_eq!((said, reasons::take()), (Err(why.to_owned()), None));
+        }
     }
 
     #[test]
