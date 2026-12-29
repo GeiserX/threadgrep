@@ -1,7 +1,8 @@
 //! The hand-written conversations and the queries for them, from `topics/`.
 
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
@@ -56,6 +57,9 @@ pub struct Queries {
 pub const TOPIC_CLASSES: [&str; 7] = ["exact", "phrase", "vague", "typo", "order", "cross", "sibling"];
 pub const EXTRA_QUERY_CLASSES: [&str; 4] = ["reword", "bilingual", "rare", "split"];
 pub const SCENARIO_CLASSES: [&str; 6] = ["tool_text", "folder_name", "context", "near_dup", "long", "subagent"];
+/// The classes of the harder exam, from `hard/`.
+pub const HARD_CLASSES: [&str; 11] =
+    ["vague2", "cross2", "later", "synonym", "cross", "slips", "forms", "tool", "agent", "folder", "rare"];
 pub const CLASSES: [&str; 18] = [
     "exact",
     "phrase",
@@ -168,6 +172,97 @@ pub struct Unanswerable {
     pub text: String,
 }
 
+/// A conversation of the harder exam, with one question of each class that fits it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Talk {
+    pub id: String,
+    pub split: Split,
+    #[serde(default = "english")]
+    pub language: String,
+    pub folder: String,
+    pub title: String,
+    pub messages: Vec<String>,
+    pub pad_before: usize,
+    pub pad_after: usize,
+    /// It has tool calls or a subagent, because no store here writes both.
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default)]
+    pub subagent: Option<Thread>,
+    /// The class and the question.
+    pub ask: BTreeMap<String, String>,
+}
+
+fn english() -> String {
+    "en".into()
+}
+
+/// More questions about a topic of the other exam, in other words and in other languages.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Again {
+    pub topic: String,
+    pub vague: Vec<String>,
+    pub cross: Vec<String>,
+}
+
+/// The harder exam. The topics of the other one fill its corpus.
+pub struct Hard {
+    pub again: Vec<Again>,
+    pub topics: Vec<Topic>,
+    pub talks: Vec<Talk>,
+    /// The talks as the corpus takes them, in the same order.
+    pub scenarios: Vec<Scenario>,
+    pub far: Vec<Unanswerable>,
+    pub near: Vec<Unanswerable>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct HardFile {
+    again: Vec<Again>,
+    talk: Vec<Talk>,
+    far: Vec<Unanswerable>,
+    near: Vec<Unanswerable>,
+}
+
+pub fn load_hard() -> Result<Hard, String> {
+    let mut hard =
+        Hard { again: vec![], topics: load()?.topics, talks: vec![], scenarios: vec![], far: vec![], near: vec![] };
+    for path in toml_files("hard")? {
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file: HardFile = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        hard.talks.extend(file.talk);
+        hard.again.extend(file.again);
+        hard.far.extend(file.far);
+        hard.near.extend(file.near);
+    }
+    hard.scenarios = hard
+        .talks
+        .iter()
+        .map(|t| Scenario {
+            id: t.id.clone(),
+            class: "hard".into(),
+            split: t.split,
+            title: t.title.clone(),
+            messages: t.messages.clone(),
+            folder: Some(t.folder.clone()),
+            day: None,
+            tool_calls: t.tool_calls.clone(),
+            decoys: vec![],
+            pad_before: t.pad_before,
+            pad_after: t.pad_after,
+            subagent: t.subagent.clone(),
+            query: String::new(),
+            filter_folder: None,
+            since_day: None,
+            until_day: None,
+        })
+        .collect();
+    Ok(hard)
+}
+
 pub struct Suite {
     pub topics: Vec<Topic>,
     pub topic_queries: Vec<TopicQuery>,
@@ -198,8 +293,17 @@ pub fn load_rules() -> Result<Suite, String> {
     load_from(&["topics", "scenarios", "rules"])
 }
 
+/// The files of a folder of the suite, in the order of their names.
+fn toml_files(dir: &str) -> Result<Vec<PathBuf>, String> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
+    let entries = std::fs::read_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.retain(|p| p.extension().is_some_and(|e| e == "toml"));
+    paths.sort();
+    Ok(paths)
+}
+
 fn load_from(dirs: &[&str]) -> Result<Suite, String> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut suite = Suite {
         topics: vec![],
         topic_queries: vec![],
@@ -209,12 +313,7 @@ fn load_from(dirs: &[&str]) -> Result<Suite, String> {
         none_everyday: vec![],
     };
     for dir in dirs {
-        let folder = root.join(dir);
-        let entries = std::fs::read_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-        paths.retain(|p| p.extension().is_some_and(|e| e == "toml"));
-        paths.sort();
-        for path in paths {
+        for path in toml_files(dir)? {
             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let file: File = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
             suite.topics.extend(file.topic);

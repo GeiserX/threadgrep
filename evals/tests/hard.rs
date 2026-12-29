@@ -1,0 +1,71 @@
+//! The questions of the harder exam must be what their classes say.
+
+use std::collections::{BTreeMap, HashSet};
+use threadgrep_evals::topics::{HARD_CLASSES, Split, load_hard};
+
+fn has_all(text: &str, query: &str) -> bool {
+    let text = text.to_lowercase();
+    query.to_lowercase().split_whitespace().all(|w| text.contains(w))
+}
+
+#[test]
+fn both_splits_have_the_same_classes() {
+    let hard = load_hard().unwrap();
+    let mut kinds: BTreeMap<(String, bool), usize> = BTreeMap::new();
+    let mut ids = HashSet::new();
+    for (i, t) in hard.talks.iter().enumerate() {
+        assert_eq!(t.split, if i % 2 == 0 { Split::Tune } else { Split::HeldOut }, "{}", t.id);
+        assert!(ids.insert(&t.id) && ids.insert(&t.folder), "{} is there twice", t.id);
+        let other = if t.tool_calls.is_empty() { "agent" } else { "tool" };
+        assert!(t.tool_calls.is_empty() != t.subagent.is_none(), "{}: tool calls or a subagent", t.id);
+        for class in t.ask.keys() {
+            assert!(
+                HARD_CLASSES.contains(&class.as_str()) && (other == class || !["agent", "tool"].contains(&&**class))
+            );
+            *kinds.entry((class.clone(), i % 2 == 0)).or_default() += 1;
+        }
+    }
+    for ((class, tune), n) in &kinds {
+        assert!(*n >= 7 && kinds.get(&(class.clone(), !tune)).is_some_and(|m| m.abs_diff(*n) <= 2), "{class}: {n}");
+    }
+    for all in [&hard.far, &hard.near] {
+        assert_eq!(all.iter().filter(|q| q.split == Split::Tune).count() * 2, all.len());
+        assert!(all.len() >= 40);
+    }
+}
+
+#[test]
+fn no_question_is_easier_than_its_class() {
+    let hard = load_hard().unwrap();
+    let mut wrong = Vec::new();
+    for t in &hard.talks {
+        let said = format!("{}\n{}", t.title, t.messages.join("\n"));
+        for (class, query) in &t.ask {
+            if has_all(&said, query) {
+                wrong.push(format!("{class}/{}: every word is in the messages", t.id));
+            }
+        }
+        let agent = t.subagent.as_ref().zip(t.ask.get("agent"));
+        if agent.is_some_and(|(sub, q)| !has_all(&sub.messages.join("\n"), q) && q.split(' ').count() < 3) {
+            wrong.push(format!("agent/{}: the subagent did not say it", t.id));
+        }
+        for q in hard.far.iter().chain(&hard.near).filter(|q| has_all(&said, &q.text)) {
+            wrong.push(format!("{}: {}", t.id, q.text));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn the_further_questions_are_distinct_and_not_literal() {
+    let hard = load_hard().unwrap();
+    let mut seen = HashSet::new();
+    assert_eq!(hard.again.len(), hard.topics.len());
+    for (more, topic) in hard.topics.iter().map(|t| (hard.again.iter().find(|a| a.topic == t.id).unwrap(), t)) {
+        assert_eq!((more.vague.len(), more.cross.len()), (2, 3), "{}", topic.id);
+        let said = format!("{}\n{}", topic.title, topic.messages.join("\n"));
+        for query in more.vague.iter().chain(&more.cross) {
+            assert!(seen.insert(query) && !has_all(&said, query), "{}: {query}", topic.id);
+        }
+    }
+}
