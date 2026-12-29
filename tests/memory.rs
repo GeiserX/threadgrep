@@ -51,7 +51,9 @@ fn peak_with(sessions: usize) -> usize {
 
     let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n");
     let ask = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 100}}).to_string();
-    let args = ["--set", "search.threads=2", "--exclude-file", list.to_str().unwrap()];
+    // This test is about memory. A busy computer may take as long as it needs.
+    let time = "serve.max_seconds=600";
+    let args = ["--set", "search.threads=2", "--set", time, "--exclude-file", list.to_str().unwrap()];
     let (answer, code) = home.serve(&args, ask.as_bytes());
     assert_eq!(code, 0, "{answer}");
     assert_eq!(answer["search"]["conversations"].as_array().unwrap().len(), sessions);
