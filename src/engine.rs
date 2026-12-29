@@ -882,7 +882,10 @@ impl Engine<'_> {
             self.search_again(request, all, &mut found, &kept)?;
             // A copy of the first results can be new, or another one, since they were judged.
             let barred = kept.barred.lock().unwrap_or_else(|e| e.into_inner());
-            let is_open = |f: &Found| !f.also.iter().chain([&f.reference]).any(|name| barred.contains(name));
+            // The own record of a tool that drives others counts only where its text is shown.
+            let is_inner = |name: &&String| kept.links.all.contains_key(*name);
+            let is_open =
+                |f: &Found| !f.also.iter().filter(is_inner).chain([&f.reference]).any(|name| barred.contains(name));
             found.answer.conversations.retain(is_open);
         }
         kept.databases().clear();

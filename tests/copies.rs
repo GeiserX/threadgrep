@@ -1402,3 +1402,25 @@ fn files_of_a_custom_source_are_copies_when_their_paths_below_the_root_are_alike
         assert_eq!(shown("--only-under @open", second), (false, false), "{second} and {first}");
     }
 }
+
+/// Two databases can have a thread with the same id. When one of the threads does not pass, a
+/// session that only the other one runs is still shown.
+#[test]
+fn a_thread_with_the_same_id_does_not_hide_a_session_that_it_does_not_run() {
+    for second in ["open", "shut"] {
+        let s = store();
+        s.home.config("[sources.t3code]\nroots = [\"~/.t3\", \"~/two\"]\n");
+        s.put("claude", PLACES[0].1[0], ID, "a lantern", None);
+        let first = threads(&s, ".t3", "open", true);
+        let session = json!({"nativeThreadRef": {"nativeId": ID}}).to_string();
+        let sql = "insert into orchestration_v2_projection_provider_threads values('t1', 'claudeAgent', ?1)";
+        rusqlite::Connection::open(first).unwrap().execute(sql, [session]).unwrap();
+        threads(&s, "two", second, true);
+        for rules in ["--only-under @open", "--only-under @open --no-archive"] {
+            let got = s.shown(rules, None, &format!("claude:{ID}"), json!({}));
+            assert_eq!(got, (true, true), "{second}, {rules}");
+        }
+        let got = s.shown("--only-under @open", None, "t3code:t1", json!({}));
+        assert_eq!(got.1, second == "open", "the thread itself, {second}");
+    }
+}
