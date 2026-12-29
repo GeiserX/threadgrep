@@ -151,6 +151,7 @@ This table is without the [second search](configuration.md#the-second-looser-sea
 
 - When the first search finds enough, your own search costs almost nothing more. `serve` with an exclusion list can need about a quarter more when it reads more text than `loose.keep_mb` holds.
 - When the second search runs, your own search needs up to about twice as much as the first search alone. `serve` with an exclusion list needs up to about a third more, because both searches share one reading.
+- With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, `serve` reads each conversation in the answer twice more at the end, because [it can change during the request](security.md#what-the-list-cannot-do). With about ten conversations of 2 MB in the answer, a search takes about 1.3 to 1.7 times as long as without this, and `show` about 1.5 times. With small conversations there is no clear difference.
 - With `loose.keep_mb = 0`, the second search reads everything again. Your own search then needs two to three times as much as the first one alone, and less memory than with the default.
 - With `loose.tools = "none"` and `loose.subagents = false`, the second search adds less than half of the first one.
 - With `loose.tools = "all"`, it can need several times as much when most of the text is tool output.
