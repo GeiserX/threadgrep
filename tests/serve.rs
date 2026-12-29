@@ -349,6 +349,12 @@ fn a_caller_cannot_tell_a_source_that_is_off_from_an_unknown_one() {
 /// The answer of `serve` when it may have only so many files open. `None` when it cannot
 /// even start.
 fn with_open_files(limit: u32, home: &Home, args: &[&str], ask: &str) -> Option<Value> {
+    serde_json::from_slice(&run_with_open_files(limit, home, args, ask).stdout).ok()
+}
+
+/// The same with its error output, where a debug build names each database that it could not
+/// read.
+fn run_with_open_files(limit: u32, home: &Home, args: &[&str], ask: &str) -> std::process::Output {
     let whole = home.serve_command(args);
     let mut limited = std::process::Command::new("sh");
     // Another test that starts a program at the same moment can leave a pipe open in this one: a
@@ -356,11 +362,12 @@ fn with_open_files(limit: u32, home: &Home, args: &[&str], ask: &str) -> Option<
     let close = "exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-";
     limited.args(["-c", &format!("{close}; ulimit -n {limit} && exec \"$0\" \"$@\"")]);
     limited.arg(whole.get_program()).args(whole.get_args());
-    limited.env_clear().envs(whole.get_envs().filter_map(|(k, v)| Some((k, v?))));
+    limited.env_clear().envs(whole.get_envs().filter_map(|(k, v)| Some((k, v?)))).env(REASONS, "1");
     let ask = home.write("ask.json", ask);
-    let out = limited.stdin(std::fs::File::open(ask).unwrap()).output().unwrap();
-    serde_json::from_slice(&out.stdout).ok()
+    limited.stdin(std::fs::File::open(ask).unwrap()).output().unwrap()
 }
+
+const REASONS: &str = "THREADGREP_TEST_REASONS";
 
 /// Threads of T3 Code with the names `w0`, `w1` and so on.
 fn t3_threads(home: &Home, count: usize) {
@@ -454,17 +461,57 @@ fn many_databases_need_few_open_files() {
         let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
         let ask = r#"{"version": 1, "search": {"queries": ["lantern"], "limit": 100}}"#;
         let missing = || {
-            let mut answer = with_open_files(48, &home, &["--exclude-file", &list], ask).unwrap();
+            let out = run_with_open_files(48, &home, &["--exclude-file", &list], ask);
+            let mut answer: Value = serde_json::from_slice(&out.stdout).unwrap();
             let found = answer["search"]["conversations"].take();
             let found = found.as_array().unwrap_or_else(|| panic!("{mode}: {answer:#}"));
             let is_there = |name: &String| found.iter().any(|c| c["ref"] == name.as_str());
             let missing: Vec<_> = (0..100).map(|i| format!("my:c{i}")).filter(|name| !is_there(name)).collect();
-            (missing, answer)
+            (missing, answer, String::from_utf8_lossy(&out.stderr).into_owned())
         };
-        let (names, answer) = missing();
+        let (names, answer, reasons) = missing();
         // The second answer tells whether the database is to blame or only the moment.
-        assert!(names.is_empty(), "{mode}: {names:?} missing in {answer:#}\nand when asked again: {:?}", missing());
+        assert!(
+            names.is_empty(),
+            "{mode}: {names:?} missing in {answer:#}\n{reasons}\nand when asked again: {:?}",
+            missing()
+        );
     }
+}
+
+/// The test above needs a reason when a conversation is missing. It names the file and the
+/// code of the error, and nothing that is in the file.
+#[test]
+#[cfg(debug_assertions)]
+fn a_debug_build_tells_a_test_which_database_it_could_not_read() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.path("many")).unwrap();
+    let make = |name: &str, sql: &str| {
+        let db = rusqlite::Connection::open(home.path(&format!("many/{name}.sqlite"))).unwrap();
+        db.execute_batch(sql).unwrap();
+    };
+    let table = "create table msgs(id, k, role, text);";
+    make("whole", &format!("{table} insert into msgs values('c', 'k', 'user', 'a lantern');"));
+    make("no-table", "create table walnut(silk); insert into walnut values('Copper Kettle');");
+    let damaged = [b"SQLite format 3\0".as_slice(), &b"Copper Kettle ".repeat(400)].concat();
+    std::fs::write(home.path("many/damaged.sqlite"), damaged).unwrap();
+    home.config(&format!(
+        "[sources.t3code]\nenabled = false\n[custom.my]\nkind = \"sqlite\"\nroots = [{:?}]\n\
+         files = [\"*.sqlite\"]\nquery = \"select id, k as key, role, text from msgs\"\n",
+        home.path("many").display().to_string()
+    ));
+    let ask = r#"{"version": 1, "search": {"queries": ["lantern"]}}"#;
+    let told = String::from_utf8(run_with_open_files(1024, &home, &[], ask).stderr).unwrap();
+    let line = |name: &str| {
+        let path = home.path(&format!("many/{name}.sqlite")).canonicalize().unwrap().display().to_string();
+        told.lines().find(|l| l.contains(&path)).unwrap_or_default().replace(&path, "FILE")
+    };
+    assert_eq!(line("damaged"), "not read: FILE: is not a SQLite database (SQLite code 26, file is not a database)");
+    assert_eq!(line("no-table"), "not read: FILE: cannot be read (SQLite code 1, SQL logic error)");
+    assert_eq!(line("whole"), "");
+    assert!(!told.contains("Kettle") && !told.contains("msgs"), "{told}");
+    let without = home.serve_raw(&[], ask.as_bytes());
+    assert_eq!(without.err, "", "only for a test that asks for it");
 }
 
 /// The tests that keep many databases open take turns. Together they would need more open
