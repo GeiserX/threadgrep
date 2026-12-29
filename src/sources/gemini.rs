@@ -265,7 +265,7 @@ pub(super) fn named(unit: &Unit) -> Option<Named> {
     }
     if name.starts_with("checkpoint") {
         // The project follows.
-        return Some(Named::Start(format!("{}-", file_part(&name.replace('@', "_")))));
+        return Some(Named::start(&name.replace('@', "_"), "-"));
     }
     Some(if name.starts_with("session-") { Named::Short(name) } else { Named::Safe(name) })
 }

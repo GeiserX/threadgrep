@@ -7,7 +7,7 @@
 
 use crate::config::Settings;
 use crate::context::{Ctx, Lost};
-use crate::copies::{lost_whole, without_message};
+use crate::copies::{ids_inside, lost_whole, without_message};
 use crate::db::{InodeKey, file_key};
 use crate::engine::{Engine, Job};
 use crate::exclude::{Exclusions, Helper, Left, Spare};
@@ -16,7 +16,7 @@ use crate::lines;
 use crate::model::{Conversation, Message};
 use crate::policy::Policy;
 use crate::protocol::{Code, Failure};
-use crate::sources::{self, Adapter, Ask, Configured, Link, Named, Place, Unit};
+use crate::sources::{self, Adapter, Ask, Configured, Link, Named, Place, Unit, alike};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Component, Path, PathBuf};
@@ -337,15 +337,22 @@ impl<'a> Gate<'a> {
 
     /// For `show`: an archive that is not searched is read only for the copies of what the
     /// caller asks for. The name of the file tells them.
-    pub fn leave_other_copies(&mut self, asked: &str) {
+    pub fn leave_other_copies(&mut self, asked: &str) -> Result<(), Failure> {
         if self.is_guarded || self.policy.archive() {
-            return;
+            return Ok(());
         }
-        let all = &self.all;
+        let (all, quiet) = (&self.all, &self.quiet);
         self.jobs.retain(|(i, unit)| {
             let id = all[*i].adapter.id_in_name(unit).filter(|_| unit.place == Place::Archive);
-            id.is_none_or(|id| asked.contains(&id))
+            id.is_none_or(|id| alike(asked).contains(&alike(&id)))
+                // A pack also has the subagents of its session.
+                || unit.pack.is_some() && asked.contains(":agent-")
+                || ids_inside(&all[*i], unit, quiet).is_none_or(|ids| ids.iter().any(|id| asked.contains(id)))
         });
+        if crate::handles::take_fd_exhausted() || quiet.take_fd_real() {
+            return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+        }
+        Ok(())
     }
 
     /// Reads every conversation once, without tool text. What this learns, and

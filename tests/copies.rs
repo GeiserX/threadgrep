@@ -605,6 +605,51 @@ fn a_codex_file_with_two_ids_is_a_copy_of_both() {
     }
 }
 
+/// The same when the search leaves such a file out, for its place or because a link says that the
+/// name of the file is a subagent. A file that nobody can read tells no second id, and hides nothing.
+#[test]
+fn a_codex_file_with_two_ids_counts_when_it_is_left_out() {
+    let other = FREE.replace("002", "003");
+    let mut wrong = vec![];
+    let rules = ["--only-under @open", "--no-subagents", "--only-under @open --no-archive"];
+    for (rules, more) in rules.into_iter().flat_map(|r| [(r, json!({})), (r, json!({"archived": "exclude"}))]) {
+        for what in ["two ids", "one id", "damaged", "a link"] {
+            let s = store();
+            s.home.config("[[archives]]\npath = \"~/archive\"\nsource = \"codex\"\n");
+            let place = |id: &str| PLACES[4].1[0].replace("ID", id);
+            for id in [ID, FREE] {
+                s.put("codex", PLACES[4].1[0], id, "a lantern", None);
+            }
+            s.put("claude", PLACES[0].1[0], ID, "a lantern", None);
+            let text = match what {
+                "one id" => s.text("codex", &other, "a lantern", None),
+                "damaged" => "{\"type\n".into(),
+                _ => s.text("codex", ID, "a lantern", None),
+            };
+            let mut more = more.clone();
+            if what == "a link" {
+                s.home.write(&place(&other), text);
+                let link = format!("{{\"nativeThreadRef\": {{\"nativeId\": \"{other}\"}}}}");
+                let sql = "update orchestration_v2_projection_provider_threads set driver = 'codex', payload_json = ?1";
+                common::whole_t3(&s.home, "subagent").execute(sql, [link]).unwrap();
+                more["subagents"] = json!(false);
+            } else {
+                s.home.write(&format!("archive/rollout-{other}.jsonl"), text);
+            }
+            let is_shown = !["two ids", "a link"].contains(&what);
+            for (name, is_shown) in
+                [(format!("codex:{ID}"), is_shown), (format!("codex:{FREE}"), true), (format!("claude:{ID}"), true)]
+            {
+                let got = s.shown(rules, None, &name, more.clone());
+                if got != (is_shown, is_shown) {
+                    wrong.push(format!("{rules}, {more}, {what}, {name}: {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// An answer is the same with the hidden conversation and without it, unless the owner
 /// switched on `totals`.
 #[test]
@@ -1102,18 +1147,26 @@ fn a_closed_folder_of_a_conversation_hides_its_subagents() {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     };
     for closes in [false, true] {
-        for (tool, name) in [("cline", "cline:s1__sub1"), ("cline", "cline:s10__sub1"), ("kimi", "kimi:s1_sub_1")] {
+        for (tool, name) in [
+            ("cline", "cline:s1__sub1"),
+            ("cline", "cline:S1__sub1"),
+            ("cline", "cline:caf\u{e9}__sub1"),
+            ("cline", "cline:s10__sub1"),
+            ("kimi", "kimi:s1_sub_1"),
+        ] {
             let s = store();
             s.home.config(&format!("[[archives]]\npath = \"~/archive\"\nsource = \"{tool}\"\n"));
             let own = name.split(':').nth(1).unwrap().split('_').next().unwrap();
+            // A disk can write the same name in another way.
+            let closed = if own.starts_with("caf") { "cafe\u{301}" } else { "s1" };
             let folder = if tool == "cline" {
                 let said = json!([{"role": "user", "content": [{"type": "text", "text": "a lantern"}]}]).to_string();
                 let open = json!({"cwd": s.home.path("open")}).to_string();
-                for at in [format!("archive/sessions/{own}"), ".cline/data/sessions/s1".into()] {
+                for at in [format!("archive/sessions/{own}"), format!(".cline/data/sessions/{closed}")] {
                     s.home.write(&format!("{at}/{}.json", at.rsplit('/').next().unwrap()), &open);
                     s.home.write(&format!("{at}/sub1.messages.json"), &said);
                 }
-                s.home.path(".cline/data/sessions/s1/sub1.messages.json")
+                s.home.path(&format!(".cline/data/sessions/{closed}/sub1.messages.json"))
             } else {
                 let line = json!({"role": "user", "content": "a lantern"}).to_string() + "\n";
                 s.home.write(".kimi/kimi.json", r#"{"work_dirs": [{"path": "/usr"}, {"path": "/usr/bin"}]}"#);
@@ -1123,7 +1176,7 @@ fn a_closed_folder_of_a_conversation_hides_its_subagents() {
                 s.home.write(&format!(".kimi/sessions/{two}/{own}/context_sub_1.jsonl"), &line)
             };
             let folder = folder.parent().unwrap();
-            let is_shown = !closes || own != "s1";
+            let is_shown = !closes || own == "s10";
             if closes {
                 set(folder, 0);
                 if std::fs::read_dir(folder).is_ok() {
@@ -1166,10 +1219,12 @@ fn a_subagent_in_a_pack_is_a_copy() {
                 s.home.write(&format!(".claude/projects/p/{ID}.jsonl"), &text);
             }
             s.home.write(&format!(".claude/projects/p/{ID}/subagents/agent-x.jsonl"), &text);
-            for (name, is_shown) in [("agent-x", agent_is_shown), (ID, is_packed)] {
-                let got = s.shown("--only-under @open", None, &format!("claude:{name}"), json!({}));
-                if got != (is_shown, is_shown) {
-                    wrong.push(format!("{what}, packed: {is_packed}, there: {is_there}, {name}: {got:?}"));
+            for (rules, is_kept) in [("--only-under @open", true), ("--only-under @open --no-archive", is_there)] {
+                for (name, is_shown) in [("agent-x", agent_is_shown), (ID, is_packed && is_kept)] {
+                    let got = s.shown(rules, None, &format!("claude:{name}"), json!({}));
+                    if got != (is_shown, is_shown) {
+                        wrong.push(format!("{rules}, {what}, packed: {is_packed}, there: {is_there}, {name}: {got:?}"));
+                    }
                 }
             }
         }
@@ -1245,6 +1300,49 @@ fn a_compressed_file_of_cline_is_a_copy() {
                     let got = s.shown(rules, list, &name, json!({}));
                     if got != (is_shown, is_shown) {
                         wrong.push(format!("{at}, {text:.9}, {rules}, {list:?}, {name}: {got:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A disk can change the case of a name. A file that nobody can read has nothing but its name, also
+/// when the search leaves it out, and it hides no other conversation.
+#[test]
+#[cfg(unix)]
+fn a_name_in_another_case_that_nobody_can_read_hides() {
+    let id = ID.replace("00000001", "abcdef01");
+    let mut wrong = vec![];
+    for tool in ["claude", "codex"] {
+        for (what, is_shown) in [("a pipe", false), ("empty", false), ("none", true)] {
+            let s = store();
+            s.home.config(&format!("[[archives]]\npath = \"~/archive\"\nsource = \"{tool}\"\n"));
+            for (tool, place) in [("claude", PLACES[0].1[0]), ("codex", PLACES[4].1[0])] {
+                s.put(tool, place, &id, "a lantern", None);
+                s.put(tool, place, FREE, "a lantern", None);
+            }
+            let name = PLACES[if tool == "claude" { 0 } else { 4 }].1[0].rsplit('/').next().unwrap();
+            let at = s.home.path(&format!("archive/{}", name.replace("ID", &id.to_uppercase())));
+            match what {
+                "a pipe" => assert!(std::process::Command::new("mkfifo").arg(at).status().unwrap().success()),
+                "empty" => std::fs::write(at, "").unwrap(),
+                _ => {}
+            }
+            for rules in ["--only-under @open", "--no-subagents", "--only-under @open --no-archive"] {
+                for list in [None, Some("zzzz")] {
+                    // With a list, a Codex file that nobody can open can belong to any session of Codex.
+                    let is_open = list.is_none() || (tool, what) != ("codex", "a pipe");
+                    for (other, id, is_shown) in [
+                        (tool, id.as_str(), is_shown),
+                        (tool, FREE, is_open),
+                        (if tool == "claude" { "codex" } else { "claude" }, id.as_str(), true),
+                    ] {
+                        let got = s.shown(rules, list, &format!("{other}:{id}"), json!({}));
+                        if got != (is_shown, is_shown) {
+                            wrong.push(format!("{tool}, {what}, {rules}, {list:?}, {other}:{id}: {got:?}"));
+                        }
                     }
                 }
             }

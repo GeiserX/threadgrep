@@ -6,10 +6,15 @@ use crate::context::{Ctx, Lost};
 use crate::engine::Job;
 use crate::model::Conversation;
 use crate::policy::Policy;
-use crate::sources::{self, Ask, Configured, Link, Named, Unit};
-use std::collections::{HashMap, HashSet};
+use crate::sources::{self, Ask, Configured, Link, Named, Unit, alike};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// When the time is over, a search may still take so long to learn which ids are in the files that it
+/// did not read.
+const EXTRA: Duration = Duration::from_secs(1);
 
 /// What a search without a list learns about all copies.
 pub struct Copies<'a> {
@@ -43,6 +48,18 @@ struct Silent {
 /// The name of a copy in this unit that nobody could read. None when only its text tells the name.
 pub fn unread(s: &Configured, unit: &Unit) -> Option<String> {
     s.adapter.id_in_name(unit).map(|id| format!("{}:{id}", s.adapter.id()))
+}
+
+/// The names of the conversations in a file whose own name can be wrong. Only its start is read.
+/// None when there was no time for it.
+pub fn ids_inside(s: &Configured, unit: &Unit, ctx: &Ctx) -> Option<BTreeSet<String>> {
+    if !s.adapter.can_have_two_ids(unit) {
+        return Some(BTreeSet::new());
+    }
+    let part = ctx.quiet(None);
+    sources::read(&*s.adapter, unit, &Ask { only_id: true, ..Ask::default() }, &part, &mut |_| ());
+    ctx.absorb_fd_flags(&part);
+    (!part.expired()).then(|| part.lost().own)
 }
 
 /// Whether this look at a unit gave nothing of the conversation that it stands for. A pack also has
@@ -204,9 +221,13 @@ impl<'a> Copies<'a> {
             let mut found = self.found();
             (std::mem::take(&mut found.silent), std::mem::take(&mut found.whole))
         };
+        let mut extra = ctx.quiet(None);
+        extra.deadline = Some(Instant::now() + EXTRA);
+        // A disk can change how the name of a file is written.
+        let forms: HashSet<String> = names.iter().map(|name| alike(name)).collect();
         // What there was no time for can be a copy of these.
         let late = jobs.iter().enumerate().filter(|(i, _)| !whole.contains(i));
-        late.for_each(|(_, job)| self.bar_unread(job, names));
+        late.for_each(|(_, job)| self.bar_unread(job, names, &forms, &extra));
         let silent = silent.into_iter().map(|silent| (&jobs[silent.number], silent));
         // Without a name in its path and without a message, nobody knows whose copy it is.
         let is_named = |(i, unit): &Job| {
@@ -224,23 +245,32 @@ impl<'a> Copies<'a> {
         });
         let silent = silent.map(|(job, _)| job);
         let sources: HashSet<&str> = names.iter().filter_map(|n| n.split_once(':')).map(|(s, _)| s).collect();
-        let can_be = |(i, unit): &&Job| match unread(&self.all[*i], unit) {
-            Some(name) => names.contains(&name) || unit.pack.is_some() && has_subagent(*i),
-            None => sources.contains(self.all[*i].adapter.id()),
-        };
-        let todo: Vec<&Job> = rest.iter().chain(silent).filter(can_be).collect();
         let mut quiet = ctx.quiet(None);
         quiet.gives_copies = true;
+        let can_be = |(i, unit): &Job| match unread(&self.all[*i], unit) {
+            Some(name) => forms.contains(&alike(&name)) || unit.pack.is_some() && has_subagent(*i),
+            None => sources.contains(self.all[*i].adapter.id()),
+        };
+        // To know what else such a file holds, it must be opened, and there can be thousands.
+        let has_other = |(i, unit): &Job| {
+            let s = &self.all[*i];
+            sources.contains(s.adapter.id()) && s.adapter.can_have_two_ids(unit)
+        };
+        let holds_one = |(i, unit): &Job| {
+            let ids = ids_inside(&self.all[*i], unit, &quiet);
+            ids.is_none_or(|ids| ids.iter().any(|id| names.contains(id)))
+        };
+        let todo: Vec<&Job> = rest.iter().chain(silent).filter(|job| can_be(job) || has_other(job)).collect();
         let ask = Ask { subagents: true, ..Ask::default() };
         let next = AtomicUsize::new(0);
         let work = || {
             while let Some(job) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
-                if !quiet.expired() {
+                if !quiet.expired() && (can_be(job) || holds_one(job)) {
                     self.read(job, &ask, &quiet, None, &mut |_| ());
                 }
                 if quiet.expired() {
                     // Half a copy does not name all of its folders.
-                    self.bar_unread(job, names);
+                    self.bar_unread(job, names, &forms, &extra);
                 }
             }
             // A file that the system refused is no copy without a message: the whole search runs again.
@@ -254,6 +284,7 @@ impl<'a> Copies<'a> {
             work();
         });
         ctx.absorb_fd_flags(&quiet);
+        ctx.absorb_fd_flags(&extra);
         let found = self.found.into_inner().unwrap_or_else(|e| e.into_inner());
         let mut barred = found.barred;
         barred.extend(found.like.iter().flat_map(|(source, named)| named.of(source, names)));
@@ -261,12 +292,22 @@ impl<'a> Copies<'a> {
     }
 
     /// There was no time for this unit, so each of these names that it can hold is barred.
-    fn bar_unread(&self, (source, unit): &Job, names: &HashSet<String>) {
+    /// `forms` are the names as [`alike`] writes them.
+    fn bar_unread(&self, (source, unit): &Job, names: &HashSet<String>, forms: &HashSet<String>, extra: &Ctx) {
         let s = &self.all[*source];
-        match unread(s, unit) {
-            Some(name) => self.bar([name]),
-            None => self.bar(names.iter().filter(|n| n.starts_with(&format!("{}:", s.adapter.id()))).cloned()),
+        let mut start = format!("{}:", s.adapter.id());
+        if let Some((name, ids)) = unread(s, unit).zip(ids_inside(s, unit, extra)) {
+            self.bar(ids);
+            let name = alike(&name);
+            if forms.contains(&name) {
+                self.bar(names.iter().filter(|n| alike(n) == name).cloned());
+            }
+            if unit.pack.is_none() {
+                return;
+            }
+            start.push_str("agent-");
         }
+        self.bar(names.iter().filter(|n| n.starts_with(&start)).cloned());
     }
 }
 
@@ -305,6 +346,57 @@ mod tests {
             let barred = copies.finish(&jobs, rest, &names, 2, &ctx);
             let want: HashSet<String> = is_late.then(|| "claude:one".to_owned()).into_iter().collect();
             assert_eq!(barred, want, "{is_late}, {is_searched}");
+        }
+    }
+
+    /// A pack can have a copy of any subagent in it, and a Codex file one of the id inside.
+    #[test]
+    fn what_else_an_unread_file_can_hold_is_barred() {
+        let home = tempfile::tempdir().unwrap();
+        let env = Env { home: home.path().to_owned(), ..Env::default() };
+        let settings = Settings::default();
+        let policy = Policy::new(&settings.serve, &env).unwrap();
+        let (all, links) = (sources::configured(&settings, &env), HashMap::new());
+        let [a, b] = [1, 2].map(|n| format!("00000000-0000-4000-8000-00000000000{n}"));
+        let path = home.path().join(format!("rollout-{a}.jsonl"));
+        std::fs::write(&path, format!(r#"{{"type":"session_meta","payload":{{"id":"{b}"}}}}{}"#, '\n')).unwrap();
+        let job = |source: &str, path: std::path::PathBuf, is_pack: bool| -> Job {
+            let pack = is_pack.then(|| sources::Packed { file: path.clone(), open: None });
+            let (root, place) = (home.path().to_owned(), sources::Place::Default);
+            let unit = Unit { path, root, place, size: 1, changed: 0, pack, listed: Default::default() };
+            (all.iter().position(|s| s.adapter.id() == source).unwrap(), unit)
+        };
+        let of = |all: &[&str]| -> HashSet<String> { all.iter().map(|name| (*name).to_owned()).collect() };
+        let codex = [a, b].map(|id| format!("codex:{id}"));
+        let names = of(&[
+            "claude:one",
+            "claude:two",
+            "claude:caf\u{e9}",
+            "claude:agent-x",
+            "codex:agent-x",
+            "codex:c",
+            &codex[0],
+            &codex[1],
+        ]);
+        let ctx = Ctx::new(env.clone(), Some(std::time::Instant::now()));
+        for (job, want) in [
+            (job("claude", home.path().join("one.jsonl"), true), of(&["claude:one", "claude:agent-x"])),
+            (job("claude", home.path().join("one.jsonl"), false), of(&["claude:one"])),
+            // A disk can change the case or the accents of a name.
+            (job("claude", home.path().join("ONE.jsonl"), false), of(&["claude:one"])),
+            (job("claude", home.path().join("cafe\u{301}.jsonl"), false), of(&["claude:caf\u{e9}"])),
+            (job("codex", path, false), of(&[&codex[0], &codex[1]])),
+        ] {
+            for is_searched in [true, false] {
+                let (jobs, rest) = if is_searched { (vec![job.clone()], vec![]) } else { (vec![], vec![job.clone()]) };
+                let barred = Copies::new(&policy, &all, &links).finish(&jobs, rest, &names, 2, &ctx);
+                let is_pack = job.1.pack.is_some();
+                assert_eq!(
+                    barred.intersection(&names).cloned().collect::<HashSet<_>>(),
+                    want,
+                    "{is_searched}, {is_pack}"
+                );
+            }
         }
     }
 }

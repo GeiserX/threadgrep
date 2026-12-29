@@ -25,7 +25,7 @@
 //! `packages/types/src/history.ts`, `packages/types/src/message.ts`,
 //! `packages/vscode-shim/src/utils/paths.ts`.
 
-use super::{Adapter, Ask, Listing, Named, Place, Unit, copies, existing, file_part, plain};
+use super::{Adapter, Ask, Listing, Named, Place, Unit, copies, existing, plain};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::facts::{Stamp, stamp};
@@ -387,7 +387,7 @@ impl Adapter for Cline {
     }
 
     fn in_folder(&self, folder: &str) -> Vec<Named> {
-        vec![Named::Whole(folder.to_owned()), Named::Start(format!("{}__", file_part(folder)))]
+        vec![Named::Whole(folder.to_owned()), Named::start(folder, "__")]
     }
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {

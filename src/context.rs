@@ -518,10 +518,10 @@ impl Ctx {
 
     /// The same for what the name of its file tells.
     pub fn lose_named(&self, source: &str, named: Named) {
-        match named {
-            Named::Whole(id) => self.lose(format!("{source}:{id}")),
-            like => _ = self.notes().lost.like.insert((source.to_owned(), like)),
+        if let Named::Whole(id) = &named {
+            self.lose(format!("{source}:{id}"));
         }
+        self.notes().lost.like.insert((source.to_owned(), named));
     }
 
     /// Something was not read, and it can belong to any conversation of a source.

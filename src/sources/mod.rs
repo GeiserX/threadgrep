@@ -52,7 +52,8 @@ pub struct Ask {
     pub old_titles: bool,
     /// Read a pack to its end without rules, only to find damage.
     pub whole: bool,
-    /// Stop after the transcript of a pack, because only its id is asked.
+    /// Stop after the transcript of a pack, or at the start of a file with
+    /// [two ids](Adapter::can_have_two_ids), because only the id is asked.
     pub only_id: bool,
 }
 
@@ -172,6 +173,11 @@ pub enum Named {
 const SHORT: usize = 8;
 
 impl Named {
+    /// What begins with this name, as it is in the name of a file, and then goes on with `end`.
+    fn start(name: &str, end: &str) -> Self {
+        Named::Start(format!("{}{end}", file_part(&alike(name))))
+    }
+
     /// Some systems change the case or the accents of a name, so these make no difference.
     fn is(&self, id: &str) -> bool {
         let id = alike(id);
@@ -204,7 +210,7 @@ impl Named {
 }
 
 /// The same for two names that differ only in case, or in how an accent is written.
-fn alike(name: &str) -> String {
+pub fn alike(name: &str) -> String {
     name.nfc().flat_map(char::to_lowercase).collect()
 }
 
@@ -420,6 +426,11 @@ pub trait Adapter: Send + Sync {
     /// A file that a filter would drop is then never opened.
     fn id_in_name(&self, _unit: &Unit) -> Option<String> {
         None
+    }
+
+    /// Whether the file can have another id inside than in its name. It then counts for both.
+    fn can_have_two_ids(&self, _unit: &Unit) -> bool {
+        false
     }
 
     /// What the path tells of the only conversation in a unit. When nobody can read the file,

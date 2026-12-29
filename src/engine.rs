@@ -1042,7 +1042,7 @@ impl Engine<'_> {
         let bad = |why: String| Failure::new(Code::BadRequest, why);
         let archived = request.archived;
         let judges = self.policy.judges_copies();
-        let (mut jobs, rest, lost) = if judges {
+        let (mut jobs, mut rest, lost) = if judges {
             self.jobs_and_copies(all, request)
         } else {
             (self.jobs(all, &request.sources, archived, &request.archives), vec![], Lost::default())
@@ -1078,11 +1078,12 @@ impl Engine<'_> {
         if !request.subagents {
             // One tool can start hundreds of subagents in another. Their files
             // would be read only to be dropped.
-            jobs.retain(|(i, u)| {
+            let left_out = jobs.extract_if(.., |(i, u)| {
                 let s = &all[*i].adapter;
                 let link = s.id_in_name(u).and_then(|id| links.get(&format!("{}:{id}", s.id())));
-                !link.is_some_and(|l| l.subagent)
+                link.is_some_and(|l| l.subagent)
             });
+            rest.extend(left_out.filter(|_| judges));
         }
         let hidden = self.policy.hidden(request.hidden);
         let filter = Filter { lost: Some(&early.lost), ..self.filter(request, links, all, false, extra) };
@@ -2047,7 +2048,7 @@ impl Engine<'_> {
             .filter(|_| self.policy.is_restricted())
             .map(|s| {
                 let mut gate = Gate::new(self, Some(s))?;
-                gate.leave_other_copies(whole);
+                gate.leave_other_copies(whole)?;
                 gate.survey(self.policy.hidden(request.hidden), |_, _, _, _| false, || (), |_, _, _, _| ())?;
                 if gate.has_unknown || gate.has_holes && self.policy.totals {
                     self.ctx.note("search", UNCHECKED, None, 1);
