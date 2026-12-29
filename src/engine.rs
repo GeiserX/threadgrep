@@ -241,7 +241,7 @@ struct Late {
 
 impl Late {
     /// Whether the caller may still see this conversation from this file. `early` is what the
-    /// text was filtered with, and `typed` has the marks of its texts.
+    /// text was filtered with, and `typed` has the marks of the texts that must be typed ones.
     fn allows(&self, policy: &Policy, (name, file): (&str, &Path), typed: &[u64], early: &Links) -> bool {
         if !policy.knows(name, &self.lost) {
             return false;
@@ -1812,7 +1812,12 @@ impl Filter<'_> {
                 // The first one can be the title.
                 let typed = c.messages.iter().filter(|m| !m.hidden && m.role == Role::User);
                 let keys: HashSet<&str> = matches.iter().map(|m| m.key.as_str()).collect();
-                let shown = typed.enumerate().filter(|(i, m)| *i == 0 || keys.contains(m.key.as_str()));
+                // Who gets hidden text of any role gets it also when nobody typed it.
+                let may_stay = self.hidden && self.request.role.admits(Role::System);
+                let decides = |(i, m): &(usize, &Message)| {
+                    !may_stay && (*i == 0 && !self.hidden || keys.contains(m.key.as_str()))
+                };
+                let shown = typed.enumerate().filter(decides);
                 head.typed = shown.map(|(_, m)| sources::mark(&m.text)).collect();
             }
             part.talks.push(Talk { head, matches, undated, messages: count });
@@ -3850,6 +3855,37 @@ mod tests {
             let got = format!("{:?}", answer(home, ask, write));
             assert!(got.contains("typed lantern"), "{got}");
             assert!(!got.contains("a lantern"), "database {knows}, new: {is_new}, show: {is_show}: {got}");
+        }
+    }
+
+    /// Another agent turns out to have written the turn that matched, while the request runs. Who
+    /// may see hidden text keeps the conversation, as in the next request. Nobody else gets it.
+    #[test]
+    fn a_turn_that_nobody_typed_stays_in_a_search_that_may_show_it() {
+        for (rule, set) in LATE_RULES {
+            for (hidden, role) in [true, false].into_iter().flat_map(|h| ["any", "user", "assistant"].map(|r| (h, r))) {
+                let home = tempfile::tempdir().unwrap();
+                let home = home.path();
+                let db = t3(home, ".t3", &[["root", "wool"]]);
+                claude(home, SESSION, "a lantern");
+                let path = home.join(".claude/projects/p").join(SESSION).with_extension("jsonl");
+                let first = std::fs::read_to_string(&path).unwrap();
+                let reply = first.replace("\"user\"", "\"assistant\"").replace("a lantern", "a reply");
+                std::fs::write(&path, first + &reply).unwrap();
+                let word = if role == "assistant" { "reply" } else { "lantern" };
+                let ask = json!({"search": {"queries": [word], "sources": ["claude"], "hidden": hidden, "role": role}});
+                WRITE.set(Some((0, Box::new(move || inject(&db, "a lantern")))));
+                let during = serve_with(home, set, ask.clone()).search.unwrap();
+                assert!(WRITE.take().is_none(), "there was no last check");
+                assert_eq!(during.searched.warnings.len(), 0);
+                let after = serve_with(home, set, ask).search.unwrap();
+                let case = format!("{rule}, hidden: {hidden}, role: {role}");
+                let is_kept = hidden && rule != "hidden" && role != "user";
+                assert_eq!(during.conversations.len(), usize::from(is_kept), "{case}: {during:?}");
+                if is_kept {
+                    assert_eq!(during.conversations[0].hits[0].text, after.conversations[0].hits[0].text, "{case}");
+                }
+            }
         }
     }
 
