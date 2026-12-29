@@ -856,6 +856,11 @@ thread_local! {
     static KNOWN: RefCell<HashMap<Home, Rc<Folders>>> = RefCell::default();
 }
 
+/// The next session reads the lists of folders again.
+pub(super) fn forget() {
+    KNOWN.with_borrow_mut(HashMap::clear);
+}
+
 /// The working folders behind `tmp/<name>`: one, unless a copy of a list names another.
 /// A hash cannot be turned back, so it is compared with the hashes of all folders that
 /// the tool wrote down.

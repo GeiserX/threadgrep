@@ -164,6 +164,12 @@ fn fnv(text: impl Iterator<Item = char>) -> u64 {
     text.fold(0xcbf2_9ce4_8422_2325, |hash, c| (hash ^ u64::from(u32::from(c))).wrapping_mul(0x0100_0000_01b3))
 }
 
+/// Some readers keep what a list of the tool says, for the next file of the same thread. What is
+/// read after this is not older than this.
+pub fn forget_lists() {
+    gemini::forget();
+}
+
 pub trait Adapter: Send + Sync {
     /// The name in commands, config and references. Never change it later.
     fn id(&self) -> &str;

@@ -1048,6 +1048,8 @@ impl<'a> Gate<'a> {
             let read = self.early((family, &files), *job, ids, &hasher)?;
             early.insert(*job, read);
         }
+        // The check of another family can have read them before the text of this one.
+        sources::forget_lists();
         let mut out_convs: Vec<(Job, Conversation, Left)> = Vec::new();
         let mut fresh_links_vec: Vec<Link> = Vec::new();
         // For each of them, the place of its database in the order of the survey.
