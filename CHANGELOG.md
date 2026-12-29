@@ -6,11 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Update if you use `serve` with restrictions
 
-In 0.2.0, `threadgrep serve` can return a conversation that your rules should hide. This happens only in certain cases, such as a conversation that is stored twice, or a damaged row in a database. "Fixed" below names each case.
+In 0.2.0, `threadgrep serve` can return a conversation that your rules should hide. This happens only in certain cases, such as a conversation that is stored twice, or a damaged row in a database. "Leaks of `serve` in 0.2.0" below lists the cases that this version closes.
 
 - Install this version on every computer that answers with `serve`.
 - Until then, [switch `serve.cache` off](docs/security.md#a-faster-answer) if you use restrictions.
-- The rules still have limits. [docs/security.md](docs/security.md#what-the-list-cannot-do) names them.
+- Some limits stay open. "Known limits" below and [docs/security.md](docs/security.md#what-the-list-cannot-do) name them.
 
 If you only search on your own computer, or let nobody else use `serve`, these cases do not affect you.
 
@@ -57,25 +57,41 @@ If you only search on your own computer, or let nobody else use `serve`, these c
 - The cache of `serve` has a checksum for each transcript. Until now, one damaged byte could go unnoticed.
 - When few files may be open, threadgrep uses fewer threads. A request to `serve` that still runs out of open files ends with an error. Until now, it left out conversations without a warning.
 - With an exclusion list, a conversation was missing without a warning when another program locked its database for longer than 5 seconds while `serve` checked it. Now `serve` tries it once more, and when a database still cannot be read, the answer says so, whatever matches. It can still happen without a warning when the lock begins late in the request: see [docs/security.md](docs/security.md). `show` ends with an error when the time limit passes, and no longer says that there is no such conversation.
+- When the database of OpenCode was a link, `show` said that two conversations have the same name although there was only one.
+- `threadgrep sources` did not name a folder in the place of a database, or links of T3 Code that cannot be read, although the warning of `serve` says that it does.
+- With restrictions, sessions of OpenCode were left out when a broken database of another tool was in the same folder.
+- With restrictions, a thread of Zed could be left out of one answer while another program changed the link to the sidebar database.
+
+#### Leaks of `serve` in 0.2.0
+
+In 0.2.0, a caller could get or notice something that your rules hide in these cases. This version closes them:
+
 - With `serve.cache`, `serve` could remember the folder and the origin of a session from another file. That happened when a folder on the way to a transcript was renamed and got its old name back while `serve` read it. `serve` could then show a conversation that the exclusion list hides because of its fork. Now the cache remembers only what was read from the file that is there, and it is made again after the update.
 - A session that is hidden only because of its thread in T3 Code was returned when there was a folder or a broken link in the place of the T3 Code database. With `--no-archive`, `--no-subagents`, `--no-hidden` or `--only-under` alone, this also happened when `serve` could not read the database. Now the session is left out, and with an exclusion list the request ends with an error.
 - With `--no-archive`, the older file copy of an archived conversation of OpenCode or Goose was returned when the database had tables that threadgrep does not know. Now it is left out.
 - With `--no-archive`, an archived conversation was returned when the folder `threads` of Zed or `storage` of OpenCode, or a session file of Goose, was itself a link. An exclusion list also missed a word that only the sidebar database of Zed has.
-- When the database of OpenCode was a link, `show` said that two conversations have the same name although there was only one.
-- `threadgrep sources` did not name a folder in the place of a database, or links of T3 Code that cannot be read, although the warning of `serve` says that it does.
-- With `--only-under` or `--no-subagents`, a conversation that is stored twice was returned when only one of the copies was allowed. Now every copy of a conversation must pass the rules. This includes a copy that the search leaves out, a thread that T3 Code deleted, and the older one that OpenCode, Goose or Cline leaves beside a new one. A copy that is a file without any readable message hides the conversation too. When a copy is packed or moved during a request, that one answer can still have the conversation: see [docs/security.md](docs/security.md#several-copies-of-a-conversation).
-- With `--only-under`, `--no-subagents`, `--no-archive` or `--no-hidden`, a computer without any conversation store told so with the error `nothing_to_search`, and a computer that hides all of its conversations did not. Now both send the same empty answer, with a warning that there is no conversation or that the options leave all of them out.
-- With one of these options, an answer named a tool although all of its conversations are hidden. Now such a tool is like one that is not there. When a database of T3 Code cannot be read, the conversations that are hidden for it are not counted any more. `totals = true` in the `[serve]` section keeps the numbers and the error of the entry before.
-- A conversation that is hidden only because of a row in the T3 Code database could be returned when that row was damaged. This was so with `--no-archive`, `--no-subagents` and `--no-hidden`, and for the parent of a subagent with an exclusion list or `--hide-parents`. Now `serve` hides every conversation that the row can be about, and warns. The warning can be missing when the row names a tool that threadgrep does not know. `threadgrep sources` names the row. Most rows whose JSON has another shape than T3 Code writes count as damaged too. [docs/security.md](docs/security.md#when-something-cannot-be-read) says which wrong values are not noticed.
+- With `--only-under` or `--no-subagents`, a conversation that is stored twice was returned when only one of the copies was allowed. Now every copy that threadgrep knows must pass the rules. This includes a copy that the search leaves out, a thread that T3 Code deleted, and the older one that OpenCode, Goose or Cline leaves beside a new one. A copy that is a file without any readable message hides the conversation too.
+- A conversation that is hidden only because of a row in the T3 Code database could be returned when that row was damaged. This was so with `--no-archive`, `--no-subagents` and `--no-hidden`, and for the parent of a subagent with an exclusion list or `--hide-parents`. Now `serve` hides every conversation that the row can be about, and warns. `threadgrep sources` names the row. Most rows whose JSON has another shape than T3 Code writes count as damaged too.
 - With an exclusion list, `--only-login`, `--strict` or `--hide-parents`, a conversation could be returned when another copy of it does not pass and has other capitals in its name. Now capitals make no difference there.
 - With the rule `titles`, a session of OpenCode could be returned when only its row from version 2 had the hidden title and its messages were in files. Now both titles count.
-- 0.2.0 could show a conversation that is hidden only because of its thread in T3 Code, without a warning, when the database has threads but no table of links that threadgrep knows. This was so with `--no-archive`, `--no-subagents`, `--no-hidden` and an exclusion list. No version of T3 Code stores its data like that until now, but a later one can. Now `serve` leaves out the threads of T3 Code and all sessions of Claude Code, Codex, Gemini CLI and OpenCode. The answer says why, and that updating threadgrep helps.
+- A conversation that is hidden only because of its thread in T3 Code could be shown, without a warning, when the database has threads but no table of links that threadgrep knows. This was so with `--no-archive`, `--no-subagents`, `--no-hidden` and an exclusion list. No version of T3 Code stores its data like that until now, but a later one can. Now `serve` leaves out the threads of T3 Code and all sessions of Claude Code, Codex, Gemini CLI and OpenCode. The answer says why, and that updating threadgrep helps.
 - With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, `serve` could return a new message although something that hides the conversation was written just before it, during the same request.
-- With restrictions, sessions of OpenCode were left out when a broken database of another tool was in the same folder.
-- With restrictions, a thread of Zed could be left out of one answer while another program changed the link to the sidebar database.
 - `serve` now leaves out a Codex file with another id inside than in its name when `--only-under`, `--no-archive`, `--no-subagents`, `--only-login`, `--hide-parents`, `--strict` or an exclusion list is on. With `--only-under`, `--no-subagents`, `--only-login`, `--hide-parents`, `--strict` or an exclusion list, it also leaves out the conversation with the other id.
+- With `--only-under`, `--no-subagents`, `--no-archive` or `--no-hidden`, a computer without any conversation store told so with the error `nothing_to_search`, and a computer that hides all of its conversations did not. Now both send the same empty answer, with a warning that there is no conversation or that the options leave all of them out.
+- With one of these options, an answer named a tool although all of its conversations are hidden. Now such a tool is like one that is not there. When a database of T3 Code cannot be read, the conversations that are hidden for it are not counted any more. `totals = true` in the `[serve]` section keeps the numbers and the error of the entry before.
 
 ### Known limits
+
+In these cases, `serve` can still return a conversation that your rules should hide:
+
+- A copy of the conversation is packed, unpacked, moved or emptied during the request. That one answer can then have the conversation. So do not search while a job packs or moves conversations. See [Several copies of a conversation](docs/security.md#several-copies-of-a-conversation).
+- A copy has another file name, and only the id inside could show whose copy it is, but threadgrep cannot read that file. This is so for a custom source with `fields.id` and for a file of Pi with a name of your own. It is also so for Aider and for `logs.json` of Gemini CLI and Qwen Code. For a custom source without `fields.id`, a file with another name is always another conversation.
+- T3 Code ran the session with a tool that threadgrep does not know there, such as Pi. A hidden thread does not hide the file of that session.
+- A row in the database of T3 Code has a wrong value that looks right, or a later version of T3 Code writes its links to another place. See [When something cannot be read](docs/security.md#when-something-cannot-be-read).
+
+[docs/security.md](docs/security.md#what-the-list-cannot-do) has the full list of limits.
+
+In these cases, a conversation that the caller may see can be missing:
 
 - With `--no-archive`, `--no-subagents`, `--no-hidden` or `--only-under`, a conversation can be missing from one answer when T3 Code changes its records during the search. The answer does not always say so. Asking again helps. See [docs/security.md](docs/security.md#what-the-list-cannot-do).
 - With an exclusion list, `--strict`, `--only-login`, `--hide-parents` or `--no-subagents`, a conversation can be missing from one answer, without a warning, when T3 Code gives its thread a new session during the search. The next search checks it again.
