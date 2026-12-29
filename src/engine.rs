@@ -1300,8 +1300,6 @@ impl Engine<'_> {
         // what matches would tell that something hidden does. What was checked is known by then,
         // so this only puts it in order again.
         for is_second in [false, true] {
-            let known_before: HashSet<usize> =
-                if is_second { known.checked.keys().copied().collect() } else { HashSet::new() };
             // A matcher that found too much is not asked again in this try.
             let mut is_full = vec![false; matchers.len()];
             // Each round only collects and ranks. The last check comes once, after all of them.
@@ -1311,10 +1309,6 @@ impl Engine<'_> {
                 }
                 #[cfg(test)]
                 tests::ROUNDS.set(tests::ROUNDS.get() + 1);
-                if !is_second {
-                    known.before.clear();
-                }
-                known.before.extend(known.checked.keys().filter(|family| !known_before.contains(family)));
                 let mut own = std::mem::take(&mut candidates[at]);
                 if at > 0 {
                     let (waiting, unwanted) = (std::mem::take(&mut waiting), std::mem::take(&mut unwanted));
@@ -1625,11 +1619,10 @@ impl Engine<'_> {
     ) -> Result<bool, Failure> {
         #[cfg(test)]
         begins(LAST_CHECK);
-        let again_for = |family: usize| gate.family_needs_fresh(family) || known.before.contains(&family);
         // Each family once, with the matchers of the rounds that found something in it.
         let mut to_refresh: Vec<(usize, Vec<bool>)> = Vec::new();
         for f in answer.conversations.iter().chain(&answer.weak) {
-            let Some(family) = gate.family(&f.reference).filter(|family| again_for(*family)) else { continue };
+            let Some(family) = gate.family(&f.reference) else { continue };
             let place = to_refresh.iter().position(|(known, _)| *known == family).unwrap_or_else(|| {
                 to_refresh.push((family, vec![false; matchers.len()]));
                 to_refresh.len() - 1
@@ -1738,12 +1731,9 @@ impl Engine<'_> {
         let every = SearchRequest { limit: usize::MAX, ..request.clone() };
         let mut scored: HashMap<(usize, usize), Vec<Found>> = HashMap::new();
         look_at_all(answer, |f| {
-            let Some(family) = gate.family(&f.reference) else { return Some(f) };
+            let family = gate.family(&f.reference)?;
             if linked.as_ref().is_none_or(|new| new.contains(&family)) || !is_same && unread.contains(&family) {
                 return None;
-            }
-            if !again_for(family) {
-                return Some(f);
             }
             let round = &known.rounds[f.round];
             let talks = fresh.get(&family)?.as_ref()?;
@@ -2073,7 +2063,7 @@ impl Engine<'_> {
             #[cfg(test)]
             begins(LAST_CHECK);
             let mut own: Vec<_> = own.into_iter().flatten().flatten().flatten().collect();
-            if !own.is_empty() && gate.family_needs_fresh(family) {
+            if !own.is_empty() {
                 let place = &gate.places(1)[0];
                 crate::handles::clear_fd_exhausted();
                 let mut refreshed = read_again(gate, family, place);
@@ -2500,8 +2490,6 @@ struct Known {
     later: Later,
     checked: HashMap<usize, Option<(usize, Both)>>,
     rounds: Vec<Round>,
-    /// The families that were checked before the round that came last. What they said can be old.
-    before: HashSet<usize>,
     /// The families that had a second try, because one of their databases could not be read.
     unread: Vec<usize>,
     /// Whether every database could be read before that.
@@ -7570,6 +7558,177 @@ mod tests {
                 assert!(all.conversations.len() == wanted && !all.weak.is_empty(), "the control: {all:?}");
             }
         }
+    }
+
+    /// The files of one conversation with this title, or another one, and these messages.
+    fn files_of(tool: &str, title: Option<&str>, said: &[&str]) -> Vec<(String, String)> {
+        let lines = |all: Vec<serde_json::Value>| all.iter().map(|line| format!("{line}\n")).collect::<String>();
+        let each = |of: &dyn Fn(&str) -> serde_json::Value| said.iter().map(|text| of(text)).collect::<Vec<_>>();
+        // As long as the forbidden one, so that nothing moves when it is written over this one.
+        let title = title.unwrap_or("Walnut Tree");
+        let entry = json!({"id": SESSION, "ts": 1, "task": title});
+        let task = || {
+            let said = each(&|text| json!({"ts": 1, "type": "say", "say": "text", "text": text}));
+            (format!(".cline/data/tasks/{SESSION}/ui_messages.json"), json!(said).to_string())
+        };
+        match tool {
+            "kimi" => vec![
+                (
+                    format!(".kimi/sessions/p/{SESSION}/context.jsonl"),
+                    lines(each(&|text| json!({"role": "user", "content": text}))),
+                ),
+                (format!(".kimi/sessions/p/{SESSION}/state.json"), json!({"custom_title": title}).to_string()),
+            ],
+            "codex" => {
+                let of = |text: &str| {
+                    let content = json!([{"type": "input_text", "text": text}]);
+                    json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": content}})
+                };
+                let index = lines(vec![json!({"id": SESSION, "thread_name": title})]);
+                vec![
+                    (format!(".codex/sessions/rollout-{SESSION}.jsonl"), lines(each(&of))),
+                    (".codex/session_index.jsonl".into(), index),
+                ]
+            }
+            "cline" => vec![task(), (format!(".cline/data/tasks/{SESSION}/history_item.json"), entry.to_string())],
+            "cline, in the list" => {
+                vec![task(), (".cline/data/state/taskHistory.json".into(), json!([entry]).to_string())]
+            }
+            "qwen" => {
+                let reference = json!({"domain": "session_metadata", "recordRef": {"resourceId": "t", "kind": "meta"}});
+                let event = json!({"type": "system", "subtype": "managed_session_event_v1", "cwd": "/w/open",
+                    "managedSession": {"kind": "domain.committed", "payload": reference}});
+                let mut all =
+                    each(&|text| json!({"type": "user", "cwd": "/w/open", "message": {"parts": [{"text": text}]}}));
+                all.insert(1, event);
+                vec![
+                    (format!(".qwen/projects/p/chats/{SESSION}.jsonl"), lines(all)),
+                    (format!(".qwen/projects/p/resources/{SESSION}/meta/t"), json!({"title": title}).to_string()),
+                ]
+            }
+            "opencode" => {
+                let at = ".local/share/opencode/storage";
+                let session = json!({"id": SESSION, "projectID": "p", "directory": "/w/open", "title": title,
+                    "time": {"created": 1, "updated": 1}});
+                let message = json!({"id": "m", "sessionID": SESSION, "role": "user", "time": {"created": 1}});
+                let mut all = vec![
+                    (format!("{at}/session/p/{SESSION}.json"), session.to_string()),
+                    (format!("{at}/message/{SESSION}/m.json"), message.to_string()),
+                ];
+                for (i, text) in [said[0], said.get(1).unwrap_or(&"nothing yet")].iter().enumerate() {
+                    let part = json!({"id": i.to_string(), "messageID": "m", "sessionID": SESSION, "type": "text",
+                        "text": text});
+                    all.push((format!("{at}/part/m/{i}.json"), part.to_string()));
+                }
+                all
+            }
+            "claude, a large file" => {
+                let of = |role: &str, text: &str| json!({"type": role, "cwd": "/w/open", "message": {"role": role, "content": text}});
+                let mut all = vec![json!({"type": "custom-title", "customTitle": title}), of("user", said[0])];
+                // More than one reading of the file takes at once.
+                all.extend((0..300).map(|_| of("assistant", &"padding ".repeat(128))));
+                all.extend(said[1..].iter().map(|text| of("user", text)));
+                vec![(format!(".claude/projects/p/{SESSION}.jsonl"), lines(all))]
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Something that a list forbids is written, and only then something new. No state of the files
+    /// has the new text without the other one, but one reading of them can: it takes one file after
+    /// the other, and a large one piece by piece. Here both are written before each of the readings
+    /// that a request does.
+    #[test]
+    fn nothing_new_is_shown_without_what_was_written_before_it() {
+        use crate::index::tests::{before, is_waiting};
+        const OLD: &str = "an invoice of old";
+        const NEW: &str = "an invoice of the new plan";
+        const BAD: &str = "Juniper Bay";
+        type State = (Option<&'static str>, &'static [&'static str]);
+        let changes: [&[State]; 3] = [
+            &[(Some(BAD), &[OLD]), (Some(BAD), &[OLD, NEW])],
+            &[(None, &[OLD, BAD]), (Some(NEW), &[OLD, BAD])],
+            // One that forbids nothing comes first, and the others one reading later.
+            &[(Some("Maple Grove"), &[OLD]), (Some(BAD), &[OLD]), (Some(BAD), &[OLD, NEW])],
+        ];
+        let tools = [
+            ("kimi", "kimi"),
+            ("codex", "codex"),
+            ("cline", "cline"),
+            ("cline, in the list", "cline"),
+            ("qwen", "qwen"),
+            ("opencode", "opencode"),
+            ("claude, a large file", "claude"),
+        ];
+        let write = |home: &Path, tool: &str, (title, said): State| {
+            for (path, text) in files_of(tool, title, said) {
+                let path = home.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                if !std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+                    std::fs::write(path, text).unwrap();
+                }
+            }
+        };
+        let wrong: Mutex<Vec<String>> = Mutex::default();
+        let run = |tool: &str, source: &str| {
+            let asks = [
+                ("search", json!({"search": {"queries": ["invoice"]}})),
+                ("limit 1", json!({"search": {"queries": ["invoice"], "limit": 1}})),
+                ("weak", json!({"search": {"queries": ["factura"]}})),
+                ("show", json!({"show": {"ref": format!("{source}:{SESSION}"), "after": 500}})),
+            ];
+            for (kind, mut ask) in asks {
+                ask["version"] = json!(1);
+                for (which, change) in changes.iter().enumerate() {
+                    for at in 0..files_of(tool, None, &[OLD]).len() {
+                        for turn in 0.. {
+                            let home = tempfile::tempdir().unwrap();
+                            let home = &*home.path().canonicalize().unwrap();
+                            write(home, tool, (None, &[OLD]));
+                            std::fs::write(home.join("list.toml"), format!("[[terms]]\nwords = [\"{BAD}\"]\n"))
+                                .unwrap();
+                            let path = home.join(&files_of(tool, None, &[OLD])[at].0);
+                            (0..turn).for_each(|_| before("read", &path, || ()));
+                            let (first, rest) = change.split_at(change.len() - 2);
+                            for states in [first, rest].into_iter().filter(|states| !states.is_empty()) {
+                                let (home, tool) = (home.to_owned(), tool.to_owned());
+                                before("read", &path, move || {
+                                    states.iter().for_each(|state| write(&home, &tool, *state));
+                                });
+                            }
+                            let mut settings = Settings::default();
+                            settings.search.threads = 1;
+                            settings.serve.exclude_file = "~/list.toml".into();
+                            let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+                            let options =
+                                crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+                            let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+                            let is_weak = answer.search.as_ref().is_some_and(|search| !search.weak.is_empty());
+                            let mut answer = serde_json::to_string(&answer).unwrap();
+                            let [has_old, has_new] = [OLD, NEW].map(|text| answer.contains(text));
+                            answer.truncate(300);
+                            let what = format!("{tool}, {kind}, change {which}, file {at}, reading {turn}");
+                            if is_waiting(&path) {
+                                // The control: all is as at the start. A list of titles can be read once for
+                                // all, and the text is read each time.
+                                assert!(
+                                    turn > (if at == 0 { 3 } else { 0 }) && has_old && !has_new,
+                                    "{what}: {answer}"
+                                );
+                                assert_eq!(is_weak, kind == "weak", "{what}: {answer}");
+                                break;
+                            }
+                            if has_new {
+                                wrong.lock().unwrap().push(what);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        std::thread::scope(|s| tools.iter().for_each(|(tool, source)| _ = s.spawn(|| run(tool, source))));
+        let wrong = wrong.into_inner().unwrap();
+        assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
     }
 
     /// The looser round can be the first one that checks a conversation. The second pass can then

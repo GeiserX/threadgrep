@@ -433,6 +433,8 @@ impl Direct {
 
 impl Read for Direct {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        #[cfg(test)]
+        crate::index::tests::meanwhile("read", &self.path);
         let n = self.file()?.read_at(buf, self.at)?;
         #[cfg(test)]
         crate::index::tests::count(n);
