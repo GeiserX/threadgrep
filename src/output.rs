@@ -477,6 +477,8 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
             }
             if show("title") {
                 head_parts.push(format!("{}{marks}", title(&found.title, found.link.as_deref(), &paint)));
+            } else if found.weak && !show("ref") {
+                head_parts.push(WEAK.trim().into());
             }
             if !head_parts.is_empty() {
                 let _ = writeln!(out, "{}", head_parts.join("  "));

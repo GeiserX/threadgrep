@@ -89,6 +89,10 @@ fn another_word_for_it_is_found_and_marked() {
     home.claude("b", "/w/shop", &["Which paint is good for a fence?"]);
     let query = ["la factura pagada dos veces"];
     assert_eq!(found(&home.json(&query)), [weak("a")]);
+    for columns in ["title,ref", "title", "ref,hits", "hits,read", "score", "read"] {
+        let out = home.run(&["--set", &format!("output.columns={columns}"), query[0]]).out;
+        assert_eq!(out.matches("(weak match)").count(), 1, "{columns}: {out}");
+    }
     assert!(home.run(&query).out.contains("(weak match)"));
     assert!(found(&home.json(&[&OFF[..], &query].concat())).is_empty());
 }
