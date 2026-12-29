@@ -7,7 +7,7 @@ use threadgrep::config;
 use threadgrep::context::Env;
 use threadgrep_evals::floor::Floor;
 use threadgrep_evals::topics::Split;
-use threadgrep_evals::{corpus, measure, perf, topics};
+use threadgrep_evals::{corpus, hard, measure, perf, topics};
 
 /// Measures how well threadgrep finds conversations
 #[derive(Parser)]
@@ -24,6 +24,12 @@ struct Cli {
     /// Print JSON, with every query that did not come first
     #[arg(long)]
     json: bool,
+    /// Run the harder exam in `hard/` instead
+    #[arg(long, conflicts_with_all = ["check", "perf", "rules"])]
+    hard: bool,
+    /// With --hard, print the means of the seeds 1 to N
+    #[arg(long, value_name = "N", requires = "hard", conflicts_with = "seed")]
+    seeds: Option<u64>,
     /// Change a setting of threadgrep, such as scoring.min_share=0.5
     #[arg(long, value_name = "KEY=VALUE")]
     set: Vec<String>,
@@ -70,6 +76,24 @@ fn run(cli: &Cli) -> Result<bool, String> {
     // Only the flags count. The user's own config must not change the numbers.
     let env = Env { home: home.path().to_owned(), ..Env::default() };
     let settings = config::merge(&env, config::default_path(&env), None, &flags, false)?.settings;
+    if cli.hard {
+        let hard = topics::load_hard()?;
+        let seeds: Vec<u64> = cli.seeds.map_or_else(|| vec![seed], |n| (1..=n.max(1)).collect());
+        let mut all = Vec::new();
+        // Two at a time: a search uses several threads by itself.
+        for pair in seeds.chunks(2) {
+            all.extend(std::thread::scope(|scope| {
+                let run = |seed: u64| hard::run(&hard, &settings, split, size, seed);
+                let jobs: Vec<_> = pair.iter().map(|seed| scope.spawn(move || run(*seed))).collect();
+                jobs.into_iter()
+                    .map(|j| j.join().map_err(|_| "a run failed".to_owned())?)
+                    .collect::<Result<Vec<_>, _>>()
+            })?);
+        }
+        let outcome = hard::mean(all).ok_or("--seeds: nothing to run")?;
+        print!("{}", if cli.json { to_json(&outcome)? } else { outcome.table() });
+        return Ok(true);
+    }
     if cli.rules {
         let rows = threadgrep_evals::rules::run(&suite, &settings, split, seed)?;
         print!("{}", if cli.json { to_json(&rows)? } else { threadgrep_evals::rules::table(&rows) });

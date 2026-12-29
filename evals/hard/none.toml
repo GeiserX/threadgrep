@@ -1,0 +1,322 @@
+# Questions without an answer. `far`: nothing in the corpus is about it. `near`: it has
+# words of one real conversation, and asks for something that was never said there.
+
+[[far]]
+split = "tune"
+text = "where did we talk about renting scaffolding for the church tower"
+
+[[far]]
+split = "held-out"
+text = "that conversation about teaching my parrot to whistle"
+
+[[far]]
+split = "tune"
+text = "ffmpeg burns the wrong watermark into the wedding video"
+
+[[far]]
+split = "held-out"
+text = "fix for the ventilator fan curve in the server rack"
+
+[[far]]
+split = "tune"
+text = "how did we set up the karaoke night playlist"
+
+[[far]]
+split = "held-out"
+text = "notes on importing honey from the neighbours"
+
+[[far]]
+split = "tune"
+text = "swimming pool chlorine dosage calculator"
+
+[[far]]
+split = "held-out"
+text = "the crossword generator with diagonal words"
+
+[[far]]
+split = "tune"
+text = "ladder logic for the conveyor belt interlock"
+
+[[far]]
+split = "held-out"
+text = "my question about dental insurance reimbursement"
+
+[[far]]
+split = "tune"
+text = "el contrato con el fotógrafo de la boda"
+
+[[far]]
+split = "held-out"
+text = "cómo afinar el violín de mi hija"
+
+[[far]]
+split = "tune"
+text = "pourquoi la fermeture éclair du sac se bloque"
+
+[[far]]
+split = "held-out"
+text = "Anleitung zum Anmelden des Hundes beim Finanzamt"
+
+[[far]]
+split = "tune"
+text = "quando devo podar a oliveira"
+
+[[far]]
+split = "held-out"
+text = "il permesso per il passo carrabile"
+
+[[far]]
+split = "tune"
+text = "satisfactory factory layout for turbo motors"
+
+[[far]]
+split = "held-out"
+text = "COBOL copybook with packed decimals"
+
+[[far]]
+split = "tune"
+text = "sailing route to the Azores in October"
+
+[[far]]
+split = "held-out"
+text = "quantum circuit transpiler drops a gate"
+
+[[far]]
+split = "tune"
+text = "why does the telescope mount drift in cold weather"
+
+[[far]]
+split = "held-out"
+text = "the poem for grandmother's birthday"
+
+[[far]]
+split = "tune"
+text = "lathe tool offsets for threading brass"
+
+[[far]]
+split = "held-out"
+text = "opening hours of the recycling centre"
+
+[[far]]
+split = "tune"
+text = "fantasy football draft assistant"
+
+[[far]]
+split = "held-out"
+text = "ukulele chords for the campfire"
+
+[[far]]
+split = "tune"
+text = "ransomware tabletop exercise script"
+
+[[far]]
+split = "held-out"
+text = "merge two Minecraft worlds"
+
+[[far]]
+split = "tune"
+text = "bread maker error E01"
+
+[[far]]
+split = "held-out"
+text = "which visa do I need for Vietnam"
+
+[[far]]
+split = "tune"
+text = "normas para volar una cometa en la playa"
+
+[[far]]
+split = "held-out"
+text = "el sofá no cabe por la puerta"
+
+[[far]]
+split = "tune"
+text = "recette de confiture de figues sans sucre"
+
+[[far]]
+split = "held-out"
+text = "Fahrradschloss ohne Schlüssel öffnen"
+
+[[far]]
+split = "tune"
+text = "como tirar nódoas de vinho da camisa"
+
+[[far]]
+split = "held-out"
+text = "la guarnizione della moka perde"
+
+[[far]]
+split = "tune"
+text = "Verilog testbench never reaches the second clock"
+
+[[far]]
+split = "held-out"
+text = "ant colony in the kitchen wall"
+
+[[far]]
+split = "tune"
+text = "hearing aid pairing with the television"
+
+[[far]]
+split = "held-out"
+text = "minutes of the chess club assembly"
+
+[[near]]
+split = "tune"
+text = "serpentine route for the delivery vans in Rotterdam"
+
+[[near]]
+split = "held-out"
+text = "exclusion constraint for meeting rooms in the Oslo office"
+
+[[near]]
+split = "tune"
+text = "token bucket for the payment provider webhooks"
+
+[[near]]
+split = "held-out"
+text = "perceptual hash to compare two audio recordings"
+
+[[near]]
+split = "tune"
+text = "Kalman filter for the drone altitude sensor"
+
+[[near]]
+split = "held-out"
+text = "dead letter queue for the invoices in Kafka"
+
+[[near]]
+split = "tune"
+text = "materialized view for the employee absence report"
+
+[[near]]
+split = "held-out"
+text = "debounce of the search field in the mobile app"
+
+[[near]]
+split = "tune"
+text = "horizon profile for the solar panel shadow"
+
+[[near]]
+split = "held-out"
+text = "feature flags for the pricing experiment in Brazil"
+
+[[near]]
+split = "tune"
+text = "la pista de aterrizaje y la confirmación del vuelo"
+
+[[near]]
+split = "held-out"
+text = "nómina de los jugadores y horas de entrenamiento"
+
+[[near]]
+split = "tune"
+text = "le train électrique du salon ne démarre plus"
+
+[[near]]
+split = "held-out"
+text = "Heizung im Auto bläst nur kalte Luft"
+
+[[near]]
+split = "tune"
+text = "multa de estacionamento em frente da biblioteca"
+
+[[near]]
+split = "held-out"
+text = "farmacia veterinaria e ricetta per il gatto"
+
+[[near]]
+split = "tune"
+text = "subtitle font too small on the television"
+
+[[near]]
+split = "held-out"
+text = "warehouse lighting switches off during the night shift"
+
+[[near]]
+split = "tune"
+text = "battery of the smoke detector beeps"
+
+[[near]]
+split = "held-out"
+text = "bus driver roster for the summer holidays"
+
+[[near]]
+split = "tune"
+text = "readiness probe for the message broker in the test lab"
+
+[[near]]
+split = "held-out"
+text = "upload of chunks to the satellite modem"
+
+[[near]]
+split = "tune"
+text = "translators for the court hearing in Polish"
+
+[[near]]
+split = "held-out"
+text = "orbit data for the asteroid impact simulation"
+
+[[near]]
+split = "tune"
+text = "voice memo app drains the phone"
+
+[[near]]
+split = "held-out"
+text = "split the rent of a parking space with the neighbour"
+
+[[near]]
+split = "tune"
+text = "photo of the passport is rejected"
+
+[[near]]
+split = "held-out"
+text = "code review of the elevator controller"
+
+[[near]]
+split = "tune"
+text = "umlauts on the keyboard of the ticket machine"
+
+[[near]]
+split = "held-out"
+text = "password policy for the school library computers"
+
+[[near]]
+split = "tune"
+text = "las actas de matrimonio en el registro civil"
+
+[[near]]
+split = "held-out"
+text = "la sonda espacial y la humedad de Marte"
+
+[[near]]
+split = "tune"
+text = "allergènes dans la crème pour les mains"
+
+[[near]]
+split = "held-out"
+text = "Mahnung vom Zahnarzt wegen versäumter Termine"
+
+[[near]]
+split = "tune"
+text = "livros usados à venda no domingo"
+
+[[near]]
+split = "held-out"
+text = "turni di guardia dei bagnini a Pasqua"
+
+[[near]]
+split = "tune"
+text = "village fair poster with overlapping names"
+
+[[near]]
+split = "held-out"
+text = "morning digest of the stock exchange in Japan"
+
+[[near]]
+split = "tune"
+text = "parcel locker does not open with the code"
+
+[[near]]
+split = "held-out"
+text = "login to the parents' portal every hour"

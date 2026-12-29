@@ -1,0 +1,770 @@
+# More distinct questions about the conversations in `topics/`. They were written from these
+# conversations, before the word list of the search was measured with anything.
+
+[[again]]
+topic = "ci-cache-poisoned"
+vague = [
+  "a module could not be found after merging although everything passed before",
+  "the automatic checks disagree between my copy and the common one",
+]
+cross = [
+  "les tests passent sur ma branche mais échouent après la fusion",
+  "auf dem Hauptzweig fehlt plötzlich ein Paket, im Zweig nicht",
+  "os testes falham no ramo principal por causa de dependências antigas guardadas",
+]
+
+[[again]]
+topic = "flaky-screenshot-test"
+vague = [
+  "comparing pictures of the interface gives tiny differences now and then",
+  "letters look slightly unlike each other depending on which machine runs it",
+]
+cross = [
+  "les captures d'écran diffèrent de quelques pixels selon la machine",
+  "Bildschirmfotos im Test weichen manchmal um ein paar Pixel ab",
+  "las capturas de pantalla fallan a veces por las fuentes",
+]
+
+[[again]]
+topic = "docker-image-size"
+vague = [
+  "our package was far too heavy because the compiler was still inside",
+  "getting a program onto the machines took minutes since so much had to be fetched",
+]
+cross = [
+  "réduire la taille de l'image du service en Go",
+  "das Abbild unserer Schnittstelle ist viel zu groß",
+  "a imagem do contentor demora muito a descarregar",
+]
+
+[[again]]
+topic = "release-notes-bot"
+vague = [
+  "have a program summarise what changed since the previous version",
+  "I was tired of listing finished work by hand every two weeks",
+]
+cross = [
+  "rédiger automatiquement la liste des changements d'une version",
+  "Neuigkeiten einer Version automatisch zusammenstellen",
+  "generar el borrador de las novedades a partir de los cambios fusionados",
+]
+
+[[again]]
+topic = "pandas-merge-duplicates"
+vague = [
+  "revenue looked almost twice as high after putting two sources together",
+  "shops that changed address were counted again",
+]
+cross = [
+  "le chiffre d'affaires double quand je joins les magasins",
+  "nach dem Verbinden der Filialen ist der Umsatz zu hoch",
+  "o total das vendas fica errado depois de juntar as lojas",
+]
+
+[[again]]
+topic = "model-leakage-churn"
+vague = [
+  "the forecast of who will cancel looked perfect and was useless in reality",
+  "one input already gave away the outcome",
+]
+cross = [
+  "le modèle prédit parfaitement les départs en test mais pas en production",
+  "die Vorhersage der Kündigungen ist im Test zu gut",
+  "el modelo de abandono acierta en pruebas y falla con clientes reales",
+]
+
+[[again]]
+topic = "airflow-backfill"
+vague = [
+  "people were flooded with messages because we reran the past",
+  "how do I stop a job that keeps writing to everybody",
+]
+cross = [
+  "les clients ont reçu des dizaines de courriels d'un coup",
+  "Kunden bekamen auf einmal neunzig alte Nachrichten",
+  "os clientes receberam muitos resumos antigos de uma vez",
+]
+
+[[again]]
+topic = "ocr-receipts"
+vague = [
+  "getting the sum out of pictures from the supermarket",
+  "paper slips that are crooked and pale are hard to recognise",
+]
+cross = [
+  "lire le montant sur des photos de tickets de caisse",
+  "den Betrag aus fotografierten Kassenzetteln auslesen",
+  "leggere il totale dagli scontrini fotografati",
+]
+
+[[again]]
+topic = "postgres-vacuum-bloat"
+vague = [
+  "storage kept filling up although little is really in there",
+  "something forgotten since spring prevented the clean-up",
+]
+cross = [
+  "la table des événements occupe trop de place",
+  "die Ereignistabelle ist viel größer als ihr Inhalt",
+  "a tabela de eventos cresce e a limpeza não liberta espaço",
+]
+
+[[again]]
+topic = "sqlite-locked-worker"
+vague = [
+  "the job in the background sometimes cannot write while the site is writing",
+  "two processes get in each other's way when saving",
+]
+cross = [
+  "la base est verrouillée quand la tâche de fond écrit",
+  "der Hintergrundprozess meldet, dass die Datenbank gesperrt ist",
+  "el proceso en segundo plano no puede escribir porque está bloqueada",
+]
+
+[[again]]
+topic = "mongo-to-postgres"
+vague = [
+  "changing where our products are stored while the shop stays open",
+  "copy six million entries to another system without interruption",
+]
+cross = [
+  "déplacer le catalogue vers une autre base sans interruption",
+  "den Produktkatalog ohne Ausfall in eine andere Datenbank umziehen",
+  "spostare il catalogo dei prodotti senza fermare il servizio",
+]
+
+[[again]]
+topic = "timezone-report-off-by-one"
+vague = [
+  "purchases made in the evening show up under tomorrow",
+  "bookkeeping noticed that the daily figures are shifted",
+]
+cross = [
+  "les ventes du soir apparaissent le lendemain dans le rapport",
+  "Verkäufe am Abend landen im Bericht am nächsten Tag",
+  "las ventas de la tarde salen en el día siguiente",
+]
+
+[[again]]
+topic = "redis-eviction-sessions"
+vague = [
+  "visitors have to enter their credentials again for no apparent reason",
+  "something else was pushing out the information about who is signed in",
+]
+cross = [
+  "les utilisateurs sont déconnectés au hasard l'après-midi",
+  "Benutzer werden zufällig abgemeldet, weil der Speicher voll ist",
+  "as pessoas perdem a sessão sem motivo durante a tarde",
+]
+
+[[again]]
+topic = "row-level-security-leak"
+vague = [
+  "a customer was able to look at another customer's bills",
+  "the protection was on and still did not work in one place",
+]
+cross = [
+  "un locataire pouvait voir les factures d'un autre",
+  "ein Mandant konnte die Rechnungen eines anderen sehen",
+  "un cliente podía ver las facturas de otro a través de una vista",
+]
+
+[[again]]
+topic = "godot-jump-feel"
+vague = [
+  "give the player a little extra time after leaving the edge",
+  "people think my game cheats when they hop off a cliff",
+]
+cross = [
+  "le saut ne répond pas au bord de la plateforme",
+  "der Sprung am Rand der Plattform wird nicht erkannt",
+  "il salto non funziona quando si lascia il bordo",
+]
+
+[[again]]
+topic = "chess-engine-hash"
+vague = [
+  "my program for a board game sometimes breaks the rules",
+  "two different situations were treated as the same one",
+]
+cross = [
+  "mon moteur d'échecs joue parfois un coup interdit",
+  "mein Schachprogramm macht selten einen verbotenen Zug",
+  "el motor de ajedrez hace a veces una jugada ilegal",
+]
+
+[[again]]
+topic = "dungeon-seed-sharing"
+vague = [
+  "sharing a number with a friend should give both the same world",
+  "the layout depends on the machine",
+]
+cross = [
+  "la même graine donne un donjon différent sur la console",
+  "gleicher Startwert, aber andere Karte auf der Konsole",
+  "la misma semilla da otra mazmorra en la consola",
+]
+
+[[again]]
+topic = "multiplayer-lag-comp"
+vague = [
+  "people with a slow line complain that they never hit anyone",
+  "the server has to go back in time to judge fairly",
+]
+cross = [
+  "les tirs ratent alors que la cible était dans le viseur",
+  "Schüsse treffen nicht bei hoher Verzögerung",
+  "os tiros falham embora o alvo estivesse na mira",
+]
+
+[[again]]
+topic = "esp32-deep-sleep"
+vague = [
+  "the little computer among the flowers should last for months without new cells",
+  "it still uses too much current when it is doing nothing",
+]
+cross = [
+  "le capteur du jardin vide ses piles en quatre jours",
+  "der Bodensensor im Garten leert die Batterien zu schnell",
+  "il sensore del giardino scarica le batterie in pochi giorni",
+]
+
+[[again]]
+topic = "nas-raid-rebuild"
+vague = [
+  "the box with all our family pictures reports a dying drive",
+  "is it dangerous to swap it while everything is running",
+]
+cross = [
+  "remplacer un disque défectueux du serveur de fichiers",
+  "eine kaputte Festplatte im Speicher zu Hause austauschen",
+  "cambiar un disco que falla donde guardo las fotos familiares",
+]
+
+[[again]]
+topic = "3d-print-warping"
+vague = [
+  "my enclosure does not stay flat while the machine is working",
+  "cold air makes the plastic bend upwards",
+]
+cross = [
+  "les coins de la boîte se décollent du plateau",
+  "die Ecken des Gehäuses lösen sich vom Druckbett",
+  "os cantos da caixa descolam da mesa",
+]
+
+[[again]]
+topic = "usb-serial-permission"
+vague = [
+  "only the administrator can use the little sticker machine",
+  "the terminal in the shop is not allowed to talk to the device",
+]
+cross = [
+  "l'imprimante d'étiquettes ne marche qu'en administrateur",
+  "der Etikettendrucker geht nur mit Administratorrechten",
+  "la impresora de etiquetas solo funciona como administrador",
+]
+
+[[again]]
+topic = "tls-cert-expired-staging"
+vague = [
+  "visitors of the trial site get a security warning although it was extended",
+  "the web server did not notice the newer file",
+]
+cross = [
+  "le certificat est renouvelé mais le site affiche qu'il a expiré",
+  "Zertifikat abgelaufen, obwohl es nachts erneuert wurde",
+  "o certificado expirou apesar de a renovação ter corrido",
+]
+
+[[again]]
+topic = "k8s-oom-java"
+vague = [
+  "billing keeps dying every few hours since it takes too much room",
+  "we gave the program exactly as much as the box has",
+]
+cross = [
+  "les conteneurs de facturation sont tués par manque de mémoire",
+  "der Abrechnungsdienst wird wegen zu viel Speicher beendet",
+  "los contenedores de facturación mueren por falta de memoria",
+]
+
+[[again]]
+topic = "terraform-state-lock"
+vague = [
+  "I only gave something another name and it wants to throw away our files",
+  "the preview says it will destroy and make it again",
+]
+cross = [
+  "après un renommage, l'outil veut supprimer le stockage de production",
+  "nach dem Umbenennen will das Werkzeug den Speicher löschen",
+  "a ferramenta quer apagar o armazenamento de produção",
+]
+
+[[again]]
+topic = "dns-ttl-cutover"
+vague = [
+  "move our homepage at the weekend without losing visitors",
+  "some people would still reach the previous machine",
+]
+cross = [
+  "changer d'hébergeur sans que les visiteurs arrivent sur l'ancien",
+  "die Webseite am Samstag zu einem anderen Anbieter umziehen",
+  "cambiar la web de proveedor sin cortes",
+]
+
+[[again]]
+topic = "backup-restore-drill"
+vague = [
+  "we wanted to see whether we could really get everything back",
+  "an add-on was not there on the fresh machine",
+]
+cross = [
+  "premier essai de restauration des sauvegardes de la nuit",
+  "zum ersten Mal die nächtliche Sicherung zurückspielen",
+  "provare per la prima volta a ripristinare le copie notturne",
+]
+
+[[again]]
+topic = "log-bill-explosion"
+vague = [
+  "we paid far too much in June since one program wrote down everything",
+  "somebody forgot to switch off the extra details",
+]
+cross = [
+  "la facture des journaux a explosé en juin",
+  "die Rechnung für Protokolle ist plötzlich vierzehnmal so hoch",
+  "la factura de los registros se disparó en junio",
+]
+
+[[again]]
+topic = "sourdough-flat"
+vague = [
+  "what I bake looks like a pancake",
+  "I left it on the counter for too long",
+]
+cross = [
+  "mon pain au levain est plat",
+  "mein Sauerteigbrot wird flach",
+  "o meu pão de massa mãe fica espalmado",
+]
+
+[[again]]
+topic = "trip-lisbon-kids"
+vague = [
+  "spring holiday with the little ones, not too much on one day",
+  "ideas for a city with an aquarium and a beach nearby",
+]
+cross = [
+  "cinq jours au Portugal avec deux jeunes enfants",
+  "fünf Tage in Portugal mit zwei kleinen Kindern",
+  "cinco días de vacaciones con dos niños pequeños en la capital portuguesa",
+]
+
+[[again]]
+topic = "tomato-leaves-yellow"
+vague = [
+  "my vegetables on the terrace look sick from below",
+  "I give them something to drink daily, maybe that is wrong",
+]
+cross = [
+  "les feuilles du bas de mes tomates jaunissent",
+  "die unteren Blätter meiner Tomaten werden gelb",
+  "le foglie basse dei pomodori ingialliscono",
+]
+
+[[again]]
+topic = "guitar-practice-plan"
+vague = [
+  "learn a famous song before the end of the year with little time",
+  "exercises for the thumb and then the other fingers",
+]
+cross = [
+  "apprendre un morceau à la guitare d'ici Noël",
+  "bis Weihnachten ein Stück auf der Gitarre lernen",
+  "aprender una canción con la guitarra antes de Navidad",
+]
+
+[[again]]
+topic = "android-notification-channel"
+vague = [
+  "people did not hear that they had to give their flowers a drink",
+  "a choice from an older version cannot be corrected later",
+]
+cross = [
+  "les rappels d'arrosage sont silencieux",
+  "Gieß-Erinnerungen kommen ohne Ton",
+  "os lembretes de rega aparecem sem som",
+]
+
+[[again]]
+topic = "ios-keyboard-covers-field"
+vague = [
+  "you cannot see what you are typing under a recipe",
+  "the box moves up, but not far enough",
+]
+cross = [
+  "le clavier cache le champ de commentaire",
+  "die Tastatur verdeckt das Kommentarfeld",
+  "el teclado tapa el campo de comentarios",
+]
+
+[[again]]
+topic = "flutter-offline-sync"
+vague = [
+  "what my wife added was gone after I changed something in the shop",
+  "both edit without a signal and only one version survives",
+]
+cross = [
+  "deux personnes modifient la liste de courses hors ligne",
+  "zwei Leute ändern die Einkaufsliste ohne Netz",
+  "due persone modificano la lista della spesa senza connessione",
+]
+
+[[again]]
+topic = "app-store-rejection-login"
+vague = [
+  "we were not allowed to publish because people cannot leave",
+  "users must be able to erase themselves inside the program",
+]
+cross = [
+  "l'application est refusée car on ne peut pas supprimer son compte",
+  "die App wurde abgelehnt, weil man sein Konto nicht löschen kann",
+  "rechazaron la aplicación por no poder borrar la cuenta",
+]
+
+[[again]]
+topic = "excel-lookup-commission"
+vague = [
+  "replace nested conditions for the bonus of our salespeople",
+  "the percentage depends on how much was sold",
+]
+cross = [
+  "formule pour une commission par paliers",
+  "Formel für eine gestaffelte Provision",
+  "fórmula para uma comissão por escalões",
+]
+
+[[again]]
+topic = "meeting-too-many"
+vague = [
+  "we sit together too often and get nothing done",
+  "which regular calls can we drop",
+]
+cross = [
+  "réduire de moitié nos réunions hebdomadaires",
+  "unsere wöchentlichen Besprechungen halbieren",
+  "reducir a la mitad las reuniones semanales",
+]
+
+[[again]]
+topic = "invoice-reminder-letter"
+vague = [
+  "ask someone I like for the money without being impolite",
+  "a small business has not transferred anything for weeks",
+]
+cross = [
+  "relancer poliment un client qui n'a pas payé",
+  "freundliche Zahlungserinnerung an eine Bäckerei",
+  "sollecitare con gentilezza una fattura non pagata",
+]
+
+[[again]]
+topic = "slides-board-numbers"
+vague = [
+  "my talk for the directors is overloaded",
+  "what should I leave out so that they can decide",
+]
+cross = [
+  "trop de tableaux dans ma présentation à la direction",
+  "zu viele Zahlen in der Präsentation für den Vorstand",
+  "demasiadas tablas en la presentación para la dirección",
+]
+
+[[again]]
+topic = "fr-accessibilite-formulaire"
+vague = [
+  "someone who cannot see is unable to sign up",
+  "the fields have no proper names, only grey hints",
+]
+cross = [
+  "a blind user cannot fill in the registration form",
+  "ein blinder Mensch kann sich nicht anmelden",
+  "una usuaria ciega no puede usar el formulario de registro",
+]
+
+[[again]]
+topic = "de-zug-verspaetung"
+vague = [
+  "how punctual is my connection to work",
+  "collect arrivals for a month and count",
+]
+cross = [
+  "how often is my morning train late",
+  "combien de fois mon train du matin est en retard",
+  "cuántas veces llega tarde mi tren",
+]
+
+[[again]]
+topic = "pt-loja-frete"
+vague = [
+  "we lose money on every parcel that has to cross the sea",
+  "the distance was judged by country only",
+]
+cross = [
+  "the shop charges too little for shipping to the islands",
+  "les frais de livraison vers les îles sont trop bas",
+  "el envío a las islas se cobra demasiado barato",
+]
+
+[[again]]
+topic = "fr-recette-cantine"
+vague = [
+  "cook for many children, some of whom must not eat certain things",
+  "four weeks of lunches everybody can have",
+]
+cross = [
+  "school lunch menus without eggs and sesame",
+  "Speiseplan für Kinder mit Allergien",
+  "menús del comedor escolar para niños alérgicos",
+]
+
+[[again]]
+topic = "api-docs-examples"
+vague = [
+  "what developers copy from our pages does not run",
+  "half of the samples were from three years ago",
+]
+cross = [
+  "les exemples de la documentation renvoient des erreurs",
+  "die Beispiele in unserer Dokumentation funktionieren nicht",
+  "gli esempi della documentazione danno errore",
+]
+
+[[again]]
+topic = "onboarding-readme"
+vague = [
+  "our latest hires were busy for days before they could begin",
+  "follow the steps on an empty machine and note every obstacle",
+]
+cross = [
+  "les nouveaux mettent trois jours à lancer le projet",
+  "neue Kollegen brauchen drei Tage, bis das Projekt läuft",
+  "los nuevos tardan tres días en poner en marcha el proyecto",
+]
+
+[[again]]
+topic = "roadmap-cut-features"
+vague = [
+  "we promised far more than we can finish this year",
+  "two questions to judge whether something can wait",
+]
+cross = [
+  "choisir ce qu'on retire de la version d'automne",
+  "was lassen wir im Herbst weg",
+  "o que retirar da versão de outono",
+]
+
+[[again]]
+topic = "incident-postmortem-coupon"
+vague = [
+  "for three quarters of an hour everything in the shop was free",
+  "write down what happened minute by minute without blaming anyone",
+]
+cross = [
+  "analyse de l'incident du bon de réduction à cent pour cent",
+  "Nachbesprechung zum Gutschein, der alles kostenlos machte",
+  "análisis del incidente del cupón que regalaba los pedidos",
+]
+
+[[again]]
+topic = "es-facturas-iva"
+vague = [
+  "la suma no da lo mismo por una cantidad ridícula",
+  "el programa que hace los recibos calcula raro los impuestos",
+]
+cross = [
+  "the tax on our bills is wrong by a cent",
+  "le total des factures est faux d'un centime",
+  "die Steuer auf der Rechnung stimmt um einen Cent nicht",
+]
+
+[[again]]
+topic = "es-huerto-riego"
+vague = [
+  "que las plantas reciban agua solas salvo cuando ha caído del cielo",
+  "un aparato pequeño que abre y cierra el paso",
+]
+cross = [
+  "water the vegetable garden automatically unless it rained",
+  "arroser le potager automatiquement sauf s'il a plu",
+  "den Gemüsegarten automatisch bewässern, außer bei Regen",
+]
+
+[[again]]
+topic = "es-busqueda-tildes"
+vague = [
+  "no aparece la persona si la escribo como en el móvil",
+  "el buscador distingue letras que para mí son iguales",
+]
+cross = [
+  "searching for a surname without the accent finds nothing",
+  "la recherche ne trouve pas les noms accentués",
+  "die Suche findet Namen mit Akzent nicht",
+]
+
+[[again]]
+topic = "es-despliegue-viernes"
+vague = [
+  "publicamos algo roto antes del fin de semana y costó arreglarlo",
+  "probar primero con poca gente",
+]
+cross = [
+  "automatic rollback when a release goes bad",
+  "retour arrière automatique si la mise en production échoue",
+  "automatisch zur alten Version zurück, wenn die neue Fehler hat",
+]
+
+[[again]]
+topic = "es-declaracion-autonomo"
+vague = [
+  "qué parte de los recibos de casa me puedo quitar",
+  "trabajo desde una habitación de mi piso",
+]
+cross = [
+  "which share of the electricity can I deduct when working from home",
+  "quelle part de l'électricité puis-je déduire en travaillant chez moi",
+  "welchen Teil vom Strom kann ich als Selbstständige absetzen",
+]
+
+[[again]]
+topic = "es-app-bateria-gps"
+vague = [
+  "el teléfono no aguanta una excursión entera",
+  "pregunta dónde estamos demasiadas veces",
+]
+cross = [
+  "the hiking app drains the phone",
+  "l'application de randonnée vide la batterie",
+  "die Wander-App verbraucht zu viel Akku",
+]
+
+[[again]]
+topic = "es-carta-comunidad"
+vague = [
+  "no puedo dormir por culpa de una máquina del edificio",
+  "pedirlo por escrito con buenas maneras",
+]
+cross = [
+  "letter to the building manager about a noisy elevator",
+  "lettre au syndic à propos du bruit de l'ascenseur",
+  "Brief an die Hausverwaltung wegen des lauten Aufzugs",
+]
+
+[[again]]
+topic = "es-cola-mensajes-duplicados"
+vague = [
+  "preparamos dos veces el mismo paquete",
+  "cuando tarda mucho se lo dan también a otro",
+]
+cross = [
+  "the warehouse receives some orders twice",
+  "l'entrepôt reçoit certaines commandes en double",
+  "das Lager bekommt manche Bestellungen doppelt",
+]
+
+[[again]]
+topic = "es-examen-oposicion"
+vague = [
+  "cómo reparto lo que tengo que aprender hasta otoño",
+  "repasar varias veces cada vez más separadas",
+]
+cross = [
+  "study plan for the library entrance exam",
+  "planning de révision pour le concours de bibliothécaire",
+  "Lernplan für die Prüfung in der Bibliothek",
+]
+
+[[again]]
+topic = "es-permisos-s3"
+vague = [
+  "la gente no puede ver lo que ha mandado desde el teléfono",
+  "lo subido pertenece a otro",
+]
+cross = [
+  "uploaded pictures give a forbidden error",
+  "les photos envoyées depuis le mobile sont interdites d'accès",
+  "hochgeladene Bilder lassen sich nicht öffnen",
+]
+
+[[again]]
+topic = "cart-double-charge"
+vague = [
+  "someone tapped again because nothing happened and paid for it",
+  "money was taken two times for one purchase",
+]
+cross = [
+  "des clients ont été débités deux fois pour une commande",
+  "Kunden wurden für eine Bestellung zweimal belastet",
+  "alcuni clienti hanno pagato due volte lo stesso ordine",
+]
+
+[[again]]
+topic = "cors-preflight-cache"
+vague = [
+  "the browser asks for permission each time and people far away have to wait",
+  "every request is sent twice",
+]
+cross = [
+  "le navigateur envoie une requête de vérification avant chaque appel",
+  "der Browser fragt vor jeder Anfrage erst um Erlaubnis",
+  "el navegador hace una petición previa en cada llamada",
+]
+
+[[again]]
+topic = "dark-mode-flash"
+vague = [
+  "for an instant my page is far too bright in the evening",
+  "the style is applied too late",
+]
+cross = [
+  "un éclair blanc apparaît avant le thème sombre",
+  "kurzes weißes Aufblitzen beim Laden der dunklen Seite",
+  "un lampo bianco prima del tema scuro",
+]
+
+[[again]]
+topic = "infinite-scroll-memory"
+vague = [
+  "the longer you look at the pictures, the more it stutters",
+  "keep only what is on the screen",
+]
+cross = [
+  "le fil de photos ralentit quand on fait défiler",
+  "die Bilderliste wird beim Scrollen immer langsamer",
+  "la lista de fotos va cada vez más lenta al bajar",
+]
+
+[[again]]
+topic = "email-login-link-scanner"
+vague = [
+  "employees of one firm can never get in with the mail we send",
+  "a machine had already visited the address",
+]
+cross = [
+  "le lien de connexion a déjà été utilisé avant le clic",
+  "der Anmeldelink ist schon benutzt, bevor jemand klickt",
+  "o link de acesso já foi usado antes de a pessoa clicar",
+]
+
+[[again]]
+topic = "websocket-reconnect-storm"
+vague = [
+  "everybody comes back at the same moment and brings it down",
+  "conversations stop for minutes whenever we ship",
+]
+cross = [
+  "tous les clients se reconnectent en même temps après un déploiement",
+  "nach jeder Auslieferung verbinden sich alle gleichzeitig neu",
+  "todos los clientes se vuelven a conectar a la vez",
+]

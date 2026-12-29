@@ -1,0 +1,387 @@
+# The harder exam. A person types these questions months later, with half of the words
+# wrong. The questions were written before any change was measured with them.
+# Talks alternate between the splits. See docs/evals.md for the classes.
+
+[[talk]]
+id = "warehouse-pick-order"
+split = "tune"
+folder = "pickpath-planner"
+title = "Shorter walks for the pickers"
+pad_before = 9
+pad_after = 12
+messages = [
+  "The people in the warehouse walk too far for each order. Can we sort the pick list by shelf?",
+  "Sorting by shelf alone sends them back and forth between aisles. I used a serpentine route: odd aisles upwards, even aisles downwards. In the simulation, the average walk went from 410 to 265 metres.",
+  "And orders with frozen goods?",
+  "Frozen lines are now picked last, so they stay outside the freezer for less than six minutes.",
+]
+tool_calls = [{ name = "Edit", file = "src/routing/serpentine_sort.py", command = "pytest tests/test_aisle_parity.py -k frozen", output = "4 passed" }]
+[talk.ask]
+later = "that time we made the route through the warehouse shorter for people collecting orders"
+synonym = "reduce the distance employees walk in the depot"
+cross = "ordenar la lista de recogida del almacén para caminar menos"
+slips = "serpentnie rout warehosue aisels"
+forms = "simulated walking averages, pickers sorted by shelves"
+tool = "the test about aisle parity"
+folder = "pickpath planner repo"
+rare = "how did we change the order of the list so it was faster, serpentine"
+
+[[talk]]
+id = "clinic-double-booking"
+split = "held-out"
+folder = "clinic-calendar-sync"
+title = "Two patients in the same slot"
+pad_before = 8
+pad_after = 10
+messages = [
+  "Yesterday two patients had an appointment at 10:30 with the same doctor. How can that happen?",
+  "Both requests read the slot as free before either of them wrote. I added an exclusion constraint on doctor and time range, so the second insert fails and the page offers the next free slot.",
+  "Does it also cover appointments that overlap by only five minutes?",
+  "Yes. The constraint compares ranges, not start times.",
+]
+tool_calls = [{ name = "Bash", command = "psql -f migrations/0042_btree_gist_slots.sql", output = "ALTER TABLE" }]
+[talk.ask]
+later = "what did we do about two people getting the same doctor appointment"
+synonym = "stop reserving one consultation time for several visitors"
+cross = "dos pacientes con cita a la misma hora con el mismo médico"
+slips = "exlcusion constrant docotr apointment"
+forms = "patients booking overlapped appointments, constraining ranges"
+tool = "the migration with btree gist"
+folder = "clinic calendar project"
+rare = "the page let two users save the same time and we fixed the table with an exclusion"
+
+[[talk]]
+id = "subtitle-drift"
+split = "tune"
+folder = "subtitle-aligner"
+title = "Subtitles drift in long films"
+pad_before = 14
+pad_after = 6
+messages = [
+  "Subtitles are fine at the start of a film and two seconds late after an hour. What causes that?",
+  "The file was made for 23.976 frames per second and the player assumes 25. The difference grows with time. I rescale every cue by the ratio of the two frame rates.",
+  "Can it detect the ratio by itself?",
+  "It compares the last spoken line with the last cue. If the quotient is close to a known ratio, it applies it, and otherwise it asks.",
+]
+subagent = { title = "Look for frame rate handling", messages = ["Where does the player read the frame rate of a video?", "In `probe_timebase`, which falls back to 25 when the container has no avg_frame_rate field."] }
+[talk.ask]
+later = "why were the captions getting later and later while watching the movie"
+synonym = "captions out of sync towards the end of a movie"
+cross = "los subtítulos se retrasan cada vez más en películas largas"
+slips = "subtitels dirft fraem rate"
+forms = "rescaling cues, detected ratios, assumption of the player"
+agent = "probe_timebase avg_frame_rate fallback"
+folder = "subtitle aligner"
+rare = "the text was late at the end of the video because of 23.976"
+
+[[talk]]
+id = "keyboard-debounce"
+split = "held-out"
+folder = "splitkey-firmware"
+title = "Letters typed twice on the split keyboard"
+pad_before = 6
+pad_after = 13
+messages = [
+  "My self-built keyboard sometimes types a letter twice, mostly the E. Is the switch broken?",
+  "The switch bounces for about 7 ms and the firmware waits only 5. I changed the debounce to an eager algorithm with 10 ms per key, so the first press is sent at once and the bouncing is ignored.",
+  "Will fast typing still work?",
+  "Yes. Nobody presses the same key twice within 10 ms.",
+]
+subagent = { title = "Find the matrix scan settings", messages = ["Which settings control the matrix scan of the keyboard?", "`MATRIX_IO_DELAY` is 30 microseconds and `sym_eager_pk` is the per-key algorithm."] }
+[talk.ask]
+later = "my homemade keyboard was repeating letters, how did we solve that"
+synonym = "duplicate characters when pressing a button on a custom input device"
+cross = "el teclado escribe la misma letra dos veces"
+slips = "debuonce algoritm keybaord swich"
+forms = "bounced switches, ignoring repeated presses"
+agent = "sym_eager_pk MATRIX_IO_DELAY"
+folder = "splitkey firmware"
+rare = "the key was sent two times and we made it wait longer, eager"
+
+[[talk]]
+id = "pdf-font-embed"
+split = "tune"
+folder = "report-typesetter"
+title = "Greek letters become boxes in the PDF"
+pad_before = 11
+pad_after = 9
+messages = [
+  "In the exported PDF, Greek letters are empty boxes. On the screen they are correct.",
+  "The PDF embeds only the Latin subset of the font. I switched the subsetter to collect the glyphs that the document really uses, and added a fallback font for the rest.",
+  "How much larger is the file now?",
+  "About 40 KB. A check in the build now fails when a glyph is missing.",
+]
+tool_calls = [{ name = "Bash", command = "pyftsubset NotoSerif.ttf --unicodes-file=used_glyphs.txt", output = "done" }]
+[talk.ask]
+later = "the document export showed squares in place of some symbols, what was the reason"
+synonym = "characters missing in generated documents"
+cross = "las letras griegas salen como cuadrados en el PDF exportado"
+slips = "gylphs subest embeded fotn"
+forms = "embedding a font subset, collected glyphs, exporting"
+tool = "command pyftsubset with the unicodes file"
+folder = "report typesetter"
+rare = "the file looked wrong after the export because letters were missing, subsetter"
+
+[[talk]]
+id = "bus-arrival-kalman"
+split = "held-out"
+folder = "busboard-eta"
+title = "Arrival times jump on the bus display"
+pad_before = 10
+pad_after = 10
+messages = [
+  "The display at the bus stop says 3 minutes, then 7, then 2. Passengers do not trust it.",
+  "Each GPS position was used directly, and between high buildings they are up to 200 metres off. I added a Kalman filter along the route and never show an increase of less than two minutes.",
+  "What happens when a bus is really stuck in traffic?",
+  "After 90 seconds without movement, the estimate is allowed to grow.",
+]
+tool_calls = [{ name = "Edit", file = "internal/eta/kalman_route.go", command = "go test ./internal/eta -run TestStuckBus", output = "ok" }]
+[talk.ask]
+later = "the bus stop screen kept changing how long you have to wait, how did we calm it down"
+synonym = "unstable predictions of public transport waiting time"
+cross = "el panel de la parada muestra tiempos de llegada que saltan"
+slips = "kalmna fliter bus arival dispaly"
+forms = "estimating arrivals, filtered positions, displayed increases"
+tool = "test for the stuck bus"
+folder = "busboard eta"
+rare = "the number on the screen was wrong when the position was bad, kalman"
+
+[[talk]]
+id = "email-digest-timezones"
+split = "tune"
+folder = "sunrise-mailer"
+title = "Digest arrives at night in Asia"
+pad_before = 7
+pad_after = 7
+messages = [
+  "Subscribers in Japan receive the morning digest at one in the night.",
+  "The scheduler sent everything at 08:00 in the time zone of the server. It now groups subscribers by their own zone and starts one batch per zone, with daylight saving taken from the zone database.",
+  "And people without a time zone in their profile?",
+  "They get it at 08:00 UTC, and the next mail has a link to choose a zone.",
+]
+subagent = { title = "Check the batch sizes", messages = ["How many subscribers does the largest zone have?", "Europe/Berlin has 18,240. `split_cohort` cuts batches at 5,000 because the mail provider answers 429 above that."] }
+[talk.ask]
+later = "newsletter was being delivered in the middle of the night to some readers"
+synonym = "send mails at the recipient's local hour"
+cross = "el boletín de la mañana llega de madrugada en Japón"
+slips = "timezone subscirbers dgiest shceduler"
+forms = "scheduling digests, grouped by zones, subscription"
+agent = "split_cohort provider 429 batches"
+folder = "sunrise mailer"
+rare = "the server sent the mail at the wrong time for users in Japan"
+
+[[talk]]
+id = "photo-dedupe-hash"
+split = "held-out"
+folder = "albumsweep"
+title = "Find the same photo in several sizes"
+pad_before = 12
+pad_after = 8
+messages = [
+  "My photo folder has the same picture up to five times, in different sizes. A checksum does not find them.",
+  "A checksum changes with every pixel. I used a perceptual hash of 64 bits and treat pictures with a distance of at most 6 as equal. It found 3,100 copies among 22,000 pictures.",
+  "Which copy is kept?",
+  "The one with the most pixels. If two are equal, the older one stays. Nothing is deleted, the others move to a folder.",
+]
+subagent = { title = "Compare hash libraries", messages = ["Which library is faster for perceptual hashes?", "`img_dhash_simd` handles 900 pictures per second, five times as many as the pure version. It cannot read HEIC."] }
+[talk.ask]
+later = "cleaning up my pictures where the same image existed many times"
+synonym = "detect duplicate images after resizing"
+cross = "encontrar fotos repetidas con distinto tamaño"
+slips = "perceptaul hahs phtoos copeis"
+forms = "hashing pictures, perception, deleting older copies"
+agent = "img_dhash_simd HEIC"
+folder = "albumsweep"
+rare = "a tool that found many files that were the same and moved them, perceptual"
+
+[[talk]]
+id = "chat-rate-limit"
+split = "tune"
+folder = "townsquare-chat"
+title = "One user floods the chat"
+pad_before = 13
+pad_after = 9
+messages = [
+  "Someone sends hundreds of messages per minute into the public room. We need a limit.",
+  "I added a token bucket per account: 20 messages at once, then one per second. Moderators are exempt. When the bucket is empty, the client shows how long to wait.",
+  "He could just open new accounts.",
+  "For accounts younger than a day, the bucket is shared per network address.",
+]
+tool_calls = [{ name = "Edit", file = "lib/townsquare/token_bucket.ex", command = "mix test --only flood_guard", output = "9 tests, 0 failures" }]
+[talk.ask]
+later = "what did we build against the person spamming the public room"
+synonym = "throttle posts to prevent spam"
+cross = "limitar los mensajes por minuto de un usuario en el chat"
+slips = "tokne bukcet messges acount"
+forms = "limiting accounts, flooding, moderated rooms, sharing an address"
+tool = "flood_guard tests"
+folder = "townsquare chat"
+rare = "we had to stop a user who sent too many messages, bucket"
+
+[[talk]]
+id = "battery-forecast-model"
+split = "held-out"
+folder = "wattwise"
+title = "When to charge the home battery"
+pad_before = 9
+pad_after = 11
+messages = [
+  "I want the home battery to charge when electricity is cheap and the sun does not shine the next day.",
+  "I combined the hourly prices with the cloud forecast. A small linear program picks the hours for charging. Over the last three months, it would have saved 61 euros.",
+  "Does it wear out the battery faster?",
+  "It adds a cost of 4 cents per kWh for wear, so it does not cycle for tiny gains.",
+]
+tool_calls = [{ name = "Bash", command = "python -m wattwise.backtest --solver highs --wear-cent 4", output = "saved 61.20" }]
+[talk.ask]
+later = "deciding at which hours to load the battery at home so power costs less"
+synonym = "store energy when the tariff is low"
+cross = "cargar la batería de casa cuando la luz es barata"
+slips = "batery chargin linaer progam pirces"
+forms = "charged batteries, forecasting clouds, combination of prices"
+tool = "backtest with the highs solver"
+folder = "wattwise"
+rare = "a program that chooses the best hours of the day to save money, kWh"
+
+[[talk]]
+id = "map-label-overlap"
+split = "tune"
+folder = "trailmap-renderer"
+title = "Village names cover each other"
+pad_before = 8
+pad_after = 12
+messages = [
+  "On the printed hiking map, the names of villages overlap in the valleys.",
+  "I sort the names by population and place each one at the first of eight positions that is free. If none is free, the name of the smaller village is left out.",
+  "Huts are more important than villages for hikers.",
+  "Then huts go first. I added a priority column, and huts have 1.",
+]
+subagent = { title = "Search for label placement papers", messages = ["Is there a better method than eight fixed positions?", "Simulated annealing gives 6% more labels and takes 40 times as long. `rtree_probe` is the slow part."] }
+[talk.ask]
+later = "text on the map for hikers was on top of other text"
+synonym = "avoid colliding place names on paper maps"
+cross = "los nombres de los pueblos se solapan en el mapa impreso"
+slips = "vilage naems overalp mpa"
+forms = "overlapping labels, prioritised huts, placing names by populations"
+agent = "simulated annealing rtree_probe"
+folder = "trailmap renderer"
+rare = "the names were too close and we left some out by priority, huts"
+
+[[talk]]
+id = "translation-fallback-keys"
+split = "held-out"
+folder = "phrasebook-ui"
+title = "Raw keys visible in the Polish version"
+pad_before = 10
+pad_after = 7
+messages = [
+  "Polish users see texts like `cart.empty.title` in place of a sentence.",
+  "Those keys were added in English and never translated. The lookup now falls back to English, and a job reports each missing key once per day.",
+  "Can the build fail for missing keys?",
+  "Only on the release branch. Otherwise nobody could merge a new text before the translators have seen it.",
+]
+subagent = { title = "Count missing keys", messages = ["How many keys are missing per language?", "Polish lacks 212, Czech 38. `extract_icu_plurals` ignores keys that are built at run time."] }
+[talk.ask]
+later = "website showed strange technical names in place of words for people from Poland"
+synonym = "untranslated strings shown to customers"
+cross = "aparecen claves sin traducir en la versión polaca"
+slips = "tranlsation fallbcak poilsh kesy"
+forms = "translating missing keys, reported daily, falling back"
+agent = "extract_icu_plurals keys built at run time"
+folder = "phrasebook ui"
+rare = "the page showed the wrong text for some users and we report it every day, Polish"
+
+[[talk]]
+id = "satellite-pass-alarm"
+split = "tune"
+folder = "skywatch-pager"
+title = "Tell me before the station flies over"
+pad_before = 7
+pad_after = 10
+messages = [
+  "I would like a message ten minutes before the space station is visible from my garden.",
+  "I compute the passes from the orbit data of the day and keep only those above 25 degrees, after sunset, with less than 40% clouds.",
+  "Yesterday it told me about one behind the hill.",
+  "I added a horizon profile: the hill in the west needs 32 degrees there.",
+]
+tool_calls = [{ name = "Bash", command = "cargo run -- passes --tle celestrak.txt --min-elev 25", output = "3 passes" }]
+[talk.ask]
+later = "alert for when the ISS can be seen in the evening"
+synonym = "notification about visible spacecraft"
+cross = "avisar antes de que pase la estación espacial"
+slips = "sattelite horzion porfile degres"
+forms = "computing orbits, visibility above the horizon, notified"
+tool = "passes with the celestrak tle file"
+folder = "skywatch pager"
+rare = "it sends me a message in the evening when the sky is clear, horizon"
+
+[[talk]]
+id = "ledger-rounding-split"
+split = "held-out"
+folder = "flatshare-ledger"
+title = "Splitting the rent leaves one cent"
+pad_before = 11
+pad_after = 8
+messages = [
+  "We split 1000 euros between three people, and the app shows a debt of one cent for ever.",
+  "Every share was rounded by itself. I now give the remaining cents to the first people in the list, in turns, so that the shares always add up to the total.",
+  "Is it fair when it is always me?",
+  "The start of the turn moves by one with each expense.",
+]
+tool_calls = [{ name = "Edit", file = "app/Domain/LargestRemainder.kt", command = "./gradlew :domain:test --tests '*RemainderTest'", output = "BUILD SUCCESSFUL" }]
+[talk.ask]
+later = "roommates app where dividing the costs never came out even"
+synonym = "distribute an amount fairly among flatmates"
+cross = "repartir el alquiler entre tres personas deja un céntimo"
+slips = "spliting expnese remianing cetns"
+forms = "rounded shares, addition to the total, moving turns"
+tool = "LargestRemainder kotlin file"
+folder = "flatshare ledger"
+rare = "the numbers in the app did not add up at the end, cent"
+
+[[talk]]
+id = "voice-memo-search"
+split = "tune"
+folder = "memo-whisperer"
+title = "Search in my voice memos"
+pad_before = 12
+pad_after = 6
+messages = [
+  "I have 600 voice memos and never find the right one.",
+  "Each memo is transcribed on this computer and stored with the time of every sentence. A search opens the memo at that second.",
+  "It writes names wrong all the time.",
+  "I added a list of names that the recogniser prefers. In a sample of 50 memos, wrong names fell from 31 to 9.",
+]
+subagent = { title = "Measure the recogniser", messages = ["How long does the transcription of one hour take?", "Four minutes with `beam_width_5`, and two with greedy decoding, which makes 12% more mistakes."] }
+[talk.ask]
+later = "turning my recordings into text so I can look things up"
+synonym = "convert spoken notes to written words"
+cross = "buscar dentro de mis notas de voz"
+slips = "transcirbed voic memso recogniesr"
+forms = "transcription of memos, recognition of names, searching"
+agent = "beam_width_5 greedy decoding"
+folder = "memo whisperer"
+rare = "a list that makes the program write the names of people right, memos"
+
+[[talk]]
+id = "queue-poison-message"
+split = "held-out"
+folder = "parcel-tracker"
+title = "One broken parcel stops the queue"
+pad_before = 9
+pad_after = 9
+messages = [
+  "Since this morning no parcel gets a new status. The worker restarts every minute.",
+  "One message has a weight of null. The worker crashes, the message returns to the queue, and it starts again. After five attempts, it now goes to a dead letter queue.",
+  "Who looks at that queue?",
+  "An alert goes to the team when it holds more than ten messages, and there is a command to replay them.",
+]
+subagent = { title = "Find who sends null weights", messages = ["Which sender produces parcels without a weight?", "The old counter app, version 3.1. `normalize_grams` returns null for letters."] }
+[talk.ask]
+later = "deliveries were stuck because of a single bad entry that kept coming back"
+synonym = "worker keeps restarting on an invalid job"
+cross = "un mensaje roto bloquea la cola de paquetes"
+slips = "praecl quueu wroker crahses"
+forms = "crashing worker, attempted deliveries, replaying messages"
+agent = "normalize_grams counter app 3.1"
+folder = "parcel tracker"
+rare = "the service stopped and started again all the time because of one row, dead letter"

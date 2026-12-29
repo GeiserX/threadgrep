@@ -1,0 +1,193 @@
+# More of the harder exam: everyday engineering work, so that many words are common.
+
+[[talk]]
+id = "login-token-refresh"
+split = "tune"
+folder = "harbor-auth"
+title = "Users are signed out every hour"
+pad_before = 15
+pad_after = 15
+messages = [
+  "Users complain that they have to log in again every hour, in the middle of their work.",
+  "The access token lives for an hour and the renewal ran only on a page load. Now the client renews it five minutes before it expires, and only one browser tab does it, with a lock.",
+  "What if the computer was asleep?",
+  "Then the first request gets a 401, renews once and is sent again.",
+]
+tool_calls = [{ name = "Edit", file = "web/src/session/refreshLeader.ts", command = "vitest run refreshLeader --coverage", output = "12 passed" }]
+[talk.ask]
+later = "people being kicked out of the app while they were working"
+synonym = "authentication session ends too early"
+cross = "los usuarios tienen que iniciar sesión otra vez cada hora"
+slips = "acess tokne renwal exipres"
+forms = "expiring tokens, renewing before expiry, signing out, locked tabs"
+tool = "refresh leader typescript file"
+folder = "harbor auth"
+rare = "users had a problem with the login page after some time, 401"
+
+[[talk]]
+id = "slow-dashboard-query"
+split = "held-out"
+folder = "metrics-lighthouse"
+title = "The sales dashboard takes 40 seconds"
+pad_before = 15
+pad_after = 15
+messages = [
+  "The sales dashboard needs 40 seconds to open since we have more than a year of data.",
+  "The query summed every order line on each visit. I created a materialized view with one row per shop and day, and refresh it every ten minutes. The page opens in under a second.",
+  "The numbers must match the accounting.",
+  "A nightly job compares both and reports any difference above one euro. So far there is none.",
+]
+tool_calls = [{ name = "Bash", command = "dbt run --select daily_shop_rollup --full-refresh", output = "OK created" }]
+[talk.ask]
+later = "opening the revenue page took forever, how did we make it fast"
+synonym = "improve loading time of the turnover charts"
+cross = "el panel de ventas tarda mucho en abrirse"
+slips = "matreialized veiw dahsboard qurey"
+forms = "summing orders, comparison with accounting, refreshed views, opened quickly"
+tool = "dbt daily shop rollup"
+folder = "metrics lighthouse"
+rare = "the page was slow because of too much data and we fixed the query, materialized"
+
+[[talk]]
+id = "config-secret-leak"
+split = "tune"
+folder = "gatehouse-deploy"
+title = "Password printed in the build log"
+pad_before = 14
+pad_after = 13
+messages = [
+  "The database password is visible in the log of the build. Anyone in the company can read it.",
+  "The step ran with shell tracing on, so each command was printed with its values. I turned tracing off, moved the value to a file that only the step can read, and deleted the old logs.",
+  "Do we need a new password?",
+  "Yes, it was changed today. A check now stops a build when a known secret appears in its output.",
+]
+subagent = { title = "Search all pipelines for tracing", messages = ["Which other pipelines run with tracing?", "Two: `nightly-export` and `docs-preview`. Both call `run_step_verbose`, which sets `set -x`."] }
+[talk.ask]
+later = "a credential ended up where everyone could see it"
+synonym = "confidential value exposed in the pipeline output"
+cross = "la contraseña de la base de datos aparece en el registro de la compilación"
+slips = "pasword visbile buidl lgo tarcing"
+forms = "printing passwords, deletion of logs, traced commands, building"
+agent = "run_step_verbose nightly-export docs-preview"
+folder = "gatehouse deploy"
+rare = "we had to change the value and delete the old files after the build, tracing"
+
+[[talk]]
+id = "upload-resume-chunks"
+split = "held-out"
+folder = "driftwood-uploads"
+title = "Large uploads fail on hotel wifi"
+pad_before = 13
+pad_after = 14
+messages = [
+  "Uploading a video of 2 GB fails at 80 percent when the connection drops, and starts at zero again.",
+  "The file is now sent in pieces of 8 MB. The server remembers which pieces it has, so after a break the browser asks and continues with the missing ones.",
+  "What if somebody never finishes?",
+  "Unfinished pieces are deleted after three days.",
+]
+subagent = { title = "Look at storage limits", messages = ["Is there a minimum size for the pieces?", "5 MB, except for the last one. `finalize_manifest` fails with EntityTooSmall below that."] }
+[talk.ask]
+later = "sending big files over a bad network without beginning from the start each time"
+synonym = "transfer interrupted, resume from where it stopped"
+cross = "la subida de vídeos grandes falla cuando se corta la conexión"
+slips = "uplaod vidoe conenction peices"
+forms = "continued uploads, dropping connections, deletion of unfinished pieces, remembering"
+agent = "finalize_manifest EntityTooSmall"
+folder = "driftwood uploads"
+rare = "the file did not arrive when the network was bad, hotel"
+
+[[talk]]
+id = "feature-flag-cleanup"
+split = "tune"
+folder = "switchyard-flags"
+title = "Remove old feature flags"
+pad_before = 12
+pad_after = 16
+messages = [
+  "We have 140 feature flags and nobody knows which ones are still needed.",
+  "I listed the flags that gave the same answer to everybody for 60 days. That is 83. For each one, a script opens a change that keeps the winning side and deletes the other.",
+  "Who approves them?",
+  "The team that created the flag. New flags must have an end date.",
+]
+tool_calls = [{ name = "Bash", command = "bun run flags:stale --days 60 --open-prs", output = "83 stale" }]
+[talk.ask]
+later = "getting rid of the switches in the code that are always on"
+synonym = "tidy up unused toggles"
+cross = "eliminar opciones antiguas del código que ya nadie usa"
+slips = "faeture falgs delte acnient"
+forms = "deleting flags, approval by teams, creation dates, listed answers"
+tool = "script with open-prs for stale ones"
+folder = "switchyard flags"
+rare = "a script that removes code nobody needs any more, 140"
+
+[[talk]]
+id = "kubernetes-probe-restart"
+split = "held-out"
+folder = "beacon-cluster"
+title = "The service restarts during every deployment"
+pad_before = 16
+pad_after = 12
+messages = [
+  "During each deployment, the service answers with errors for about a minute.",
+  "The readiness probe passed before the cache was warm, and old containers were stopped at once. The probe now waits for the cache, and an old container gets 30 seconds to finish its requests.",
+  "Did you test it under load?",
+  "Yes, with 500 requests per second there was not a single error in ten deployments.",
+]
+tool_calls = [{ name = "Edit", file = "charts/beacon/templates/predrain-hook.yaml", command = "k6 run rollout_soak.js", output = "http_req_failed 0.00%" }]
+[talk.ask]
+later = "short outage each time we shipped a new version"
+synonym = "zero downtime when rolling out a release"
+cross = "el servicio da errores en cada despliegue"
+slips = "readniess porbe deplyoment contianers"
+forms = "deploying, warmed caches, stopping containers, answered requests"
+tool = "k6 rollout soak"
+folder = "beacon cluster"
+rare = "the service had errors after a change and we waited longer before the switch, probe"
+
+[[talk]]
+id = "csv-import-encoding"
+split = "tune"
+folder = "roster-importer"
+title = "Umlauts broken after the import"
+pad_before = 13
+pad_after = 11
+messages = [
+  "After importing the member list, Müller is shown as MÃ¼ller.",
+  "The file is UTF-8 and the importer read it as Latin-1. It now looks at the first bytes and tries UTF-8 first. If that fails, it asks which encoding to use and shows five lines as a preview.",
+  "And the names that are already wrong?",
+  "I repaired 212 members with a script that reverses the wrong step.",
+]
+subagent = { title = "Find other importers", messages = ["Do other importers have the same problem?", "Yes, `import_dues_sheet` also opens files without an encoding. It has been wrong since 2.8."] }
+[talk.ask]
+later = "strange characters in people's names after loading the spreadsheet"
+synonym = "corrupted special characters in the contact table"
+cross = "los nombres con acentos salen mal después de importar el archivo"
+slips = "encodign imoprt umluats memebrs"
+forms = "imported members, encodings, reversing, previewed lines, repair"
+agent = "import_dues_sheet since 2.8"
+folder = "roster importer"
+rare = "names in the list looked wrong and a script fixed them, Latin-1"
+
+[[talk]]
+id = "code-review-checklist"
+split = "held-out"
+folder = "northpine-handbook"
+title = "Shorter code reviews"
+pad_before = 10
+pad_after = 14
+messages = [
+  "A review takes three days on average in our team. What can we change?",
+  "I looked at 90 reviews. The large ones wait longest: above 400 lines the median is four days, below 100 it is three hours. I wrote a page with a limit of 300 lines and a fixed hour for reviews each morning.",
+  "Some changes cannot be smaller.",
+  "Those get a walk-through of 20 minutes, and the author explains the order in which to read it.",
+]
+subagent = { title = "Collect review times", messages = ["Collect how long each review was open.", "Done. `pr_latency_histogram` has the numbers. The slowest one waited 19 days for a designer."] }
+[talk.ask]
+later = "how to get my colleagues to look at my changes sooner"
+synonym = "speed up approval of pull requests"
+cross = "las revisiones de código tardan demasiado en el equipo"
+slips = "reveiw medain lnies cahnges"
+forms = "reviewing larger changes, explanation by the author, limited lines, waited"
+agent = "pr_latency_histogram designer"
+folder = "northpine handbook"
+rare = "we wrote a page with rules so that the team works faster, walk-through"

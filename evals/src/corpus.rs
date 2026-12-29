@@ -67,12 +67,12 @@ fn chosen_scenarios(scenarios: &[Scenario], budget: usize) -> Vec<usize> {
         .map(|c| scenarios.iter().enumerate().filter(|(_, s)| s.class == *c).map(|(i, _)| i).collect())
         .collect();
     by_class.retain(|v| v.len() >= 2);
-    if by_class.is_empty() {
-        return vec![];
-    }
     let total_cost: usize = scenarios.iter().map(|s| 1 + s.decoys.len()).sum();
     if total_cost <= budget {
         return (0..scenarios.len()).collect();
+    }
+    if by_class.is_empty() {
+        return vec![];
     }
     let mut out = Vec::new();
     let mut used = 0;

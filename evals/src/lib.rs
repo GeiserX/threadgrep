@@ -6,6 +6,7 @@ pub mod corpus;
 pub mod filler;
 mod fixture;
 pub mod floor;
+pub mod hard;
 mod long_work;
 pub mod measure;
 pub mod perf;

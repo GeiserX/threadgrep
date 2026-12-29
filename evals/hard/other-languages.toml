@@ -1,0 +1,251 @@
+# The harder exam in Spanish, French, German, Portuguese and Italian.
+
+[[talk]]
+id = "es-reservas-pistas"
+split = "tune"
+language = "es"
+folder = "padel-reservas"
+title = "Reservas de pistas que nadie usa"
+pad_before = 8
+pad_after = 9
+messages = [
+  "La mitad de las pistas se reservan y luego no viene nadie. ¿Qué podemos hacer?",
+  "He añadido una confirmación por mensaje dos horas antes. Si no responden, la pista vuelve a quedar libre y se ofrece a la lista de espera.",
+  "¿Y si reservan con menos de dos horas?",
+  "Entonces la confirmación es inmediata y no se manda nada.",
+]
+tool_calls = [{ name = "Edit", file = "app/jobs/liberar_pista_job.rb", command = "rails test test/jobs/liberar_pista_job_test.rb", output = "6 runs, 0 failures" }]
+[talk.ask]
+later = "lo de la gente que apartaba la cancha y después no aparecía"
+synonym = "anular turnos cuando el cliente no se presenta"
+cross = "court bookings that nobody shows up for, confirmation by message"
+slips = "reservsa pitsas confrimación espear"
+forms = "reservar una pista, confirmar, liberando las que nadie usa"
+tool = "el job de liberar pista"
+folder = "padel reservas"
+rare = "mandamos un aviso antes y si no contestan pasa a otra persona, pista"
+
+[[talk]]
+id = "es-nominas-horas"
+split = "held-out"
+language = "es"
+folder = "nominas-taller"
+title = "Las horas extra no salen en la nómina"
+pad_before = 10
+pad_after = 8
+messages = [
+  "Las horas extra de los sábados no aparecen en la nómina de este mes.",
+  "El turno que empieza el viernes por la noche se contaba entero como viernes. Ahora se parte a medianoche, y las horas del sábado llevan su recargo.",
+  "¿Hay que corregir los meses anteriores?",
+  "Sí, desde marzo. He sacado una lista con la diferencia de cada empleado.",
+]
+tool_calls = [{ name = "Bash", command = "php artisan nominas:recalcular --desde=marzo --simular", output = "14 empleados" }]
+[talk.ask]
+later = "el sueldo venía mal porque faltaba el trabajo del fin de semana"
+synonym = "pago incorrecto a los trabajadores por el turno de noche"
+cross = "overtime on Saturdays is missing from the payroll"
+slips = "nomnia hroas exrta sabdos"
+forms = "contando turnos, empezar de noche, corrección de meses"
+tool = "comando para recalcular con simular"
+folder = "nominas taller"
+rare = "la lista de cada empleado con lo que falta por pagar, recargo"
+
+[[talk]]
+id = "es-riego-sensor"
+split = "tune"
+language = "es"
+folder = "invernadero-sondas"
+title = "La sonda dice que la tierra está seca y no lo está"
+pad_before = 11
+pad_after = 7
+messages = [
+  "La sonda de humedad del invernadero marca cero desde ayer, pero la tierra está mojada.",
+  "El cable tiene óxido y la lectura cae. El programa ahora descarta un cambio de más de 30 puntos en un minuto y avisa de que la sonda está averiada.",
+  "Mientras tanto, ¿se sigue regando?",
+  "Usa la media de las otras tres hasta que se cambie.",
+]
+subagent = { title = "Buscar el umbral de la sonda", messages = ["¿Dónde se define el umbral de la sonda?", "En `umbral_capacitivo`, con un valor de 412, que solo sirve para la versión 1.2 del sensor."] }
+[talk.ask]
+later = "el aparato que mide el agua de las plantas daba valores imposibles"
+synonym = "detector estropeado en el huerto cubierto"
+cross = "soil moisture probe reads zero although the ground is wet"
+slips = "sodna humdead invrenadero avreiada"
+forms = "leer sondas, averías, regar con la media"
+agent = "umbral_capacitivo versión 1.2"
+folder = "invernadero sondas"
+rare = "marca cero desde ayer y no sabemos por qué, óxido"
+
+[[talk]]
+id = "es-actas-resumen"
+split = "held-out"
+language = "es"
+folder = "actas-vecinales"
+title = "Resumir las actas de las reuniones"
+pad_before = 7
+pad_after = 12
+messages = [
+  "Tengo cuarenta actas de reuniones y quiero saber qué se decidió sobre la fachada.",
+  "He separado cada acta por puntos del orden del día y he guardado los acuerdos con su fecha. Sobre la fachada hay cuatro: dos presupuestos rechazados, uno aplazado y uno aprobado en junio.",
+  "¿Quién votó en contra?",
+  "En junio, el segundo B y el tercero A.",
+]
+subagent = { title = "Leer las actas escaneadas", messages = ["¿Se pueden leer las actas escaneadas?", "Sí, con `ocr_acta_lote`. Las de 2019 están torcidas y necesitan `--enderezar`."] }
+[talk.ask]
+later = "qué acordó la comunidad sobre arreglar el exterior del edificio"
+synonym = "sacar las conclusiones de los documentos de las juntas"
+cross = "what was agreed about the facade in the meeting minutes"
+slips = "atcas renuiones fahcada acuredos"
+forms = "decisión sobre la fachada, votos, aprobar presupuestos, reunirse"
+agent = "ocr_acta_lote enderezar"
+folder = "actas vecinales"
+rare = "los papeles de la comunidad donde sale quién dijo que no, fachada"
+
+[[talk]]
+id = "fr-train-retard"
+split = "tune"
+language = "fr"
+folder = "quai-numero-neuf"
+title = "Prévenir quand le train est en retard"
+pad_before = 9
+pad_after = 8
+messages = [
+  "Je veux recevoir un message quand mon train du matin a du retard.",
+  "Le script lit les horaires en temps réel toutes les deux minutes entre six et huit heures. Il envoie un message si le retard dépasse cinq minutes.",
+  "Et si le train est supprimé ?",
+  "Il propose le train suivant et la voie, si elle est connue.",
+]
+tool_calls = [{ name = "Bash", command = "node scripts/horaires-gtfs-rt.mjs --ligne K", output = "2 retards" }]
+[talk.ask]
+later = "le programme qui m'écrit si je peux dormir plus longtemps parce que le train n'est pas à l'heure"
+synonym = "alerte pour les perturbations du transport du matin"
+cross = "tell me when my morning train is delayed"
+slips = "tarin retrad messgae horiares"
+forms = "retarder, trains supprimés, recevoir des messages, horaire"
+tool = "le script gtfs-rt"
+folder = "quai numero neuf"
+rare = "un message le matin quand il faut prendre le suivant, voie"
+
+[[talk]]
+id = "fr-recettes-allergenes"
+split = "held-out"
+language = "fr"
+folder = "cantine-allergies"
+title = "Signaler les allergènes dans les menus"
+pad_before = 8
+pad_after = 9
+messages = [
+  "La cantine doit indiquer les allergènes de chaque plat, et la liste est faite à la main.",
+  "Chaque ingrédient a maintenant ses allergènes dans une table, et le menu les additionne. Une recette avec un ingrédient inconnu ne peut pas être publiée.",
+  "Le chef remplace souvent un produit au dernier moment.",
+  "Il peut le faire sur la tablette, et l'affiche est imprimée de nouveau.",
+]
+tool_calls = [{ name = "Edit", file = "src/menus/calcul_allergenes.ts", command = "deno test menus/arachide_test.ts", output = "ok" }]
+[talk.ask]
+later = "à l'école il fallait dire aux parents ce qui est dangereux dans les repas"
+synonym = "informations sur les intolérances alimentaires du restaurant"
+cross = "show allergens of each dish on the canteen menu"
+slips = "allregènes catnine ingrédeint menuus"
+forms = "publier une recette, indiquant l'allergène, impression de l'affiche"
+tool = "le test arachide"
+folder = "cantine allergies"
+rare = "le chef change un produit et il faut refaire la feuille, tablette"
+
+[[talk]]
+id = "de-heizung-kurve"
+split = "tune"
+language = "de"
+folder = "heizkurve"
+title = "Heizung läuft nachts zu lange"
+pad_before = 10
+pad_after = 8
+messages = [
+  "Die Heizung läuft die ganze Nacht, obwohl die Absenkung eingestellt ist.",
+  "Die Außentemperatur wurde von einem Fühler in der Sonne gemessen, deshalb war die Kurve falsch. Ich habe die Steilheit von 1,6 auf 1,1 gesenkt und die Werte vom Fühler im Norden genommen.",
+  "Wird es morgens trotzdem warm?",
+  "Ja, die Vorlauftemperatur steigt ab fünf Uhr. Der Verbrauch fiel um 14 Prozent.",
+]
+subagent = { title = "Modbus-Register suchen", messages = ["Welches Register enthält die Steilheit?", "Register 40107, skaliert mit 0,1. `modbus_poll_kurve` liest es alle zehn Sekunden."] }
+[talk.ask]
+later = "warum haben wir so viel Gas gebraucht, wenn alle schlafen"
+synonym = "Energieverbrauch beim Wärmen des Hauses verringern"
+cross = "heating runs all night although the setback is configured"
+slips = "Hiezung Vorluaf Fülher Abesnkung"
+forms = "Heizkurven, gemessene Temperaturen, Verbräuche senken"
+agent = "modbus_poll_kurve Register 40107"
+folder = "heizkurve"
+rare = "die Werte waren falsch, weil das Gerät in der Sonne hing, Steilheit"
+
+[[talk]]
+id = "de-rechnung-mahnung"
+split = "held-out"
+language = "de"
+folder = "werkstatt-mahnwesen"
+title = "Mahnungen gehen an bezahlte Kunden"
+pad_before = 9
+pad_after = 10
+messages = [
+  "Kunden bekommen eine Mahnung, obwohl sie schon bezahlt haben.",
+  "Die Zahlung wurde nur gefunden, wenn die Rechnungsnummer genau im Verwendungszweck stand. Jetzt zählen auch Betrag und Name, und unsichere Treffer prüft ein Mensch.",
+  "Wie viele waren betroffen?",
+  "Im letzten Quartal 23. Sie haben eine Entschuldigung erhalten.",
+]
+subagent = { title = "Bankdatei ansehen", messages = ["Welches Format hat die Datei der Bank?", "CAMT.053. `parse_ustrd_feld` schneidet nach 35 Zeichen ab, deshalb fehlt oft die letzte Ziffer."] }
+[talk.ask]
+later = "Leute haben sich beschwert, weil wir Geld wollten, das schon da war"
+synonym = "Zahlungserinnerung trotz beglichener Forderung"
+cross = "customers get a payment reminder although they already paid the invoice"
+slips = "Mahnnug Rechnugsnummer Zahlugn Knuden"
+forms = "mahnen, bezahlte Rechnungen, Zahlungen prüfen, entschuldigen"
+agent = "parse_ustrd_feld CAMT.053"
+folder = "werkstatt mahnwesen"
+rare = "wir haben Briefe an die falschen Kunden geschickt, Verwendungszweck"
+
+[[talk]]
+id = "pt-biblioteca-atrasos"
+split = "tune"
+language = "pt"
+folder = "estante-comum"
+title = "Multas erradas na biblioteca"
+pad_before = 8
+pad_after = 8
+messages = [
+  "A biblioteca cobrou multa por livros devolvidos no domingo, quando está fechada.",
+  "O cálculo contava todos os dias do calendário. Agora ignora os dias em que a biblioteca não abre, e a caixa de devolução regista a hora real.",
+  "E as multas que já foram pagas?",
+  "Foram devolvidas como crédito a 37 leitores.",
+]
+tool_calls = [{ name = "Bash", command = "dotnet test --filter DiasFechadosTests", output = "Passed: 11" }]
+[talk.ask]
+later = "as pessoas pagaram a mais por entregar os livros quando não havia ninguém"
+synonym = "penalização injusta por entrega tardia"
+cross = "library fines for books returned on a day when it is closed"
+slips = "bilbioteca mutlas lirvos domnigo"
+forms = "devolver um livro, multar, calculando dias, leitura"
+tool = "o teste dos dias fechados"
+folder = "estante comum"
+rare = "o valor estava errado para algumas pessoas e demos o dinheiro de volta, multa"
+
+[[talk]]
+id = "it-orari-farmacia"
+split = "held-out"
+language = "it"
+folder = "elenco-farmacie"
+title = "Farmacie di turno sbagliate nei festivi"
+pad_before = 9
+pad_after = 7
+messages = [
+  "Il sito mostra una farmacia chiusa come farmacia di turno il giorno di Pasqua.",
+  "La tabella dei turni veniva letta per giorno della settimana e i festivi non c'erano. Ho aggiunto un calendario dei festivi che ha la precedenza.",
+  "Chi lo aggiorna ogni anno?",
+  "Pasqua viene calcolata, e i patroni delle città sono in un file che il comune può modificare.",
+]
+tool_calls = [{ name = "Edit", file = "lib/calcola_pasqua.dart", command = "flutter test test/festivi_patroni_test.dart", output = "All tests passed" }]
+[talk.ask]
+later = "la gente andava a prendere le medicine e trovava chiuso"
+synonym = "negozio di medicinali aperto durante le vacanze"
+cross = "website shows the wrong pharmacy on duty on public holidays"
+slips = "framacia truno fetsivi paqsua"
+forms = "leggere i turni, chiuso nei giorni festivi, aggiornamento del calendario"
+tool = "il test dei patroni"
+folder = "elenco farmacie"
+rare = "il sito dava una informazione vecchia quando era tutto chiuso, Pasqua"
