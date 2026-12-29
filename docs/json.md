@@ -180,7 +180,7 @@ The answer has `version`, `tool` and one of these three:
 | --- | --- |
 | `bad_request` | The request is not valid, or several conversations have the id that `show` asks for |
 | `refused` | The serving side does not allow it |
-| `nothing_to_search` | There is no conversation store that can be read. With `--only-under`, `--no-subagents`, `--no-archive`, `--no-hidden` or an exclusion list, `serve` sends an empty answer instead, because the error would tell that nothing is hidden. Without a list, a warning with the source `serve` then says that there is no conversation, or that the options leave all of them out |
+| `nothing_to_search` | There is no conversation store that can be read. With `--only-under`, `--no-subagents`, `--no-archive`, `--no-hidden` or an exclusion list, `serve` sends an empty answer instead, because the error would tell that nothing is hidden. With `serve.totals = true` and no list, the error stays. Without a list, a warning with the source `serve` then says that there is no conversation, or that the options leave all of them out |
 | `not_found` | `show`: there is no such conversation, or the caller may not see it |
 | `broken` | The serving side has a problem, for example in its config |
 
