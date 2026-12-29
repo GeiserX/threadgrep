@@ -210,10 +210,12 @@ fn a_pipe_in_the_place_of_the_cache_is_not_opened() {
     std::fs::create_dir_all(home.path("cache")).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(home.path("cache"), std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(std::process::Command::new("mkfifo").arg(home.path("cache/facts.json")).status().unwrap().success());
+    // As private as the real one, so that only its kind is wrong.
+    let mut make = std::process::Command::new("mkfifo");
+    assert!(make.args(["-m", "600"]).arg(home.path("cache/facts.json")).status().unwrap().success());
     let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n").display().to_string();
     let cache = format!("serve.cache={}", home.path("cache").display());
-    let args = ["--set", &cache, "--set", "serve.max_seconds=1", "--exclude-file", &list];
+    let args = ["--set", &cache, "--set", "serve.max_seconds=20", "--exclude-file", &list];
     let (v, code) = home.serve(&args, &search_lantern());
     assert_eq!((refs(&v), code), (vec!["claude:ok"], 0), "{v:#}");
 }

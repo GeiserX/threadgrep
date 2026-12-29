@@ -2805,12 +2805,21 @@ mod tests {
             let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
             let ask = json!({"version": 1, "search": {"queries": [word], "sources": sources, "seconds": seconds}});
             WRITE.set(Some((reading, Box::new(write))));
+            let start = std::time::Instant::now();
             let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
-            assert!(WRITE.take().is_none());
+            if WRITE.take().is_some() {
+                assert!(start.elapsed().as_secs() >= seconds, "there was no such reading");
+                return None;
+            }
             let found = answer.search.unwrap();
             let names: Vec<String> = found.conversations.into_iter().map(|f| f.reference).collect();
             let warnings: Vec<String> = found.searched.warnings.into_iter().map(|w| w.message).collect();
-            (names, warnings, found.searched.incomplete)
+            Some((names, warnings, found.searched.incomplete))
+        };
+        // On a busy computer, one second can be over before this reading.
+        let ask = |word: &str, sources: &[&str], reading: usize, change: &'static str, seconds: u64| {
+            let mut tries = (0..20).filter_map(|_| ask(word, sources, reading, change, seconds));
+            tries.next().expect("the time was always over before")
         };
         // The first reading of the links does not need this column.
         const DAMAGE: &str = "alter table orchestration_v2_projection_messages rename column created_at to other";

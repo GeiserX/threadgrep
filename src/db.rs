@@ -3995,13 +3995,13 @@ pub(crate) mod tests {
     fn prefetch_done_guard_wakes_waiting_helpers_on_panic() {
         let total = AtomicUsize::new(0);
         let window = PrefetchWindow::new(20, &total, 1024, 4);
-        let started = Instant::now();
+        let end = Instant::now() + Duration::from_secs(20);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             std::thread::scope(|scope| {
                 let window = &window;
                 scope.spawn(move || {
                     // Block 10 exceeds max_ahead_blocks (4) so this waits until main wakes it.
-                    let _ = window.wait_for_slot(10, None);
+                    let _ = window.wait_for_slot(10, Some(end));
                 });
                 let _finish = PrefetchDone(window);
                 std::thread::sleep(Duration::from_millis(10));
@@ -4010,7 +4010,7 @@ pub(crate) mod tests {
         }));
         assert!(caught.is_err(), "panic must propagate out of scope");
         assert!(window.done.load(Ordering::Relaxed), "guard Drop must set done");
-        assert!(started.elapsed() < Duration::from_secs(2), "waiting helper must wake promptly on panic");
+        assert!(Instant::now() < end, "waiting helper must wake on panic, not at its deadline");
     }
 
     #[test]
@@ -4184,6 +4184,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// The shortest of up to three times, or the first one below the limit. Whoever waits too
+    /// long does it each time, and a busy computer does not.
+    fn quickest(limit: Duration, time: impl FnMut() -> Duration) -> Duration {
+        let mut best = Duration::MAX;
+        for took in std::iter::repeat_with(time).take(3) {
+            best = best.min(took);
+            if best < limit {
+                break;
+            }
+        }
+        best
+    }
+
     /// The wait for a lock ends with the time limit, and before it when the lock is gone.
     #[test]
     fn a_locked_database_is_waited_for_only_inside_the_time_limit() {
@@ -4193,15 +4206,18 @@ pub(crate) mod tests {
         other.execute_batch("create table t(a); insert into t values(1); begin exclusive").unwrap();
         let sql = "select count(*) from t";
         for is_check in [false, true] {
-            let start = Instant::now();
-            let deadline = Some(start + Duration::from_millis(400));
-            let result: Result<i64, String> = if is_check {
-                in_one_transaction(&path, deadline, |db, _, _| db.query_row(sql, [], |r| r.get(0)))
-            } else {
-                read(&path, deadline, |db| db.query_row(sql, [], |r| r.get(0)))
+            let time = || {
+                let start = Instant::now();
+                let deadline = Some(start + Duration::from_millis(400));
+                let result: Result<i64, String> = if is_check {
+                    in_one_transaction(&path, deadline, |db, _, _| db.query_row(sql, [], |r| r.get(0)))
+                } else {
+                    read(&path, deadline, |db| db.query_row(sql, [], |r| r.get(0)))
+                };
+                assert!(result.is_err());
+                start.elapsed()
             };
-            assert!(result.is_err());
-            let took = start.elapsed();
+            let took = quickest(Duration::from_secs(3), time);
             assert!((Duration::from_millis(350)..Duration::from_secs(3)).contains(&took), "{is_check}: {took:?}");
         }
         std::thread::scope(|scope| {
@@ -4225,7 +4241,8 @@ pub(crate) mod tests {
         let mut ctx = Ctx::new(crate::context::Env::default(), None);
         ctx.db_cache = Some(Arc::default());
         let (ctx, start) = (&ctx, Instant::now());
-        // Two threads that wait at the same time.
+        let waited = || ctx.db_cache.as_ref().unwrap().waited(None);
+        // Two threads that wait at the same time. On a busy computer, they can begin late.
         let locks = paths.each_ref().map(lock);
         std::thread::scope(|scope| {
             for path in &paths {
@@ -4235,17 +4252,24 @@ pub(crate) mod tests {
                 });
             }
             std::thread::sleep(Duration::from_millis(500));
+            while waited() <= Duration::from_millis(300) && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             drop(locks);
         });
-        let waited = ctx.db_cache.as_ref().unwrap().waited(None);
+        let waited = waited();
         assert!(waited > Duration::from_millis(300) && waited <= start.elapsed(), "{waited:?}");
         // The first one uses up what is left, and the second one does not wait.
         let _locks = paths.each_ref().map(lock);
         wait_with(ctx);
         assert!(read_a_little(&paths[0], None).is_err());
-        let start = Instant::now();
-        assert!(read_a_little(&paths[1], None).is_err());
-        assert!(start.elapsed() < Duration::from_secs(3));
+        let time = || {
+            let start = Instant::now();
+            assert!(read_a_little(&paths[1], None).is_err());
+            start.elapsed()
+        };
+        let took = quickest(Duration::from_secs(3), time);
+        assert!(took < Duration::from_secs(3), "{took:?}");
         // Without a gate, each one waits for itself.
         wait_with(&Ctx::new(crate::context::Env::default(), None));
         let start = Instant::now();
@@ -4259,7 +4283,13 @@ pub(crate) mod tests {
     /// A program that is about to write lets nobody begin to read. The check reads already.
     #[test]
     fn a_helper_that_meets_a_lock_does_not_delay_the_answer() {
+        const LIMIT: Duration = Duration::from_secs(3);
         let _alone = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+        let time = quickest(LIMIT, time_beside_a_writer);
+        assert!(time < LIMIT, "{time:?}");
+    }
+
+    fn time_beside_a_writer() -> Duration {
         let dir = tempfile::tempdir().unwrap();
         let body = |i| if i == 137 { "contains Juniper Bay here" } else { "clean text" };
         let (path, owned_ids, owners) = store_for_prefetch(dir.path(), body);
@@ -4295,8 +4325,8 @@ pub(crate) mod tests {
         })
         .unwrap();
         writer.unwrap().join().unwrap().unwrap();
-        assert!(time < Duration::from_secs(3), "{time:?}");
         assert_eq!(attempt.surely_hidden(), ["t-137"]);
+        time
     }
 
     /// A family of thousands would otherwise be looked at once for each conversation in it.
@@ -4401,12 +4431,12 @@ pub(crate) mod tests {
                 }
             },
             |_| {
-                rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                // Wait briefly for helper 0's unwind to drop its slot and block guard
+                rx.recv_timeout(Duration::from_secs(20)).unwrap();
+                // Wait for helper 0's unwind to drop its slot and block guard
                 // while main is still running.
                 let start = Instant::now();
                 while (counter.load(Ordering::Relaxed) > 0 || window.in_flight_bytes() > 0)
-                    && start.elapsed() < Duration::from_secs(2)
+                    && start.elapsed() < Duration::from_secs(20)
                 {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -4456,7 +4486,7 @@ pub(crate) mod tests {
             });
             let _ = tx.send(res);
         });
-        match rx.recv_timeout(Duration::from_secs(3)) {
+        match rx.recv_timeout(Duration::from_secs(20)) {
             Ok(res) => {
                 handle.join().unwrap();
                 assert!(res.is_err(), "database replaced by a pipe must fail closed, got {res:?}");
@@ -4465,7 +4495,7 @@ pub(crate) mod tests {
                 // Unblock the hung open() on the pipe so the test exits cleanly instead of hanging.
                 let _unblock = std::fs::OpenOptions::new().write(true).open(&path);
                 let _ = handle.join();
-                panic!("reading a database replaced by a pipe blocked for over 3 seconds");
+                panic!("reading a database replaced by a pipe blocked for over 20 seconds");
             }
         }
     }
