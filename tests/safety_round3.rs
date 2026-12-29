@@ -764,7 +764,10 @@ fn two_databases_for_opencode_goose_zed_crush_and_custom_sql() {
                 assert_eq!(shown.error.as_ref().map(|e| e.code), Some(Code::Broken), "{id_name}/{case}: {shown:?}");
             } else {
                 if let Some(search) = &resp.search {
-                    assert!(search.conversations.is_empty(), "{id_name}/{case} leaked in search: {resp:?}");
+                    assert!(
+                        search.conversations.is_empty() && search.weak.is_empty(),
+                        "{id_name}/{case} leaked in search: {resp:?}"
+                    );
                 }
                 assert!(shown.show.is_none(), "{id_name}/{case} leaked in show: {shown:?}");
             }

@@ -38,7 +38,7 @@ fn show_bytes(r: &str) -> Vec<u8> {
 fn refs_of(resp: &Response) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     if let Some(search) = &resp.search {
-        for c in &search.conversations {
+        for c in search.conversations.iter().chain(&search.weak) {
             out.insert(c.reference.clone());
         }
     }

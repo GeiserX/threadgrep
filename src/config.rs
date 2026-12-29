@@ -17,6 +17,7 @@ pub struct Settings {
     pub profile: String,
     pub search: Search,
     pub scoring: Scoring,
+    pub loose: Loose,
     pub language: Language,
     pub output: Output,
     pub limits: Limits,
@@ -40,6 +41,7 @@ impl Default for Settings {
             profile: "balanced".into(),
             search: Search::default(),
             scoring: Scoring::default(),
+            loose: Loose::default(),
             language: Language::default(),
             output: Output::default(),
             limits: Limits::default(),
@@ -58,7 +60,10 @@ impl Default for Settings {
 
 /// Built-in profiles and their one-sentence summaries.
 pub const BUILTIN_PROFILES: [(&str, &str); 3] = [
-    ("fast", "Skip typo matching, word forms, and cross-message context for faster, stricter lookups"),
+    (
+        "fast",
+        "Skip typo matching, word forms, cross-message context, and the second search for faster, stricter lookups",
+    ),
     ("balanced", "Default settings that balance recall, precision, and speed"),
     ("thorough", "Include subagents and hidden text with relaxed matching and more results"),
 ];
@@ -74,6 +79,8 @@ pub struct Profile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scoring: Option<toml::Table>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub loose: Option<toml::Table>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<toml::Table>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<toml::Table>,
@@ -84,10 +91,11 @@ pub struct Profile {
 }
 
 impl Profile {
-    fn sections(&self) -> [(&'static str, Option<&toml::Table>); 6] {
+    fn sections(&self) -> [(&'static str, Option<&toml::Table>); 7] {
         [
             ("search", self.search.as_ref()),
             ("scoring", self.scoring.as_ref()),
+            ("loose", self.loose.as_ref()),
             ("language", self.language.as_ref()),
             ("output", self.output.as_ref()),
             ("limits", self.limits.as_ref()),
@@ -107,7 +115,9 @@ pub fn builtin_profile(name: &str) -> Option<Profile> {
             scoring.insert("typos".into(), Value::Boolean(false));
             scoring.insert("word_forms".into(), Value::Boolean(false));
             scoring.insert("context_weight".into(), Value::Float(0.0));
-            Some(Profile { search: Some(search), scoring: Some(scoring), ..Profile::default() })
+            let mut loose = toml::Table::new();
+            loose.insert("below".into(), Value::Integer(0));
+            Some(Profile { search: Some(search), scoring: Some(scoring), loose: Some(loose), ..Profile::default() })
         }
         "thorough" => {
             let mut search = toml::Table::new();
@@ -334,6 +344,57 @@ impl Scoring {
     }
 }
 
+/// Which text of tools the second search looks at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tools {
+    None,
+    /// The commands, the names of files and what else a tool was called with.
+    #[default]
+    Calls,
+    /// Also what the tools gave back.
+    All,
+}
+
+/// The second search, when the first one found little. It belongs to the computer that
+/// has the conversations, so a request cannot change it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Loose {
+    /// It runs when the first search has fewer good results than this. A good one has a score
+    /// of 0.6 in a store of 20,000 messages, and the score that is shown can differ from that.
+    /// 0 switches it off.
+    pub below: usize,
+    /// Most weak results in an answer, from all computers together.
+    pub limit: usize,
+    /// Messages of the first search that stay in memory for it.
+    pub keep_mb: u64,
+    /// The same for the texts of databases that are in memory as a whole.
+    pub keep_database_mb: u64,
+    /// Leaves out weak results with a lower score. 0 switches it off.
+    pub min_score: f64,
+    pub tools: Tools,
+    pub subagents: bool,
+    pub builtin_synonyms: bool,
+    pub synonyms: Vec<String>,
+}
+
+impl Default for Loose {
+    fn default() -> Self {
+        Self {
+            below: 3,
+            limit: 5,
+            keep_mb: 32,
+            keep_database_mb: 256,
+            min_score: 0.25,
+            tools: Tools::Calls,
+            subagents: true,
+            builtin_synonyms: true,
+            synonyms: vec![],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Language {
@@ -380,8 +441,8 @@ pub enum Group {
 
 pub const OUTPUT_COLUMNS: [&str; 9] = ["score", "host", "title", "ref", "folder", "hits", "resume", "read", "coverage"];
 
-pub const OUTPUT_PLACEHOLDERS: [&str; 11] =
-    ["score", "host", "ref", "source", "title", "folder", "date", "hits", "link", "resume", "snippet"];
+pub const OUTPUT_PLACEHOLDERS: [&str; 12] =
+    ["score", "host", "ref", "source", "title", "folder", "date", "hits", "link", "resume", "snippet", "weak"];
 
 /// Parses an ISO date/time or plain relative date (`today`, `yesterday`, `7d`,
 /// `2w`, `12h`, `3 days ago`, `last week`, `last month`) to UTC milliseconds.
@@ -1004,6 +1065,7 @@ fn validate_profile_section(profile_name: &str, section: &str, table: &toml::Tab
     let err = match section {
         "search" => Search::deserialize(value).err(),
         "scoring" => Scoring::deserialize(value).err(),
+        "loose" => Loose::deserialize(value).err(),
         "language" => Language::deserialize(value).err(),
         "output" => Output::deserialize(value).err(),
         "limits" => Limits::deserialize(value).err(),
@@ -1198,6 +1260,15 @@ pub const SETTING_DOCS: &[(&str, &str)] = &[
     ("limits.answer_mb", "Maximum response size in megabytes accepted from a remote host."),
     ("limits.line_mb", "Maximum line length in megabytes before skipping a line with a warning."),
     ("limits.unpacked_mb", "Maximum uncompressed size in megabytes read from a compressed file."),
+    ("loose.below", "Look again, less strictly, when the search has fewer good results than this; 0 disables."),
+    ("loose.builtin_synonyms", "Use the built-in list of words for the same thing in English and Spanish."),
+    ("loose.keep_database_mb", "Megabytes of T3 Code text kept in memory for the second search; 0 disables."),
+    ("loose.keep_mb", "Megabytes of text kept in memory for the second search."),
+    ("loose.limit", "Maximum number of weak matches in an answer."),
+    ("loose.min_score", "Leave out weak matches with a lower score."),
+    ("loose.subagents", "Let the second search also look at what subagents said."),
+    ("loose.synonyms", "Your own words for the same thing, one group in each text."),
+    ("loose.tools", "What the second search looks at in tools: none, calls, or all."),
     ("output.color", "When to colour terminal output (auto, always, or never)."),
     ("output.columns", "Parts to print in text search results (empty prints all)."),
     ("output.context", "Number of messages printed before and after a hit by `threadgrep show`."),
@@ -1937,6 +2008,11 @@ impl Loaded {
             ("scoring.typo_min_length", s.scoring.typo_min_length as f64, 4.0, 100.0),
             ("scoring.typo_weight", s.scoring.typo_weight, 0.0, 1.0),
             ("scoring.form_weight", s.scoring.form_weight, 0.0, 1.0),
+            ("loose.below", s.loose.below as f64, 0.0, 1000.0),
+            ("loose.limit", s.loose.limit as f64, 1.0, 1000.0),
+            ("loose.keep_mb", s.loose.keep_mb as f64, 0.0, 65536.0),
+            ("loose.keep_database_mb", s.loose.keep_database_mb as f64, 0.0, 65536.0),
+            ("loose.min_score", s.loose.min_score, 0.0, 1.0),
             ("output.snippet_chars", s.output.snippet_chars as f64, 20.0, 10_000.0),
             ("output.title_chars", s.output.title_chars as f64, 10.0, 1000.0),
             ("output.context", s.output.context as f64, 0.0, 1000.0),
@@ -2271,6 +2347,7 @@ fn build_target_request(
         scoring: settings.scoring.clone(),
         language: settings.language.clone(),
         archives: vec![],
+        is_own: true,
     }
 }
 

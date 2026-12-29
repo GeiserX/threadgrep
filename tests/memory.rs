@@ -18,8 +18,9 @@ fn peak() -> usize {
     if cfg!(target_os = "macos") { most } else { most * 1024 }
 }
 
-/// The peak of `serve` when it answers with this many conversations of 1 MiB each.
-fn peak_with(sessions: usize) -> usize {
+/// The peak of `serve` when it answers with this many conversations of 1 MiB each. The first
+/// search can keep some text for the second one, and `keep_mb` says how much.
+fn peak_with(sessions: usize, keep_mb: usize) -> usize {
     let home = Home::new();
     let path = home.path(".t3/userdata/statev2.sqlite");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -50,10 +51,11 @@ fn peak_with(sessions: usize) -> usize {
     drop(db);
 
     let list = home.write("list.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n");
-    let ask = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 100}}).to_string();
+    let ask = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 200}}).to_string();
+    let keep = format!("loose.keep_mb={keep_mb}");
     // This test is about memory. A busy computer may take as long as it needs.
     let time = "serve.max_seconds=600";
-    let args = ["--set", "search.threads=2", "--set", time, "--exclude-file", list.to_str().unwrap()];
+    let args = ["--set", "search.threads=2", "--set", &keep, "--set", time, "--exclude-file", list.to_str().unwrap()];
     let (answer, code) = home.serve(&args, ask.as_bytes());
     assert_eq!(code, 0, "{answer}");
     assert_eq!(answer["search"]["conversations"].as_array().unwrap().len(), sessions);
@@ -64,10 +66,14 @@ fn peak_with(sessions: usize) -> usize {
 /// while it reads the others.
 #[test]
 fn the_last_check_does_not_hold_all_conversations_at_once() {
-    const SESSIONS: usize = 40;
-    // The smaller one first, because the peak never goes down.
-    let few = peak_with(4);
-    let many = peak_with(SESSIONS);
-    eprintln!("peak: {} MiB, then {} MiB", few >> 20, many >> 20);
-    assert!(many - few < SESSIONS * SIZE / 2, "{} MiB more for {SESSIONS} conversations", (many - few) >> 20);
+    const SESSIONS: usize = 100;
+    // The smaller ones first, because the peak never goes down.
+    let few = peak_with(4, 0);
+    for keep_mb in [0, 32] {
+        let many = peak_with(SESSIONS, keep_mb);
+        eprintln!("peak: {} MiB, then {} MiB with {keep_mb} kept", few >> 20, many >> 20);
+        let most = (20 + keep_mb) * SIZE;
+        assert!(most < SESSIONS * SIZE * 2 / 3);
+        assert!(many - few < most, "{} MiB more for {SESSIONS} conversations, {keep_mb} kept", (many - few) >> 20);
+    }
 }

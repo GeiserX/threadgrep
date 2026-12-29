@@ -43,7 +43,7 @@ fn show_bytes(r: &str) -> Vec<u8> {
 fn refs_of(resp: &Response) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     if let Some(search) = &resp.search {
-        for c in &search.conversations {
+        for c in search.conversations.iter().chain(&search.weak) {
             out.insert(c.reference.clone());
             for a in &c.also {
                 out.insert(a.clone());
@@ -602,9 +602,9 @@ fn deadline_cut_mid_scan_never_leaks_or_poisons_cache() {
         let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
         match engine.search(&req) {
             Ok(resp) => assert!(
-                resp.conversations.is_empty(),
+                resp.conversations.is_empty() && resp.weak.is_empty(),
                 "deadline {ms}ms leaked t3code:t1: {:?}",
-                resp.conversations.iter().map(|c| &c.reference).collect::<Vec<_>>()
+                resp.conversations.iter().chain(&resp.weak).map(|c| &c.reference).collect::<Vec<_>>()
             ),
             Err(_) => {
                 // Refusing with a timeout error when the deadline passes before checks finish is safe.
@@ -685,7 +685,8 @@ fn concurrent_requests_and_continuous_wal_writes_never_leak() {
                 let resp = serve::answer(&req_b, &settings, &opts, env);
                 assert!(resp.error.is_none(), "serve::answer error: {:?}", resp.error);
                 let search = resp.search.as_ref().unwrap();
-                let got: Vec<&str> = search.conversations.iter().map(|c| c.reference.as_str()).collect();
+                let got: Vec<&str> =
+                    search.conversations.iter().chain(&search.weak).map(|c| c.reference.as_str()).collect();
                 assert!(!got.contains(&must_hide), "concurrent WAL race leaked {must_hide}: {got:?}");
                 if !search.searched.incomplete {
                     assert!(got.contains(&must_show), "missing {must_show}: {got:?}");

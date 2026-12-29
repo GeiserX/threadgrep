@@ -20,6 +20,7 @@ pub mod injected;
 pub mod json;
 pub mod lines;
 mod logins;
+mod loose;
 pub mod model;
 mod needles;
 pub mod output;

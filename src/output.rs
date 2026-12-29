@@ -277,6 +277,9 @@ fn clean_template_literal(text: &str) -> String {
     crate::text::clean(text).replace(['\r', '\n'], " ")
 }
 
+/// The mark of what only the second, looser search found.
+const WEAK: &str = "  (weak match)";
+
 fn render_template(template: &str, p: &Placed, sort: crate::config::Sort) -> String {
     let f = &p.found;
     let first_hit = f.hits.first();
@@ -311,6 +314,7 @@ fn render_template(template: &str, p: &Placed, sort: crate::config::Sort) -> Str
             "link" => out.push_str(&f.link.as_deref().map(clean_line).unwrap_or_default()),
             "resume" => out.push_str(&resume),
             "snippet" => out.push_str(&snippet),
+            "weak" => out.push_str(if f.weak { WEAK.trim_start() } else { "" }),
             _ => {}
         }
     }
@@ -445,11 +449,12 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
                 let date = crate::engine::hit_date(found, settings.output.sort);
                 let _ = writeln!(
                     out,
-                    "{:.2}  {host}  {}  {}  {}",
+                    "{:.2}  {host}  {}  {}  {}{}",
                     found.score,
                     paint.dim(&reference(&found.reference)),
                     when(date),
                     title(&found.title, None, &paint),
+                    if found.weak { WEAK } else { "" },
                 );
                 continue;
             }
@@ -459,6 +464,9 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
             }
             if found.subagent {
                 marks.push_str("  (subagent)");
+            }
+            if found.weak {
+                marks.push_str(WEAK);
             }
             let mut head_parts = Vec::new();
             if show("score") {
@@ -475,7 +483,9 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
             }
             let mut meta_parts = Vec::new();
             if show("ref") {
-                meta_parts.push(reference(&found.reference));
+                // Nobody may take a guess for a normal result, also without its title.
+                let mark = if found.weak && !show("title") { WEAK } else { "" };
+                meta_parts.push(format!("{}{mark}", reference(&found.reference)));
             }
             if show("folder")
                 && let Some(f) = found.folder.as_deref()
@@ -486,7 +496,7 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
                 let _ = writeln!(out, "      {}", paint.dim(&meta_parts.join("  ")));
             }
             if show("hits") {
-                for h in &found.hits {
+                for h in found.hits.iter().filter(|h| !h.text.is_empty()) {
                     let excerpt = highlight(
                         &clean_line(&h.text),
                         &terms,
@@ -494,7 +504,8 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
                         settings.scoring.fold_accents,
                         &paint,
                     );
-                    let _ = writeln!(out, "      {}  {}: {excerpt}", when(h.time.as_deref()), who(h.role));
+                    let by = if h.subagent { " (subagent)" } else { "" };
+                    let _ = writeln!(out, "      {}  {}{by}: {excerpt}", when(h.time.as_deref()), who(h.role));
                 }
                 if found.more > 0 {
                     let _ = writeln!(out, "      +{} more matching messages", found.more);
@@ -510,7 +521,9 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
                 && let Some(h) = found.hits.first()
             {
                 let on = if *remote { format!("--host {} ", shell_quote(host)) } else { String::new() };
-                let line = format!("{read} {on}{}", shell_quote(&reference(&h.reference)));
+                // The looser search also finds the calls of tools, which are hidden without the flag.
+                let hidden = if h.role == Role::Tool && !settings.search.hidden { " --include-hidden" } else { "" };
+                let line = format!("{read}{hidden} {on}{}", shell_quote(&reference(&h.reference)));
                 let _ = writeln!(out, "      {}", paint.dim(&line));
             }
         }
@@ -551,6 +564,9 @@ pub fn host_problems(hosts: &[HostReport]) -> String {
             }
             for w in &c.warnings {
                 let _ = writeln!(out, "{}", warning(&h.host, w));
+            }
+            for line in weak_problems(&h.host, c) {
+                let _ = writeln!(out, "{line}");
             }
         }
     }
@@ -607,8 +623,16 @@ fn coverage(hosts: &[HostReport], paint: &Paint) -> String {
         for w in &c.warnings {
             loud(warning(&h.host, w));
         }
+        weak_problems(&h.host, c).into_iter().for_each(&mut loud);
     }
     out
+}
+
+/// What went wrong only in the second search.
+fn weak_problems(host: &str, c: &Coverage) -> Vec<String> {
+    let late = format!("INCOMPLETE: {host}: only the second search did not finish, so weak results can be missing");
+    let warnings = c.weak.warnings.iter().map(|w| warning(&format!("{host}: in the second search"), w));
+    c.weak.incomplete.then_some(late).into_iter().chain(warnings).collect()
 }
 
 fn warning(host: &str, w: &crate::context::Warning) -> String {

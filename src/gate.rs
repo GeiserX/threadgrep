@@ -333,11 +333,12 @@ impl<'a> Gate<'a> {
     /// Reads every conversation once, without tool text. What this learns, and
     /// the time it takes, say nothing about the request. `visit` gets each one
     /// that the policy allows and the list does not hide, with its source and file,
-    /// except those that are not `wanted`, when they are in `facts`.
+    /// except those that are not `wanted`, when they are in `facts`. `wanted` also gets the
+    /// number of the job. It can get something twice, when the job is read once more.
     pub fn survey<T: Send>(
         &mut self,
         hidden: bool,
-        wanted: impl Fn(&Conversation, Option<i64>, Option<i64>) -> bool + Sync,
+        wanted: impl Fn(usize, &Conversation, Option<i64>, Option<i64>) -> bool + Sync,
         new: impl Fn() -> T + Sync,
         visit: impl Fn(&Job, Conversation, Left, &mut T) + Sync,
     ) -> Result<Vec<T>, Failure> {
@@ -384,7 +385,9 @@ impl<'a> Gate<'a> {
             }
             let facts = self.facts.as_ref().filter(|_| adapter.is_one_file() && unit.pack.is_none());
             let known = facts.and_then(|f| f.get(adapter.id(), unit));
-            if let Some(known) = known.filter(|all| !all.is_empty() && !all.iter().any(|(c, e, l)| wanted(c, *e, *l))) {
+            if let Some(known) =
+                known.filter(|all| !all.is_empty() && !all.iter().any(|(c, e, l)| wanted(number, c, *e, *l)))
+            {
                 records.extend(known.into_iter().map(|(mut c, _, _)| self.record(number, None, &mut c, &files, true)));
                 return true;
             }
@@ -407,7 +410,7 @@ impl<'a> Gate<'a> {
                     learned.push((c.clone(), earliest, latest));
                     c.messages = messages;
                 }
-                let is_wanted = self.policy.totals || c.gone || wanted(&c, earliest, latest);
+                let is_wanted = self.policy.totals || c.gone || wanted(number, &c, earliest, latest);
                 let record = self.record(number, None, &mut c, &files, is_wanted);
                 let shown = is_wanted && record.left != Left::Nothing && !record.gone && !record.refused;
                 let left = record.left;
@@ -742,6 +745,14 @@ impl<'a> Gate<'a> {
         }
     }
 
+    /// What the rules leave of a conversation that was not `wanted` in the survey, as the
+    /// survey would have said it.
+    pub fn judge(&self, job: usize, c: &mut Conversation) -> Left {
+        let (source, unit) = &self.jobs[job];
+        let record = self.record(job, None, c, &ways_to(unit.file(), &self.aliases[*source]), true);
+        if record.gone || record.refused { Left::Nothing } else { record.left }
+    }
+
     fn missed(&self, adapter: &dyn Adapter, unit: &Unit, ctx: &Ctx) -> Lost {
         let mut missed = ctx.lost();
         if missed.unit {
@@ -1046,7 +1057,10 @@ impl<'a> Gate<'a> {
         // The text of the first of these databases needs no reading before: it is from the same
         // transaction as its rules, and everything else is read after it.
         let hasher = RandomState::new();
-        let later = drivers.iter().skip(1).chain(&others);
+        // One file with everything about the family needs none either.
+        let is_one_file = drivers.is_empty()
+            && matches!(&others[..], [(job, _)] if !self.is_shared(self.jobs[*job].0, &self.jobs[*job].1));
+        let later = drivers.iter().skip(1).chain(others.iter().filter(|_| !is_one_file));
         let mut early: HashMap<usize, HashMap<String, Early>> = HashMap::new();
         for (job, ids) in later {
             let read = self.early((family, &files), *job, ids, &hasher)?;
@@ -1405,6 +1419,8 @@ impl<'a> Gate<'a> {
         fresh_links: Option<&mut Vec<Link>>,
     ) -> bool {
         let (source, unit) = &self.jobs[job];
+        #[cfg(test)]
+        crate::index::tests::meanwhile("check", &unit.path);
         crate::db::take_unread();
         let ok = self.check_unit_members(
             (family, files, cancel),
@@ -1835,7 +1851,7 @@ mod tests {
             let all = Arc::get_mut(&mut gate.all).unwrap();
             all.iter_mut().find(|s| s.adapter.id() == "claude").unwrap().adapter = Box::new(Silent);
             gate.is_loud = is_loud;
-            gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).map_err(|e| e.message)?;
+            gate.survey(false, |_, _, _, _| false, || (), |_, _, _, _| ()).map_err(|e| e.message)?;
             Ok::<_, String>(["claude:s1", "claude:s2"].map(|key| gate.is_open(key)))
         };
         for strict in [false, true] {
@@ -1931,7 +1947,7 @@ mod tests {
         let read = Arc::new(AtomicUsize::new(0));
         let all = Arc::get_mut(&mut gate.all).unwrap();
         all.iter_mut().find(|s| s.adapter.id() == "claude").unwrap().adapter = Box::new(Talker(read.clone(), act));
-        gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+        gate.survey(false, |_, _, _, _| false, || (), |_, _, _, _| ()).unwrap();
         let families: Vec<usize> =
             files.iter().map(|(name, _)| gate.family(&format!("claude:{name}")).unwrap()).collect();
         read.store(0, Ordering::Relaxed);
@@ -2149,7 +2165,7 @@ mod tests {
             let ctx = Ctx::new(env, None);
             let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
             let mut gate = Gate::new(&engine, None).unwrap();
-            gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+            gate.survey(false, |_, _, _, _| false, || (), |_, _, _, _| ()).unwrap();
             let key = format!("codex:{fork}");
             assert!(gate.is_open(&key), "{what}");
             match what {
@@ -2205,7 +2221,7 @@ mod tests {
             let ctx = Ctx::new(env, None);
             let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
             let mut gate = Gate::new(&engine, None).unwrap();
-            gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+            gate.survey(false, |_, _, _, _| false, || (), |_, _, _, _| ()).unwrap();
             assert!(gate.is_open("claude:s1") && gate.is_open("claude:agent-a"));
             agent(to);
             let family = gate.family("claude:s1").unwrap();
@@ -2247,7 +2263,7 @@ mod tests {
             let ctx = Ctx::new(env, None);
             let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
             let mut gate = Gate::new(&engine, None).unwrap();
-            gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+            gate.survey(false, |_, _, _, _| false, || (), |_, _, _, _| ()).unwrap();
             let family = gate.family("t3code:t1").unwrap();
             let got = gate.check(&[family], || 0, |_, _, _, n| *n += 1);
             assert!(got[0].is_some());
@@ -2353,7 +2369,7 @@ mod tests {
         let ctx = Ctx::new(env, None);
         let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
         let mut gate = Gate::new(&engine, Some("t3code")).unwrap();
-        gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+        gate.survey(false, |_, _, _, _| false, || (), |_, _, _, _| ()).unwrap();
 
         let t3_jobs: Vec<usize> = gate
             .jobs
@@ -2440,7 +2456,7 @@ mod tests {
         let ctx = Ctx::new(env, None);
         let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
         let mut gate = Gate::new(&engine, None).unwrap();
-        gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+        gate.survey(false, |_, _, _, _| false, || (), |_, _, _, _| ()).unwrap();
         let fam = gate.family("claude:c-del").unwrap();
         assert!(gate.check_family_fresh(fam, &gate.places(1)[0]).is_some(), "live outer thread should pass");
 
@@ -2520,7 +2536,7 @@ mod tests {
         let ctx = Ctx::new(env, None);
         let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
         let mut gate = Gate::new(&engine, None).unwrap();
-        gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+        gate.survey(false, |_, _, _, _| false, || (), |_, _, _, _| ()).unwrap();
         let fam = gate.family("claude:c-also").unwrap();
         assert!(gate.check(&[fam], || (), |_, _, _, _| ())[0].is_some(), "initial check should pass");
 
@@ -2593,7 +2609,7 @@ mod tests {
         let ctx = Ctx::new(env, None);
         let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
         let mut gate = Gate::new(&engine, Some("t3code")).unwrap();
-        gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+        gate.survey(false, |_, _, _, _| false, || (), |_, _, _, _| ()).unwrap();
         let fam = gate.family("t3code:t-child").unwrap();
         assert!(gate.check(&[fam], || 0, |_, _, _, n| *n += 1)[0].is_some());
 
@@ -2664,7 +2680,7 @@ mod tests {
         let ctx = Ctx::new(env, None);
         let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
         let mut gate = Gate::new(&engine, Some("t3code")).unwrap();
-        gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+        gate.survey(false, |_, _, _, _| false, || (), |_, _, _, _| ()).unwrap();
 
         let f1 = gate.family("t3code:t-1").unwrap();
         let f2 = gate.family("t3code:t-2").unwrap();
@@ -2726,7 +2742,7 @@ mod tests {
         let ctx = Ctx::new(env, None);
         let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
         let mut gate = Gate::new(&engine, Some("t3code")).unwrap();
-        gate.survey(false, |_, _, _| false, || (), |_, _, _, _| ()).unwrap();
+        gate.survey(false, |_, _, _, _| false, || (), |_, _, _, _| ()).unwrap();
 
         let f1 = gate.family("t3code:t-1").unwrap();
         let f2 = gate.family("t3code:t-2").unwrap();

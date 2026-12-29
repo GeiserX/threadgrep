@@ -128,7 +128,7 @@ fn half_a_conversation_is_not_judged() {
         let ctx = Ctx::new(env.clone(), Some(end));
         let request = SearchRequest { queries: vec!["confidential".into()], ..SearchRequest::default() };
         if let Ok(v) = (Engine { settings: &settings, policy: &policy, ctx: &ctx }).search(&request) {
-            assert!(v.conversations.is_empty(), "{ms} ms: {v:?}");
+            assert!(v.conversations.is_empty() && v.weak.is_empty(), "{ms} ms: {v:?}");
             early += u32::from(v.searched.incomplete);
         }
     }

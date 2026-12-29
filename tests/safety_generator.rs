@@ -2293,6 +2293,51 @@ fn run_serve_bin(bin: &std::path::Path, home: &std::path::Path, args: &[String],
     (out.status.code().unwrap_or(-1), out.stdout)
 }
 
+/// The answer without the field `parent_mark`, and otherwise each byte as it is. Only a found
+/// subagent may have it, once and behind its `mark`. Anywhere else it stays, so that the
+/// comparison fails.
+fn without_parent_mark(answer: &[u8]) -> Vec<u8> {
+    const FIELD: &str = ",\"parent_mark\":\"";
+    let mut text = String::from_utf8(answer.to_vec()).unwrap();
+    let all: Value = serde_json::from_str(&text).unwrap_or_default();
+    let lists = ["conversations", "weak"].map(|name| all["search"][name].as_array().cloned().unwrap_or_default());
+    for row in lists.iter().flatten().filter(|row| row["subagent"] == true) {
+        let (Some(mark), Some(parent)) = (row["mark"].as_str(), row["parent_mark"].as_str()) else { continue };
+        assert!(parent.len() == 16 && parent.bytes().all(|b| b.is_ascii_hexdigit()), "{parent}");
+        // From its reference on, a row has no other row before its mark.
+        let start = text.find(&format!("{{\"ref\":{},\"source\"", row["ref"])).unwrap();
+        let own = format!("\"mark\":\"{mark}\"{FIELD}{parent}\"");
+        let Some(at) = text[start..].find("\"mark\":").map(|at| start + at) else { continue };
+        if text[at..].starts_with(&own) {
+            text.replace_range(at..at + own.len(), &format!("\"mark\":\"{mark}\""));
+        }
+    }
+    text.into_bytes()
+}
+
+#[test]
+fn only_one_parent_mark_of_a_subagent_is_left_out() {
+    let answer = |subagent: bool, own: &str, elsewhere: &str| {
+        let row = |id: &str, subagent: bool, own: &str| {
+            format!(
+                "{{\"ref\":\"claude:{id}\",\"source\":\"claude\",\"subagent\":{subagent},\"score\":0.5,\
+                 \"mark\":\"0123456789abcdef\"{own},\"also\":[],\"hits\":[]}}"
+            )
+        };
+        let rows = [row("agent-x", subagent, own), row("agent-y", true, "")].join(",");
+        format!("{{\"version\":1,\"search\":{{\"conversations\":[{rows}]{elsewhere}}}}}")
+    };
+    let clean = |text: String| String::from_utf8(without_parent_mark(text.as_bytes())).unwrap();
+    let one = ",\"parent_mark\":\"fedcba9876543210\"";
+    let without = answer(true, "", "");
+    assert_eq!(clean(without.clone()), without);
+    assert_eq!(clean(answer(true, one, "")), without);
+    assert_ne!(clean(answer(true, &one.repeat(2), "")), without, "twice");
+    assert_ne!(clean(answer(false, one, "")), answer(false, "", ""), "no subagent");
+    assert_ne!(clean(answer(true, "", one)), without, "in another place");
+    assert_ne!(clean(answer(true, one, one)), without, "and in another place");
+}
+
 /// Runs the generated-store parity harness: compares cold/warm `serve.cache`
 /// against uncached output, and when `ref_bin` is given, compares byte for byte
 /// against that reference binary.
@@ -2552,6 +2597,8 @@ fn run_byte_for_byte_parity(ref_bin: Option<&std::path::Path>) {
                         let (c_code, c_out) = run_serve_bin(&cur_bin, home, &args, req);
                         if let Some(ref_bin) = &ref_bin {
                             let (r_code, r_out) = run_serve_bin(ref_bin, home, &args, req);
+                            // An older version does not have this field. Everything else stays the same.
+                            let c_out = without_parent_mark(&c_out);
                             if (c_code, &c_out) != (r_code, &r_out) {
                                 // Known bug of older versions: when `has_int_id_shape` is true and exclude rules
                                 // are active, their listen_to_many (at >=32 ids) drops INTEGER-stored

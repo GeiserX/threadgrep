@@ -118,7 +118,8 @@ fn cut(mut response: Response, request: &Request) -> Response {
     };
     if let (Some(answer), Some(asked)) = (&mut response.search, &request.search) {
         answer.conversations.truncate(asked.limit);
-        for c in &mut answer.conversations {
+        answer.weak.truncate(asked.limit);
+        for c in answer.conversations.iter_mut().chain(&mut answer.weak) {
             // A real score is far below this.
             c.score = if c.score.is_finite() { c.score.clamp(0.0, 100.0) } else { 0.0 };
             short(&mut c.title, asked.title_chars + 1);
@@ -129,6 +130,7 @@ fn cut(mut response: Response, request: &Request) -> Response {
         }
         answer.searched.sources.truncate(100);
         limit(&mut answer.searched.warnings);
+        limit(&mut answer.searched.weak.warnings);
     }
     if let (Some(answer), Some(asked)) = (&mut response.show, &request.show) {
         answer.messages.truncate(asked.before.saturating_add(asked.after).saturating_add(100));
@@ -247,7 +249,8 @@ fn only_known_links(mut response: Response, settings: &Settings) -> Response {
     // A thread of T3 Code gives its link to the conversation that it drives, so the
     // template can be the one of another tool.
     let known = |link: &String| is_web(link) || templates.iter().any(|t| crate::sources::template::fits(t, link));
-    let found = response.search.iter_mut().flat_map(|s| &mut s.conversations).map(|c| &mut c.link);
+    let found = response.search.iter_mut().flat_map(|s| s.conversations.iter_mut().chain(&mut s.weak));
+    let found = found.map(|c| &mut c.link);
     for link in found.chain(response.show.iter_mut().map(|s| &mut s.link)) {
         *link = link.take().filter(known);
     }

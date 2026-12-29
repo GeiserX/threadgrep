@@ -53,6 +53,13 @@ fn word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// The whole word around this place, with every `_` in it.
+pub fn whole_word(low: &str, at: usize) -> &str {
+    let from = low[..at].char_indices().rev().take_while(|(_, c)| word_char(*c)).last().map_or(at, |(i, _)| i);
+    let end = low[at..].find(|c| !word_char(c)).map_or(low.len(), |i| at + i);
+    &low[from..end]
+}
+
 /// Lower case and, when `fold` is set, Latin letters without their accents.
 pub(crate) fn normal_char(c: char, fold: bool, out: &mut impl FnMut(char)) {
     for l in c.to_lowercase() {
@@ -217,7 +224,7 @@ pub fn distance(a: &str, b: &str, max: usize) -> Option<usize> {
 /// What the forms of a word have in common: "fail" for "fails", "failed" and
 /// "failing". The root is the start of the word, except that "y" stands for the
 /// "ies" of "queries". `None` for words that have no such forms.
-fn root(word: &str) -> Option<(&str, bool)> {
+pub(crate) fn root(word: &str) -> Option<(&str, bool)> {
     let vowel = |w: &str| w.bytes().any(|b| b"aeiouy".contains(&b));
     if word.len() < 3 || !word.bytes().all(|b| b.is_ascii_lowercase()) {
         return None;
@@ -397,10 +404,58 @@ impl Slips {
 const BEFORE: usize = 50;
 const WINDOW: usize = 200;
 
+/// Where a text has the name, and not only as a part of a longer one: `probe_rollout` is not
+/// `probe_rollout_old`, but it can be a part of a path.
+pub fn name_at(low: &str, name: &str) -> Option<usize> {
+    let goes_on = |chars: &mut dyn Iterator<Item = char>| match chars.next() {
+        Some('_' | '-') => chars.next().is_some_and(char::is_alphanumeric),
+        next => next.is_some_and(char::is_alphanumeric),
+    };
+    let is_whole = |at: usize| {
+        let (mut before, mut after) = (low[..at].chars().rev(), low[at + name.len()..].chars());
+        !goes_on(&mut before) && !goes_on(&mut after)
+    };
+    low.match_indices(name).map(|(at, _)| at).find(|at| is_whole(*at))
+}
+
+/// What an excerpt has to show.
+pub enum Seek<'a> {
+    Term(&'a Finder),
+    /// A word with the capital letters that it has in the text.
+    AsWritten(&'a str),
+    /// A name in small letters, see `name_at`.
+    Name(&'a str),
+}
+
+impl Seek<'_> {
+    fn finder(&self) -> Option<&Finder> {
+        if let Self::Term(finder) = self { Some(finder) } else { None }
+    }
+
+    /// Where it is in `flat`, as it is written.
+    fn in_flat(&self, flat: &str) -> Option<usize> {
+        let Self::AsWritten(word) = self else { return None };
+        let is_whole = |at: usize| {
+            let (before, after) = (flat[..at].chars().next_back(), flat[at + word.len()..].chars().next());
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        };
+        flat.match_indices(word).map(|(at, _)| at).find(|at| is_whole(*at))
+    }
+
+    /// Where it is in `low`, the same text in small letters.
+    fn in_low(&self, low: &str) -> Option<usize> {
+        match self {
+            Self::Term(finder) => finder.find(low),
+            Self::AsWritten(_) => None,
+            Self::Name(name) => name_at(low, name),
+        }
+    }
+}
+
 /// The part of a message where most of the terms are close together, on one
 /// line and without control characters.
-pub fn snippet(text: &str, finders: &[&Finder], slips: Option<&Slips>, fold: bool, shown: usize) -> String {
-    let piece = best_piece(text, finders, slips, fold);
+pub fn snippet(text: &str, sought: &[Seek], slips: Option<&Slips>, fold: bool, shown: usize) -> String {
+    let piece = best_piece(text, sought, slips, fold);
     let cut = piece.as_ptr() != text.as_ptr();
     let flat = compose(&clean_line(piece)).into_owned();
     // Normalizing can change the length, so every byte remembers its character.
@@ -412,16 +467,34 @@ pub fn snippet(text: &str, finders: &[&Finder], slips: Option<&Slips>, fold: boo
             origin.resize(low.len(), i);
         });
     }
-    let mut at: Vec<usize> = finders.iter().filter_map(|f| f.find(&low)).map(|byte| origin[byte]).collect();
+    let place = |one: &Seek| match one.in_flat(&flat) {
+        Some(byte) => Some(flat[..byte].chars().count()),
+        None => one.in_low(&low).map(|byte| origin[byte]),
+    };
+    let mut at: Vec<usize> = sought.iter().filter_map(place).collect();
+    // An exact name says more than its parts and all other words.
+    let name = |one: &Seek| if let Seek::Name(name) = one { Some((place(one)?, name.chars().count())) } else { None };
+    let named: Vec<(usize, usize)> = sought.iter().filter_map(name).collect();
+    let names: Vec<usize> = named.iter().map(|name| name.0).collect();
     if at.is_empty()
         && let Some(slips) = slips
     {
         slips.scan(&low, |_, byte| at.push(origin[byte]));
     }
+    let near = |all: &[usize], i: usize| all.iter().filter(|&&j| i <= j && j < i + WINDOW).count();
+    // A name that just fits needs the place of some words before it.
+    let left =
+        |i: usize| named.iter().filter(move |name| name.0 == i).filter_map(|name| shown.checked_sub(name.1)).min();
+    let start_at = |i: usize| i.saturating_sub(BEFORE.min(shown / 4).min(left(i).unwrap_or(BEFORE)));
+    // The names that the excerpt shows whole when it begins there.
+    let whole = |i: usize| {
+        let (from, to) = (start_at(i), start_at(i) + shown);
+        named.iter().filter(|(at, long)| from <= *at && at + long <= to).count()
+    };
     let start = at
         .iter()
-        .max_by_key(|&&i| (at.iter().filter(|&&j| i <= j && j < i + WINDOW).count(), std::cmp::Reverse(i)))
-        .map_or(0, |i| i.saturating_sub(BEFORE.min(shown / 4)));
+        .max_by_key(|&&i| (whole(i), near(&names, i), near(&at, i), std::cmp::Reverse(i)))
+        .map_or(0, |i| start_at(*i));
     let mut out = String::new();
     if start > 0 || cut {
         out.push('…');
@@ -436,14 +509,16 @@ pub fn snippet(text: &str, finders: &[&Finder], slips: Option<&Slips>, fold: boo
 
 /// A message can be a pasted log of many megabytes. Only the piece with the
 /// most terms is worth the work of finding the exact place.
-fn best_piece<'a>(text: &'a str, finders: &[&Finder], slips: Option<&Slips>, fold: bool) -> &'a str {
+fn best_piece<'a>(text: &'a str, sought: &[Seek], slips: Option<&Slips>, fold: bool) -> &'a str {
     const PIECE: usize = 32 << 10;
     // The pieces overlap, so that a word on a border is whole in one of them.
     const MORE: usize = 1 << 10;
     if text.len() <= PIECE * 2 {
         return text;
     }
-    let mut best = (0, text);
+    let is_name = |one: &&Seek| matches!(one, Seek::Name(_));
+    let all = (sought.iter().filter(is_name).count(), 2 * sought.len());
+    let mut best = ((0, 0), text);
     let mut rest = text;
     while !rest.is_empty() {
         let start = text.len() - rest.len();
@@ -462,7 +537,7 @@ fn best_piece<'a>(text: &'a str, finders: &[&Finder], slips: Option<&Slips>, fol
         let mut stop = piece.len() - if is_inside(end) { last } else { 0 };
         // The other piece has the whole word, but not always the rest of a term such as "x/cat".
         // An accent that is stored as its own character ends a word here too.
-        for finder in finders.iter().filter(|f| !f.whole) {
+        for finder in sought.iter().filter_map(Seek::finder).filter(|f| !f.whole) {
             if first > 0 {
                 first = finder.over(piece, first, fold).map_or(first, |term| term.start);
             }
@@ -473,14 +548,18 @@ fn best_piece<'a>(text: &'a str, finders: &[&Finder], slips: Option<&Slips>, fol
         let piece = &piece[first..stop];
         let low = normalize(piece, fold);
         // A misspelled word counts only where nothing else is found.
-        let mut found = 2 * finders.iter().filter(|f| f.find(&low).is_some()).count();
-        if let Some(slips) = slips.filter(|_| found == 0 && best.0 == 0) {
+        let flat = compose(piece);
+        let is_there = |one: &&Seek| one.in_low(&low).or_else(|| one.in_flat(&flat)).is_some();
+        let mut found = 2 * sought.iter().filter(is_there).count();
+        if let Some(slips) = slips.filter(|_| found == 0 && best.0 == (0, 0)) {
             slips.scan(&low, |_, _| found = 1);
         }
+        // An exact name says more than its parts and all other words.
+        let found = (sought.iter().filter(is_name).filter(is_there).count(), found);
         if found > best.0 || best.1.len() == text.len() {
             best = (found, piece);
         }
-        if found == 2 * finders.len() {
+        if found == all {
             break;
         }
     }
@@ -567,6 +646,12 @@ pub fn shell_quote(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snippet(text: &str, finders: &[&Finder], slips: Option<&Slips>, fold: bool, shown: usize) -> String {
+        let sought: Vec<Seek> = finders.iter().map(|f| Seek::Term(f)).collect();
+        super::snippet(text, &sought, slips, fold, shown)
+    }
+
     use proptest::prelude::*;
 
     fn found(term: &str, text: &str) -> bool {

@@ -161,7 +161,8 @@ fn search(more: Value) -> Value {
 fn ids(out: &str) -> Vec<String> {
     let v: Value = serde_json::from_str(out).unwrap();
     let all = v["search"]["conversations"].as_array().unwrap_or_else(|| panic!("{v:#}"));
-    let mut all: Vec<String> = all.iter().map(|c| c["ref"].as_str().unwrap().to_owned()).collect();
+    let weak = v["search"]["weak"].as_array().into_iter().flatten();
+    let mut all: Vec<String> = all.iter().chain(weak).map(|c| c["ref"].as_str().unwrap().to_owned()).collect();
     all.sort();
     all
 }

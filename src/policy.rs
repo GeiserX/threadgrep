@@ -94,6 +94,12 @@ impl Policy {
         self.exclusions.is_some() || self.strict || self.logins.is_some() || self.hide_parents
     }
 
+    /// Whether a subagent is hidden together with the conversation that started it. If not, its
+    /// answer must not tell which one that was.
+    pub fn may_tell_parent(&self) -> bool {
+        !self.is_restricted || self.is_guarded()
+    }
+
     /// True when the record of another tool decides what the caller may see, although nothing
     /// is checked once more at the end.
     pub fn needs_late_look(&self) -> bool {

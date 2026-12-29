@@ -94,6 +94,36 @@
 #: extra_stop_words = ["please"]
 #: keep_words = ["will"]
 
+# The second, looser search. It runs when the first one found little, and its results
+# are marked as weak. Each computer uses its own values here. With below = 0, those of other
+# computers are not shown either.
+[loose]
+# Look again when fewer than this many results are good ones: with a score of 0.6 in a store
+# of 20,000 messages. Here the size of the store counts too, so in a small one three results
+# with 0.52 on the screen can be good ones. 0 turns the second search off.
+#: below = 3
+# The most weak results in an answer, from all computers together.
+#: limit = 5
+# The first search keeps up to this much text, so that the second one does not have to
+# read the same files again. It frees the memory at the end.
+#: keep_mb = 32
+# The same for the messages of all T3 Code databases together. A database that does not fit
+# is read again for the second search. 0 keeps none.
+#: keep_database_mb = 256
+# Leave out weak results with a lower score than this. More means less noise, and more
+# conversations that are missed. 0 switches this off. One that is far behind the best weak
+# result is left out in any case.
+#: min_score = 0.25
+# Text of tools to look at: none, calls (commands and names of files) or all (also what
+# the tools gave back).
+#: tools = "calls"
+# Find what a subagent said, and show the conversation that started it.
+#: subagents = true
+# The list of English and Spanish words for the same thing that comes with threadgrep, and
+# your own groups.
+#: builtin_synonyms = true
+#: synonyms = ["wombat marsupial Beuteltier"]
+
 [output]
 # text, json or compact.
 #: format = "text"
@@ -104,7 +134,7 @@
 # Group text results by none, host, source or folder.
 #: group = "none"
 # Custom one-line format per conversation using {score}, {host}, {ref},
-# {source}, {title}, {folder}, {date}, {hits}, {link}, {resume}, {snippet}.
+# {source}, {title}, {folder}, {date}, {hits}, {link}, {resume}, {snippet}, {weak}.
 # Empty uses the default layout.
 #: template = "{score}\t{host}\t{ref}\t{title}"
 # Parts to print in text results: score, host, title, ref, folder, hits,

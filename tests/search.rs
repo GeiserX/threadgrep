@@ -130,8 +130,16 @@ fn a_turn_that_another_agent_wrote_is_not_yours_in_either_copy() {
 fn a_subagent_of_one_tool_is_a_subagent_in_the_other() {
     let home = shop();
     t3(&home, "subagent");
-    assert_eq!(home.run(&["cart"]).code, 1);
-    assert_eq!(home.run(&["--source", "claude", "cart"]).code, 1);
+    let normal = "loose.subagents=false";
+    assert_eq!(home.run(&["--set", normal, "cart"]).code, 1);
+    assert_eq!(home.run(&["--set", normal, "--source", "claude", "cart"]).code, 1);
+    // The second search may show it, and says what it is.
+    let v = home.json(&["cart"]);
+    assert_eq!(
+        (&v["conversations"][0]["weak"], &v["conversations"][0]["subagent"]),
+        (&json!(true), &json!(true)),
+        "{v:#}"
+    );
     assert_eq!(titles(&home.json(&["--subagents", "cart"])).len(), 1);
 }
 

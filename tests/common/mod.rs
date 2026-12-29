@@ -59,9 +59,17 @@ impl Home {
         self.command(&[&["serve", "--home", self.dir.path().to_str().unwrap()], args].concat())
     }
 
+    /// The weak results stand behind the others in `conversations`, so that a test which looks
+    /// for something hidden there sees all that a caller gets.
     pub fn serve(&self, args: &[&str], stdin: &[u8]) -> (serde_json::Value, i32) {
         let run = self.serve_raw(args, stdin);
-        (serde_json::from_str(&run.out).unwrap(), run.code)
+        let mut answer: serde_json::Value = serde_json::from_str(&run.out).unwrap();
+        if let Some(search) = answer.get_mut("search").and_then(|s| s.as_object_mut())
+            && let Some(serde_json::Value::Array(weak)) = search.remove("weak")
+        {
+            search["conversations"].as_array_mut().unwrap().extend(weak);
+        }
+        (answer, run.code)
     }
 
     pub fn serve_raw(&self, args: &[&str], stdin: &[u8]) -> Run {
