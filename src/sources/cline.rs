@@ -28,6 +28,7 @@
 use super::{Adapter, Ask, Listing, Place, Unit, copies, existing, plain};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
+use crate::facts::{Stamp, stamp};
 use crate::injected;
 use crate::json::{self, Raw};
 use crate::model::{Conversation, Message, Role};
@@ -37,7 +38,6 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 pub struct Cline;
 
@@ -1045,8 +1045,8 @@ pub(super) fn load_own(source: &str, path: &Path, ctx: &Ctx) -> Option<String> {
     })
 }
 
-/// Path, size and time of the last change of a file, and what was made of it.
-type Kept<T> = (PathBuf, u64, Option<SystemTime>, Arc<T>);
+/// A file, its state, and what was made of it.
+type Kept<T> = (PathBuf, Stamp, Arc<T>);
 
 /// Remembers what was read from a few files. One list describes all
 /// conversations of a folder and would otherwise be parsed again for each.
@@ -1069,18 +1069,18 @@ impl<T> Memo<T> {
                 return None;
             }
         };
-        let (size, changed) = (meta.len(), meta.modified().ok());
+        let state = stamp(&meta);
         // Held while reading, so that the other threads wait for the result.
         let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(k) = kept.iter().find(|k| k.0 == path && k.1 == size && k.2 == changed) {
-            return Some(k.3.clone());
+        if let Some(k) = kept.iter().find(|k| k.0 == path && k.1 == state) {
+            return Some(k.2.clone());
         }
         let value = Arc::new(read());
         kept.retain(|k| k.0 != path);
         if kept.len() >= 8 {
             kept.remove(0);
         }
-        kept.push((path.to_owned(), size, changed, value.clone()));
+        kept.push((path.to_owned(), state, value.clone()));
         Some(value)
     }
 }
@@ -1391,6 +1391,23 @@ mod tests {
         assert!(Cline.may_hold(&agent, "s__agent_1") && !Cline.may_hold(&agent, "s"));
         let task = unit("/r/tasks/1/ui_messages.json");
         assert!(Cline.may_hold(&task, "1") && !Cline.may_hold(&task, "2"));
+    }
+
+    /// Such as a copy that keeps the time of the original.
+    #[test]
+    fn a_list_with_the_size_and_the_time_of_the_one_before_it_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let [list, copy] = ["list", "copy"].map(|name| dir.path().join(name));
+        std::fs::write(&list, "one").unwrap();
+        std::fs::write(&copy, "two").unwrap();
+        let time = list.metadata().unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&copy).unwrap().set_modified(time).unwrap();
+        let (memo, ctx) = (Memo::<String>::new(), Ctx::new(Env::default(), None));
+        let get = || memo.get(ID, &list, &ctx, || std::fs::read_to_string(&list).unwrap()).unwrap();
+        let first = get();
+        assert!(Arc::ptr_eq(&first, &get()), "the control: nobody reads it again without a change");
+        std::fs::rename(&copy, &list).unwrap();
+        assert_eq!((first.as_str(), get().as_str()), ("one", "two"));
     }
 
     #[test]
