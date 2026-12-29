@@ -440,7 +440,8 @@ pub trait Adapter: Send + Sync {
     }
 
     /// Whether the file can have another id inside than in its name. It then counts for both.
-    fn can_have_two_ids(&self, _unit: &Unit) -> bool {
+    /// Without a unit, whether any file of the tool can.
+    fn can_have_two_ids(&self, _unit: Option<&Unit>) -> bool {
         false
     }
 

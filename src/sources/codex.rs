@@ -217,8 +217,8 @@ impl Adapter for Codex {
         Some(id_of(unit))
     }
 
-    fn can_have_two_ids(&self, unit: &Unit) -> bool {
-        is_whole_id(&id_of(unit))
+    fn can_have_two_ids(&self, unit: Option<&Unit>) -> bool {
+        unit.is_none_or(|unit| is_whole_id(&id_of(unit)))
     }
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
@@ -235,6 +235,9 @@ impl Adapter for Codex {
         let mut has_meta = false;
         let mut is_wanted = true;
         records_while(ID, unit, ctx, |number, line| {
+            if ask.only_id && number > START {
+                return Some(false);
+            }
             let r: Record = serde_json::from_str(line).ok()?;
             let when = json::time(r.timestamp);
             let known_of = |c: &Conversation| (c.messages.len(), c.folders.len(), c.family.len(), c.titles.len());
@@ -308,7 +311,7 @@ impl Adapter for Codex {
             if (known_of(&c), c.title.is_some(), events.len(), has_meta) != before {
                 ctx.keep();
             }
-            Some(is_wanted && !(ask.only_id && number > START))
+            Some(is_wanted)
         });
         if !is_wanted {
             return;

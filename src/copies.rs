@@ -56,7 +56,7 @@ pub fn unread(s: &Configured, unit: &Unit) -> Option<String> {
 /// The names of the conversations in a file whose own name can be wrong. Only its start is read.
 /// None when there was no time for it.
 pub fn ids_inside(s: &Configured, unit: &Unit, ctx: &Ctx) -> Option<BTreeSet<String>> {
-    if !s.adapter.can_have_two_ids(unit) {
+    if !s.adapter.can_have_two_ids(Some(unit)) {
         return Some(BTreeSet::new());
     }
     if ctx.expired() {
@@ -259,7 +259,7 @@ impl<'a> Copies<'a> {
         // To know what else such a file holds, it must be opened, and there can be thousands.
         let has_other = |(i, unit): &Job| {
             let s = &self.all[*i];
-            sources.contains(s.adapter.id()) && s.adapter.can_have_two_ids(unit)
+            sources.contains(s.adapter.id()) && s.adapter.can_have_two_ids(Some(unit))
         };
         let holds_one = |(i, unit): &Job| {
             let ids = ids_inside(&self.all[*i], unit, &quiet);
@@ -292,9 +292,9 @@ impl<'a> Copies<'a> {
         ctx.absorb_fd_flags(&extra);
         if ctx.expired() && extra.expired() {
             // Also when no such conversation was found, or the answer would tell that one was.
-            let late = jobs.iter().filter(|(i, unit)| self.all[*i].adapter.can_have_two_ids(unit));
-            let tools: BTreeSet<&str> = late.map(|(i, _)| self.all[*i].adapter.id()).collect();
-            tools.into_iter().for_each(|tool| ctx.note(tool, LATE_COPIES, None, 1));
+            let searched: HashSet<usize> = jobs.iter().map(|(i, _)| *i).collect();
+            let tools = searched.into_iter().map(|i| &self.all[i].adapter).filter(|a| a.can_have_two_ids(None));
+            tools.map(|a| a.id()).for_each(|tool| ctx.note(tool, LATE_COPIES, None, 1));
         }
         let found = self.found.into_inner().unwrap_or_else(|e| e.into_inner());
         let mut barred = found.barred;
@@ -435,6 +435,34 @@ mod tests {
             assert!(names.is_subset(&barred), "{is_searched}");
             let steps = sources::ALIKE.get();
             assert!((1..=10 * MANY).contains(&steps), "{is_searched}: {steps} steps");
+        }
+    }
+
+    /// Only the start of a file is read for the ids in it, whatever kind of lines it has.
+    #[test]
+    fn a_codex_file_is_not_read_to_its_end_for_its_ids() {
+        let home = tempfile::tempdir().unwrap();
+        let env = Env { home: home.path().to_owned(), ..Env::default() };
+        let all = sources::configured(&Settings::default(), &env);
+        let codex = all.iter().find(|s| s.adapter.id() == "codex").unwrap();
+        let [a, b] = [1, 2].map(|n| format!("00000000-0000-4000-8000-00000000000{n}"));
+        let path = home.path().join(format!("rollout-{a}.jsonl"));
+        let meta = format!(r#"{{"type":"session_meta","payload":{{"id":"{b}"}}}}"#);
+        for line in [
+            // Versions of early 2025 had no `payload`.
+            r#"{"type":"message","role":"user","content":[{"type":"input_text","text":"a lantern"}]}"#,
+            r#"{"type":"response_item","payload":7}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[]}}"#,
+            "no record",
+        ] {
+            for (before, count) in [(0, 2), (50, 2), (5000, 0)] {
+                std::fs::write(&path, format!("{}{meta}\n", format!("{line}\n").repeat(before))).unwrap();
+                let (root, place) = (home.path().to_owned(), sources::Place::Default);
+                let path = path.clone();
+                let unit = Unit { path, root, place, size: 1, changed: 0, pack: None, listed: Default::default() };
+                let ids = ids_inside(codex, &unit, &Ctx::new(env.clone(), None)).unwrap();
+                assert_eq!(ids.len(), count, "{before} times {line}: {ids:?}");
+            }
         }
     }
 }

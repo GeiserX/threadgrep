@@ -4220,23 +4220,25 @@ mod tests {
         const OTHER: &str = "00000000-aaaa-4bbb-8ccc-000000000002";
         let both = [format!("claude:{SESSION}"), format!("codex:{SESSION}")];
         let [claude_only, none] = [&both[..1], &[]];
-        // Whether there is a rule, the seconds after the limit, what Codex says, the sources that
-        // are asked, what is found and whether the answer names Codex.
+        // Whether there is a rule, the seconds after the limit, the name of the Codex file and what it
+        // says, the sources that are asked, what is found and whether the answer names Codex.
         let cases = [
-            (true, 0, "a lantern", vec![], &both[..], false),
-            (true, 1, "a lantern", vec![], claude_only, true),
-            (false, 1, "a lantern", vec![], &both[..], false),
+            (true, 0, SESSION, "a lantern", vec![], &both[..], false),
+            (true, 1, SESSION, "a lantern", vec![], claude_only, true),
+            (false, 1, SESSION, "a lantern", vec![], &both[..], false),
             // The answer does not tell whether there was a result.
-            (true, 1, "wool", vec![], claude_only, true),
-            (true, 1, "a lantern", vec!["codex".to_owned()], none, true),
-            (true, 1, "a lantern", vec!["claude".to_owned()], claude_only, false),
+            (true, 1, SESSION, "wool", vec![], claude_only, true),
+            (true, 1, SESSION, "a lantern", vec!["codex".to_owned()], none, true),
+            (true, 1, SESSION, "a lantern", vec!["claude".to_owned()], claude_only, false),
+            // Without an id in the name of the file that is searched, another file can still have two.
+            (true, 1, "mine", "a lantern", vec![], claude_only, true),
         ];
-        type Case<'a> = (bool, u64, &'a str, Vec<String>, &'a [String], bool);
+        type Case<'a> = (bool, u64, &'a str, &'a str, Vec<String>, &'a [String], bool);
         let ask = |case: Case| {
-            let (has_rule, after, said, sources, found, is_told) = case;
+            let (has_rule, after, name, said, sources, found, is_told) = case;
             let home = tempfile::tempdir().unwrap();
             claude(home.path(), SESSION, "a lantern");
-            let files = [(".codex/sessions/2030/01/02", SESSION, said), ("archive", OTHER, "wool")];
+            let files = [(".codex/sessions/2030/01/02", name, said), ("archive", OTHER, "wool")];
             for (folder, id, said) in files {
                 let file = home.path().join(folder).join(format!("rollout-{id}.jsonl"));
                 std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -4269,7 +4271,7 @@ mod tests {
             }
             let mut names: Vec<String> = answer.conversations.iter().map(|c| c.reference.clone()).collect();
             names.sort();
-            let case = format!("{has_rule}, {after}, {said}, {:?}", request.sources);
+            let case = format!("{has_rule}, {after}, {name}, {said}, {:?}", request.sources);
             assert_eq!(names, found, "{case}");
             assert!(answer.searched.incomplete || !has_rule, "{case}");
             let told: Vec<&str> =
