@@ -748,6 +748,43 @@ fn a_row_without_messages_counts_and_the_files_have_the_messages() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The old row of a session stays beside the new one. A rule about titles counts for both, also
+/// when only the files have the messages and there is no table for them.
+#[test]
+fn each_title_of_a_session_of_opencode_can_hide() {
+    for hidden in ["", "session", "session_v2"] {
+        for has_messages in [false, true] {
+            let home = Home::new();
+            home.write("shop/readme", "");
+            let shop = home.path("shop").canonicalize().unwrap().display().to_string();
+            let mut sql = String::new();
+            for table in ["session", "session_v2"] {
+                let title = if table == hidden { "Juniper Bay" } else { "Cart" };
+                sql += &format!(
+                    "create table {table}(id text primary key, parent_id text, directory text, title text,
+                       time_created integer, time_updated integer, time_archived integer);
+                     insert into {table} values('s1', null, '{shop}', '{title}', 1, 1, null);"
+                );
+            }
+            sql += "create table message(id text primary key, session_id text, time_created integer, data text);
+                    create table part(id text primary key, message_id text, session_id text, data text);";
+            if has_messages {
+                sql += "create table session_message(id text primary key, session_id text, type text,
+                          time_created integer, data text);";
+            }
+            opencode_files(&shop, SAID, false).iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+            let (path, bytes) = &database(&format!("{OPENCODE}/opencode.db"), &sql)[0];
+            home.write(path, bytes);
+            let list = home.write("titles.toml", "titles = [\"Juniper Bay\"]\n").display().to_string();
+            let ask = |ask: Value| home.serve(&["--exclude-file", &list], ask.to_string().as_bytes()).0;
+            let found = ask(json!({"version": 1, "search": {"queries": ["lantern"]}}));
+            let show = ask(json!({"version": 1, "show": {"ref": "opencode:s1"}}));
+            let got = (found["search"]["conversations"].as_array().unwrap().len(), show["show"].is_object());
+            assert_eq!(got, (usize::from(hidden.is_empty()), hidden.is_empty()), "{hidden:?}, {has_messages}");
+        }
+    }
+}
+
 /// A compressed copy beside a plain file can be opened, and what is in it is no record.
 #[test]
 fn a_damaged_copy_of_a_file_of_opencode_hides() {
