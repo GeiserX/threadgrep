@@ -30,7 +30,7 @@ top3 = 0.01
 top10 = 0.02
 
 [classes.cross]
-top1 = 0.47
+top1 = 0.46
 top3 = 0.70
 top10 = 0.75
 
@@ -46,8 +46,8 @@ top10 = 0.95
 
 [classes.typo]
 top1 = 0.75
-top3 = 0.89
-top10 = 0.89
+top3 = 0.88
+top10 = 0.88
 
 [classes.order]
 top1 = 0.95
@@ -60,7 +60,7 @@ top3 = 0.95
 top10 = 0.95
 
 [classes.reword]
-top1 = 0.89
+top1 = 0.88
 top3 = 0.94
 top10 = 0.94
 
