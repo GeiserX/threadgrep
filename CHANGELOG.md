@@ -37,6 +37,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - 0.2.0 could show a conversation that is hidden only because of its thread in T3 Code, without a warning, when the database has threads but no table of links that threadgrep knows. This was so with `--no-archive`, `--no-subagents`, `--no-hidden` and an exclusion list. No version of T3 Code stores its data like that until now, but a later one can. Now `serve` leaves out the threads of T3 Code and all sessions of Claude Code, Codex, Gemini CLI and OpenCode. The answer says why, and that updating threadgrep helps.
 - With restrictions, sessions of OpenCode were left out when a broken database of another tool was in the same folder.
 - With restrictions, a thread of Zed could be left out of one answer while another program changed the link to the sidebar database.
+- When a restriction is on, `serve` now leaves out a Codex file that has another id inside than in its name. `--no-hidden` alone does not count.
 
 ### Known limits
 
