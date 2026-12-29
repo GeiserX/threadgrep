@@ -446,8 +446,13 @@ fn shown_in_root(home: &Home) -> [bool; 4] {
     let ask = json!({"version": 1, "search": {"queries": ["lantern"], "subagents": true}}).to_string();
     [&["--exclude-file", &shut][..], &["--only-under", "/"], &["--strict"], &["--exclude-file", &words]].map(|args| {
         let (v, _) = home.serve(args, ask.as_bytes());
-        assert_eq!(v["search"]["searched"]["warnings"], json!([]), "{args:?}: {v:#}");
-        v["search"]["conversations"].as_array().unwrap().len() == 1
+        let is_shown = v["search"]["conversations"].as_array().unwrap().len() == 1;
+        // Without a list, an answer with nothing left says so.
+        let none_left = "no conversation to show: there is none here, or the options leave all of them out";
+        let says_so = !is_shown && args[0] == "--only-under";
+        let want = if says_so { json!([{"source": "serve", "message": none_left, "count": 1}]) } else { json!([]) };
+        assert_eq!(v["search"]["searched"]["warnings"], want, "{args:?}: {v:#}");
+        is_shown
     })
 }
 

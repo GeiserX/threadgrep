@@ -658,6 +658,134 @@ fn no_count_tells_of_a_conversation_that_a_copy_hides() {
     }
 }
 
+/// A tool whose conversations are all hidden is like one that is not there. The owner can
+/// switch on the numbers.
+#[test]
+fn a_tool_with_only_hidden_conversations_is_not_named() {
+    for (rules, bad) in [("--only-under @open", Bad::Folder), ("--no-subagents", Bad::Origin)] {
+        for has_other in [true, false] {
+            let make = |has_hidden: bool| {
+                let s = store();
+                s.home.config("");
+                if has_other {
+                    s.put("codex", PLACES[3].1[0], FREE, "a lantern", None);
+                }
+                if has_hidden {
+                    s.put("claude", PLACES[0].1[0], ID, "a lantern", None);
+                    s.put("claude", PLACES[0].1[1], ID, "a lantern", Some(bad));
+                }
+                s
+            };
+            let (with, without) = (make(true), make(false));
+            for sources in [json!([]), json!(["claude"]), json!(["claude", "codex"])] {
+                let ask = json!({"search": {"queries": ["lantern"], "subagents": true, "sources": sources}});
+                let got = with.ask(rules, None, ask.clone());
+                assert_eq!(got, without.ask(rules, None, ask), "{rules}, {sources}, another tool: {has_other}");
+                let named = json!(if has_other && sources != json!(["claude"]) { &["codex"][..] } else { &[] });
+                let all = got["search"]["searched"]["sources"].as_array().unwrap();
+                assert_eq!(json!(all.iter().map(|s| &s["source"]).collect::<Vec<_>>()), named, "{got}");
+            }
+            with.home.config("[serve]\ntotals = true\n");
+            let got = with.ask(rules, None, json!({"search": {"queries": ["lantern"], "subagents": true}}));
+            let all = got["search"]["searched"]["sources"].as_array().unwrap();
+            assert!(all.iter().any(|s| s["source"] == "claude" && s["conversations"] == 0), "{got}");
+        }
+    }
+}
+
+/// A wrong path must not leave a person without a clue, and the clue must not tell which case it is.
+#[test]
+#[cfg(unix)]
+fn an_empty_answer_says_the_same_for_no_store_and_all_hidden() {
+    use std::os::unix::fs::PermissionsExt;
+    const CLUE: &str = "no conversation to show: there is none here, or the options leave all of them out";
+    // The rules, and how the conversation is stored that they hide.
+    let cases = [
+        ("--only-under @open", Some(Bad::Folder), PLACES[0].1[0]),
+        ("--no-subagents", Some(Bad::Origin), PLACES[0].1[0]),
+        ("--no-archive", None, "attic/ID.jsonl"),
+    ];
+    for (rules, bad, place) in cases {
+        let make = |has_hidden: bool, has_free: bool| {
+            let s = store();
+            s.home.config("[[archives]]\npath = \"~/attic\"\nsource = \"claude\"\n");
+            if has_hidden {
+                s.put("claude", place, ID, "a lantern", bad);
+            }
+            if has_free {
+                s.put("codex", PLACES[3].1[0], FREE, "a lantern", None);
+            }
+            s
+        };
+        let (hidden, none) = (make(true, false), make(false, false));
+        let all = hidden.ask("", None, json!({"search": {"queries": ["lantern"], "subagents": true}}));
+        assert_eq!(all["search"]["conversations"].as_array().unwrap().len(), 1, "{rules}: {all}");
+        for sources in [json!([]), json!(["claude"])] {
+            let ask = json!({"search": {"queries": ["lantern"], "subagents": true, "sources": sources}});
+            let got = hidden.ask(rules, None, ask.clone());
+            assert_eq!(got.to_string(), none.ask(rules, None, ask.clone()).to_string(), "{rules}");
+            let clue = json!({"source": "serve", "message": CLUE, "count": 1});
+            let warnings = got["search"]["searched"]["warnings"].as_array().unwrap();
+            assert_eq!(warnings.iter().filter(|w| **w == clue).count(), 1, "{rules}: {got}");
+            // With a list, `serve` does not say whether anything is left.
+            for s in [&hidden, &none] {
+                let got = s.ask(rules, Some("juniper"), ask.clone());
+                assert!(!got.to_string().contains(CLUE), "{rules}: {got}");
+            }
+        }
+        // A search without a match is another thing.
+        let ask = json!({"search": {"queries": ["zeppelin"], "subagents": true}});
+        assert!(!make(true, true).ask(rules, None, ask).to_string().contains(CLUE), "{rules}");
+
+        // What the person sees who asks this computer from another one.
+        let seen = |s: &Store, more: &[&str]| {
+            let me = Home::new();
+            let rules = rules.replace('@', &format!("{}/", s.home.path("").display()));
+            let (program, home) = (env!("CARGO_BIN_EXE_threadgrep"), s.home.path("").display().to_string());
+            let ssh = me.write("ssh", format!("#!/bin/sh\nexec '{program}' serve --home '{home}' {rules}\n"));
+            std::fs::set_permissions(&ssh, PermissionsExt::from_mode(0o755)).unwrap();
+            me.config(&format!("[ssh]\nprogram = {:?}\n[[hosts]]\nname = \"desktop\"\n", ssh.to_str().unwrap()));
+            let run = me.run(&[&["lantern", "--host", "desktop", "--subagents"], more].concat());
+            (run.code, run.out, run.err)
+        };
+        for more in [&[][..], &["--json"]] {
+            let got = seen(&hidden, more);
+            assert_eq!(got, seen(&none, more), "{rules}");
+            assert_eq!(got.1.matches(CLUE).count(), 1, "{rules}: {got:?}");
+        }
+    }
+}
+
+/// When nobody can read a database of T3 Code, what it can be about is hidden and not counted.
+#[test]
+#[cfg(unix)]
+fn a_database_that_cannot_be_read_changes_no_count() {
+    use std::os::unix::fs::PermissionsExt;
+    for rules in ["--only-under @open", "--no-subagents"] {
+        for hidden in ["claude", "t3code"] {
+            let make = |has_hidden: bool| {
+                let s = store();
+                s.home.config("[sources.t3code]\nroots = [\"~/one\", \"~/two\"]\n");
+                for at in ["one", "two"] {
+                    let file = threads(&s, at, "open", has_hidden && hidden == "t3code");
+                    if at == "two" {
+                        std::fs::set_permissions(file, PermissionsExt::from_mode(0o000)).unwrap();
+                    }
+                }
+                s.put("claude", PLACES[0].1[0], FREE, "a lantern", None);
+                if has_hidden && hidden == "claude" {
+                    s.put("claude", PLACES[0].1[0], ID, "a lantern", None);
+                }
+                s
+            };
+            let ask = json!({"search": {"queries": ["lantern"], "subagents": true}});
+            let got = make(true).ask(rules, None, ask.clone());
+            assert_eq!(got["search"]["conversations"], json!([]), "{got}");
+            assert_eq!(got, make(false).ask(rules, None, ask), "{rules}, {hidden}");
+        }
+    }
+}
+
 /// A copy with nothing but the output of a tool can be read, so its folder is judged.
 #[test]
 fn a_copy_with_only_hidden_text_is_judged() {

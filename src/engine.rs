@@ -30,6 +30,8 @@ const MAX_KEPT: usize = 256 << 20;
 const USUAL_SIZE: u64 = 20_000;
 /// How long an answer waits at most while the index is written.
 const KEEPING: Duration = Duration::from_secs(5);
+/// For a computer without conversations and for one whose rules hide all of them: the same words.
+const NONE_LEFT: &str = "no conversation to show: there is none here, or the options leave all of them out";
 const TOO_MANY: &str = "too many messages match. Use rarer words, fewer wordings or a date";
 const LATE: &str = "the time limit passed before it was checked what may be shown, so nothing is returned";
 const UNDATED: &str = "messages have no date, so the date filter left them out";
@@ -1045,20 +1047,19 @@ impl Engine<'_> {
         } else {
             (self.jobs(all, &request.sources, archived, &request.archives), vec![], Lost::default())
         };
-        let absent: Vec<Warning> = request
-            .sources
-            .iter()
-            .filter(|id| !jobs.iter().any(|(i, _)| all[*i].adapter.id() == **id))
-            .map(|id| Warning {
-                source: id.clone(),
-                message: "was not searched: no conversations of it were found here".into(),
-                count: 1,
-                example: None,
-            })
-            .collect();
-        if jobs.is_empty() {
+        let absent = |is_there: &dyn Fn(&str) -> bool| -> Vec<Warning> {
+            let missing = request.sources.iter().filter(|id| !is_there(id));
+            let what = "was not searched: no conversations of it were found here";
+            missing.map(|id| Warning { source: id.clone(), message: what.into(), count: 1, example: None }).collect()
+        };
+        // With a rule that hides some, a tool whose conversations are all hidden is like one that is not there. When
+        // there is nothing else, the answer is empty in both cases, as it is with a list.
+        let is_quiet = self.policy.needs_late_look() && !self.policy.totals;
+        let has_jobs = |id: &str| jobs.iter().any(|(i, _)| all[*i].adapter.id() == id);
+        let mut missing = absent(&has_jobs);
+        if jobs.is_empty() && !is_quiet {
             let mut warnings = self.warnings();
-            warnings.extend(absent);
+            warnings.extend(missing);
             return Err(Failure { warnings, ..Failure::new(Code::NothingToSearch, "no conversation store found") });
         }
         let read: BTreeMap<usize, (u64, u64)> = jobs.iter().map(|(i, _)| (*i, (0, 0))).collect();
@@ -1254,8 +1255,24 @@ impl Engine<'_> {
         if !self.policy.needs_late_look() {
             rest.clear();
         }
+        if is_quiet {
+            if !early.is_known {
+                // Nobody knows which of these the late look hides.
+                let everything = sources::builtin();
+                let drivers: Vec<_> = everything.iter().filter(|a| a.drives_others()).collect();
+                let unsure = |id: &str| drivers.iter().any(|a| a.id() == id || a.can_run().contains(&id));
+                whole.counts.retain(|i, _| !unsure(all[*i].adapter.id()));
+            }
+            whole.counts.retain(|_, (conversations, _)| *conversations > 0);
+            missing = absent(&|id| whole.counts.keys().any(|i| all[*i].adapter.id() == id));
+            if whole.counts.is_empty() {
+                // It says no more than the empty `sources` of this answer. With a list, `serve` keeps that back.
+                missing.push(Warning { source: "serve".into(), message: NONE_LEFT.into(), count: 1, example: None });
+            }
+        }
+        let messages = whole.counts.values().map(|c| c.1).sum();
         let mut warnings = self.warnings();
-        warnings.extend(absent);
+        warnings.extend(missing);
         let answer = SearchAnswer {
             conversations: found,
             weak: vec![],
@@ -4781,7 +4798,10 @@ mod tests {
                 };
                 let ask = json!({"queries": ["lantern"], "limit": limit});
                 let found = plain(home, set, ask, Box::new(write));
-                assert!(found.searched.warnings.is_empty());
+                // When all is hidden from the start, the answer says so. Later it has counted some.
+                let warnings: Vec<_> = found.searched.warnings.iter().map(|w| w.message.as_str()).collect();
+                let none_left: &[&str] = if what.contains("archived_at") || is_late { &[] } else { &[NONE_LEFT] };
+                assert_eq!(warnings, none_left, "{what}, {limit}, {is_late}");
                 if !what.contains("archived_at") {
                     assert_eq!(names(&found), [""; 0], "{what}, {limit}, {is_late}");
                     continue;
