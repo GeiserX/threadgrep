@@ -159,6 +159,21 @@ Held-out split, 1000 conversations, mean of the seeds 1 to 6. The first column o
 
 There are two kinds of questions without an answer, 20 of each in a split. When no conversation has the subject (`far`), 0.05 return a normal result and 0.41 only weak ones. When the question is close to a real subject (`near`), 0.31 return a normal result and 0.53 only weak ones. The second search does not change the normal ones.
 
+## The same exams with new seeds
+
+The tables above use seeds from 1 to 6, and these were known during the work on 0.3.0. So both exams ran once more before the release, with the seeds 11 to 16. Nobody had used these before, and nothing was changed after the run. A new seed writes another corpus around the same questions, so this shows how much the results depend on the corpus. It does not show how the search does with new questions.
+
+Held-out split, 1000 conversations, all questions together:
+
+| Exam | Seeds | Top 1, first search only | Top 1 | Top 3 | Top 10 |
+| --- | --- | --: | --: | --: | --: |
+| Normal | 1 to 6 | 0.66 | 0.88 | 0.92 | 0.92 |
+| Normal | 11 to 16 | 0.67 | 0.89 | 0.92 | 0.92 |
+| Harder | 1 to 6 | 0.16 | 0.44 | 0.51 | 0.54 |
+| Harder | 11 to 16 | 0.16 | 0.44 | 0.51 | 0.53 |
+
+In Top 1, every class of the normal exam is at most about 0.03 away from its value above. In the harder exam, `later` rises from 0.38 to 0.45, and every other class stays within about 0.03. The questions without an answer return about as much as before: a normal result for 0.05 to 0.10 of `none`, 0.50 to 0.63 of `none_mixed`, 0.05 of `far` and 0.31 of `near`.
+
 ## Time and memory
 
 Time and memory of the program for one search with three wordings, median of three runs, on an Apple silicon Mac that was busy with other work:
