@@ -32,6 +32,9 @@ const USUAL_SIZE: u64 = 20_000;
 const KEEPING: Duration = Duration::from_secs(5);
 /// For a computer without conversations and for one whose rules hide all of them: the same words.
 const NONE_LEFT: &str = "no conversation to show: there is none here, or the options leave all of them out";
+
+/// Said when the request did not ask for subagents: their files are not read, and the answer names them.
+const SUBAGENTS_LEFT_OUT: &str = "left out: their conversations are read only with --subagents";
 const TOO_MANY: &str = "too many messages match. Use rarer words, fewer wordings or a date";
 const LATE: &str = "the time limit passed before it was checked what may be shown, so nothing is returned";
 const UNDATED: &str = "messages have no date, so the date filter left them out";
@@ -1082,15 +1085,19 @@ impl Engine<'_> {
         // What was read before is judged by the same look at the other tools.
         let early = &read_before.links;
         let links = &early.all;
+        let mut left_out_subagents = 0usize;
         if !request.subagents {
             // One tool can start hundreds of subagents in another. Their files
-            // would be read only to be dropped.
-            let left_out = jobs.extract_if(.., |(i, u)| {
-                let s = &all[*i].adapter;
-                let link = s.id_in_name(u).and_then(|id| links.get(&format!("{}:{id}", s.id())));
-                link.is_some_and(|l| l.subagent)
-            });
-            rest.extend(left_out.filter(|_| judges));
+            // would be read only to be dropped, and the answer says how many.
+            let left_out: Vec<_> = jobs
+                .extract_if(.., |(i, u)| {
+                    let s = &all[*i].adapter;
+                    let link = s.id_in_name(u).and_then(|id| links.get(&format!("{}:{id}", s.id())));
+                    link.is_some_and(|l| l.subagent)
+                })
+                .collect();
+            left_out_subagents = left_out.len();
+            rest.extend(left_out.into_iter().filter(|_| judges));
         }
         let hidden = self.policy.hidden(request.hidden);
         let filter = Filter { lost: Some(&early.lost), ..self.filter(request, links, all, false, extra) };
@@ -1283,6 +1290,14 @@ impl Engine<'_> {
         let messages = whole.counts.values().map(|c| c.1).sum();
         let mut warnings = self.warnings();
         warnings.extend(missing);
+        if left_out_subagents > 0 {
+            warnings.push(Warning {
+                source: "subagents".into(),
+                message: SUBAGENTS_LEFT_OUT.into(),
+                count: left_out_subagents as u64,
+                example: None,
+            });
+        }
         let answer = SearchAnswer {
             conversations: found,
             weak: vec![],
