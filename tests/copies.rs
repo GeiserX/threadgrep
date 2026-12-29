@@ -1350,3 +1350,55 @@ fn a_name_in_another_case_that_nobody_can_read_hides() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Both rules, also together with a list. Two conversations that differ only in the case of their
+/// names count as copies too, whatever is in them.
+#[test]
+fn a_copy_with_another_case_in_its_name_must_pass_the_rules() {
+    let mut wrong = vec![];
+    for (tool, places) in [PLACES[1], PLACES[5]] {
+        for bad in [None, Some(Bad::Folder), Some(Bad::Origin)] {
+            if tool == "qwen" && bad == Some(Bad::Origin) {
+                continue; // It does not record this.
+            }
+            for text in ["a lantern", "another talk"] {
+                let s = store();
+                s.put(tool, places[0], ID, "a lantern", None);
+                s.put(tool, places[1], &ID.to_uppercase(), text, bad);
+                for list in LISTS {
+                    let rules = bad.unwrap_or(Bad::Folder).rules();
+                    let got = s.shown(rules, list, &format!("{tool}:{ID}"), json!({}));
+                    if got != (bad.is_none(), bad.is_none()) {
+                        wrong.push(format!("{tool}, {bad:?}, {text}, list {list:?}: {got:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The id of such a file is its path below the root. In two folders of one root it is never the same.
+#[test]
+fn files_of_a_custom_source_are_copies_when_their_paths_below_the_root_are_alike() {
+    for (first, second, are_copies) in [("one/Notes", "two/notes", true), ("one/a/Notes", "one/b/notes", false)] {
+        let s = store();
+        s.home.config(
+            "[custom.mine]\nkind = \"jsonl\"\nroots = [\"~/one\", \"~/two\"]\nroles = { user = [\"me\"] }\n\
+             fields = { role = \"who\", text = \"text\", folder = \"at\" }\n",
+        );
+        for (path, folder) in [(first, "open"), (second, "shut")] {
+            let line = json!({"who": "me", "text": "a lantern", "at": s.home.path(folder)});
+            s.home.write(&format!("{path}.jsonl"), format!("{line}\n"));
+        }
+        let shown = |rules, path: &str| {
+            let name = format!("mine:{}", path.split_once('/').unwrap().1);
+            s.shown(rules, None, &name, json!({}))
+        };
+        for path in [first, second] {
+            assert_eq!(shown("", path), (true, true), "{path} of {first} and {second}");
+        }
+        assert_eq!(shown("--only-under @open", first), (!are_copies, !are_copies), "{first} and {second}");
+        assert_eq!(shown("--only-under @open", second), (false, false), "{second} and {first}");
+    }
+}

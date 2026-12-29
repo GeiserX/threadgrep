@@ -16,7 +16,7 @@ use crate::lines;
 use crate::model::{Conversation, Message};
 use crate::policy::Policy;
 use crate::protocol::{Code, Failure};
-use crate::sources::{self, Adapter, Ask, Configured, Link, Named, Place, Unit, alike};
+use crate::sources::{self, Adapter, Ask, Configured, Link, Named, Place, Unit, alike, all_alike};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Component, Path, PathBuf};
@@ -341,13 +341,13 @@ impl<'a> Gate<'a> {
         if self.is_guarded || self.policy.archive() {
             return Ok(());
         }
-        let (all, quiet) = (&self.all, &self.quiet);
+        let (all, quiet, asked) = (&self.all, &self.quiet, alike(asked));
         self.jobs.retain(|(i, unit)| {
             let id = all[*i].adapter.id_in_name(unit).filter(|_| unit.place == Place::Archive);
-            id.is_none_or(|id| alike(asked).contains(&alike(&id)))
+            id.is_none_or(|id| asked.contains(&alike(&id)))
                 // A pack also has the subagents of its session.
                 || unit.pack.is_some() && asked.contains(":agent-")
-                || ids_inside(&all[*i], unit, quiet).is_none_or(|ids| ids.iter().any(|id| asked.contains(id)))
+                || ids_inside(&all[*i], unit, quiet).is_none_or(|ids| ids.iter().any(|id| asked.contains(&alike(id))))
         });
         if crate::handles::take_fd_exhausted() || quiet.take_fd_real() {
             return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
@@ -621,8 +621,11 @@ impl<'a> Gate<'a> {
         if !self.is_guarded {
             // Folders are recorded in the conversation, so nothing else counts.
             self.families = Families::new(&records, &[], &Lost::default());
-            let barred: HashSet<&str> = copies.chain(lost.names.iter().map(String::as_str)).collect();
-            self.families.open.retain(|name| !self.policy.judges_copies() || !barred.contains(name.as_str()));
+            if self.policy.judges_copies() {
+                let barred = copies.chain(lost.names.iter().map(String::as_str));
+                let barred: HashSet<&String> = all_alike(given.iter(), barred).collect();
+                self.families.open.retain(|name| !barred.contains(name));
+            }
             return Ok(());
         }
         if lost.unit {
@@ -642,7 +645,7 @@ impl<'a> Gate<'a> {
         self.families = Families::new(&records, &pairs, &lost);
         self.lost = lost;
         let mut barred = self.barred(&records, &pairs);
-        barred.extend(copies);
+        barred.extend(all_alike(given.iter(), copies).map(String::as_str));
         self.families.open.retain(|name| !barred.contains(name.as_str()));
         let mut out = HashSet::new();
         for r in &records {

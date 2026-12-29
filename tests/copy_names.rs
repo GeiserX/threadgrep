@@ -302,6 +302,24 @@ fn a_name_in_another_form_leads_to_the_same_conversation() {
     }
 }
 
+/// A copy that can be read and does not pass hides the other one, whatever form its name has.
+#[test]
+fn a_copy_that_does_not_pass_counts_with_another_form_of_its_name() {
+    let mut wrong = Wrong::default();
+    // The place of a session of Kimi, and the id of a checkpoint, depend on the folder.
+    for r in READERS.iter().filter(|r| r.tool != "kimi" && !r.id.starts_with("checkpoint-")) {
+        for (what, name) in [("same", r.id.to_owned()), ("case", other_case(r)), ("accent", decomposed(r.id))] {
+            for folder in ["open", "shut"].into_iter().filter(|_| what == "same" || name != r.id) {
+                let s = Store::new();
+                s.put(r, r.home, (r.id, r.id), "open");
+                s.put(r, &format!("archive/{}", r.tool), (&name, &name), folder);
+                let what = format!("{what}, {folder}");
+                if folder == "open" { wrong.visible(&s, r, &what) } else { wrong.hidden(&s, r, &what) }
+            }
+        }
+    }
+}
+
 /// The other side: what nobody can read hides only the conversation that it can be about.
 #[test]
 fn an_unreadable_file_hides_nothing_else() {

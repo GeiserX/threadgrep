@@ -211,7 +211,18 @@ impl Named {
 
 /// The same for two names that differ only in case, or in how an accent is written.
 pub fn alike(name: &str) -> String {
+    #[cfg(test)]
+    ALIKE.set(ALIKE.get() + 1);
     name.nfc().flat_map(char::to_lowercase).collect()
+}
+
+/// Those of `names` that are one of `some`, for a disk that changes the case or the accents of a name.
+pub fn all_alike<'a, N: AsRef<str> + 'a>(
+    names: impl Iterator<Item = &'a N>,
+    some: impl Iterator<Item = impl AsRef<str>>,
+) -> impl Iterator<Item = &'a N> {
+    let some: HashSet<String> = some.map(|name| alike(name.as_ref())).collect();
+    names.filter(move |name| some.contains(&alike(name.as_ref())))
 }
 
 /// What can follow the time in the name of a file, such as `session-2030-01-02T10-00-`. Two digits
@@ -1576,6 +1587,12 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
     ctx.warn_many(source, "lines are not valid records and were skipped", path, bad);
     ctx.warn_many(source, "lines are longer than limits.line_mb and were skipped", path, long);
     ctx.warn_many(source, "last lines are unfinished, probably still being written", path, half);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has asked for a name in its common form.
+    pub static ALIKE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
