@@ -284,6 +284,11 @@ pub struct Finder {
 }
 
 impl Finder {
+    /// The term it looks for, as it was written in the request.
+    pub fn word(&self) -> &str {
+        &self.term
+    }
+
     pub fn new(term: &str, whole_word_below: usize, forms: bool) -> Self {
         let root = root(term).filter(|_| forms).map(|(r, y)| (r.to_owned(), y));
         let needle = root.as_ref().map_or(term, |r| &r.0);

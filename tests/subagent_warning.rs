@@ -1,15 +1,12 @@
-//! A search that leaves subagent transcripts out has to say so: a "no match" that never
-//! looked at them is not a "no match". All names are invented.
+//! A search that leaves a linked subagent transcript out has to say so: a "no match" that
+//! never looked at it is not a "no match". All names are invented.
 mod common;
 use common::Home;
 
 fn site() -> Home {
     let home = Home::new();
-    home.claude("s1", "/demo", &["the zorvalo overlay is wrong", "fixed the zorvalo overlay"]);
-    home.write(
-        ".claude/projects/p/s1/subagents/agent-beltro.jsonl",
-        common::claude("/demo", &["check the marvera threshold", "the marvera threshold is 12"]),
-    );
+    home.claude("s1", "/w/shop", &["the marvera threshold is 12"]);
+    common::whole_t3(&home, "subagent");
     home
 }
 
@@ -19,7 +16,7 @@ fn a_search_without_subagents_says_it_left_them_out() {
     let run = home.run(&["search", "marvera threshold", "--color", "never"]);
     assert!(
         run.out.contains("subagents: left out") && run.out.contains("--subagents"),
-        "a search that left subagents out has to say it: {run:?}"
+        "a search that left a subagent out has to say it: {run:?}"
     );
 }
 

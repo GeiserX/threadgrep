@@ -35,6 +35,9 @@ const NONE_LEFT: &str = "no conversation to show: there is none here, or the opt
 
 /// Said when the request did not ask for subagents: their files are not read, and the answer names them.
 const SUBAGENTS_LEFT_OUT: &str = "left out: their conversations are read only with --subagents";
+
+/// Said of a word of the request that no conversation of this search has.
+const NO_SUCH_WORD: &str = "no conversation in this search has";
 const TOO_MANY: &str = "too many messages match. Use rarer words, fewer wordings or a date";
 const LATE: &str = "the time limit passed before it was checked what may be shown, so nothing is returned";
 const UNDATED: &str = "messages have no date, so the date filter left them out";
@@ -1290,6 +1293,23 @@ impl Engine<'_> {
         let messages = whole.counts.values().map(|c| c.1).sum();
         let mut warnings = self.warnings();
         warnings.extend(missing);
+        // A word of the request that no conversation has, named, so that a misspelling and an empty folder do not
+        // look the same. Only when something else was found: an answer with nothing in it already says so.
+        let has_results = !found.is_empty();
+        // Only the first search counts every term: the second one counts what the first did not find.
+        for (term, finder) in matcher.finders.iter().enumerate().filter(|_| matcher.loose.is_none()) {
+            let word = finder.word();
+            let exact = whole.numbers.exact.get(term).copied().unwrap_or(0);
+            let near = whole.numbers.near.get(term).copied().unwrap_or(0);
+            if !word.is_empty() && exact == 0 && near == 0 && has_results {
+                warnings.push(Warning {
+                    source: "search".into(),
+                    message: format!("{NO_SUCH_WORD} \"{word}\""),
+                    count: 1,
+                    example: None,
+                });
+            }
+        }
         if left_out_subagents > 0 {
             warnings.push(Warning {
                 source: "subagents".into(),

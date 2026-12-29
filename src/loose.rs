@@ -468,6 +468,7 @@ impl Matcher {
         self.terms.len()
     }
 
+
     /// `root` is the one of `word`.
     fn link(&self, at: usize, word: &str, root: Option<(&str, bool)>) -> Option<Link> {
         let term = &self.spellings[at];
