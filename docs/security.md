@@ -253,7 +253,7 @@ The same conversation can be stored twice, for example in two project folders or
 - A subagent is not a copy of the conversation that started it. When only the subagent cannot be read, that conversation stays.
 - When a copy that the search left out cannot be read, the answer says nothing about it. `threadgrep sources` on the computer with the data names the file.
 - With one of these three options, second copies are read also when the archive is left out. `--no-archive` then saves little time.
-- When the time limit ends a search with only `--only-under` or `--no-subagents`, the answer leaves out each conversation with a copy that was not read yet. The answer says that it is incomplete.
+- When the time limit ends a search with only `--only-under` or `--no-subagents`, the answer leaves out each conversation with a copy that was not read yet. The answer says that it is incomplete. The name of a Codex file does not always tell whose copy it is. So when many of them were not read, every conversation of Codex can be missing, and the answer names Codex in a warning. A longer time limit helps.
 
 ### Older copies of a conversation
 

@@ -45,6 +45,10 @@ pub const UNCHECKED: &str = "some data could not be read to check what may be sh
 pub const UNKNOWN_LINKS: &str = "this version of T3 Code stores its links to other tools in a way that threadgrep does \
                                  not know, so update threadgrep";
 
+/// For a source whose files can hold a copy that their names do not tell.
+pub const LATE_COPIES: &str = "the time ended before all copies were checked, so conversations of this tool can be \
+                               missing. A longer time limit helps";
+
 const NOT_FOR_YOU: &str = "no such conversation here, or it may not be shown, or the time was too short";
 
 /// Not "no such conversation": whoever reads that stops looking.
@@ -1195,6 +1199,8 @@ impl Engine<'_> {
         for part in parts.into_inner().unwrap_or_else(|e| e.into_inner()) {
             whole.add(part);
         }
+        #[cfg(test)]
+        begins(COPIES);
         if let Some(copies) = copies {
             let names: HashSet<String> = whole.apart.iter().map(|(name, _)| name.clone()).collect();
             let barred = copies.finish(&jobs, rest, &names, self.threads(), self.ctx);
@@ -2016,7 +2022,7 @@ impl Engine<'_> {
             return all;
         }
         const SKIPPED: &str = "some data was skipped. `threadgrep sources` on that computer names it";
-        let as_is = |said: &str| [UNCHECKED, UNKNOWN_LINKS].into_iter().find(|known| *known == said);
+        let as_is = |said: &str| [UNCHECKED, UNKNOWN_LINKS, LATE_COPIES].into_iter().find(|known| *known == said);
         let known = |w: Warning| (w.source, as_is(&w.message).unwrap_or(SKIPPED));
         let kinds: std::collections::BTreeSet<_> = all.into_iter().map(known).collect();
         let warning =
@@ -4010,7 +4016,7 @@ pub fn join_hosts_for<T>(mut all: Vec<T>, sort: crate::config::Sort, found: impl
 }
 
 #[cfg(test)]
-pub use tests::{BETWEEN, FIRST_CHECK, LAST_CHECK, SECOND_TRY, a_step_ends, another_program_writes, begins};
+pub use tests::{BETWEEN, COPIES, FIRST_CHECK, LAST_CHECK, SECOND_TRY, a_step_ends, another_program_writes, begins};
 
 #[cfg(test)]
 mod tests {
@@ -4042,8 +4048,10 @@ mod tests {
     pub const FIRST_CHECK: usize = usize::MAX - 3;
     /// After the first check, and before anyone asks which databases can be read.
     pub const SECOND_TRY: usize = usize::MAX - 4;
+    /// When all files of a search were read, and before anyone looks at the copies.
+    pub const COPIES: usize = usize::MAX - 5;
     /// Between the two readings of the last look at T3 Code, which must be one moment.
-    pub const BETWEEN: usize = usize::MAX - 5;
+    pub const BETWEEN: usize = usize::MAX - 6;
 
     pub fn a_step_ends() -> rusqlite::Result<()> {
         let Some(left) = STEPS.get() else { return Ok(()) };
@@ -4203,6 +4211,75 @@ mod tests {
                 _ => assert_eq!(got.unwrap().weak.len(), 1),
             }
         }
+    }
+
+    /// A Codex file can have another id than its name says. When there is no time to look, only a
+    /// rule about copies leaves out the conversations of Codex, and the answer says so.
+    #[test]
+    fn a_late_look_at_the_copies_costs_only_codex_and_says_so() {
+        const OTHER: &str = "00000000-aaaa-4bbb-8ccc-000000000002";
+        let both = [format!("claude:{SESSION}"), format!("codex:{SESSION}")];
+        let [claude_only, none] = [&both[..1], &[]];
+        // Whether there is a rule, the seconds after the limit, what Codex says, the sources that
+        // are asked, what is found and whether the answer names Codex.
+        let cases = [
+            (true, 0, "a lantern", vec![], &both[..], false),
+            (true, 1, "a lantern", vec![], claude_only, true),
+            (false, 1, "a lantern", vec![], &both[..], false),
+            // The answer does not tell whether there was a result.
+            (true, 1, "wool", vec![], claude_only, true),
+            (true, 1, "a lantern", vec!["codex".to_owned()], none, true),
+            (true, 1, "a lantern", vec!["claude".to_owned()], claude_only, false),
+        ];
+        type Case<'a> = (bool, u64, &'a str, Vec<String>, &'a [String], bool);
+        let ask = |case: Case| {
+            let (has_rule, after, said, sources, found, is_told) = case;
+            let home = tempfile::tempdir().unwrap();
+            claude(home.path(), SESSION, "a lantern");
+            let files = [(".codex/sessions/2030/01/02", SESSION, said), ("archive", OTHER, "wool")];
+            for (folder, id, said) in files {
+                let file = home.path().join(folder).join(format!("rollout-{id}.jsonl"));
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                let first = json!({"type": "session_meta", "payload": {"id": id, "cwd": "/w/open"}});
+                let content = json!([{"type": "input_text", "text": said}]);
+                let said = json!({"type": "message", "role": "user", "content": content});
+                let said = json!({"type": "response_item", "payload": said});
+                std::fs::write(file, format!("{first}\n{said}\n")).unwrap();
+            }
+            let mut settings: Settings =
+                toml::from_str("[[archives]]\npath = \"~/archive\"\nsource = \"codex\"\n").unwrap();
+            settings.serve.subagents = !has_rule;
+            let env = crate::context::Env { home: home.path().into(), ..Default::default() };
+            let policy = Policy::new(&settings.serve, &env).unwrap();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let ctx = Ctx::new(env, Some(end));
+            let (tell, in_time) = std::sync::mpsc::channel();
+            let wait = move || {
+                tell.send(std::time::Instant::now() < end).unwrap();
+                let until = end + std::time::Duration::from_secs(after);
+                std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
+            };
+            WRITE.set(Some((COPIES, Box::new(wait))));
+            let queries = vec!["lantern".into()];
+            let request = SearchRequest { queries, sources, archived: Archived::Exclude, ..SearchRequest::default() };
+            let answer = Engine { settings: &settings, policy: &policy, ctx: &ctx }.search(&request).unwrap();
+            let is_slow = after == 0 && end.elapsed() >= std::time::Duration::from_secs(1);
+            if !in_time.try_recv().expect("the end of the first search was reached") || is_slow {
+                return false;
+            }
+            let mut names: Vec<String> = answer.conversations.iter().map(|c| c.reference.clone()).collect();
+            names.sort();
+            let case = format!("{has_rule}, {after}, {said}, {:?}", request.sources);
+            assert_eq!(names, found, "{case}");
+            assert!(answer.searched.incomplete || !has_rule, "{case}");
+            let told: Vec<&str> =
+                answer.searched.warnings.iter().filter(|w| w.message == LATE_COPIES).map(|w| &*w.source).collect();
+            assert_eq!(told, if is_told { vec!["codex"] } else { vec![] }, "{case}");
+            true
+        };
+        // On a busy computer, the time can be over too early.
+        let run = &|case: Case| assert!((0..20).any(|_| ask(case.clone())), "it was always too slow");
+        std::thread::scope(|scope| cases.into_iter().for_each(|case| _ = scope.spawn(move || run(case))));
     }
 
     type Heard = Arc<Mutex<Vec<(PathBuf, Ask)>>>;

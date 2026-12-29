@@ -3,17 +3,17 @@
 //! conversation is shown only when every copy passes, also one that is not searched.
 
 use crate::context::{Ctx, Lost};
-use crate::engine::Job;
+use crate::engine::{Job, LATE_COPIES};
 use crate::model::Conversation;
 use crate::policy::Policy;
 use crate::sources::{self, Ask, Configured, Link, Named, Unit, alike};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// When the time is over, a search may still take so long to learn which ids are in the files that it
-/// did not read.
+/// After the time limit, a request may still take so long to learn which ids are in the files that
+/// it did not read. The time counts from the limit, so all searches of the request share it.
 const EXTRA: Duration = Duration::from_secs(1);
 
 /// What a search without a list learns about all copies.
@@ -36,6 +36,9 @@ struct Found {
     silent: Vec<Silent>,
     /// Units that were read to their end.
     whole: HashSet<usize>,
+    /// What each name of a conversation begins with, when all of these are barred. There can be
+    /// thousands of files after that, and each would look at every name again.
+    all_of: HashSet<String>,
 }
 
 struct Silent {
@@ -55,6 +58,9 @@ pub fn unread(s: &Configured, unit: &Unit) -> Option<String> {
 pub fn ids_inside(s: &Configured, unit: &Unit, ctx: &Ctx) -> Option<BTreeSet<String>> {
     if !s.adapter.can_have_two_ids(unit) {
         return Some(BTreeSet::new());
+    }
+    if ctx.expired() {
+        return None;
     }
     let part = ctx.quiet(None);
     sources::read(&*s.adapter, unit, &Ask { only_id: true, ..Ask::default() }, &part, &mut |_| ());
@@ -222,7 +228,7 @@ impl<'a> Copies<'a> {
             (std::mem::take(&mut found.silent), std::mem::take(&mut found.whole))
         };
         let mut extra = ctx.quiet(None);
-        extra.deadline = Some(Instant::now() + EXTRA);
+        extra.deadline = ctx.deadline.map(|end| end + EXTRA);
         // A disk can change how the name of a file is written.
         let forms: HashSet<String> = names.iter().map(|name| alike(name)).collect();
         // What there was no time for can be a copy of these.
@@ -285,6 +291,12 @@ impl<'a> Copies<'a> {
         });
         ctx.absorb_fd_flags(&quiet);
         ctx.absorb_fd_flags(&extra);
+        if ctx.expired() && extra.expired() {
+            // Also when no such conversation was found, or the answer would tell that one was.
+            let late = jobs.iter().filter(|(i, unit)| self.all[*i].adapter.can_have_two_ids(unit));
+            let tools: BTreeSet<&str> = late.map(|(i, _)| self.all[*i].adapter.id()).collect();
+            tools.into_iter().for_each(|tool| ctx.note(tool, LATE_COPIES, None, 1));
+        }
         let found = self.found.into_inner().unwrap_or_else(|e| e.into_inner());
         let mut barred = found.barred;
         barred.extend(found.like.iter().flat_map(|(source, named)| named.of(source, names)));
@@ -307,7 +319,9 @@ impl<'a> Copies<'a> {
             }
             start.push_str("agent-");
         }
-        self.bar(names.iter().filter(|n| n.starts_with(&start)).cloned());
+        if self.found().all_of.insert(start.clone()) {
+            self.bar(names.iter().filter(|n| n.starts_with(&start)).cloned());
+        }
     }
 }
 
