@@ -16,7 +16,7 @@ use crate::lines;
 use crate::model::{Conversation, Message};
 use crate::policy::Policy;
 use crate::protocol::{Code, Failure};
-use crate::sources::{self, Adapter, Ask, Configured, Link, Named, Place, Unit, alike, all_alike};
+use crate::sources::{self, Adapter, Ask, Configured, Link, Named, Names, Place, Unit, alike, all_alike};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Component, Path, PathBuf};
@@ -612,7 +612,8 @@ impl<'a> Gate<'a> {
         has_unknown: bool,
     ) -> Result<(), Failure> {
         let given: HashSet<String> = records.iter().map(|r| r.names[0].clone()).collect();
-        let named = |(source, named): &(String, Named)| named.of(source, &given);
+        let table = Names::new(&given);
+        let named = |(source, named): &(String, Named)| named.of(source, &table);
         lost.names.extend(lost.like.iter().flat_map(named).collect::<Vec<_>>());
         let silent: HashSet<String> = silent.iter().flat_map(named).collect();
         // An archived copy does not count for being archived, and every other rule does.

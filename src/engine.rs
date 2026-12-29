@@ -4287,6 +4287,85 @@ mod tests {
         std::thread::scope(|scope| cases.into_iter().for_each(|case| _ = scope.spawn(move || run(case))));
     }
 
+    /// Sessions that were opened and never used are normal. With four times as many conversations and
+    /// as many such files, names are compared about four times as often, and not sixteen times.
+    #[test]
+    fn files_without_a_message_are_not_compared_with_each_conversation() {
+        let id = |n: usize| format!("{n:08x}-aaaa-4bbb-8ccc-{n:012x}");
+        // A name of Gemini CLI has only the start of the id.
+        let place = |tool: &str, folder: &str, id: &str| match tool {
+            "claude" => format!("{}/{id}.jsonl", if folder.is_empty() { ".claude/projects/p" } else { folder }),
+            _ => format!(
+                "{folder}{}/p/chats/session-2030-01-02T10-00-{}.json",
+                if folder.is_empty() { ".gemini/tmp" } else { "" },
+                &id[..8]
+            ),
+        };
+        let steps = |tool: &str, (has_folder, has_list): (bool, bool), many: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            let put = |file: String, text: String| {
+                std::fs::create_dir_all(home.join(&file).parent().unwrap()).unwrap();
+                std::fs::write(home.join(file), text).unwrap();
+            };
+            std::fs::create_dir(home.join("open")).unwrap();
+            put("list.toml".into(), "[[terms]]\nwords = [\"juniper\"]\n".into());
+            for folder in [".gemini/tmp/p", "attic/p"] {
+                put(format!("{folder}/.project_root"), home.join("open").display().to_string());
+            }
+            let time = "2030-01-02T10:00:00.000Z";
+            let talk = |id: &str, is_empty: bool| match tool {
+                "claude" if is_empty => json!({"type": "file-history-snapshot", "messageId": id, "snapshot": {}}),
+                "claude" => json!({"type": "user", "cwd": home.join("open"), "timestamp": time, "sessionId": id,
+                    "message": {"role": "user", "content": "a lantern"}}),
+                _ => {
+                    let said = json!([{"id": "m", "timestamp": time, "type": "user", "content": "a lantern"}]);
+                    json!({"sessionId": id, "projectHash": "p", "startTime": time, "lastUpdated": time,
+                        "messages": if is_empty { json!([]) } else { said }})
+                }
+            };
+            for n in 0..many {
+                put(place(tool, "", &id(n)), format!("{}\n", talk(&id(n), false)));
+                // One half of them is left out by the request.
+                let folder = if n % 2 == 0 { "" } else { "attic" };
+                put(place(tool, folder, &id(many + n)), format!("{}\n", talk(&id(many + n), true)));
+            }
+            let mut settings: Settings =
+                toml::from_str(&format!("[[archives]]\npath = \"~/attic\"\nsource = \"{tool}\"\n")).unwrap();
+            settings.search.threads = 1;
+            if has_folder {
+                settings.serve.only_under = vec![home.join("open").display().to_string()];
+            }
+            if has_list {
+                settings.serve.exclude_file = home.join("list.toml").display().to_string();
+            }
+            let env = crate::context::Env { home: home.clone(), ..Default::default() };
+            let policy = Policy::new(&settings.serve, &env).unwrap();
+            [true, false].map(|is_search| {
+                let ctx = Ctx::new(env.clone(), None);
+                let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+                sources::ALIKE.set(0);
+                if is_search {
+                    let queries = vec!["lantern".into()];
+                    let request = SearchRequest { queries, archived: Archived::Exclude, ..SearchRequest::default() };
+                    assert!(!engine.search(&request).unwrap().conversations.is_empty(), "{tool}");
+                } else {
+                    let ask = json!({"ref": format!("{tool}:{}", id(1))});
+                    engine.show(&serde_json::from_value(ask).unwrap()).map_err(|e| e.message).unwrap();
+                }
+                sources::ALIKE.get()
+            })
+        };
+        for tool in ["claude", "gemini"] {
+            for rules in [(true, false), (false, true), (true, true)] {
+                let (few, many) = (steps(tool, rules, 50), steps(tool, rules, 200));
+                for (what, few, many) in [("search", few[0], many[0]), ("show", few[1], many[1])] {
+                    assert!(few > 0 && many <= 6 * few, "{tool}, {what}, {rules:?}: {few} steps, then {many}");
+                }
+            }
+        }
+    }
+
     type Heard = Arc<Mutex<Vec<(PathBuf, Ask)>>>;
 
     /// Notes what each reading asks for.

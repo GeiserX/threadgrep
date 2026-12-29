@@ -6,7 +6,7 @@ use crate::context::{Ctx, Lost};
 use crate::engine::{Job, LATE_COPIES};
 use crate::model::Conversation;
 use crate::policy::Policy;
-use crate::sources::{self, Ask, Configured, Link, Named, Unit, alike, all_alike};
+use crate::sources::{self, Ask, Configured, Link, Named, Names, Unit, alike, all_alike};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -231,6 +231,7 @@ impl<'a> Copies<'a> {
         extra.deadline = ctx.deadline.map(|end| end + EXTRA);
         // A disk can change how the name of a file is written.
         let forms: HashSet<String> = names.iter().map(|name| alike(name)).collect();
+        let table = Names::new(names);
         // What there was no time for can be a copy of these.
         let late = jobs.iter().enumerate().filter(|(i, _)| !whole.contains(i));
         late.for_each(|(_, job)| self.bar_unread(job, names, &extra));
@@ -238,7 +239,7 @@ impl<'a> Copies<'a> {
         // Without a name in its path and without a message, nobody knows whose copy it is.
         let is_named = |(i, unit): &Job| {
             let adapter = &self.all[*i].adapter;
-            adapter.named(unit).is_some_and(|named| !named.of(adapter.id(), names).is_empty())
+            adapter.named(unit).is_some_and(|named| !named.of(adapter.id(), &table).is_empty())
         };
         // A pack was read up to the end of its transcript. The subagents come after it.
         let with_agents: HashSet<&str> =
@@ -298,7 +299,7 @@ impl<'a> Copies<'a> {
         }
         let found = self.found.into_inner().unwrap_or_else(|e| e.into_inner());
         let mut barred = found.barred;
-        barred.extend(found.like.iter().flat_map(|(source, named)| named.of(source, names)));
+        barred.extend(found.like.iter().flat_map(|(source, named)| named.of(source, &table)));
         let others: Vec<String> = all_alike(names.iter(), barred.iter()).cloned().collect();
         barred.extend(others);
         barred

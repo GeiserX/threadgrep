@@ -9,7 +9,7 @@ use crate::index::{self, Picked};
 use crate::lines::{self, Guard, Line, Lines};
 use crate::model::Conversation;
 use crate::pack::{self, Pack};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -190,22 +190,61 @@ impl Named {
                 let own = alike(own);
                 let short: String = part.chars().take(SHORT).collect();
                 let is_end = |name: &str| name.strip_suffix(&short).is_some_and(|rest| rest.ends_with('-'));
-                // What follows the time is the rest of a name that is longer or shorter than usual.
-                // Without a time, it is what follows the last `-`.
-                let mut rests = after_time(&own);
-                if rests.is_empty() {
-                    rests.extend(own.rsplit_once('-').map(|(_, rest)| rest));
-                }
-                let is_start = rests.iter().any(|rest| !rest.is_empty() && part.starts_with(&file_part(rest)));
+                let is_start = rests(&own).iter().any(|rest| !rest.is_empty() && part.starts_with(&file_part(rest)));
                 own == id || own == part || is_start || is_end(&own) || is_end(&file_part(&own))
             }
         }
     }
 
-    /// Those of these conversations, each as `source:id`, that it names.
-    pub fn of(&self, source: &str, names: &HashSet<String>) -> Vec<String> {
-        let is_it = |name: &&String| name.split_once(':').is_some_and(|(s, id)| s == source && self.is(id));
-        names.iter().filter(is_it).cloned().collect()
+    /// Those of these conversations that it names.
+    pub fn of(&self, source: &str, names: &Names) -> Vec<String> {
+        let (Named::Whole(own) | Named::Safe(own) | Named::Start(own) | Named::Short(own)) = self;
+        let own = alike(own);
+        let part = file_part(&own);
+        // Only these can be the id in the name of a file, or its start. `is` decides.
+        let (mut whole, mut starts) = (vec![own.as_str(), &part], vec![]);
+        match self {
+            Named::Whole(_) | Named::Safe(_) => {}
+            Named::Start(_) => starts.push(own.clone()),
+            Named::Short(_) => {
+                starts.extend(rests(&own).into_iter().filter(|rest| !rest.is_empty()).map(file_part));
+                for name in [&own, &part] {
+                    for (at, _) in name.match_indices('-') {
+                        let end = &name[at + 1..];
+                        match end.chars().count() {
+                            SHORT => starts.push(end.to_owned()),
+                            0..SHORT => whole.push(end),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        let whole = whole.into_iter().filter_map(|part| names.0.get(&(source, part.to_owned())));
+        let some = whole.chain(starts.iter().flat_map(|start| names.starting(source, start))).flatten();
+        let is_it = |name: &&&String| name.split_once(':').is_some_and(|(_, id)| self.is(id));
+        some.filter(is_it).collect::<BTreeSet<_>>().into_iter().map(|name| (*name).clone()).collect()
+    }
+}
+
+/// Conversations, each as `source:id`, by how their ids are in the name of a file. There can be as
+/// many files without a message, so [`Named::of`] does not look at every conversation.
+pub struct Names<'a>(BTreeMap<(&'a str, String), Vec<&'a String>>);
+
+impl<'a> Names<'a> {
+    pub fn new(names: &'a HashSet<String>) -> Self {
+        let mut all: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for name in names {
+            if let Some((source, id)) = name.split_once(':') {
+                all.entry((source, file_part(&alike(id)))).or_default().push(name);
+            }
+        }
+        Self(all)
+    }
+
+    fn starting<'b>(&'b self, source: &'b str, start: &'b str) -> impl Iterator<Item = &'b Vec<&'a String>> {
+        let from = self.0.range((source, start.to_owned())..);
+        from.take_while(move |((s, part), _)| *s == source && part.starts_with(start)).map(|(_, names)| names)
     }
 }
 
@@ -238,6 +277,16 @@ fn after_time(name: &str) -> Vec<&str> {
     let seconds = rest.strip_prefix('-').and_then(|rest| rest.get(..2).filter(is_number).map(|_| &rest[2..]));
     let ends = [Some(rest), seconds].into_iter().flatten();
     ends.filter_map(|end| end.strip_prefix('z').unwrap_or(end).strip_prefix('-')).collect()
+}
+
+/// What follows the time is the rest of a name that is longer or shorter than usual. Without a
+/// time, it is what follows the last `-`.
+fn rests(own: &str) -> Vec<&str> {
+    let mut rests = after_time(own);
+    if rests.is_empty() {
+        rests.extend(own.rsplit_once('-').map(|(_, rest)| rest));
+    }
+    rests
 }
 
 /// How some tools make an id fit for a file name.
@@ -1603,14 +1652,36 @@ mod tests {
     #[test]
     fn a_name_that_a_tool_changed_still_names_the_conversation() {
         let names: HashSet<String> = ["g:a.b", "g:a_b", "g:abcdefgh-1", "h:a.b"].map(str::to_owned).into();
-        let of = |named: Named| {
-            let mut out = named.of("g", &names);
-            out.sort();
-            out
-        };
+        let of = |named: Named| named.of("g", &Names::new(&names));
         assert_eq!(of(Named::Whole("a_b".into())), ["g:a_b"]);
         assert_eq!(of(Named::Safe("a_b".into())), ["g:a.b", "g:a_b"]);
         assert_eq!(of(Named::Start("abcdefgh".into())), ["g:abcdefgh-1"]);
+    }
+
+    /// The table only makes it faster: each name is compared with each conversation here.
+    #[test]
+    fn the_table_of_names_finds_what_a_look_at_each_one_finds() {
+        let ends =
+            ["", "a", "abcdefg", "abcdefgh", "abcdefgh-1", "ABC-defg", "abc-defg-1", "a.b", "a_b", "12-ab", "a-"];
+        let more = ["caf\u{e9}1234", "cafe\u{301}1234", "caf_1234", "\u{e9}", "-", "-abcdefgh", "a:b", "\u{130}x"];
+        let ends = || ends.into_iter().chain(more);
+        let starts = ["", "x-", "session-", "session-2030-01-02T10-00-", "session-2030-01-02T10-00-12-", "\u{e9}-"];
+        let ids: Vec<String> = starts.iter().flat_map(|start| ends().map(move |end| format!("{start}{end}"))).collect();
+        let names: HashSet<String> =
+            ids.iter().flat_map(|id| ["g", "h"].map(|source| format!("{source}:{id}"))).collect();
+        let table = Names::new(&names);
+        let mut found = 0;
+        for id in &ids {
+            let forms = [Named::Whole, Named::Safe, Named::Start, Named::Short].map(|form| form(id.clone()));
+            for named in forms.into_iter().chain([Named::start(id, "-")]) {
+                let is_it = |name: &&String| name.strip_prefix("g:").is_some_and(|id| named.is(id));
+                let mut each: Vec<_> = names.iter().filter(is_it).cloned().collect();
+                each.sort();
+                found += each.len();
+                assert_eq!(named.of("g", &table), each, "{named:?}");
+            }
+        }
+        assert!(found > 1000, "{found}");
     }
 
     #[test]
