@@ -8477,6 +8477,116 @@ mod tests {
         assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
     }
 
+    /// The same with a second copy, when only the list of that one says that its folder is closed now.
+    /// The list keeps its size and its time.
+    #[test]
+    fn a_list_that_changes_the_folder_of_another_copy_hides() {
+        use crate::index::tests::{before, is_waiting};
+        const IDS: [&str; 2] = ["11111111-aaaa-4bbb-8ccc-000000000001", "22222222-aaaa-4bbb-8ccc-000000000002"];
+        const OLD: &str = "an invoice of old";
+        const NEW: &str = "an invoice of the new plan";
+        // Each of the two conversations has a copy in both places.
+        let copy_of = |home: &Path, tool: &str, place: &str, at: usize, said: &[&str]| {
+            let (id, open) = (IDS[at], home.join("open"));
+            let each = |of: &dyn Fn(&str) -> serde_json::Value| said.iter().map(|text| of(text)).collect::<Vec<_>>();
+            let (path, text) = match tool {
+                "cline" => {
+                    let all = each(&|text| json!({"ts": 1, "type": "say", "say": "text", "text": text}));
+                    (format!("tasks/{id}/ui_messages.json"), json!(all))
+                }
+                "continue" => {
+                    let all = each(&|text| json!({"message": {"role": "user", "content": text}}));
+                    (
+                        format!("sessions/{id}.json"),
+                        json!({"sessionId": id, "workspaceDirectory": open, "history": all}),
+                    )
+                }
+                _ => {
+                    let all = each(&|text| json!({"id": text, "type": "user", "content": text}));
+                    let name = format!("tmp/{place}{at}/chats/session-2030-01-02T10-00-{}.json", &id[..8]);
+                    (name, json!({"sessionId": id, "messages": all}))
+                }
+            };
+            (home.join(place).join(path), text.to_string())
+        };
+        let list_of = |home: &Path, tool: &str, place: &str, folders: [&str; 2]| {
+            let of = |at: usize| home.join(folders[at]);
+            let entry = |at: usize| match tool {
+                "cline" => json!({"id": IDS[at], "ts": 1, "task": "cart", "cwdOnTaskInitialization": of(at)}),
+                _ => json!({"sessionId": IDS[at], "title": "cart", "workspaceDirectory": of(at)}),
+            };
+            let all = json!([entry(0), entry(1)]).to_string();
+            let files = match tool {
+                "cline" => vec![("state/taskHistory.json".to_owned(), all)],
+                "continue" => vec![("sessions/sessions.json".to_owned(), all)],
+                _ => {
+                    (0..2).map(|at| (format!("tmp/{place}{at}/.project_root"), of(at).display().to_string())).collect()
+                }
+            };
+            files.into_iter().map(|(path, text)| (home.join(place).join(path), text)).collect::<Vec<_>>()
+        };
+        let put = |(path, text): (PathBuf, String)| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            let time = std::time::UNIX_EPOCH + Duration::from_secs(1_893_578_400);
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        };
+        let wrong: Mutex<Vec<String>> = Mutex::default();
+        let run = |tool: &'static str, word: &'static str| {
+            let moments = (0..2).flat_map(|changed| [0, 1].map(|at| (changed, at)));
+            for ((changed, at), place) in moments.flat_map(|moment| ["a", "b"].map(|place| (moment, place))) {
+                for turn in 0.. {
+                    let home = tempfile::tempdir().unwrap();
+                    let home = &*home.path().canonicalize().unwrap();
+                    ["open", "shut"].iter().for_each(|folder| std::fs::create_dir(home.join(folder)).unwrap());
+                    for place in ["a", "b"] {
+                        list_of(home, tool, place, ["open"; 2]).into_iter().for_each(put);
+                        (0..2).for_each(|at| put(copy_of(home, tool, place, at, &[OLD])));
+                    }
+                    std::fs::write(home.join("list.toml"), "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+                    let path = copy_of(home, tool, place, at, &[]).0;
+                    (0..turn).for_each(|_| before("read", &path, || ()));
+                    let mut folders = ["open"; 2];
+                    folders[changed] = "shut";
+                    let mut all = list_of(home, tool, "b", folders);
+                    all.push(copy_of(home, tool, "a", changed, &[OLD, NEW]));
+                    before("read", &path, move || all.into_iter().for_each(put));
+                    let mut settings = Settings::default();
+                    settings.search.threads = 1;
+                    settings.serve.exclude_file = "~/list.toml".into();
+                    settings.serve.only_under = vec!["~/open".into()];
+                    let roots = vec!["~/a".into(), "~/b".into()];
+                    let source = crate::config::Source { default_roots: false, roots, ..Default::default() };
+                    settings.sources.insert(tool.into(), source);
+                    let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+                    let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+                    let ask = json!({"version": 1, "search": {"queries": [word]}}).to_string();
+                    let found = crate::serve::answer(ask.as_bytes(), &settings, &options, env).search.unwrap();
+                    let answer = serde_json::to_string(&found).unwrap();
+                    let what = format!("{tool}, {word}, conversation {changed}, reading {turn} of {at} in {place}");
+                    if is_waiting(&path) {
+                        // The control: all is as at the start.
+                        let count = if word == "invoice" { found.conversations.len() } else { found.weak.len() };
+                        assert!(turn > 2 && count == 2 && !answer.contains(NEW), "{what}: {answer}");
+                        break;
+                    }
+                    if answer.contains(NEW) {
+                        wrong.lock().unwrap().push(what);
+                    }
+                }
+            }
+        };
+        let tools = ["gemini", "qwen", "cline", "continue"].into_iter();
+        std::thread::scope(|s| {
+            for (tool, word) in tools.flat_map(|tool| ["invoice", "factura"].map(|word| (tool, word))) {
+                let run = &run;
+                s.spawn(move || run(tool, word));
+            }
+        });
+        let wrong = wrong.into_inner().unwrap();
+        assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+    }
+
     /// The looser round can be the first one that checks a conversation. The second pass can then
     /// ask for it with the first matcher, for which nothing is kept.
     #[test]
