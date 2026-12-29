@@ -9,6 +9,7 @@ cargo run --release -p threadgrep-evals                                # tune sp
 cargo run --release -p threadgrep-evals -- --check evals/floor.toml    # compare with the lowest accepted results
 cargo run --release -p threadgrep-evals -- --set scoring.min_share=0.3 # try a setting
 cargo run --release -p threadgrep-evals -- --json                      # also lists every query that did not come first
+cargo run --release -p threadgrep-evals -- --hard --seeds 6            # the harder exam, mean of six seeds
 cargo build --release && cargo run --release -p threadgrep-evals -- --perf
 ```
 
@@ -128,12 +129,35 @@ So the normal results are as reliable as before, and a search for something that
 
 `loose.min_score` decides how many. On the tune split, with the seeds 1 and 2, "nothing" is the share of the questions without an answer that return nothing, among those for which the first search finds nothing either:
 
-| `loose.min_score` | Nothing | Top 1 | Top 3 |
-| --: | --: | --: | --: |
-| 0 | 0.11 | 0.90 | 0.93 |
-| 0.25 (default) | 0.20 | 0.90 | 0.93 |
-| 0.32 | 0.42 | 0.90 | 0.92 |
-| 0.4 | 0.61 | 0.89 | 0.92 |
+| `loose.min_score` | Nothing | Top 1 | Top 3 | Nothing, harder exam | Top 1, harder exam | Top 3, harder exam |
+| --: | --: | --: | --: | --: | --: | --: |
+| 0 | 0.11 | 0.90 | 0.93 | 0.39 | 0.40 | 0.47 |
+| 0.25 (default) | 0.20 | 0.90 | 0.93 | 0.41 | 0.39 | 0.45 |
+| 0.32 | 0.42 | 0.90 | 0.92 | 0.59 | 0.35 | 0.40 |
+| 0.4 | 0.61 | 0.89 | 0.92 | 0.77 | 0.34 | 0.38 |
+
+## The harder exam
+
+The questions above were known when the second search was built. `--hard` asks others, which were written separately: 34 conversations with a question for each class that fits, five more questions for each of the 64 topics, and 80 questions without an answer. No word was added to the word list because of their results. The same author wrote the list and the questions, so expect less from real ones.
+
+Held-out split, 1000 conversations, mean of the seeds 1 to 6. The first column of results is with `loose.below = 0`:
+
+| Class | Questions | Top 1, first search only | Top 1 | Top 3 | Top 10 | What the person remembers |
+| --- | --: | --: | --: | --: | --: | --- |
+| vague2 | 64 | 0.09 | 0.27 | 0.36 | 0.43 | the subject, in other words |
+| cross2 | 96 | 0.00 | 0.19 | 0.25 | 0.27 | the subject, in another language |
+| later | 17 | 0.15 | 0.38 | 0.50 | 0.51 | the story, months later |
+| synonym | 17 | 0.00 | 0.09 | 0.09 | 0.12 | only other words for the same things |
+| cross | 17 | 0.00 | 0.62 | 0.72 | 0.72 | the title, in another language |
+| slips | 17 | 0.81 | 0.97 | 1.00 | 1.00 | the words, with several misspellings |
+| forms | 17 | 0.82 | 1.00 | 1.00 | 1.00 | other forms of the words |
+| tool | 9 | 0.22 | 0.83 | 0.94 | 0.96 | a file name or command of a tool call |
+| agent | 8 | 0.00 | 0.88 | 0.94 | 1.00 | what only a subagent said |
+| folder | 17 | 0.00 | 0.79 | 0.91 | 0.95 | the name of the project folder |
+| rare | 17 | 0.58 | 0.91 | 0.97 | 1.00 | one rare word between common ones |
+| **all** | 296 | 0.16 | 0.44 | 0.51 | 0.54 | |
+
+There are two kinds of questions without an answer, 20 of each in a split. When no conversation has the subject (`far`), 0.05 return a normal result and 0.41 only weak ones. When the question is close to a real subject (`near`), 0.31 return a normal result and 0.53 only weak ones. The second search does not change the normal ones.
 
 ## Time and memory
 
@@ -166,8 +190,8 @@ time threadgrep --set loose.below=0 "words that you remember"
 
 ## Where it is weak
 
-- **`vague` (0.04):** We looked at 20 misses of the tune split. In 8 the question shares no word with the conversation, also not through the word list. In 5 it shares one common word, and more than 100 other messages have that word too. In 7 the right conversation is on place 2 to 23, behind others that share a word by accident. A longer word list helps only the second group, and little. The last group needs somebody who reads the results, which an agent does. The first needs a search by meaning, or a wording with a word that was really written.
-- **`cross` (0.54):** The word list has common words, in English and Spanish only, and none that means the same only in some cases. A question about cooking or a rare trade finds little.
+- **`vague` (0.04) and `vague2` (0.27):** We looked at 20 misses of `vague` in the tune split. In 8 the question shares no word with the conversation, also not through the word list. In 5 it shares one common word, and more than 100 other messages have that word too. In 7 the right conversation is on place 2 to 23, behind others that share a word by accident. A longer word list helps only the second group, and little. The last group needs somebody who reads the results, which an agent does. The first needs a search by meaning, or a wording with a word that was really written.
+- **`cross` (0.54), `cross2` (0.19) and `synonym` (0.09):** The word list has common words, in English and Spanish only, and none that means the same only in some cases. A question about cooking or a rare trade finds little.
 - **`typo` (0.80):** A word with fewer than four letters is never corrected, and with three wrong letters no word is.
 - **`none_mixed` (up to 0.60 false hits):** Queries that combine words from two unrelated topics still pass `min_share` on one topic more than half the time.
 
