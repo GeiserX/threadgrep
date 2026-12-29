@@ -59,6 +59,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Known limits
 
 - With `--no-archive`, `--no-subagents`, `--no-hidden` or `--only-under`, a conversation can be missing from one answer when T3 Code changes its records during the search. The answer does not always say so. Asking again helps. See [docs/security.md](docs/security.md#what-the-list-cannot-do).
+- With an exclusion list, `--strict`, `--only-login`, `--hide-parents` or `--no-subagents`, a conversation can be missing from one answer, without a warning, when T3 Code gives its thread a new session during the search. The next search checks it again.
 
 ## [0.2.0] - 2026-12-28
 
