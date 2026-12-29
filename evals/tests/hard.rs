@@ -1,7 +1,9 @@
 //! The questions of the harder exam must be what their classes say.
 
 use std::collections::{BTreeMap, HashSet};
+use threadgrep::config::Settings;
 use threadgrep_evals::topics::{HARD_CLASSES, Split, load_hard};
+use threadgrep_evals::{corpus, hard};
 
 fn has_all(text: &str, query: &str) -> bool {
     let text = text.to_lowercase();
@@ -68,4 +70,14 @@ fn the_further_questions_are_distinct_and_not_literal() {
             assert!(seen.insert(query) && !has_all(&said, query), "{}: {query}", topic.id);
         }
     }
+}
+
+#[test]
+fn a_corpus_has_all_its_conversations_or_the_run_ends() {
+    let hard = load_hard().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let corpus = corpus::write(home.path(), &hard.topics, &hard.scenarios, 400, 1).unwrap();
+    assert_eq!(corpus.scenario_targets.len(), hard.talks.len());
+    let small = hard::run(&hard, &Settings::default(), Split::Tune, 60, 1).unwrap_err();
+    assert!(small.contains("60 is too small"), "{small}");
 }
