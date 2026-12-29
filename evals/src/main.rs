@@ -78,7 +78,7 @@ fn run(cli: &Cli) -> Result<bool, String> {
     let settings = config::merge(&env, config::default_path(&env), None, &flags, false)?.settings;
     if cli.hard {
         let hard = topics::load_hard()?;
-        let seeds: Vec<u64> = cli.seeds.map_or_else(|| vec![seed], |n| (1..=n.max(1)).collect());
+        let seeds: Vec<u64> = cli.seeds.map_or_else(|| vec![seed], |n| (1..=n).collect());
         let mut all = Vec::new();
         // Two at a time: a search uses several threads by itself.
         for pair in seeds.chunks(2) {

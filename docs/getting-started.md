@@ -28,7 +28,7 @@ makepkg -si
 Download the archive and `checksums.txt` from the same release into an empty folder. Open a terminal there. Set `archive` to your file name. This example is for Apple silicon.
 
 ```sh
-archive=threadgrep-v0.2.0-aarch64-apple-darwin.tar.gz
+archive=threadgrep-v0.3.0-aarch64-apple-darwin.tar.gz
 awk -v file="$archive" '$2 == file' checksums.txt | shasum -a 256 -c -
 ```
 

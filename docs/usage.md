@@ -9,6 +9,7 @@ threadgrep "invoice export wrong total"           # find a conversation
 threadgrep "invoice total" "csv export rounding"  # the same topic in two wordings
 threadgrep show 'claude:s1@12'                    # use the ref from a hit
 threadgrep sources                                # what can be searched here
+threadgrep recent --days 7                        # the newest conversations, without a wording
 ```
 
 To search one project and tool on a single day, use the same UTC date twice. A date includes the whole day. With a time, `--until` stops just before that time.
@@ -24,11 +25,11 @@ threadgrep --folder shop --source claude --since 2030-01-02 --until 2030-01-02 "
 
 ## Options
 
-Use these options to control the search and its output.
+Use these options to control the search and its output. Profiles, saved searches and templates have [their own section](configuration.md#profiles) in the configuration.
 
 | Option | Effect |
 | --- | --- |
-| `--days 14`, `--since 2030-01-01`, `--until 2030-01-31` | Only messages from that time. Dates are UTC |
+| `--days 14`, `--since 2030-01-01`, `--until 2030-01-31` | Only messages from that time. Dates are UTC. `--since` and `--until` also take words such as `yesterday`, `7d` or `"3 days ago"` |
 | `--source claude` | Only this tool. Can be repeated |
 | `--folder ~/projects/shop` | Only conversations in this folder. A bare name such as `shop` matches a folder with that name |
 | `--exclude-folder scratch` | Skip a folder. See [persistent filters](configuration.md#leave-conversations-out-of-searches) |
@@ -39,6 +40,12 @@ Use these options to control the search and its output.
 | `--include-hidden` | Also search injected instructions, thinking and tool text |
 | `--local`, `--host desktop` | Only this computer, or only that one |
 | `--all-hosts` | All computers, although the config has `local = true` |
+| `--limit 20` | How many conversations to print |
+| `--sort date` | The newest first. `oldest` turns it around. The normal order is by score |
+| `--group folder` | Put the results of one folder together. Also `host` and `source` |
+| `--profile fast` | Use [a set of settings](configuration.md#profiles) with a name: `fast`, `balanced`, `thorough` or your own |
+| `--saved NAME` | Run [a saved search](configuration.md#saved-searches) from the config |
+| `--format compact` | Print one line for each conversation |
 | `--json` | Print JSON. [The format](json.md) is stable |
 
 A wording that is the name of a command needs the long form: `threadgrep search config`.
@@ -46,6 +53,30 @@ A wording that is the name of a command needs the long form: `threadgrep search 
 `threadgrep search --help` lists all options. The exit code is 0 for hits, 1 for no hits, 2 for a wrong command or config, and 3 when nothing could be searched.
 
 On a narrow terminal, shorten titles and excerpts with `--set output.title_chars=24 --set output.snippet_chars=40`. Commands and paths can still wrap. Use `--color never` to turn off colour. In auto mode, `NO_COLOR=1` also works.
+
+## Recent conversations
+
+`threadgrep recent` lists the newest conversations on this computer. It needs no wording. It takes the options for the time, the source, the folder, archived conversations and subagents from the table above, and also `--include-current`, `--limit` and `--group`.
+
+```sh
+threadgrep recent
+threadgrep recent --folder shop --since yesterday
+```
+
+## Continue a conversation
+
+`threadgrep resume` starts the tool that has the conversation, in its folder. Give the reference from a result, the id alone, or the beginning of an id when only one conversation has it. `show` takes the same short forms. With `--host` and another computer, both need the whole reference, such as `claude:5f0c2f8e-0000-4000-8000-000000000001`.
+
+```sh
+threadgrep resume claude:5f0c2f8e-0000-4000-8000-000000000001
+threadgrep resume --print 5f0c2f8e    # only print the command
+```
+
+- With `--host` and another computer, it prints the command and does not run it. Run it on that computer.
+- It does not start a conversation from a compressed file, except from a `.zst` file of Codex. With `--print`, it names the file that you must unpack first.
+- [Some tools](#supported-tools) have no command for this.
+
+To search for the word `recent` or `resume` itself, write `threadgrep search recent`.
 
 ## Supported tools
 

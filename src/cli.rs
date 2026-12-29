@@ -53,7 +53,7 @@ struct Global {
     /// Change any setting for this run, for example --set scoring.typos=false
     #[arg(long = "set", global = true, value_name = "KEY=VALUE")]
     set: Vec<String>,
-    /// Print JSON for search, show or sources
+    /// Print JSON for search, recent, show or sources
     #[arg(long, global = true, conflicts_with = "format")]
     json: bool,
     /// Output format (text, json, or compact)
@@ -160,10 +160,10 @@ struct SearchArgs {
     /// Only messages of the last N days
     #[arg(long, value_name = "N", conflicts_with = "since")]
     days: Option<u32>,
-    /// Only messages from this UTC date or time on, for example 2030-01-31
+    /// Only messages from this UTC date or time on: 2030-01-31, yesterday, 7d or "3 days ago"
     #[arg(long, value_name = "DATE", value_parser = valid_date)]
     since: Option<String>,
-    /// Include this UTC date. With a time, stop just before it
+    /// Include this UTC date, also yesterday or 7d. With a time, stop just before it
     #[arg(long, value_name = "DATE", value_parser = valid_date)]
     until: Option<String>,
     /// Order results by relevance score, date (newest first), or oldest
@@ -206,10 +206,10 @@ struct RecentArgs {
     /// Only conversations with messages in the last N days
     #[arg(long, value_name = "N", conflicts_with = "since")]
     days: Option<u32>,
-    /// Only messages from this UTC date or time on, for example 2030-01-31
+    /// Only messages from this UTC date or time on: 2030-01-31, yesterday, 7d or "3 days ago"
     #[arg(long, value_name = "DATE", value_parser = valid_date)]
     since: Option<String>,
-    /// Include this UTC date. With a time, stop just before it
+    /// Include this UTC date, also yesterday or 7d. With a time, stop just before it
     #[arg(long, value_name = "DATE", value_parser = valid_date)]
     until: Option<String>,
     /// Use a name from `threadgrep sources`, such as claude. Can be repeated

@@ -5,7 +5,9 @@
 A normal ssh key gives its owner a shell. If you want a key that can search and do nothing else, make `threadgrep serve` the forced command of that key.
 
 > [!WARNING]
-> Do not use `serve` of version 0.1.0 with an exclusion list as a protection. It does not check the files beside a transcript, or older copies in another database or archive. Update to 0.2.0 on the computer that runs `serve`.
+> Do not use `serve` of version 0.1.0 with an exclusion list as a protection. It does not check the files beside a transcript, or older copies in another database or archive. Update to the newest version on the computer that runs `serve`.
+>
+> Version 0.2.0 can return a conversation that the rules should hide. [The changelog](../CHANGELOG.md) lists the cases that version 0.3.0 closes. Update every computer that answers with `serve`. Some limits stay open in 0.3.0: see [below](#what-the-list-cannot-do).
 
 ## Set up a key that can only search
 
@@ -170,7 +172,7 @@ claude:5f0c2f8e-0000-4000-8000-000000000001  me@example.com
 
 Name the file with `--login-of` or with `login_of`. In the config it can also be a command that prints such lines, as in `login_of = ["/usr/local/bin/logins", "--all"]`. The command runs for each request, without a shell and without the environment of the caller, and has 10 seconds to print them and to end. The list must be a normal file, or the output of the command, of at most 64 MB. If the file or the command fails, every request is refused.
 
-- A line about a conversation counts more than a line about a folder.
+- A line about a conversation counts more than a line about a folder. Write the id with the same capitals as `threadgrep` shows it. With other capitals, the line does not count, and a line about the folder decides.
 - When several logins are known for a conversation, all of them must be allowed.
 - A subagent without a login of its own has that of the conversation that started it.
 - The subagents, forks and copies of a conversation that is not allowed are hidden too. A conversation that started a subagent on another login stays visible, with the answer of that subagent in it, unless you add [`--hide-parents`](#what-belongs-together).
@@ -395,6 +397,8 @@ To turn the cache off in 0.2.0, remove `cache` from `[serve]`, also in a file th
 - `serve` makes the folder and the file so that only your account can open them. If another account owns them or can read them, or if the file is damaged, the cache is not used. For a folder that you make yourself, run `chmod 700` on it.
 - The cache is not used with `totals = true`, because the totals need every message.
 
+Rules cost time. They are checked on every copy of a conversation, and once more just before the answer. In tests with invented data, a search in version 0.3.0 did about a fifth to a half more work with an exclusion list than in 0.2.0. With `--only-under` or `--no-subagents`, it took up to about twice the time. Without rules, the time is about the same.
+
 [The search index](search-index.md) helps with the rest, also with `totals = true`. Set `index` in the `[serve]` section to a folder. It remembers which lines of a transcript a search needs, but not what is in them. The last check before a conversation is returned never uses it.
 
 ## How the folder rule decides
@@ -414,6 +418,7 @@ A conversation records the folders that it ran in. threadgrep follows symlinks a
 - The rule is about where a conversation ran. An agent that worked in an allowed folder can have read files elsewhere, and the conversation then contains their text.
 - The caller can see everything that the rules allow, passwords in those conversations included.
 - A caller can keep the computer busy for `max_seconds` per request, and can send many requests.
+- With an exclusion list, `serve` also looks for hidden text in the long rows of a database, such as the output of tools. One such row needs about three times its size in memory, and `serve` can hold several of them at once. In a test with 40 rows of 64 MiB, one request needed about 520 MB. The size of a row has no limit. Each request is its own process, so several requests at the same time add up.
 - While threadgrep reads a database, the tool that writes to it cannot empty its write-ahead log, so that file can grow. A request to `serve` stops after about `max_seconds`, so a higher value makes this time longer. A long search on your own computer does the same. `timeout_seconds` in `[search]` limits that one, and it has no limit by default.
 - A copy of a conversation in a folder that the config leaves out is not known, so it hides nothing. That is a source with `enabled = false`, or a folder that is in neither `roots` nor `[[archives]]`.
 - The files that hold the conversations belong to the user who runs `serve`. Whoever can change those files can also change the folders that they record.

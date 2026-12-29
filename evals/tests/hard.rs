@@ -30,6 +30,10 @@ fn both_splits_have_the_same_classes() {
     for ((class, tune), n) in &kinds {
         assert!(*n >= 7 && kinds.get(&(class.clone(), !tune)).is_some_and(|m| m.abs_diff(*n) <= 2), "{class}: {n}");
     }
+    // The questions of the classes with a 2 are in `again`, and another test counts them.
+    for class in HARD_CLASSES.into_iter().filter(|c| !c.ends_with('2')) {
+        assert!(kinds.contains_key(&(class.to_owned(), true)), "{class}: no conversation asks it");
+    }
     for all in [&hard.far, &hard.near] {
         assert_eq!(all.iter().filter(|q| q.split == Split::Tune).count() * 2, all.len());
         assert!(all.len() >= 40);
@@ -48,7 +52,9 @@ fn no_question_is_easier_than_its_class() {
             }
         }
         let agent = t.subagent.as_ref().zip(t.ask.get("agent"));
-        if agent.is_some_and(|(sub, q)| !has_all(&sub.messages.join("\n"), q) && q.split(' ').count() < 3) {
+        // At most a third of the words may have another form there, such as "fallback" for "falls back".
+        let missing = |said: &str, q: &str| q.split(' ').filter(|w| !has_all(said, w)).count();
+        if agent.is_some_and(|(sub, q)| missing(&sub.messages.join("\n"), q) * 3 > q.split(' ').count()) {
             wrong.push(format!("agent/{}: the subagent did not say it", t.id));
         }
         for q in hard.far.iter().chain(&hard.near).filter(|q| has_all(&said, &q.text)) {
