@@ -33,6 +33,8 @@ A caller of `serve` cannot switch the index on or off.
 
 Most of a transcript is text of tools, which a search leaves out. For every transcript of Claude Code and Codex, the index remembers which lines hold something else: where each line begins, how long it is, and its number. The next search reads those lines from the transcript itself and works on them as it always does. So word forms, misspellings, accents and parts of words need no special care.
 
+The index of your own searches also remembers the lines in which a tool is called, because [the second, looser search](configuration.md#the-second-looser-search) looks at them. It leaves them out when this search is off (`loose.below = 0`) or does not look at tools (`loose.tools = "none"`).
+
 The index holds no text, title, folder, file name, query or rule, and nothing about what a rule hides. In the place of the path it has a number made from it. Who has the index can learn how many transcripts there are, how large they are, when they changed, and where in them the messages are. Someone who guesses the path of a transcript can check whether it is in the index.
 
 A transcript that was deleted, or whose source you switched off, leaves the index with the next search, also when that search has `--days` or another filter. That does not happen when the search runs out of time. A filter alone removes nothing from the index. A transcript that changed and cannot be remembered any more leaves it too, but only when a search reads it. A search with a filter may not read it.
@@ -69,6 +71,7 @@ An entry counts only while the file is the same: its device, inode, size, and th
 - a compressed or packed transcript, and one with a damaged or unfinished line;
 - a transcript with a line longer than `limits.line_mb`;
 - a search with `--include-hidden`, and `threadgrep show`;
+- every search of your own with `loose.tools = "all"`, which also looks at what tools gave back;
 - databases, such as those of T3 Code and OpenCode, and transcripts with a database beside them that knows more about them, as Goose and OpenCode have;
 - everything, when the index is damaged, or was made by another version, on another computer or for another home folder.
 

@@ -93,14 +93,18 @@ raise SystemExit(run.returncode)
 | `conversations` | The best conversations, best first. When `serve` checks [what belongs together](security.md#what-the-caller-learns), it chooses them from a limited number of candidates. A conversation that would rank just inside the limit can then be missing |
 | `ref` | The name for `threadgrep show`: `source:id`, or `source:id@message` for a hit. When several conversations have one id, `~` and eight characters follow the id |
 | `folder` | The first folder that the conversation ran in |
-| `score` | Higher is better. Compare scores only within one search |
+| `score` | Higher is better. Compare scores only within one search, and not between normal and weak results. When two computers give the same score, the result of this computer comes first |
+| `weak` | `true` when only the [second, looser search](configuration.md#the-second-looser-search) found it. It can have another subject. Weak results come after all others. Otherwise the field is absent |
 | `link` | Opens the conversation in its tool |
 | `resume` | A command that continues the conversation. `argv` is a list of words, `folder` is where to run it, and `env`, when present, holds variables to set. Quote the words before you give them to a shell |
 | `unpack` | Present when `resume` works only after somebody unpacks the transcript. It is the path of the compressed file on the computer that has it. When that computer has [restrictions](security.md#restrictions), it is only the ending of the file, `.zst` or `.gz` |
 | `mark` | A checksum of the first message and its time. It helps distinguish conversations with the same reference |
+| `parent_mark` | The same with the conversation that started it. Only for a subagent whose name is not unique. Compare it instead of `mark` when both results have it. `serve` leaves it out when a rule can hide the conversation and still show the subagent. Older versions do not send it. When one of the two results does not have it, `mark` alone cannot prove that they are the same, so threadgrep shows them as one only when all of their hits are the same |
 | `also` | Other records of the same conversation |
-| `role` | `user`, `assistant`, `system` or `tool`. The last two appear only with `--include-hidden` |
-| `more` | Matching messages that are not in `hits`. The words of the title count for every message, so a message can match without holding every word |
+| `role` | `user`, `assistant`, `system` or `tool`. The last two need `--include-hidden`, except that a weak result can have a `tool` hit. `show` then needs `--include-hidden` to show that message |
+| `text` | The part of the message around the words. It is empty when no searched word is in the message, for example when only the title or the folder has it |
+| `subagent` of a hit | `true` when a subagent of the conversation said it. `ref` then names the subagent. Otherwise the field is absent |
+| `more` | Messages that are not in `hits` and have at least one of the words themselves |
 | `hosts` | Every computer that was asked |
 | `ok` | `false` when that computer was not searched. `reason` and `code` say why, and `warnings` may say more |
 | `incomplete` | `true` when a time limit ended the search early. A computer with an exclusion list, `--strict`, `--only-login` or `--hide-parents` answers with an error instead. For such a computer, `true` means that a database could not be read in time, or that another file took its place during the request. `warnings` says then that some data could not be read. A file that is no database, or is damaged from the start, can be only in `warnings`. With other restrictions, only `warnings` says that a database could not be read |
@@ -108,6 +112,7 @@ raise SystemExit(run.returncode)
 | `excluded` | Conversations that an exclusion list of that computer hides, wholly or in part, for something that a search could show. The two numbers above are then 0 |
 | `totals_withheld` | `true` when that computer does not tell how much it searched. All numbers are then 0, `sources` is empty, and there is no warning about damage in a single conversation. Otherwise the field is absent |
 | `warnings` | What could not be read there: `source`, `message`, `count` and, when it may be shown, one `example` path |
+| `weak` in `coverage` | `incomplete` and `warnings` of only the second search, when it did not finish or could not read something. Weak results can then be missing, and the others are all there. Otherwise the field is absent |
 
 For each successful host, check `coverage.incomplete` and `coverage.warnings`. With `coverage.totals_withheld: true`, the computer does not say what it left out. For a failed host, check `reason` and any `warnings` on the host itself.
 
@@ -161,11 +166,13 @@ Beside `search` or `show`, a request can have `rules`: the text of an [exclusion
 
 The client omits `scoring.context_weight` at its default of 0.5 so older hosts can still answer. They score each message on its own.
 
+Weak results are in `search.weak` and not in `search.conversations`. They have the same form, without a `weak` field of their own, because their place is the mark. A client that does not know the list shows the normal results only. threadgrep itself puts both lists together and sets `weak` in its own `--json` output. When `loose.below` is 0 on the asking computer, it drops the weak results of others.
+
 A request with a field that the serving side does not know is refused. An old version can thus not ignore a filter that a new one relies on.
 
 The answer has `version`, `tool` and one of these three:
 
-- `search`: an object with `conversations` and `searched`. They are the `conversations` and the `coverage` from above, without `host`.
+- `search`: an object with `conversations`, `searched` and, if there are any, `weak`. The first two are the `conversations` and the `coverage` from above, without `host`.
 - `show`: the object from above, without `version` and `host`.
 - `error`: an object with `code`, `message` and, if there are any, `warnings`.
 

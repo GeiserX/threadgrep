@@ -27,6 +27,7 @@ NOT SEARCHED: workshop: ssh: connect to host workshop port 22: Operation timed o
 
 - Reads T3 Code, Claude Code, Codex and [other tools](docs/usage.md#supported-tools), and [tools that you describe in the config](docs/custom-sources.md).
 - Takes several wordings of one topic in one call. The best wording counts for each message.
+- Looks again with looser rules when it finds little: other words for the same thing in English and Spanish, file names in tool calls, the project folder and subagents. Such results are marked as weak matches.
 - Ranks your own messages, exact phrases and rare words higher. They do not always come first.
 - Copes with accents, one misspelled letter and common words in six languages.
 - Shows a conversation once when two tools recorded it, and prints the command that continues it where the tool has one.
@@ -52,7 +53,7 @@ Replace the phrases with words you remember. Copy the `read:` command under a re
 
 - threadgrep is new, and options can still change between versions. Windows is not supported.
 - The adapters for T3 Code, Claude Code and Codex were compared with real histories. The others were written from the published source code of each tool and [tested only on synthetic files](docs/usage.md#supported-tools).
-- The search compares words and does not understand meaning. A description in other words, or in another language, almost always finds nothing. [The measured numbers](docs/evals.md) show how often.
+- The search compares words and does not understand meaning. A description in other words, or in another language, gives weak matches at best. [The measured numbers](docs/evals.md) show how often.
 - Without [the index](docs/search-index.md), which is off by default, a search reads the stores again each time. A date filter can skip older files. [Limits](docs/usage.md#limits) has the details and the other limits.
 
 ## Documentation
