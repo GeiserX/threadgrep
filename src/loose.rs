@@ -627,13 +627,16 @@ impl Matcher {
                         Kind::Part => n > 0 && more < 8 * n,
                         _ => false,
                     };
-                    if more == 0 || is_doubt {
+                    if is_doubt || own.iter().all(|n| *n == 0) {
                         continue;
                     }
                     n += more;
+                    // Also for a kind that was not there: a text can change after it was counted.
                     let rare = rarity(n.max(if kind >= Kind::Synonym { idea } else { 0 }));
                     by_kind[kind as usize] = common * factor(kind) * rare;
-                    whole.get_or_insert(rare);
+                    if more > 0 {
+                        whole.get_or_insert(rare);
+                    }
                 }
                 let whole = common * whole.unwrap_or(UNKNOWN * rarity(0));
                 Worth { by_kind, whole, is_rare: !term.is_common && whole >= RARE * rarity(0) && n > 0 }
@@ -1043,6 +1046,22 @@ mod tests {
         let worth = m.weigh(100, &counts);
         let (slip, other) = (worth[0].by_kind[Kind::LongSlip as usize], worth[1].by_kind[Kind::Synonym as usize]);
         assert!(slip > 0.0 && other > 0.0 && slip > 1.5 * other, "{slip} {other}");
+    }
+
+    /// A text can change between the count and the last reading of it.
+    #[test]
+    fn a_kind_that_was_not_counted_has_a_weight_too() {
+        let own = Loose::default();
+        let m = Matcher::new(&["invoice".into()], &Language::default(), &Scoring::default(), &own);
+        let mut counts: Counts = vec![Default::default(); m.len()];
+        let none = m.weigh(100, &counts);
+        assert_eq!(none[0].by_kind, [0.0; KINDS], "a word that nobody wrote");
+        m.count(&m.look(&Low::new("la factura de mayo", true), &|| false), &mut counts);
+        let worth = m.weigh(100, &counts);
+        let of = |kind: Kind| worth[0].by_kind[kind as usize];
+        assert!(of(Kind::Word) >= of(Kind::Synonym) && of(Kind::Synonym) > 0.0, "{worth:?}");
+        assert_eq!(worth[0].whole * SYNONYM, of(Kind::Synonym), "the whole word counts by what was there");
+        assert_eq!(of(Kind::Slip), 0.0, "nobody misspells a word that others know");
     }
 
     /// The whole name around a part is looked up once, not once for each of its parts.
