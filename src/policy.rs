@@ -140,6 +140,22 @@ impl Policy {
         asked && !self.no_hidden
     }
 
+    /// True when the copies of a conversation can differ in what a rule asks for.
+    pub fn judges_copies(&self) -> bool {
+        !self.under.is_empty() || self.no_subagents
+    }
+
+    /// True when this copy would be hidden if it was the only one. That it is archived does
+    /// not count.
+    pub fn bars(&self, copy: &Conversation, link: Option<&Link>) -> bool {
+        self.check_folders(copy).is_err() || self.is_doubtful(copy, link)
+    }
+
+    /// The same without its folders.
+    pub fn is_doubtful(&self, copy: &Conversation, link: Option<&Link>) -> bool {
+        self.judges_copies() && copy.is_unsure || !self.admits(copy, link)
+    }
+
     /// Every folder that the conversation recorded must be allowed.
     pub fn check(&self, conversation: &Conversation) -> Result<(), Refusal> {
         if self.no_archive && conversation.archived {

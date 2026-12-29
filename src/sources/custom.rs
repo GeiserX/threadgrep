@@ -1,7 +1,7 @@
 //! A source that exists only in the config: JSON lines with field paths, or a
 //! SQLite database with one read-only query.
 
-use super::{Adapter, Ask, Unit, copies, is_compressed, plain, records_of_many, stem};
+use super::{Adapter, Ask, Named, Unit, copies, is_compressed, plain, records_of_many, stem};
 use crate::config::{Custom, Kind};
 use crate::context::{Ctx, Env};
 use crate::db;
@@ -163,7 +163,7 @@ impl CustomSource {
         let newer = self.in_newer_copies(unit, ctx);
         for mut c in all.list {
             c.gone = newer.contains(&c.id);
-            if !c.gone || !ctx.may_skip_copies() {
+            if !c.gone || !ctx.may_leave_out() {
                 sink(c);
             }
         }
@@ -325,6 +325,11 @@ impl Adapter for CustomSource {
     /// With an id in each record, one file can hold several conversations.
     fn is_one_state(&self, _unit: &Unit) -> bool {
         self.config.fields.id.is_none()
+    }
+
+    /// Without an id in the records, the path is the id.
+    fn named(&self, unit: &Unit) -> Option<Named> {
+        self.is_one_state(unit).then(|| Named::Whole(own_name(unit))).filter(|_| self.config.kind == Kind::Jsonl)
     }
 
     fn archive_files(&self) -> Option<Vec<String>> {

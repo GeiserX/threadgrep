@@ -116,7 +116,7 @@ impl Zed {
     fn read_ids(&self, unit: &Unit, ids: &[&str], ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let path = Some(unit.path.as_path());
         let homes = unit.homes(unit.path.parent().and_then(Path::parent));
-        let sidebars: Vec<_> = homes.iter().map(|data| sidebar(data, ctx.is_ruled || ask.whole, ctx)).collect();
+        let sidebars: Vec<_> = homes.iter().map(|data| sidebar(data, ctx.doubts_all() || ask.whole, ctx)).collect();
         let result = db::listen_and_read_many(ID, &unit.path, &OWNERS, ids, ctx, |db, part| {
             let mut all: Vec<Conversation> = Vec::new();
             let mut trouble = Trouble::default();
@@ -312,7 +312,7 @@ fn rows(
         c.parent = db::origin(row, 3, &c.key(), ctx).filter(|p| !p.is_empty());
         // One that cannot be read still belongs to the thread that started it.
         let skip = |mut c: Conversation, sink: &mut dyn FnMut(Conversation)| {
-            if ctx.is_ruled {
+            if !ctx.may_leave_out() {
                 c.gone = true;
                 c.parent = c.parent.map(|p| format!("{ID}:{p}"));
                 sink(c);

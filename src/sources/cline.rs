@@ -25,7 +25,7 @@
 //! `packages/types/src/history.ts`, `packages/types/src/message.ts`,
 //! `packages/vscode-shim/src/utils/paths.ts`.
 
-use super::{Adapter, Ask, Listing, Place, Unit, copies, existing, plain};
+use super::{Adapter, Ask, Listing, Named, Place, Unit, copies, existing, plain};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::facts::{Stamp, stamp};
@@ -381,15 +381,31 @@ impl Adapter for Cline {
         }
     }
 
+    fn named(&self, unit: &Unit) -> Option<Named> {
+        let folder = folder_name(&unit.path)?;
+        Some(Named::Whole(session_stem(&unit.path).map_or_else(|| folder.to_owned(), |stem| session_id(folder, stem))))
+    }
+
+    fn in_folder(&self, folder: &str) -> Vec<Named> {
+        vec![Named::Whole(folder.to_owned()), Named::start(folder, "__")]
+    }
+
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
-        if session_stem(&unit.path).is_some() && existing(plain(&unit.path)) != unit.path {
-            ctx.leave_out("it is in the folder of a session, which is checked with its plain file");
+        let stem = session_stem(&unit.path);
+        let is_second = existing(plain(&unit.path)) != unit.path;
+        if is_second && !ctx.gives_copies {
+            ctx.leave_out("it is in the folder of a conversation, which is checked with its plain file");
             return;
         }
-        let c = match session_stem(&unit.path) {
-            Some(stem) => session(unit, stem, ask, ctx),
-            None => task(unit, ask, ctx),
+        // What is wrong with a second copy says nothing about other conversations.
+        let part = (is_second && !ctx.checks()).then(|| ctx.quiet(None));
+        let own = part.as_ref().unwrap_or(ctx);
+        let mut c = match stem {
+            Some(stem) => session(unit, stem, ask, own),
+            None => task(unit, ask, own, is_second),
         };
+        part.iter().for_each(|part| ctx.absorb_fd_flags(part));
+        c.iter_mut().for_each(|c| c.gone |= is_second);
         c.into_iter().for_each(sink);
     }
 }
@@ -408,6 +424,11 @@ fn data_folder(env: &Env) -> PathBuf {
 fn session_stem(path: &Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?;
     name.strip_suffix(".zst").or_else(|| name.strip_suffix(".gz")).unwrap_or(name).strip_suffix(SESSION)
+}
+
+/// The id by the names of the folder and the file. A subagent is in the folder of its session.
+fn session_id(folder: &str, stem: &str) -> String {
+    if stem == folder { stem.to_owned() } else { format!("{folder}__{stem}") }
 }
 
 fn folder_name(path: &Path) -> Option<&str> {
@@ -439,17 +460,17 @@ fn before(unit: &Unit, id: &str, ctx: &Ctx) -> Option<PathBuf> {
     homes.into_iter().map(|h| h.join("tasks").join(id)).find(|f| f.is_dir())
 }
 
-fn task(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
+fn task(unit: &Unit, ask: &Ask, ctx: &Ctx, is_second: bool) -> Option<Conversation> {
     let folder = unit.path.parent()?;
     let id = folder.file_name()?.to_str()?;
     // A task has several files. The first of them stands for all.
     let first = [UI, OLD, API].into_iter().map(|n| existing(folder.join(n))).find(|p| p.is_file())?;
-    if unit.path.file_name() != first.file_name() {
+    if !is_second && unit.path.file_name() != first.file_name() {
         ctx.leave_out("it is in the folder of a task, which is checked with its first file");
         return None;
     }
     let is_older = continued(unit, id, ctx);
-    if is_older && ctx.may_skip_copies() {
+    if is_older && ctx.may_leave_out() {
         return None;
     }
     let mut c = Conversation::new(ID, id);
@@ -460,7 +481,15 @@ fn task(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     if c.subagent && !ask.subagents {
         return None;
     }
-    c.messages = task_messages(folder, ask, ctx);
+    c.messages = if is_second {
+        // Only what this file says itself tells whether it can be read.
+        let mut talk = Talk { ask, messages: Vec::new() };
+        let text = load_own(ID, &unit.path, ctx).unwrap_or_default();
+        talk.read(&array(&text, &unit.path, ctx).unwrap_or_default(), 0, true, &unit.path, ctx);
+        talk.messages
+    } else {
+        task_messages(folder, ask, ctx)
+    };
     c.title = given(about.title, &c.messages);
     Some(c)
 }
@@ -509,7 +538,7 @@ fn abouts(folder: &Path, id: &str, ctx: &Ctx) -> Vec<About> {
         });
         let Some((known, whole)) = known.as_deref() else { continue };
         // With a rule, what cannot be read can be about any conversation.
-        if !whole && (ctx.is_ruled || !known.contains_key(id)) {
+        if !whole && (ctx.doubts_all() || !known.contains_key(id)) {
             ctx.warn(ID, "taskHistory.json is damaged, so the folders of tasks may be missing", Some(&list));
         }
         found.extend(known.get(id).map(|all| all.hear(ctx)).unwrap_or_default());
@@ -576,7 +605,7 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
     let folder = unit.path.parent()?;
     let root = folder.file_name()?.to_str()?;
     let text = load_own(ID, &unit.path, ctx);
-    let mut c = Conversation::new(ID, if stem == root { stem.to_owned() } else { format!("{root}__{stem}") });
+    let mut c = Conversation::new(ID, session_id(root, stem));
     c.subagent = stem != root;
     let mut records = None;
     if let Some(text) = &text {

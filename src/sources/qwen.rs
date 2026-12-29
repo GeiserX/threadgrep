@@ -15,7 +15,7 @@
 //! Until December 2025 it wrote the files of Gemini CLI, below `tmp/`.
 
 use super::gemini::{self, Family, Said};
-use super::{Adapter, Ask, Unit, copies, folder_in, is_member, names_in, plain, records, settings, stem};
+use super::{Adapter, Ask, Named, Unit, copies, folder_in, is_member, names_in, plain, records, settings, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::json::{self, Raw};
@@ -208,6 +208,10 @@ impl Adapter for Qwen {
         if gemini::is_json(&unit.path) { gemini::may_hold(unit, id) } else { stem(&unit.path) == id }
     }
 
+    fn named(&self, unit: &Unit) -> Option<Named> {
+        if gemini::is_json(&unit.path) { gemini::named(unit) } else { Some(Named::Whole(stem(&unit.path))) }
+    }
+
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         if gemini::is_json(&unit.path) {
             let family = Family { id: ID, homes: self.default_roots(&ctx.env), folders: working_folders, recorded };
@@ -262,7 +266,7 @@ impl Adapter for Qwen {
             let session = folder.and_then(std::path::Path::file_name).unwrap_or_default();
             let session = format!("{ID}:{}", session.to_string_lossy());
             if ctx.lost().unit {
-                ctx.lose(session.clone());
+                ctx.lose_family(session.clone());
             }
             c.parent = c.parent.or(Some(session));
         }

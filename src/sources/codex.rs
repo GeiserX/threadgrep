@@ -149,10 +149,16 @@ fn id_of(unit: &Unit) -> String {
     uuid.filter(|u| u.bytes().filter(|b| *b == b'-').count() == 4).map(str::to_owned).unwrap_or_else(|| stem.clone())
 }
 
+/// The first record has the id. A file without one is not read to its end for it.
+const START: u64 = 100;
+
+fn is_whole_id(named: &str) -> bool {
+    named.len() == 36 && named.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+}
+
 /// Whether the name of the file has the id of another session than its first record.
 fn is_other(named: &str, inside: &str) -> bool {
-    let is_id = named.len() == 36 && named.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit());
-    is_id && !inside.is_empty() && !inside.eq_ignore_ascii_case(named)
+    is_whole_id(named) && !inside.is_empty() && !inside.eq_ignore_ascii_case(named)
 }
 
 impl Adapter for Codex {
@@ -211,6 +217,10 @@ impl Adapter for Codex {
         Some(id_of(unit))
     }
 
+    fn can_have_two_ids(&self, unit: Option<&Unit>) -> bool {
+        unit.is_none_or(|unit| is_whole_id(&id_of(unit)))
+    }
+
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let mut c = Conversation::new(ID, id_of(unit));
         c.archived = unit.path.components().any(|p| p.as_os_str() == "archived_sessions");
@@ -225,6 +235,9 @@ impl Adapter for Codex {
         let mut has_meta = false;
         let mut is_wanted = true;
         records_while(ID, unit, ctx, |number, line| {
+            if ask.only_id && number > START {
+                return Some(false);
+            }
             let r: Record = serde_json::from_str(line).ok()?;
             let when = json::time(r.timestamp);
             let known_of = |c: &Conversation| (c.messages.len(), c.folders.len(), c.family.len(), c.titles.len());
@@ -267,7 +280,7 @@ impl Adapter for Codex {
                         c.driven = json::cow(p.originator).is_some_and(|o| !o.to_lowercase().starts_with("codex"));
                         c.parent = parent(p.source);
                         // A run without a person can have written gigabytes.
-                        is_wanted = !c.subagent || ask.subagents || ctx.is_ruled;
+                        is_wanted = !ask.only_id && (!c.subagent || ask.subagents || ctx.hears_all());
                     }
                     if own && let Some(cwd) = json::cow(p.cwd) {
                         c.add_folder(&cwd);

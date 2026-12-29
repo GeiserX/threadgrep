@@ -108,7 +108,7 @@ raise SystemExit(run.returncode)
 | `hosts` | Every computer that was asked |
 | `ok` | `false` when that computer was not searched. `reason` and `code` say why, and `warnings` may say more |
 | `incomplete` | `true` when a time limit ended the search early. A computer with an exclusion list, `--strict`, `--only-login` or `--hide-parents` answers with an error instead. For such a computer, `true` means that a database could not be read in time, or that another file took its place during the request. `warnings` says then that some data could not be read. A file that is no database, or is damaged from the start, can be only in `warnings`. With other restrictions, only `warnings` says that a database could not be read |
-| `outside_folder`, `unknown_folder` | Conversations that a folder rule of that computer left out |
+| `outside_folder`, `unknown_folder` | Conversations that a folder rule of that computer left out. They are 0 unless it has `serve.totals = true` |
 | `excluded` | Conversations that an exclusion list of that computer hides, wholly or in part, for something that a search could show. The two numbers above are then 0 |
 | `totals_withheld` | `true` when that computer does not tell how much it searched. All numbers are then 0, `sources` is empty, and there is no warning about damage in a single conversation. Otherwise the field is absent |
 | `warnings` | What could not be read there: `source`, `message`, `count` and, when it may be shown, one `example` path |
@@ -180,7 +180,7 @@ The answer has `version`, `tool` and one of these three:
 | --- | --- |
 | `bad_request` | The request is not valid, or several conversations have the id that `show` asks for |
 | `refused` | The serving side does not allow it |
-| `nothing_to_search` | There is no conversation store that can be read |
+| `nothing_to_search` | There is no conversation store that can be read. With `--only-under`, `--no-subagents`, `--no-archive`, `--no-hidden`, `--only-login`, `--hide-parents` or an exclusion list, `serve` sends an empty answer instead, because the error would tell that nothing is hidden. With `--strict`, the error is `broken`. When only the first four are on, the error stays with `serve.totals = true`. Without it, a warning with the source `serve` then says that there is no conversation, or that the options leave all of them out |
 | `not_found` | `show`: there is no such conversation, or the caller may not see it |
 | `broken` | The serving side has a problem, for example in its config |
 

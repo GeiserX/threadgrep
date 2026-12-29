@@ -8,7 +8,7 @@
 //! older versions the first three at tags v0.8.20-vscode and v0.9.200-vscode.
 
 use super::cline::{Memo, load, load_own};
-use super::{Adapter, Ask, Listing, Unit, copies, stem};
+use super::{Adapter, Ask, Listing, Named, Unit, copies, stem};
 use crate::context::{Ctx, Env};
 use crate::injected;
 use crate::json::{self, Raw};
@@ -168,6 +168,10 @@ impl Adapter for Continue {
         stem(&unit.path) == id
     }
 
+    fn named(&self, unit: &Unit) -> Option<Named> {
+        Some(Named::Whole(stem(&unit.path)))
+    }
+
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         // Continue goes by the name of the file as well, not by the id in it.
         let id = stem(&unit.path);
@@ -255,7 +259,7 @@ fn in_list(path: &Path, id: &str, ctx: &Ctx) -> Vec<Entry> {
         });
         let Some((known, whole)) = known.as_deref() else { continue };
         // With a rule, what cannot be read can be about any conversation.
-        if !whole && (ctx.is_ruled || !known.contains_key(id)) {
+        if !whole && (ctx.doubts_all() || !known.contains_key(id)) {
             ctx.warn(ID, "sessions.json is damaged, so messages may have no time", Some(&list));
         }
         found.extend(known.get(id).map(|all| all.hear(ctx)).unwrap_or_default());

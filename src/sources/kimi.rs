@@ -13,7 +13,7 @@
 //! `notifications/llm.py`, `subagents/git_context.py`, `utils/export.py` and
 //! `web/runner/process.py` (what is put into a user's message).
 
-use super::{Adapter, Ask, Unit, copies, is_member, names_in, records, side_file, stem};
+use super::{Adapter, Ask, Named, Unit, copies, is_member, names_in, records, side_file, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -204,7 +204,7 @@ fn folders_of(project: &Path, ctx: &Ctx) -> Option<Vec<String>> {
     let paths: Vec<Option<&str>> = known.iter().flat_map(paths_in).collect();
     let found: Vec<_> = paths.iter().flatten().filter(|p| md5(p.as_bytes()) == hash).map(|p| (*p).to_owned()).collect();
     // Without a rule, a list of another version is no reason for a warning.
-    if ctx.is_ruled && found.is_empty() && paths.contains(&None) {
+    if ctx.doubts_all() && found.is_empty() && paths.contains(&None) {
         ctx.warn(ID, "the list of working folders has an unknown shape, so a folder is missing", Some(project));
     }
     Some(found)
@@ -279,6 +279,14 @@ impl Adapter for Kimi {
 
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
         place(&unit.path).is_some_and(|p| p.id == id)
+    }
+
+    fn named(&self, unit: &Unit) -> Option<Named> {
+        place(&unit.path).map(|p| Named::Whole(p.id))
+    }
+
+    fn in_folder(&self, folder: &str) -> Vec<Named> {
+        vec![Named::Whole(folder.to_owned()), Named::start(folder, "_sub_")]
     }
 
     fn unreadable(&self, env: &Env) -> Vec<(PathBuf, String)> {

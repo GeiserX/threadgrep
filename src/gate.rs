@@ -7,6 +7,7 @@
 
 use crate::config::Settings;
 use crate::context::{Ctx, Lost};
+use crate::copies::{ids_inside, lost_whole, without_message};
 use crate::db::{InodeKey, file_key};
 use crate::engine::{Engine, Job};
 use crate::exclude::{Exclusions, Helper, Left, Spare};
@@ -15,7 +16,7 @@ use crate::lines;
 use crate::model::{Conversation, Message};
 use crate::policy::Policy;
 use crate::protocol::{Code, Failure};
-use crate::sources::{self, Adapter, Ask, Configured, Link, Place, Unit};
+use crate::sources::{self, Adapter, Ask, Configured, Link, Named, Names, Place, Unit, alike, all_alike};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Component, Path, PathBuf};
@@ -48,6 +49,8 @@ struct Record {
     /// It is refused only for being archived, or for being a subagent. That says
     /// nothing against the same conversation in another tool.
     is_mild: bool,
+    /// It hides every copy of the conversation in this tool.
+    bars: bool,
     is_archived: bool,
     /// The conversation that started this subagent.
     parent: Option<String>,
@@ -262,7 +265,8 @@ impl<'a> Gate<'a> {
             databases: vec![],
             unread: Mutex::default(),
         };
-        gate.quiet.is_ruled = is_guarded;
+        gate.quiet.set_ruled(is_guarded);
+        gate.quiet.gives_copies = policy.judges_copies();
         gate.quiet.db_cache = Some(Arc::default());
         crate::db::wait_with(&gate.quiet);
         crate::handles::clear_fd_exhausted();
@@ -270,11 +274,12 @@ impl<'a> Gate<'a> {
             let ctx = gate.quiet.one();
             let mut seen = HashSet::new();
             let mut units = s.units(&ctx, &mut seen);
-            if policy.archive() || is_guarded {
+            if policy.archive() || is_guarded || policy.judges_copies() {
                 for a in engine.settings.archives.iter().filter(|a| a.host.is_none() && a.source == s.adapter.id()) {
                     units.extend(s.archive(&ctx.env.expand(&a.path), &a.files, &ctx, &mut seen));
                 }
             }
+            let walked = ctx.lost().own;
             if s.adapter.drives_others() {
                 for unit in &units {
                     gate.order.insert(unit.path.clone(), gate.order.len());
@@ -292,7 +297,11 @@ impl<'a> Gate<'a> {
                 ));
             }
             gate.older.push(sources::take_older(s, &mut units, &ctx));
-            let missed = ctx.lost();
+            let mut missed = ctx.lost();
+            if !is_guarded {
+                // A folder rule needs no link, so a damaged one hides nothing.
+                missed.names = walked;
+            }
             gate.has_holes |= missed != Lost::default();
             gate.has_unknown |= missed.unit || !missed.absent.is_empty();
             // A damaged link that names no session.
@@ -326,6 +335,26 @@ impl<'a> Gate<'a> {
         Ok(gate)
     }
 
+    /// For `show`: an archive that is not searched is read only for the copies of what the
+    /// caller asks for. The name of the file tells them.
+    pub fn leave_other_copies(&mut self, asked: &str) -> Result<(), Failure> {
+        if self.is_guarded || self.policy.archive() {
+            return Ok(());
+        }
+        let (all, quiet, asked) = (&self.all, &self.quiet, alike(asked));
+        self.jobs.retain(|(i, unit)| {
+            let id = all[*i].adapter.id_in_name(unit).filter(|_| unit.place == Place::Archive);
+            id.is_none_or(|id| asked.contains(&alike(&id)))
+                // A pack also has the subagents of its session.
+                || unit.pack.is_some() && asked.contains(":agent-")
+                || ids_inside(&all[*i], unit, quiet).is_none_or(|ids| ids.iter().any(|id| asked.contains(&alike(id))))
+        });
+        if crate::handles::take_fd_exhausted() || quiet.take_fd_real() {
+            return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+        }
+        Ok(())
+    }
+
     /// Reads every conversation once, without tool text. What this learns, and
     /// the time it takes, say nothing about the request. `visit` gets each one
     /// that the policy allows and the list does not hide, with its source and file,
@@ -344,6 +373,12 @@ impl<'a> Gate<'a> {
         let results = Mutex::new((Vec::new(), std::mem::take(&mut self.lost), false, false));
         let more = Mutex::new(HashMap::new());
         let mentioned = Mutex::new(HashMap::<String, Vec<usize>>::new());
+        // Copies that nobody can judge, by what their paths tell.
+        let silent = Mutex::new(Vec::new());
+        let look_silent = |unit: &Unit, part: &Ctx, given: &HashSet<String>, source: usize| {
+            let named = self.policy.judges_copies().then(|| without_message(&self.all[source], unit, part, given));
+            named.flatten().map(|named| (self.all[source].adapter.id().to_owned(), named))
+        };
         // Nothing listens here: that is the work of `check`.
         let quiet = self.quiet.survey();
         let retry_jobs: Mutex<Vec<usize>> = Mutex::default();
@@ -357,12 +392,18 @@ impl<'a> Gate<'a> {
             let first = records.len();
             // An older state can tell another origin, folder or title.
             let older = self.older[*source].get(&unit.path).into_iter().flatten();
-            for older in older.filter(|_| self.is_guarded) {
+            // What a refused file seems to say of a copy must go with its records.
+            let (mut unheard, mut unnamed) = (Vec::new(), Vec::new());
+            for older in older.filter(|_| self.is_guarded || self.policy.judges_copies()) {
                 let files = ways_to(older.file(), &self.aliases[*source]);
                 let older_ctx = quiet.one();
+                let mut given = HashSet::new();
                 sources::read(&**adapter, older, &ask, &older_ctx, &mut |mut c| {
+                    given.extend((!c.messages.is_empty()).then(|| c.key()));
                     records.push(self.record(number, Some(older), &mut c, &files, true));
                 });
+                unheard.extend(look_silent(older, &older_ctx, &given, *source));
+                unnamed.extend(lost_whole(&self.all[*source], &older_ctx, &given));
                 let (real, retry) = older_ctx.take_fd_flags();
                 if real {
                     ctx.mark_fd_real();
@@ -380,11 +421,22 @@ impl<'a> Gate<'a> {
                 return false;
             }
             let facts = self.facts.as_ref().filter(|_| adapter.is_one_file() && unit.pack.is_none());
+            // Without a time, nobody knows whether it has a message at all.
+            let has_no_time = |all: &[(Conversation, Option<i64>, Option<i64>)]| {
+                self.policy.judges_copies() && all.iter().all(|(_, earliest, _)| earliest.is_none())
+            };
+            let publish = |unheard: Vec<(String, Named)>, unnamed: Vec<String>| {
+                silent.lock().unwrap_or_else(|e| e.into_inner()).extend(unheard);
+                if !unnamed.is_empty() {
+                    results.lock().unwrap_or_else(|e| e.into_inner()).1.names.extend(unnamed);
+                }
+            };
             let known = facts.and_then(|f| f.get(adapter.id(), unit));
-            if let Some(known) =
-                known.filter(|all| !all.is_empty() && !all.iter().any(|(c, e, l)| wanted(number, c, *e, *l)))
-            {
+            if let Some(known) = known.filter(|all| {
+                !all.is_empty() && !has_no_time(all) && !all.iter().any(|(c, e, l)| wanted(number, c, *e, *l))
+            }) {
                 records.extend(known.into_iter().map(|(mut c, _, _)| self.record(number, None, &mut c, &files, true)));
+                publish(unheard, unnamed);
                 return true;
             }
             let own_first = records.len();
@@ -393,7 +445,9 @@ impl<'a> Gate<'a> {
             crate::index::tests::meanwhile("facts", &unit.path);
             let mut learned = Vec::new();
             let mut staged: Vec<(Conversation, Left)> = Vec::new();
+            let mut whole = HashSet::new();
             sources::read(&**adapter, unit, &ask, &ctx, &mut |mut c| {
+                whole.extend((!c.messages.is_empty()).then(|| c.key()));
                 let (mut earliest, mut latest) = (None::<i64>, None::<i64>);
                 if facts.is_some() || !self.policy.totals {
                     for t in c.messages.iter().filter_map(|m| m.time) {
@@ -415,6 +469,7 @@ impl<'a> Gate<'a> {
                     staged.push((c, left));
                 }
             });
+            unheard.extend(look_silent(unit, &ctx, &whole, *source));
             let hit = if solo {
                 crate::handles::take_fd_exhausted() || ctx.take_fd_real()
             } else {
@@ -424,6 +479,7 @@ impl<'a> Gate<'a> {
                 records.truncate(first);
                 return false;
             }
+            publish(unheard, unnamed);
             for (c, left) in staged {
                 visit(job, c, left, own);
             }
@@ -439,6 +495,10 @@ impl<'a> Gate<'a> {
             }
             // Only now everything in the file is known.
             let mut missed = self.missed(&**adapter, unit, &ctx);
+            if !self.is_guarded {
+                // Only a copy that nobody could read counts, and not a damaged line.
+                missed.names = lost_whole(&self.all[*source], &ctx, &whole).into_iter().collect();
+            }
             let named = ctx.named();
             let is_silent = records.len() == own_first && named.is_empty() && !ctx.is_left_out();
             if is_silent && missed == Lost::default() && !quiet.expired() && self.needs_account(job) {
@@ -538,14 +598,35 @@ impl<'a> Gate<'a> {
         }
         let (parts, lost, holes, has_unknown) = results.into_inner().unwrap_or_else(|e| e.into_inner());
         let (records, own): (Vec<Vec<Record>>, Vec<T>) = parts.into_iter().unzip();
-        self.settle(records.into_iter().flatten().collect(), lost, holes, has_unknown)?;
+        let silent = silent.into_inner().unwrap_or_else(|e| e.into_inner());
+        self.settle(records.into_iter().flatten().collect(), lost, &silent, holes, has_unknown)?;
         Ok(own)
     }
 
-    fn settle(&mut self, records: Vec<Record>, mut lost: Lost, holes: bool, has_unknown: bool) -> Result<(), Failure> {
+    fn settle(
+        &mut self,
+        records: Vec<Record>,
+        mut lost: Lost,
+        silent: &[(String, Named)],
+        holes: bool,
+        has_unknown: bool,
+    ) -> Result<(), Failure> {
+        let given: HashSet<String> = records.iter().map(|r| r.names[0].clone()).collect();
+        let table = Names::new(&given);
+        let named = |(source, named): &(String, Named)| named.of(source, &table);
+        lost.names.extend(lost.like.iter().flat_map(named).collect::<Vec<_>>());
+        let silent: HashSet<String> = silent.iter().flat_map(named).collect();
+        // An archived copy does not count for being archived, and every other rule does.
+        let copies = records.iter().filter(|r| r.bars).map(|r| r.names[0].as_str());
+        let copies = copies.chain(silent.iter().map(String::as_str));
         if !self.is_guarded {
             // Folders are recorded in the conversation, so nothing else counts.
             self.families = Families::new(&records, &[], &Lost::default());
+            if self.policy.judges_copies() {
+                let barred = copies.chain(lost.names.iter().map(String::as_str));
+                let barred: HashSet<&String> = all_alike(given.iter(), barred).collect();
+                self.families.open.retain(|name| !barred.contains(name));
+            }
             return Ok(());
         }
         if lost.unit {
@@ -564,7 +645,8 @@ impl<'a> Gate<'a> {
         pairs.extend(other_forms(told.chain(self.mentioned.keys()).chain(&lost.names)));
         self.families = Families::new(&records, &pairs, &lost);
         self.lost = lost;
-        let barred = self.barred(&records, &pairs);
+        let mut barred = self.barred(&records, &pairs);
+        barred.extend(all_alike(given.iter(), copies).map(String::as_str));
         self.families.open.retain(|name| !barred.contains(name.as_str()));
         let mut out = HashSet::new();
         for r in &records {
@@ -702,6 +784,7 @@ impl<'a> Gate<'a> {
         let judged = self.in_projects(c);
         let refused = self.policy.check(&judged).is_err() || !self.policy.admits(c, link);
         let is_mild = self.policy.check_folders(&judged).is_ok();
+        let bars = !is_mild || self.policy.is_doubtful(c, link);
         let is_agent = c.subagent || link.is_some_and(|l| l.subagent);
         let mut origins: Vec<String> = c.parent.iter().chain(&c.family).cloned().collect();
         origins.extend(known.iter().map(|l| l.outer.clone()));
@@ -728,6 +811,7 @@ impl<'a> Gate<'a> {
             left,
             refused,
             is_mild,
+            bars,
             is_archived: c.archived,
             parent: c.parent.clone().filter(|_| is_agent),
             origins,
@@ -2266,6 +2350,7 @@ mod tests {
             left,
             refused: false,
             is_mild: true,
+            bars: false,
             is_archived: false,
             parent: None,
             origins: vec![],
