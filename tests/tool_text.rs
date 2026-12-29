@@ -226,7 +226,8 @@ fn sources() -> Vec<(&'static str, Home)> {
 /// The number of normal and of weak results.
 fn found(home: &Home, args: &[&str], word: &str, hidden: bool) -> (usize, usize) {
     let request = json!({"version": 1, "search": {"queries": [word], "hidden": hidden}});
-    let v = home.serve(args, request.to_string().as_bytes()).0;
+    // `serve` of the tests puts both lists into one.
+    let v: Value = serde_json::from_str(&home.serve_raw(args, request.to_string().as_bytes()).out).unwrap();
     let count = |list: &str| v["search"][list].as_array().map_or(0, Vec::len);
     assert!(v["error"].is_null(), "{v:#}");
     (count("conversations"), count("weak"))
