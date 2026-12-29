@@ -427,6 +427,7 @@ fn t3_open(home: &Path) -> Result<Connection, String> {
             archived_at text, deleted_at text, payload_json text);
          create table orchestration_v2_projection_messages(message_id text primary key, thread_id text, role text,
             created_at text, payload_json text);
+         create table orchestration_v2_projection_provider_threads(thread_id text, driver text, payload_json text);
          create index messages_by_thread on orchestration_v2_projection_messages(thread_id, created_at);",
     )
     .map_err(|e| fault(&e))?;

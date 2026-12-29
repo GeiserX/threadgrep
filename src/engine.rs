@@ -37,6 +37,10 @@ pub const UNCHECKED: &str = "some data could not be read to check what may be sh
                          were left out, but a change during this request can be missing. Ask again, or look at \
                          `threadgrep sources` on that computer";
 
+/// Says nothing about the conversations there.
+pub const UNKNOWN_LINKS: &str = "this version of T3 Code stores its links to other tools in a way that threadgrep does \
+                                 not know, so update threadgrep";
+
 const NOT_FOR_YOU: &str = "no such conversation here, or it may not be shown, or the time was too short";
 
 /// Not "no such conversation": whoever reads that stops looking.
@@ -1143,7 +1147,8 @@ impl Engine<'_> {
             return all;
         }
         const SKIPPED: &str = "some data was skipped. `threadgrep sources` on that computer names it";
-        let known = |w: Warning| (w.source, if w.message == UNCHECKED { UNCHECKED } else { SKIPPED });
+        let as_is = |said: &str| [UNCHECKED, UNKNOWN_LINKS].into_iter().find(|known| *known == said);
+        let known = |w: Warning| (w.source, as_is(&w.message).unwrap_or(SKIPPED));
         let kinds: std::collections::BTreeSet<_> = all.into_iter().map(known).collect();
         let warning =
             |(source, message): (_, &str)| Warning { source, message: message.into(), count: 1, example: None };
@@ -2944,21 +2949,22 @@ mod tests {
     /// A row that gets damaged after the first reading hides its session too.
     #[test]
     fn a_link_that_is_damaged_later_in_a_request_hides() {
-        let rules: [fn(&mut Settings); 3] =
-            [|s| s.serve.archive = false, |s| s.serve.subagents = false, |s| s.serve.hidden = false];
-        for (rule, shows) in rules.into_iter().flat_map(|rule| [(rule, true), (rule, false)]) {
+        let damages = [
+            "",
+            "update LINKS set payload_json = '{bad'",
+            "drop table LINKS",
+            "alter table LINKS rename column driver to other",
+        ];
+        for ((rule, set), damage) in LATE_RULES.into_iter().flat_map(|rule| damages.map(|damage| (rule, damage))) {
             let home = tempfile::tempdir().unwrap();
             let home = home.path();
             let db = t3(home, ".t3", &[["root", "a lantern"]]);
             session(home, ".claude/projects/p", SESSION, "a lantern");
-            let write = move || {
-                if !shows {
-                    db.execute_batch("update orchestration_v2_projection_provider_threads set payload_json = '{bad'")
-                        .unwrap();
-                }
-            };
+            let sql = damage.replace("LINKS", LINKS);
+            let write = move || db.execute_batch(&sql).unwrap();
             let ask = json!({"queries": ["lantern"], "sources": ["claude"]});
-            assert_eq!(names(&plain(home, rule, ask, Box::new(write))).len(), usize::from(shows));
+            let found = plain(home, set, ask, Box::new(write));
+            assert_eq!(names(&found).len(), usize::from(damage.is_empty()), "{rule}: {damage}");
         }
     }
 
@@ -3419,6 +3425,10 @@ mod tests {
             format!("update {LINKS} set driver = cast(driver as blob)"),
             format!("update {LINKS} set thread_id = cast(thread_id as blob)"),
             format!("update {LINKS} set payload_json = '{{bad'"),
+            format!("drop table {LINKS}"),
+            format!("alter table {LINKS} rename column driver to other"),
+            format!("drop table {THREADS}"),
+            format!("drop table {LINKS}; drop table {THREADS}"),
         ];
         let writes = std::iter::once(None).chain(damages.into_iter().map(Some));
         let mut wrong = Vec::new();
@@ -3457,6 +3467,72 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Another version of T3 Code can keep its links somewhere else. Then nobody knows which
+    /// conversations its threads run. The answer says why, whatever matches.
+    #[test]
+    fn threads_without_a_table_of_links_hide_all_that_they_can_run() {
+        let list: (&str, Rule) = ("list", |_| ());
+        let damages = ["", "drop table LINKS"].map(str::to_owned).into_iter().chain(
+            ["thread_id", "driver", "payload_json"].map(|c| format!("alter table LINKS rename column {c} to other")),
+        );
+        for damage in damages {
+            for (rule, set) in LATE_RULES.into_iter().chain([list]) {
+                let home = tempfile::tempdir().unwrap();
+                let home = home.path();
+                let db = t3(home, ".t3", &[["root", "a lantern"]]);
+                db.execute_batch(&damage.replace("LINKS", LINKS)).unwrap();
+                claude(home, SESSION, "a lantern");
+                // T3 Code does not run this tool.
+                let said = json!({"type": "user", "cwd": "/w/open", "sessionId": "alone",
+                    "message": {"role": "user", "parts": [{"text": "a lantern"}]}});
+                let file = home.join(".qwen/projects/p/chats/alone.jsonl");
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, said.to_string()).unwrap();
+                std::fs::write(home.join("list.toml"), "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+                let ask = |ask: serde_json::Value| {
+                    let set = |s: &mut Settings| {
+                        s.serve.exclude_file =
+                            if rule == "list" { home.join("list.toml").display().to_string() } else { String::new() };
+                        set(s);
+                    };
+                    serve_with(home, set, ask)
+                };
+                let case = format!("{rule}: {damage}");
+                let [found, none] =
+                    ["lantern", "nothing"].map(|word| ask(json!({"search": {"queries": [word]}})).search.unwrap());
+                let is_there = |name: &str| {
+                    found.conversations.iter().any(|f| f.reference == name || f.also.iter().any(|n| n == name))
+                };
+                assert!(is_there("qwen:alone"), "{case}: {found:?}");
+                for name in ["t3code:root", &format!("claude:{SESSION}")] {
+                    assert_eq!(is_there(name), damage.is_empty(), "{case}: {found:?}");
+                    assert_eq!(ask(json!({"show": {"ref": name}})).show.is_some(), damage.is_empty(), "{case}");
+                }
+                let told = |found: &SearchAnswer| {
+                    found.searched.warnings.iter().map(|w| w.message.clone()).collect::<Vec<_>>()
+                };
+                let told_why = told(&found).iter().filter(|why| *why == UNKNOWN_LINKS).count();
+                assert_eq!(told_why, usize::from(!damage.is_empty()), "{case}: {found:?}");
+                assert_eq!(told(&found), told(&none), "{case}");
+            }
+        }
+    }
+
+    /// When it starts for the first time, T3 Code copies its old database, and makes the new tables
+    /// after that. This is no damage, and the answer says already that it does not know the layout.
+    #[test]
+    fn a_database_without_threads_and_links_hides_no_session() {
+        for (rule, set) in LATE_RULES {
+            let home = tempfile::tempdir().unwrap();
+            let db = t3(home.path(), ".t3", &[["root", "a lantern"]]);
+            db.execute_batch(&format!("drop table {LINKS}; drop table {THREADS}")).unwrap();
+            claude(home.path(), SESSION, "a lantern");
+            let found = serve_with(home.path(), set, json!({"search": {"queries": ["lantern"]}})).search.unwrap();
+            assert_eq!(names(&found), [format!("claude:{SESSION}")], "{rule}");
+            assert!(!format!("{found:?}").contains(UNKNOWN_LINKS), "{rule}: {found:?}");
+        }
     }
 
     /// What was damaged all the time hides what it can be about, and nothing more.

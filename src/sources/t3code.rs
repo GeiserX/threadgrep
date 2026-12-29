@@ -175,6 +175,8 @@ impl Adapter for T3Code {
             let damaged = damage(db, None, &part)?.iter().filter(|d| d.is_skipped).count() as u64;
             part.note(ID, "records of threads are damaged and were skipped", Some(&unit.path), damaged);
             if !db::has_columns(db, &[(NATIVE, &["thread_id", "driver", "payload_json"])])? {
+                let has_threads = db::has_columns(db, &[(THREADS, &["thread_id"])])?;
+                part.note(ID, crate::engine::UNKNOWN_LINKS, Some(&unit.path), has_threads.into());
                 return Ok((vec![], part));
             }
             let mut stmt = db.prepare_cached(&query(&folder(db)?))?;
@@ -508,6 +510,10 @@ fn damage(db: &rusqlite::Connection, ids: Option<&[&str]>, ctx: &Ctx) -> rusqlit
         }
     }
     if !db::has_columns(db, &[(NATIVE, &["thread_id", "driver", "payload_json"])])? {
+        // There are threads, and nobody can tell what they run.
+        if db::has_columns(db, &[(THREADS, &["thread_id"])])? {
+            all().chain([ID]).for_each(|source| ctx.lose_source(source));
+        }
         return Ok(out);
     }
     // A null is only a value that is not there yet.
@@ -558,7 +564,11 @@ fn linked_on(db: &rusqlite::Connection, ctx: &Ctx, out: &mut Vec<[String; 2]>) -
     damage(db, None, ctx)?;
     #[cfg(test)]
     crate::engine::a_step_ends()?;
-    if !db::has_columns(db, &[(NATIVE, &["thread_id", "driver", "payload_json"]), (THREADS, &["thread_id"])])? {
+    if !db::has_columns(db, &[(THREADS, &["thread_id"])])? {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    // All of it is lost already.
+    if !db::has_columns(db, &[(NATIVE, &["thread_id", "driver", "payload_json"])])? {
         return Ok(());
     }
     // The same join as in `links`, or an old link would look like a new one. A link whose
