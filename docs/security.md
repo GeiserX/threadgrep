@@ -407,6 +407,7 @@ A conversation records the folders that it ran in. threadgrep follows symlinks a
 - A git worktree outside the allowed folder is outside, even when its repository is inside.
 - A subagent is judged by its own folders, and with some rules also by [the conversation that started it](#what-belongs-together).
 - With `--no-subagents`, a session that another program started counts as a run without a person, unless a thread of T3 Code names it. threadgrep recognizes such runs of Claude Code, Codex and T3 Code. For other tools, it knows only the subagents that they record.
+- When several threads of T3 Code ran the same session, `--no-archive` and `--no-subagents` alone go by the last one that T3 Code linked and did not delete. When that thread is allowed, the session is shown, also when an earlier one is archived or a subagent. With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, one such thread is enough to hide it.
 
 ## What this does not protect
 
