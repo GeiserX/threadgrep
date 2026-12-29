@@ -284,6 +284,8 @@ impl<'a> Gate<'a> {
                 for link in units.iter().flat_map(|u| s.adapter.links(u, &ctx)) {
                     gate.links.entry(link.inner.clone()).or_default().push(link);
                 }
+                let is_unknown = ctx.copy_warnings().keys().any(|(_, message)| message == crate::engine::UNKNOWN_LINKS);
+                engine.ctx.note(s.adapter.id(), crate::engine::UNKNOWN_LINKS, None, is_unknown.into());
                 gate.worktrees.append(&mut deleted_worktrees(
                     &*s.adapter,
                     &units,
@@ -1183,11 +1185,11 @@ impl<'a> Gate<'a> {
     /// the links cannot be read, so each family can have a new one.
     ///
     /// Every record that says which thread runs which conversation, and that the start did not
-    /// know, counts as a new link, also when it or its thread is damaged. When the database or
-    /// such a record can no longer be read, that counts as a new link or as "cannot be checked",
-    /// and never as "nothing new". What was already lost at the start does not count again:
-    /// `settle()` has applied the rules to it. The answer depends only on these records, never on
-    /// what the request matched.
+    /// know, counts as a new link, also when it or its thread is damaged. What can no longer be
+    /// read counts as "cannot be checked", and never as "nothing new". That goes for the database,
+    /// for a table or a column that is gone, and for such a record, which can also count as a new
+    /// link. What was already lost at the start does not count again: `settle()` has applied the
+    /// rules to it. The answer depends only on these records, never on what the request matched.
     pub fn newly_linked(&self) -> Option<HashSet<usize>> {
         #[cfg(test)]
         crate::engine::another_program_writes();
@@ -2225,6 +2227,7 @@ mod tests {
                 create table orchestration_v2_projection_threads(thread_id text primary key, project_id text, title text, archived_at text, deleted_at text, payload_json text);
                 create table orchestration_v2_projection_messages(message_id text primary key, thread_id text, role text, created_at text, payload_json text);
                 create table projection_projects(project_id text, workspace_root text);
+                create table orchestration_v2_projection_provider_threads(thread_id text, driver text, payload_json text);
                 create table notes(thread_id text, said text);
                 insert into projection_projects values('p1', '/w/shop');
                 insert into orchestration_v2_projection_threads values('t1', 'p1', 'One', null, null, '{}'), ('t2', 'p1', 'Two', null, null, '{}');

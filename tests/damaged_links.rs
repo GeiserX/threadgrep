@@ -274,6 +274,25 @@ fn the_overview_names_a_damaged_row_without_its_content() {
     }
 }
 
+/// Another version of T3 Code can keep its links somewhere else.
+#[test]
+fn the_overview_says_when_the_links_are_not_known() {
+    for (sql, is_known) in
+        [("", true), ("drop table LINKS", false), ("alter table LINKS rename driver to other", false)]
+    {
+        let home = Home::new();
+        let db = store(&home);
+        add(&home, &db, Thread { id: "first", session: SESSION, text: "a lantern", ..Thread::default() });
+        db.execute_batch(&sql.replace("LINKS", LINKS)).unwrap();
+        for ask in [&["sources"][..], &["lantern"]] {
+            let said = home.json(ask).to_string();
+            assert_eq!(!said.contains("so update threadgrep"), is_known, "{sql}: {said}");
+        }
+        // Without a rule, nothing is hidden.
+        assert_eq!(search(&home, "", &["t3code"]).0, ["t3code:first"], "{sql}");
+    }
+}
+
 /// A row that is only half written is not in the database yet, and a lock is no damage.
 #[test]
 fn a_database_that_is_being_written_or_locked_is_not_damaged() {
