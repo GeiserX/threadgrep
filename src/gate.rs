@@ -229,10 +229,12 @@ impl<'a> Gate<'a> {
             let tells = policy.no_subagents && s.adapter.drives_others();
             s.enabled && (is_guarded || tells || policy.source(id) && only.is_none_or(|o| o == id))
         });
+        // Asked once: it depends on how many files are open just then.
+        let threads = engine.threads();
         let mut gate = Self {
             policy,
-            threads: engine.threads(),
-            spare: Arc::new(Spare::new(engine.threads())),
+            threads,
+            spare: Arc::new(Spare::new(threads)),
             quiet: ctx.quiet(list.clone().filter(|l| l.needs_hidden_text())),
             list,
             is_guarded,

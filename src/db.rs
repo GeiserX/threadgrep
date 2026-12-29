@@ -13,7 +13,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 
@@ -191,13 +191,14 @@ thread_local! {
 const PATIENCE: Duration = Duration::from_secs(5);
 
 thread_local! {
-    /// What the request of this thread shares, if it has a gate.
-    static REQUEST: RefCell<Option<Arc<RequestCache>>> = const { RefCell::new(None) };
+    /// What the request of this thread shares, if it has a gate. A thread that has just ended does
+    /// not keep it.
+    static REQUEST: RefCell<Weak<RequestCache>> = const { RefCell::new(Weak::new()) };
 }
 
 /// From now on, this thread waits for locks as a part of this request.
 pub fn wait_with(ctx: &Ctx) {
-    REQUEST.set(ctx.db_cache.clone());
+    REQUEST.set(ctx.db_cache.as_ref().map(Arc::downgrade).unwrap_or_default());
 }
 
 /// SQLite asks this while another program has locked the database: true to try again. Like
@@ -209,7 +210,7 @@ fn wait_for_lock(tries: i32) -> bool {
     let (deadline, since) = WAIT.get();
     let since = since.filter(|_| tries > 0).unwrap_or(now);
     WAIT.set((deadline, Some(since)));
-    let request = REQUEST.with_borrow(Option::clone);
+    let request = REQUEST.with_borrow(Weak::upgrade);
     let waited = request.as_ref().map_or(now - since, |all| all.waited(None));
     let left = PATIENCE.saturating_sub(waited);
     let left = deadline.map_or(left, |d| left.min(d.saturating_duration_since(now)));
@@ -3050,6 +3051,17 @@ pub(crate) mod tests {
         // What it keeps goes with the last one that uses it.
         let kept = Arc::downgrade(ctx.db_cache.as_ref().unwrap());
         drop((ctx, b1, b2, b3));
+        assert!(kept.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_thread_keeps_nothing_of_a_request_that_is_over() {
+        let mut ctx = Ctx::new(Env::default(), None);
+        ctx.db_cache = Some(Arc::default());
+        let kept = Arc::downgrade(ctx.db_cache.as_ref().unwrap());
+        wait_with(&ctx);
+        assert!(REQUEST.with_borrow(Weak::upgrade).is_some(), "a part of the request until then");
+        drop(ctx);
         assert!(kept.upgrade().is_none());
     }
 
