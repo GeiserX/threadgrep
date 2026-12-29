@@ -725,6 +725,12 @@ impl Talk<'_> {
         }
     }
 
+    fn output(&mut self, key: &str, when: Option<i64>, text: &str) {
+        if self.ask.hidden && !text.trim().is_empty() {
+            self.messages.push(Message::new(key, when, Role::Tool, text).output());
+        }
+    }
+
     fn hide(&mut self, key: &str, when: Option<i64>, role: Role, text: &str) {
         if self.ask.hidden && !text.trim().is_empty() {
             self.messages.push(Message::new(key, when, role, text).hidden());
@@ -772,7 +778,11 @@ impl Talk<'_> {
             }
             // Counts tokens and repeats the request.
             "api_req_started" | "api_req_finished" => {}
-            _ => self.hide(key, when, Role::Tool, &text),
+            "tool" | "command" | "use_mcp_server" | "browser_action" | "browser_action_launch" => {
+                self.hide(key, when, Role::Tool, &text);
+            }
+            // What came back, or a kind that is not known here and can be that.
+            _ => self.output(key, when, &text),
         }
         Some(())
     }
@@ -853,7 +863,7 @@ impl Talk<'_> {
                         }
                     }
                 }
-                Some("file") => self.hide(key, when, Role::Tool, &json::cow(b.content).unwrap_or_default()),
+                Some("file") => self.output(key, when, &json::cow(b.content).unwrap_or_default()),
                 _ => {}
             }
         }
@@ -877,8 +887,11 @@ impl Talk<'_> {
     fn classic(&mut self, key: &str, when: Option<i64>, text: &str) {
         let typed = tagged(text);
         if typed.is_empty() {
-            let details = text.trim_start().starts_with("<environment_details>");
-            self.hide(key, when, if details { Role::System } else { Role::Tool }, text);
+            if text.trim_start().starts_with("<environment_details>") {
+                self.hide(key, when, Role::System, text);
+            } else {
+                self.output(key, when, text);
+            }
         }
         typed.into_iter().for_each(|t| self.user(key, when, t));
     }
@@ -1077,8 +1090,17 @@ mod tests {
     use super::super::testing::*;
     use super::*;
 
-    const ALL: Ask =
-        Ask { hidden: true, subagents: true, since: None, id: None, old_titles: false, whole: false, only_id: false };
+    const ALL: Ask = Ask {
+        hidden: true,
+        calls_only: false,
+        subagents: true,
+        only_subagents: false,
+        since: None,
+        id: None,
+        old_titles: false,
+        whole: false,
+        only_id: false,
+    };
 
     const SESSION_FILE: &str = r#"{"version":1,"updated_at":"2030-01-02T10:01:00.000Z","agent":"lead","sessionId":"1893578400000_abcde",
 "origin":{"source":"cli","mode":"user","sessionId":"1893578400000_abcde"},"messages":[

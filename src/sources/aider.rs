@@ -179,7 +179,15 @@ fn push(kind: Kind, number: u64, text: String, when: Option<i64>, ask: &Ask, out
     let mut add = |role, hidden: bool, text: &str| {
         if !text.trim().is_empty() && (ask.hidden || !hidden) {
             let m = Message::new(number, when, role, text.trim());
-            out.push(if hidden { m.hidden() } else { m });
+            // The notices hold what commands gave back, and nothing tells which ones do.
+            let is_output = role == Role::Tool;
+            out.push(if is_output {
+                m.output()
+            } else if hidden {
+                m.hidden()
+            } else {
+                m
+            });
         }
     };
     match kind {

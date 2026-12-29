@@ -21,6 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Kimi Code: a message was left out when an earlier one of the other speaker, or a hidden text, was the same. It is now a hit of its own, so such a conversation can have more messages and another score.
 - Results that are equal in score, time and id are always in the same order. Until now, it could change from one search to the next.
 - `serve` ends with an error when reading its config takes longer than 30 seconds. Until now, it could wait forever.
 - When a thread is in two databases of T3 Code, its title, its folder and its mark as a subagent no longer depend on which database is larger. `show` takes them from the same database as a search.

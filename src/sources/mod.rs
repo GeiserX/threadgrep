@@ -38,7 +38,11 @@ mod zed;
 pub struct Ask {
     /// Also return thinking, tool text and injected instructions.
     pub hidden: bool,
+    /// Of all this hidden text, only the calls of tools and not what came back.
+    pub calls_only: bool,
     pub subagents: bool,
+    /// Of all conversations, only subagents. For an adapter that has [`Adapter::shows_all_text`].
+    pub only_subagents: bool,
     /// Only messages from this time on, in UTC milliseconds.
     pub since: Option<i64>,
     /// Only the conversation with this id.
@@ -49,6 +53,13 @@ pub struct Ask {
     pub whole: bool,
     /// Stop after the transcript of a pack, because only its id is asked.
     pub only_id: bool,
+}
+
+impl Ask {
+    /// All hidden text, and not only the calls of tools.
+    pub fn everything(&self) -> bool {
+        self.hidden && !self.calls_only
+    }
 }
 
 /// One file or database to read.
@@ -308,6 +319,12 @@ pub trait Adapter: Send + Sync {
     /// True when a unit is one file, and what it says about a conversation, beside its
     /// titles, is in that file alone. `serve` can then remember it.
     fn is_one_file(&self) -> bool {
+        false
+    }
+
+    /// True for a database whose reader gives the same texts whether hidden ones are asked for or
+    /// not. One reading then serves two searches.
+    fn shows_all_text(&self) -> bool {
         false
     }
 

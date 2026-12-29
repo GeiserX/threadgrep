@@ -296,15 +296,16 @@ fn item(raw: &str, number: usize, when: &mut Option<i64>, ask: &Ask, out: &mut V
     let item = object::<Item>(raw)?;
     let body = object::<Body>(item.message?.get())?;
     let role = json::cow(body.role)?;
-    let mut hide = |role: Role, text: &str, when: Option<i64>| {
+    let mut add = |role: Role, text: &str, when: Option<i64>, output: bool| {
         if ask.hidden && !text.trim().is_empty() {
-            out.push(Message::new(number, when, role, text).hidden());
+            let m = Message::new(number, when, role, text);
+            out.push(if output { m.output() } else { m.hidden() });
         }
     };
     let reasoning = item.reasoning.and_then(|r| object::<Reasoning>(r.get()));
     if let Some(r) = &reasoning {
         *when = json::time(r.start_at).or(*when);
-        hide(Role::Assistant, &json::cow(r.text).unwrap_or_default(), *when);
+        add(Role::Assistant, &json::cow(r.text).unwrap_or_default(), *when, false);
         *when = json::time(r.end_at).or(*when);
     }
     let text = text(body.content);
@@ -314,31 +315,31 @@ fn item(raw: &str, number: usize, when: &mut Option<i64>, ask: &Ask, out: &mut V
         "user" => match injected::typed(&text) {
             Some(typed) => {
                 said = Some(Message::new(number, *when, Role::User, typed));
-                hide(Role::System, &injected::added(&text), *when);
+                add(Role::System, &injected::added(&text), *when, false);
             }
-            None => hide(Role::System, &text, *when),
+            None => add(Role::System, &text, *when, false),
         },
         // `cn` replaces a compacted conversation by its summary.
         "assistant" if text != summary => said = Some(Message::new(number, *when, Role::Assistant, text)),
         "assistant" => {}
-        "thinking" => hide(Role::Assistant, &text, *when),
-        "tool" => hide(Role::Tool, &text, *when),
-        _ => hide(Role::System, &text, *when),
+        "thinking" => add(Role::Assistant, &text, *when, false),
+        "tool" => add(Role::Tool, &text, *when, true),
+        _ => add(Role::System, &text, *when, false),
     }
     for context in parts(item.context_items) {
-        hide(Role::Tool, &json::cow(context.content).unwrap_or_default(), *when);
+        add(Role::Tool, &json::cow(context.content).unwrap_or_default(), *when, true);
     }
     let states = json::list(item.tool_call_states);
     for call in if states.is_empty() { json::list(body.tool_calls) } else { vec![] } {
-        hide(Role::Tool, &arguments(Some(call)), *when);
+        add(Role::Tool, &arguments(Some(call)), *when, false);
     }
     for state in states.into_iter().filter_map(|s| object::<ToolState>(s.get())) {
-        hide(Role::Tool, &arguments(state.tool_call), *when);
+        add(Role::Tool, &arguments(state.tool_call), *when, false);
         for output in parts(state.output) {
-            hide(Role::Tool, &json::cow(output.content).unwrap_or_default(), *when);
+            add(Role::Tool, &json::cow(output.content).unwrap_or_default(), *when, true);
         }
     }
-    hide(Role::System, &summary, *when);
+    add(Role::System, &summary, *when, false);
     out.extend(said.filter(|m| !m.text.trim().is_empty()));
     Some(())
 }

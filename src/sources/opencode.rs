@@ -210,6 +210,12 @@ impl Talk<'_> {
         }
     }
 
+    fn output(&mut self, key: &str, when: Option<i64>, text: Option<String>) {
+        if let Some(text) = text.filter(|t| self.hidden && !t.trim().is_empty()) {
+            self.c.messages.push(Message::new(key, when, Role::Tool, text).output());
+        }
+    }
+
     fn user(&mut self, key: &str, when: Option<i64>, text: String) {
         match injected::typed(&text).map(|t| t.into_owned()) {
             Some(typed) => {
@@ -225,10 +231,13 @@ impl Talk<'_> {
             return;
         }
         let Some(s) = state.and_then(|s| serde_json::from_str::<ToolState>(s.get()).ok()) else { return };
-        for raw in [s.input, s.args, s.output, s.result, s.error] {
+        for raw in [s.input, s.args] {
             self.hide(key, when, Role::Tool, plain(raw));
         }
-        self.hide(key, when, Role::Tool, Some(texts(s.content)));
+        for raw in [s.output, s.result, s.error] {
+            self.output(key, when, plain(raw));
+        }
+        self.output(key, when, Some(texts(s.content)));
     }
 }
 
@@ -613,7 +622,7 @@ impl Run<'_> {
                         talk.say(&key, when, Role::User, command);
                     }
                     let output = inner_text(d.output, "/output").or_else(|| plain(d.output));
-                    talk.hide(&key, when, Role::Tool, output);
+                    talk.output(&key, when, output);
                 }
                 "location-switched" => {
                     let folders = [inner_text(d.previous, "/location/directory"), inner_text(d.location, "/directory")];
