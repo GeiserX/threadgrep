@@ -176,7 +176,10 @@ pub struct Ctx {
     list: Option<Arc<Exclusions>>,
     /// Some rule that looks at more than one record is active in this request. Then
     /// nothing may be skipped without a reason that has a name: see [`Ctx::leave_out`].
-    pub is_ruled: bool,
+    ///
+    /// Adapters cannot see it, because rules without a list need copies too. They ask
+    /// [`Ctx::may_leave_out`], [`Ctx::hears_all`] or [`Ctx::doubts_all`].
+    is_ruled: bool,
     /// This pass only learns which conversations belong together. What it does not look
     /// at, such as a long tool result, is read again for each candidate.
     pub is_survey: bool,
@@ -275,6 +278,11 @@ impl Ctx {
             keeps: AtomicBool::new(false),
             notes: Mutex::default(),
         }
+    }
+
+    /// Whether a rule of this request looks at more than one record.
+    pub fn set_ruled(&mut self, is_ruled: bool) {
+        self.is_ruled = is_ruled;
     }
 
     /// The same as [`Ctx::one`], for a look that sees what a rule depends on.
@@ -539,12 +547,25 @@ impl Ctx {
         self.is_ruled && !self.is_survey
     }
 
-    /// True when nothing can depend on an older copy of a conversation, so that its
-    /// reader may skip it. Otherwise it passes the copy on as [`Conversation::gone`].
+    /// True when nothing can depend on a record that nobody sees, so that its reader may leave it
+    /// out: an older copy, a conversation that the tool deleted, or one without a message.
+    /// Otherwise the reader passes it on as [`Conversation::gone`].
     ///
     /// [`Conversation::gone`]: crate::model::Conversation::gone
-    pub fn may_skip_copies(&self) -> bool {
+    pub fn may_leave_out(&self) -> bool {
         !self.is_ruled
+    }
+
+    /// True when a rule needs the names and words of every record, also of one that nobody asked
+    /// for. This does not decide what is passed on: see [`Ctx::may_leave_out`].
+    pub fn hears_all(&self) -> bool {
+        self.is_ruled
+    }
+
+    /// True when a list of the tool that cannot be read counts against every conversation, and not
+    /// only against those that it leaves without a folder.
+    pub fn doubts_all(&self) -> bool {
+        self.is_ruled
     }
 
     /// Nothing comes out of this file, and `why` says who checks it instead or why

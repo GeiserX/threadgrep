@@ -538,10 +538,10 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
                     is_damaged = true;
                     return Ok(());
                 }
-                if ask.only_id || !ctx.is_ruled && !ask.whole {
+                if ask.only_id || !ask.whole && ctx.may_leave_out() {
                     return Ok(());
                 }
-            } else if !ctx.is_ruled || entry.kind == pack::Kind::Folder {
+            } else if entry.kind == pack::Kind::Folder || ctx.may_leave_out() {
                 continue;
             } else if entry.kind == pack::Kind::Other {
                 ctx.warn(id, "a link in a packed conversation cannot be followed", Some(&packed.file));
@@ -583,7 +583,7 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
         ctx.warn(id, NO_TRANSCRIPT, Some(&packed.file));
     }
     // Who checks what may be shown needs the names in it.
-    if !is_damaged || ctx.is_ruled {
+    if !is_damaged || ctx.hears_all() {
         found.into_iter().for_each(sink);
     }
 }
@@ -594,7 +594,7 @@ fn id_of(adapter: &dyn Adapter, unit: &Unit, ctx: &Ctx) -> Option<String> {
         // Whoever reads it later reports what is wrong with it.
         let (mut sub, mut id) = (ctx.survey(), None);
         // A damaged pack still tells whose it is.
-        sub.is_ruled = true;
+        sub.set_ruled(true);
         read(adapter, unit, &Ask { subagents: true, only_id: true, ..Ask::default() }, &sub, &mut |c| id = Some(c.id));
         ctx.absorb_fd_flags(&sub);
         id
@@ -865,7 +865,7 @@ impl Configured {
     /// depends on that.
     fn lose_database(&self, path: &Path, ctx: &Ctx) {
         ctx.lose_source(self.adapter.id());
-        if ctx.is_ruled {
+        if ctx.doubts_all() {
             ctx.warn(self.adapter.id(), "a database cannot be read: it is not a regular file", Some(path));
         }
     }

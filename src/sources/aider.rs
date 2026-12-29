@@ -94,7 +94,7 @@ impl Adapter for Aider {
             if *same > 1 {
                 id = format!("{id}-{same}");
             }
-            if ctx.is_ruled {
+            if ctx.hears_all() {
                 let text: Vec<&str> = lines.iter().map(|(_, line)| line.as_str()).collect();
                 ctx.hear_about(&id, &text.join("\n"), Spot::Aside);
             }

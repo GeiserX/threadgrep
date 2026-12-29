@@ -681,7 +681,7 @@ fn logs(family: &Family, unit: &Unit, ctx: &Ctx, sink: &mut dyn FnMut(Conversati
         let twice = newer.contains(&id)
             || files.iter().any(|f| f.starts_with("session-") && f.contains(&ending))
             || home.is_some_and(|h| folders.iter().any(|f| (family.recorded)(h, f, &id)));
-        if twice && ctx.may_skip_copies() {
+        if twice && ctx.may_leave_out() {
             continue;
         }
         let mut c = Conversation::new(family.id, id);
@@ -865,7 +865,7 @@ pub(super) fn forget() {
 /// A hash cannot be turned back, so it is compared with the hashes of all folders that
 /// the tool wrote down.
 fn folders(family: &Family, project: &Path, hash: Option<&str>, ctx: &Ctx) -> Vec<String> {
-    let (found, is_whole) = look_up(family, project, hash, ctx.is_ruled);
+    let (found, is_whole) = look_up(family, project, hash, ctx.doubts_all());
     if !is_whole {
         ctx.warn(family.id, "a list of working folders cannot be read, so a folder is missing", Some(project));
     }
@@ -873,18 +873,18 @@ fn folders(family: &Family, project: &Path, hash: Option<&str>, ctx: &Ctx) -> Ve
 }
 
 /// The folders, and false when something that could not be read can name another one.
-fn look_up(family: &Family, project: &Path, hash: Option<&str>, is_ruled: bool) -> (Vec<String>, bool) {
+fn look_up(family: &Family, project: &Path, hash: Option<&str>, doubts_all: bool) -> (Vec<String>, bool) {
     let (Some(name), Some(home)) = (project.file_name(), home_of(project)) else { return (vec![], true) };
     let name = name.to_string_lossy().into_owned();
     let homes = std::iter::once(home).chain(family.homes.iter().map(PathBuf::as_path));
     let homes: Vec<Rc<Folders>> = homes.map(|home| known(family, home)).collect();
     let near = &homes[0];
-    let has_gap = homes.iter().any(|all| all.has_gap || is_ruled && all.is_strange);
+    let has_gap = homes.iter().any(|all| all.has_gap || doubts_all && all.is_strange);
     // The hash of a folder that is known is no doubt, whatever a damaged list says.
     let is_sure = if is_hash(&name) {
         !has_gap || homes.iter().flat_map(|all| &all.all).any(|k| k.hash == name)
     } else {
-        !(near.damaged.contains(&None) || is_ruled && near.is_strange)
+        !(near.damaged.contains(&None) || doubts_all && near.is_strange)
     };
     let is_whole = is_sure && !near.damaged.contains(&Some(name.clone()));
     let of = |is: &dyn Fn(&Known) -> bool, all: &Folders| -> Vec<String> {
@@ -894,7 +894,7 @@ fn look_up(family: &Family, project: &Path, hash: Option<&str>, is_ruled: bool) 
     // A session can also have the hash of another folder than its project has now.
     homes.iter().for_each(|all| found.extend(of(&|k| k.hash == name || hash == Some(&*k.hash), all)));
     let is_lost = |hash: &str| !homes.iter().flat_map(|all| &all.all).any(|k| k.hash == hash);
-    let has_doubt = found.is_empty() || is_ruled && hash.is_some_and(is_lost);
+    let has_doubt = found.is_empty() || doubts_all && hash.is_some_and(is_lost);
     (found, is_whole && !(has_doubt && has_gap))
 }
 

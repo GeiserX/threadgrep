@@ -156,7 +156,7 @@ fn read_file(unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversatio
     let id = stem(&unit.path);
     let known = imported(unit, &id, ctx);
     let is_older = known == Some(true);
-    if is_older && ctx.may_skip_copies() {
+    if is_older && ctx.may_leave_out() {
         return;
     }
     let mut c = Conversation::new(ID, id);
@@ -273,7 +273,7 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
     // A schedule from before `session_type` has the type `user`.
     let subagent =
         format!("(coalesce({kind}, 'user') in ('sub_agent', 'scheduled', 'hidden') or coalesce({schedule}, '') <> '')");
-    let all = if ctx.is_ruled { "left" } else { "cross" };
+    let all = if ctx.may_leave_out() { "cross" } else { "left" };
     // Some messages have their time in seconds and some in milliseconds.
     let query = format!(
         "select s.id, {name}, s.description, s.working_dir, {subagent}, {archived} is not null, {parent}, \

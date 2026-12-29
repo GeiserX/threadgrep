@@ -163,7 +163,7 @@ impl CustomSource {
         let newer = self.in_newer_copies(unit, ctx);
         for mut c in all.list {
             c.gone = newer.contains(&c.id);
-            if !c.gone || !ctx.may_skip_copies() {
+            if !c.gone || !ctx.may_leave_out() {
                 sink(c);
             }
         }

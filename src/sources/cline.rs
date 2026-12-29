@@ -449,7 +449,7 @@ fn task(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
         return None;
     }
     let is_older = continued(unit, id, ctx);
-    if is_older && ctx.may_skip_copies() {
+    if is_older && ctx.may_leave_out() {
         return None;
     }
     let mut c = Conversation::new(ID, id);
@@ -509,7 +509,7 @@ fn abouts(folder: &Path, id: &str, ctx: &Ctx) -> Vec<About> {
         });
         let Some((known, whole)) = known.as_deref() else { continue };
         // With a rule, what cannot be read can be about any conversation.
-        if !whole && (ctx.is_ruled || !known.contains_key(id)) {
+        if !whole && (ctx.doubts_all() || !known.contains_key(id)) {
             ctx.warn(ID, "taskHistory.json is damaged, so the folders of tasks may be missing", Some(&list));
         }
         found.extend(known.get(id).map(|all| all.hear(ctx)).unwrap_or_default());

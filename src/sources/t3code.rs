@@ -328,7 +328,7 @@ impl Adapter for T3Code {
                 None => {
                     let ids: Vec<&str> = found.iter().map(|c| c.id.as_str()).collect();
                     let use_scan = ids.len() >= MIN_SCAN_THREADS
-                        && ((ctx.is_ruled && ask.subagents) || should_scan_messages(&unit.path, ctx, ids.len()));
+                        && ((ctx.hears_all() && ask.subagents) || should_scan_messages(&unit.path, ctx, ids.len()));
                     if use_scan {
                         messages_by_scan(&unit.path, ctx, &ids)?
                     } else {
@@ -344,7 +344,7 @@ impl Adapter for T3Code {
                     ctx.note(ID, "messages are damaged or have no text and were skipped", Some(&unit.path), damaged);
                 }
                 c.messages = texts.into_iter().flatten().collect();
-                all.extend(Some(c).filter(|c| ctx.is_ruled || !c.gone));
+                all.extend(Some(c).filter(|c| !c.gone || !ctx.may_leave_out()));
             }
             Ok(true)
         });
@@ -359,7 +359,7 @@ impl Adapter for T3Code {
         for c in &mut all {
             c.titles.extend(titles.remove(&c.id).unwrap_or_default());
         }
-        if ctx.is_ruled {
+        if ctx.hears_all() {
             // The log can know a thread that has no record any more.
             all.extend(titles.into_iter().map(|(id, titles)| Conversation {
                 titles,
@@ -430,7 +430,7 @@ fn read_ids_in_tx(
                 part.note(ID, "messages are damaged or have no text and were skipped", Some(&unit.path), damaged);
             }
             c.messages = texts.into_iter().flatten().collect();
-            all.extend(Some(c).filter(|c| part.is_ruled || !c.gone));
+            all.extend(Some(c).filter(|c| !c.gone || !part.may_leave_out()));
         }
         let links = if want_links { links_on(db, ids, &not_typed, part)? } else { Vec::new() };
         Ok((true, all, titles, links))
@@ -452,7 +452,7 @@ fn read_ids_in_tx(
     for c in &mut all {
         c.titles.extend(titles.remove(&c.id).unwrap_or_default());
     }
-    if ctx.is_ruled {
+    if ctx.hears_all() {
         all.extend(titles.into_iter().map(|(id, titles)| Conversation {
             titles,
             gone: true,
@@ -742,8 +742,9 @@ fn threads_on(db: &rusqlite::Connection, ask: &Ask, ctx: &Ctx) -> rusqlite::Resu
         folder(db)?
     );
     let mut stmt = db.prepare_cached(&query)?;
+    let gives_all = !ctx.may_leave_out();
     let mut rows =
-        stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id, ctx.is_ruled, ask.only_subagents])?;
+        stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id, gives_all, ask.only_subagents])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         let mut c = Conversation::new(ID, row.get::<_, String>(0)?);
@@ -767,7 +768,7 @@ fn threads_on(db: &rusqlite::Connection, ask: &Ask, ctx: &Ctx) -> rusqlite::Resu
         c.titles.extend(row.get::<_, Option<String>>(11).unwrap_or_default());
         out.push(c);
     }
-    if ctx.is_ruled && db::has_columns(db, &[(NATIVE, &["thread_id", "payload_json"])])? {
+    if ctx.hears_all() && db::has_columns(db, &[(NATIVE, &["thread_id", "payload_json"])])? {
         // A thread can have moved from one account to another.
         let own = if ask.id.is_some() { "thread_id = ?1" } else { "?1 is null" };
         let query = format!(

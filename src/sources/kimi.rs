@@ -204,7 +204,7 @@ fn folders_of(project: &Path, ctx: &Ctx) -> Option<Vec<String>> {
     let paths: Vec<Option<&str>> = known.iter().flat_map(paths_in).collect();
     let found: Vec<_> = paths.iter().flatten().filter(|p| md5(p.as_bytes()) == hash).map(|p| (*p).to_owned()).collect();
     // Without a rule, a list of another version is no reason for a warning.
-    if ctx.is_ruled && found.is_empty() && paths.contains(&None) {
+    if ctx.doubts_all() && found.is_empty() && paths.contains(&None) {
         ctx.warn(ID, "the list of working folders has an unknown shape, so a folder is missing", Some(project));
     }
     Some(found)

@@ -262,7 +262,7 @@ impl<'a> Gate<'a> {
             databases: vec![],
             unread: Mutex::default(),
         };
-        gate.quiet.is_ruled = is_guarded;
+        gate.quiet.set_ruled(is_guarded);
         gate.quiet.db_cache = Some(Arc::default());
         crate::db::wait_with(&gate.quiet);
         crate::handles::clear_fd_exhausted();

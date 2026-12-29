@@ -505,7 +505,7 @@ impl Run<'_> {
         );
         let mut stmt = self.db.prepare(&query)?;
         let subagents = self.ask.subagents || self.ask.id.is_some();
-        let rows = stmt.query_map(rusqlite::params![subagents, self.ask.id, self.ctx.is_ruled], |row| {
+        let rows = stmt.query_map(rusqlite::params![subagents, self.ask.id, !self.ctx.may_leave_out()], |row| {
             // A value of another type reads as missing.
             let text = |i| row.get::<_, Option<String>>(i).ok().flatten();
             let id: String = row.get(0)?;
@@ -686,7 +686,7 @@ fn session_file(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
     }
     let is_moved = first && homes.iter().any(|data| data.join("storage/message").join(&id).is_dir());
     let is_older = is_moved || rows.iter().any(|row| row.has_messages);
-    if is_older && ctx.may_skip_copies() {
+    if is_older && ctx.may_leave_out() {
         return None;
     }
     let text = file(path, ctx)?;
@@ -843,7 +843,7 @@ fn leave_to_files(
             c.gone = in_files.get_or_insert_with(look).contains(&c.id);
         }
     }
-    all.retain(|c| !c.gone || !ctx.may_skip_copies());
+    all.retain(|c| !c.gone || !ctx.may_leave_out());
     Ok(())
 }
 
