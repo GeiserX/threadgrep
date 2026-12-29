@@ -37,6 +37,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - With restrictions, sessions of OpenCode were left out when a broken database of another tool was in the same folder.
 - With restrictions, a thread of Zed could be left out of one answer while another program changed the link to the sidebar database.
 
+### Known limits
+
+- With `--no-archive`, `--no-subagents`, `--no-hidden` or `--only-under`, a conversation can be missing from one answer when T3 Code changes its records during the search. The answer does not always say so. Asking again helps. See [docs/security.md](docs/security.md#what-the-list-cannot-do).
+
 ## [0.2.0] - 2026-12-28
 
 ### Update before you use `serve` with restrictions
