@@ -103,7 +103,7 @@ raise SystemExit(run.returncode)
 | `more` | Matching messages that are not in `hits`. The words of the title count for every message, so a message can match without holding every word |
 | `hosts` | Every computer that was asked |
 | `ok` | `false` when that computer was not searched. `reason` and `code` say why, and `warnings` may say more |
-| `incomplete` | `true` when a time limit ended the search early. A computer with an exclusion list answers with an error instead. For such a computer, `true` means that a database could not be read, and `warnings` says so too |
+| `incomplete` | `true` when a time limit ended the search early. A computer with an exclusion list, `--strict`, `--only-login` or `--hide-parents` answers with an error instead. For such a computer, `true` means that a database could not be read, and `warnings` says so too. With other restrictions, only `warnings` says that a database could not be read |
 | `outside_folder`, `unknown_folder` | Conversations that a folder rule of that computer left out |
 | `excluded` | Conversations that an exclusion list of that computer hides, wholly or in part, for something that a search could show. The two numbers above are then 0 |
 | `totals_withheld` | `true` when that computer does not tell how much it searched. All numbers are then 0, `sources` is empty, and there is no warning about damage in a single conversation. Otherwise the field is absent |
