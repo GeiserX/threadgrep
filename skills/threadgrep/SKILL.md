@@ -27,6 +27,7 @@ Read `hosts` in the result before you say that something does not exist:
 
 - `ok: false` means that this computer was not searched. Tell the user its name and the `reason`.
 - On a successful host, check `coverage.incomplete` for a timeout and `coverage.warnings` for skipped data.
+- Check `coverage.weak` in the same way when it is there. Its `incomplete` and `warnings` are about the second, looser search only: weak results can be missing, and the normal ones are all there. Say so.
 - With `coverage.totals_withheld: true`, the host does not say what it left out.
 
 A search returns JSON on exit 0 (hits), 1 (no hits) and 3 (nothing searched). On exit 2, read standard error for a command or config mistake.
