@@ -397,6 +397,8 @@ To turn the cache off in 0.2.0, remove `cache` from `[serve]`, also in a file th
 - `serve` makes the folder and the file so that only your account can open them. If another account owns them or can read them, or if the file is damaged, the cache is not used. For a folder that you make yourself, run `chmod 700` on it.
 - The cache is not used with `totals = true`, because the totals need every message.
 
+Rules cost time. They are checked on every copy of a conversation, and once more just before the answer. In tests with invented data, a search in version 0.3.0 did about a fifth to a half more work with an exclusion list than in 0.2.0. With `--only-under` or `--no-subagents`, it took up to about twice the time. Without rules, the time is about the same.
+
 [The search index](search-index.md) helps with the rest, also with `totals = true`. Set `index` in the `[serve]` section to a folder. It remembers which lines of a transcript a search needs, but not what is in them. The last check before a conversation is returned never uses it.
 
 ## How the folder rule decides

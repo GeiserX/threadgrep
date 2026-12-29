@@ -43,7 +43,7 @@ If you only search on your own computer, or let nobody else use `serve`, these c
 - The same wording given several times is searched once. Many repetitions ended with an error before.
 - With `--only-under` alone, `serve` no longer tells the caller how many conversations are outside the folder or have no known folder. Both numbers are 0. To send them again, set `totals = true` in the `[serve]` section of the computer that answers.
 - With an exclusion list, `serve` checks one long transcript with several threads. Until now, one thread did all of it while the others waited. If such a transcript has a text with too many levels of escapes, it is read a second time. The conversation is hidden if one of its files changes until then, or changed less than 2 seconds before.
-- With an exclusion list, a request to `serve` needs more work than in 0.2.0, because more is checked. In a test with a usual mix of conversations, a search needed 22 % more, and one without a result 54 % more.
+- A request to `serve` with rules takes longer than in 0.2.0. The rules are now checked on every copy of a conversation, and once more just before the answer. In tests with invented data, a search did about a fifth to a half more work with an exclusion list. With `--only-under` or `--no-subagents`, it took up to about twice the time. A search without rules takes about the same time as before.
 - `threadgrep recent` and `threadgrep resume` are now subcommands; to search for the literal word `recent` or `resume`, use `threadgrep search recent` or `threadgrep search resume`.
 - `--color` before and after the command is an error now, as it is for `--config`. Until now, the first one was ignored. The same goes for the new `--profile` and `--format`.
 - When a search finds no match (and no host withholds totals under `serve`), text output now explains which active filters excluded results and suggests helpful flags such as `--include-hidden` and `--subagents`.
@@ -57,7 +57,7 @@ If you only search on your own computer, or let nobody else use `serve`, these c
 - When a thread is in two databases of T3 Code, its title, its folder and its mark as a subagent no longer depend on which database is larger. `show` takes them from the same database as a search.
 - The cache of `serve` has a checksum for each transcript. Until now, one damaged byte could go unnoticed.
 - When few files may be open, threadgrep uses fewer threads. A request to `serve` that still runs out of open files ends with an error. Until now, it left out conversations without a warning.
-- With an exclusion list, a conversation was missing without a warning when another program locked its database for longer than 5 seconds while `serve` checked it. Now `serve` tries it once more, and when a database still cannot be read, the answer says so, whatever matches. It can still happen without a warning when the lock begins late in the request: see [docs/security.md](docs/security.md). `show` ends with an error when the time limit passes, and no longer says that there is no such conversation.
+- With an exclusion list, a conversation was missing without a warning when another program locked its database for longer than 5 seconds while `serve` checked it. Now `serve` tries it once more, and when a database still cannot be read, the answer says so, whatever matches. It can still happen without a warning when the lock begins late in the request: see [docs/security.md](docs/security.md#when-something-cannot-be-read). `show` ends with an error when the time limit passes, and no longer says that there is no such conversation.
 - When the database of OpenCode was a link, `show` said that two conversations have the same name although there was only one.
 - `threadgrep sources` did not name a folder in the place of a database, or links of T3 Code that cannot be read, although the warning of `serve` says that it does.
 - With restrictions, sessions of OpenCode were left out when a broken database of another tool was in the same folder.
@@ -100,6 +100,7 @@ In these cases, `serve` can still return or tell something that your rules shoul
 
 In these cases, a conversation that the caller may see can be missing:
 
+- With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, a conversation can be missing from one answer, without a warning, when another program locks its database for some seconds late in the request. Asking again helps. See [When something cannot be read](docs/security.md#when-something-cannot-be-read).
 - With `--no-archive`, `--no-subagents`, `--no-hidden` or `--only-under`, a conversation can be missing from one answer when T3 Code changes its records during the search. The answer does not always say so. Asking again helps. See [docs/security.md](docs/security.md#what-the-list-cannot-do).
 - With an exclusion list, `--strict`, `--only-login`, `--hide-parents` or `--no-subagents`, a conversation can be missing from one answer, without a warning, when T3 Code gives its thread a new session during the search. The next search checks it again.
 
