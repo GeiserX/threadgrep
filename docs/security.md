@@ -172,7 +172,7 @@ claude:5f0c2f8e-0000-4000-8000-000000000001  me@example.com
 
 Name the file with `--login-of` or with `login_of`. In the config it can also be a command that prints such lines, as in `login_of = ["/usr/local/bin/logins", "--all"]`. The command runs for each request, without a shell and without the environment of the caller, and has 10 seconds to print them and to end. The list must be a normal file, or the output of the command, of at most 64 MB. If the file or the command fails, every request is refused.
 
-- A line about a conversation counts more than a line about a folder.
+- A line about a conversation counts more than a line about a folder. Write the id with the same capitals as `threadgrep` shows it. With other capitals, the line does not count, and a line about the folder decides.
 - When several logins are known for a conversation, all of them must be allowed.
 - A subagent without a login of its own has that of the conversation that started it.
 - The subagents, forks and copies of a conversation that is not allowed are hidden too. A conversation that started a subagent on another login stays visible, with the answer of that subagent in it, unless you add [`--hide-parents`](#what-belongs-together).
