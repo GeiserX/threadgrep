@@ -4,6 +4,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Update if you use `serve` with restrictions
+
+In 0.2.0, `threadgrep serve` can return a conversation that your rules should hide. This happens only in certain cases, such as a conversation that is stored twice, or a damaged row in a database. "Fixed" below names each case.
+
+- Install this version on every computer that answers with `serve`.
+- Until then, [switch `serve.cache` off](docs/security.md#a-faster-answer) if you use restrictions.
+- The rules still have limits. [docs/security.md](docs/security.md#what-the-list-cannot-do) names them.
+
+If you only search on your own computer, or let nobody else use `serve`, these cases do not affect you.
+
+### What is new for a search
+
+- When a search finds little, it looks again with looser rules and marks what it finds as `(weak match)`. A search for something that does not exist can now show such results. `loose.below = 0` switches this off.
+- `threadgrep recent` lists your newest conversations, and `threadgrep resume` continues one.
+- Profiles and saved searches keep settings that you use often.
+- An index on disk, off by default, makes repeated searches of a large history faster.
+
 ### Added
 
 - A second, looser search when the first one finds little. It accepts other words for the same thing in English and Spanish, other forms of a word, more misspellings, parts of long words and of names such as `refreshLeader`, the name of the project folder, file names and commands in tool calls, and what subagents said. It adds up to 5 results after the normal ones and marks them: `(weak match)` in the text, `"weak": true` in JSON. An exact name, such as a file or an error code, stands first among them. It does not change the normal results. [`[loose]`](docs/configuration.md#the-second-looser-search) has the settings, `loose.min_score` leaves out the weakest, and `loose.below = 0` switches it off.

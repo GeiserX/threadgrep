@@ -5,7 +5,9 @@
 A normal ssh key gives its owner a shell. If you want a key that can search and do nothing else, make `threadgrep serve` the forced command of that key.
 
 > [!WARNING]
-> Do not use `serve` of version 0.1.0 with an exclusion list as a protection. It does not check the files beside a transcript, or older copies in another database or archive. Update to 0.2.0 on the computer that runs `serve`.
+> Do not use `serve` of version 0.1.0 with an exclusion list as a protection. It does not check the files beside a transcript, or older copies in another database or archive. Update to the newest version on the computer that runs `serve`.
+>
+> Version 0.2.0 also returns a conversation that the rules should hide in some cases. [The changelog](../CHANGELOG.md) names these cases, and version 0.3.0 closes them. Other limits stay open: see [below](#what-the-list-cannot-do).
 
 ## Set up a key that can only search
 
