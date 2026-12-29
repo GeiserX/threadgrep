@@ -14,7 +14,7 @@ cargo build --release && cargo run --release -p threadgrep-evals -- --perf
 
 `--size` sets the number of conversations, `--seed` writes another corpus, and `--split` takes `tune`, `held-out` or `all`. Your own config file and environment variables have no effect on the results.
 
-`--check` ends with exit code 1 and names each result that is below the floor. It also prints any unguarded classes whose floor is `0.00`, so near-zero classes are never mistaken for passing checks. Size, split and seed come from `evals/floor.toml` unless you give a flag. Another seed writes other conversations and can move a class by one to three queries. So each floor is the mean of the seeds 1 to 6, minus 0.05, and never above the lowest of the six. The two limits for questions without an answer hold for seed 1 only: with the seeds 3 to 5, `none` has one more false hit than its limit allows.
+`--check` ends with exit code 1 and names each result that is below the floor. Size, split and seed come from `evals/floor.toml` unless you give a flag. Another seed writes other conversations and can move a class by one to five queries. So each floor is the mean of the seeds 1 to 6, minus 0.05, rounded down, and never above the lowest of the six. A floor below 0 is written as 0. The two limits for questions without an answer hold for seed 1 only: with the seeds 3 to 5, `none` has one more false hit than its limit allows.
 
 ## How many answers do hiding rules cost?
 
@@ -79,6 +79,10 @@ There are also two separate unanswerable sets:
 - **`none`** (21 per split, strict limit `0.05`): queries on subjects that do not exist in the corpus.
 - **`none_mixed`** (30 per split, separate limit `0.62`): near-miss queries that combine real corpus terms from two unrelated topics so no single conversation answers them.
 
+A weak result counts as found in the classes above, because the [second search](configuration.md#the-second-looser-search) is there to find it. For a question without an answer, normal results and weak ones are counted apart. The limits hold for the normal ones, which have no mark that warns the reader.
+
+When only a subagent said the detail, a result counts if it is the parent conversation. That is what the person looks for and can continue, and the hit in it names the subagent. A result that is the subagent itself does not count.
+
 The classes do not measure what orders two good matches on every individual factor. `tests/ranking.rs` checks each factor with one pair of conversations.
 
 ## The two splits
@@ -87,38 +91,51 @@ Topics, scenarios and unanswerable queries belong to `tune` and `held-out` in ba
 
 ## Results
 
-**Measured with the current defaults**, held-out split, 1000 conversations, seed 1:
+Current defaults, held-out split, 1000 conversations, mean of the seeds 1 to 6. "First search only" is the Top 1 with `loose.below = 0`. It is the same as before there was a second search.
 
-| Class | Queries | Top 1 | Top 3 | Top 10 | MRR | Empty | Top 1, seeds 1 to 6 | Guarded |
-| --- | --: | --: | --: | --: | --: | --: | --: | --- |
-| exact | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 | yes |
-| phrase | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 | yes |
-| sibling | 32 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 | yes |
-| typo | 32 | 0.72 | 0.84 | 0.84 | 0.78 | 0.12 | 0.72 to 0.78 | yes |
-| order | 32 | 0.91 | 0.91 | 0.91 | 0.91 | 0.09 | 0.91 | yes |
-| reword | 32 | 0.91 | 0.91 | 0.91 | 0.91 | 0.06 | 0.88 to 0.94 | yes |
-| bilingual | 32 | 0.84 | 0.84 | 0.84 | 0.84 | 0.16 | 0.81 to 0.84 | yes |
-| rare | 32 | 0.62 | 0.66 | 0.66 | 0.64 | 0.28 | 0.62 | yes |
-| split | 32 | 0.88 | 0.88 | 0.88 | 0.88 | 0.12 | 0.88 to 0.91 | yes |
-| context | 24 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 | yes |
-| near_dup | 20 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 0.95 to 1.00 | yes |
-| long | 20 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 | yes |
-| long_work | 8 | 1.00 | 1.00 | 1.00 | 1.00 | 0.00 | 1.00 | yes |
-| subagent | 30 | 0.50 | 0.50 | 0.50 | 0.50 | 0.50 | 0.50 | yes |
-| cross | 32 | 0.03 | 0.03 | 0.03 | 0.03 | 0.84 | 0.03 | no (floor 0.00) |
-| vague | 32 | 0.00 | 0.00 | 0.00 | 0.00 | 0.84 | 0.00 to 0.03 | no (floor 0.00) |
-| tool_text | 30 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | 0.00 | no (floor 0.00) |
-| folder_name | 30 | 0.00 | 0.00 | 0.00 | 0.00 | 1.00 | 0.00 | no (floor 0.00) |
-| all | 514 | 0.66 | 0.67 | 0.67 | 0.67 | 0.30 | 0.66 to 0.67 | |
+| Class | Top 1, first search only | Top 1 | Top 3 | Top 10 | Top 1, lowest and highest seed |
+| --- | --: | --: | --: | --: | --- |
+| exact | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| phrase | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| sibling | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| context | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| long | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| long_work | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| near_dup | 0.97 | 0.97 | 1.00 | 1.00 | 0.95 to 1.00 |
+| order | 0.91 | 1.00 | 1.00 | 1.00 | 1.00 |
+| split | 0.89 | 1.00 | 1.00 | 1.00 | 1.00 |
+| bilingual | 0.82 | 1.00 | 1.00 | 1.00 | 1.00 |
+| folder_name | 0.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| subagent | 0.50 | 1.00 | 1.00 | 1.00 | 1.00 |
+| reword | 0.91 | 0.94 | 0.99 | 0.99 | 0.91 to 0.97 |
+| tool_text | 0.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| typo | 0.74 | 0.80 | 0.94 | 0.94 | 0.78 to 0.84 |
+| rare | 0.62 | 0.79 | 0.89 | 0.95 | 0.78 to 0.81 |
+| cross | 0.03 | 0.54 | 0.76 | 0.81 | 0.47 to 0.59 |
+| vague | 0.01 | 0.04 | 0.07 | 0.07 | 0.00 to 0.06 |
+| **all** | 0.66 | 0.88 | 0.92 | 0.92 | 0.87 to 0.89 |
 
-The numbers are those of seed 1, which `--check` uses. The column before the last one has the lowest and the highest Top 1 of six seeds.
+Top 1, 3 and 10 are the shares of queries whose conversation is among the first 1, 3 or 10 results.
 
-Top 1, 3 and 10 are the shares of queries whose conversation is among the first 1, 3 or 10 results. MRR is the mean of 1 / rank. Empty is the share of queries that returned nothing at all.
+Questions without an answer:
 
-Unanswerable queries (held-out, size 1000, seed 1):
+| Set | Questions | Normal results, first search only | Normal results | Only weak results |
+| --- | --: | --: | --: | --: |
+| `none`, seeds 1 to 6 | 21 | 0.05 to 0.10 | 0.05 to 0.10 | 0.62 to 0.76 |
+| `none_mixed`, seeds 1 to 6 | 30 | 0.50 to 0.60 | 0.50 to 0.60 | 0.33 to 0.47 |
 
-- **`none`**: 21 queries, **0.05** false hits (limit `0.05`), 0.00 above median. Lowering `scoring.min_share` to `0.30` raises `none` false hits to **0.52** and fails `--check`.
-- **`none_mixed`**: 30 near-miss queries, **0.57** false hits (limit `0.62`), 0.00 above median.
+So the normal results are as reliable as before, and a search for something that does not exist now often shows weak matches. That is the price of the second search.
+
+`loose.min_score` decides how many. On the tune split, with the seeds 1 and 2, "nothing" is the share of the questions without an answer that return nothing, among those for which the first search finds nothing either:
+
+| `loose.min_score` | Nothing | Top 1 | Top 3 |
+| --: | --: | --: | --: |
+| 0 | 0.11 | 0.90 | 0.93 |
+| 0.25 (default) | 0.20 | 0.90 | 0.93 |
+| 0.32 | 0.42 | 0.90 | 0.92 |
+| 0.4 | 0.61 | 0.89 | 0.92 |
+
+## Time and memory
 
 Time and memory of the program for one search with three wordings, median of three runs, on an Apple silicon Mac that was busy with other work:
 
@@ -130,16 +147,31 @@ Time and memory of the program for one search with three wordings, median of thr
 
 Real stores hold much more tool output for each conversation, so compare the size of the files and not the number of conversations.
 
+This table is without the [second search](configuration.md#the-second-looser-search), as with `loose.below = 0`. What the second search adds, in CPU time, is below. These ratios come from invented data and differ on other stores.
+
+- When the first search finds enough, your own search costs almost nothing more. `serve` with an exclusion list can need about a quarter more when it reads more text than `loose.keep_mb` holds.
+- When the second search runs, your own search needs up to about twice as much as the first search alone. `serve` with an exclusion list needs up to about a third more, because both searches share one reading. With large sessions and a first search that finds nothing, it can need several times as long as the first search alone. Only the second search then has conversations to check.
+- With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, `serve` reads each conversation in the answer twice more at the end, because [it can change during the request](security.md#what-the-list-cannot-do). With about ten conversations of 2 MB in the answer, a search takes about 1.3 to 1.7 times as long as without this, and `show` about 1.5 times. With small conversations there is no clear difference.
+- With `loose.keep_mb = 0`, the second search reads everything again. Your own search then needs two to three times as much as the first one alone, and less memory than with the default.
+- With `loose.tools = "none"` and `loose.subagents = false`, the second search adds less than half of the first one.
+- With `loose.tools = "all"`, it can need several times as much when most of the text is tool output.
+- The memory grows by the text that is kept for the second search. `loose.keep_mb` and `loose.keep_database_mb` limit it.
+
+To measure the program on invented stores, build it and run the evaluation with `--perf`, as in [Run it](#run-it). Its search needs the second one, so the times are higher than in the table. `--binary FILE` measures another version. To see the difference on your own store, run the same search with and without the second one:
+
+```sh
+time threadgrep "words that you remember"
+time threadgrep --set loose.below=0 "words that you remember"
+```
+
 ## Where it is weak
 
-**Four classes are near zero, and `--check` does not guard them:** `vague` (0.00), `cross` (0.03), `tool_text` (0.00) and `folder_name` (0.00). Their floors in `evals/floor.toml` are `0.00`, so `--check` cannot fail on them. They stay in the table as diagnostic benchmarks so future changes can be measured against them.
+- **`vague` (0.04):** We looked at 20 misses of the tune split. In 8 the question shares no word with the conversation, also not through the word list. In 5 it shares one common word, and more than 100 other messages have that word too. In 7 the right conversation is on place 2 to 23, behind others that share a word by accident. A longer word list helps only the second group, and little. The last group needs somebody who reads the results, which an agent does. The first needs a search by meaning, or a wording with a word that was really written.
+- **`cross` (0.54):** The word list has common words, in English and Spanish only, and none that means the same only in some cases. A question about cooking or a rare trade finds little.
+- **`typo` (0.80):** A word with fewer than four letters is never corrected, and with three wrong letters no word is.
+- **`none_mixed` (up to 0.60 false hits):** Queries that combine words from two unrelated topics still pass `min_share` on one topic more than half the time.
 
-- **`tool_text` (0.00):** threadgrep skips tool calls (`tool_use`/`function_call`) unless `search.hidden=true` is set. Enabling `--set search.hidden=true` raises `tool_text` from 0.00 to **1.00** on the tune split.
-- **`folder_name` (0.00):** workspace folder paths are used only for `--folder` filtering, never matched as query text. Even with `search.hidden=true`, `folder_name` only reaches 0.33 (the Codex sessions whose hidden `AGENTS.md` header happens to include the path).
-- **`subagent` (0.50):** With default `search.subagents=false`, details that were only discussed inside a spawned subagent thread are invisible, so half of the `subagent` scenarios return nothing.
-- **`rare` (0.62 top 1, 0.66 top 3) and `none_mixed` (0.57 false hits):** When a query mixes four or five common words with one rare word, more than a quarter of the queries fall below `scoring.min_share` (0.4). Queries that combine words from two unrelated topics still pass `min_share` on one topic more than half the time.
-- **`bilingual` (0.84), `split` (0.88) and `reword` (0.91):** Queries in English and Spanish lose weight on the half that is in the other language. Details in several messages [count together](configuration.md#clues-in-different-messages) only when one message matches three terms. A paraphrase with few of the same words often falls below `min_share`.
-- **`vague` (0.00) and `cross` (0.03):** Lexical matching does not bridge synonyms ("bills" vs "invoices") or full translations ("factura" vs "invoice").
+The measurements below are of the first search alone.
 
 **Only the common endings of a word match.** "failing" finds "fails", because `scoring.word_forms` compares words without -s, -es, -ed, -ing and -ies. "decision" does not find "decide". With `scoring.context_weight=0` on the tune split, this setting raised the order class from 0.31 to 0.81 in the top 3, without more false hits.
 
@@ -157,7 +189,7 @@ A message with only another form of a word counts it at `scoring.form_weight`, w
 
 `scoring.context_weight` is 0.5. On the tune split, 0.75 gave the same first places for 1000 conversations and 0.02 more for 500, with more false hits of `none_mixed`. With 500 held-out conversations, 0.75 also returned something for 2 of the 21 `none` queries, which is over the limit.
 
-What this means for a search: give several wordings, use the words that were probably written, and add one in the other language if you work in two. If you remember only a file name or command from a tool call, try `--set search.hidden=true`. If you know the project folder, pass `--folder`. If nothing fits, try `--set scoring.min_share=0.25`.
+What this means for a search: give several wordings, use the words that were probably written, and add one in the other language if you work in two. If you know the project folder, pass `--folder`. If you remember only what a tool gave back, try `--include-hidden`.
 
 ## What the numbers do not say
 

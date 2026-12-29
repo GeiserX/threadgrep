@@ -474,7 +474,7 @@ fn text_of(content: Raw) -> Vec<String> {
 
 fn item(p: &Payload, number: u64, when: Option<i64>, ask: &Ask, out: &mut Vec<Message>, known: &mut HashSet<String>) {
     let hide = |out: &mut Vec<Message>, role, text: String| {
-        if ask.hidden && !text.trim().is_empty() {
+        if (ask.everything() || role == Role::Tool && ask.hidden) && !text.trim().is_empty() {
             out.push(Message::new(number, when, role, text).hidden());
         }
     };
@@ -510,7 +510,9 @@ fn item(p: &Payload, number: u64, when: Option<i64>, ask: &Ask, out: &mut Vec<Me
             for raw in [p.arguments, p.input].into_iter().flatten() {
                 hide(out, Role::Tool, json::string(Some(raw)).unwrap_or_else(|| raw.get().to_owned()));
             }
-            hide(out, Role::Tool, text_of(p.output).join("\n"));
+            let output = if ask.calls_only { vec![] } else { text_of(p.output) };
+            let output = Some(output.join("\n")).filter(|t| !t.trim().is_empty());
+            out.extend(output.map(|t| Message::new(number, when, Role::Tool, t).output()));
         }
         _ => {}
     }

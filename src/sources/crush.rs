@@ -290,10 +290,7 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::R
         for part in parts {
             match read_part(part.get(), role, summary, ask.hidden) {
                 Read::Known(said) => {
-                    c.messages.extend(said.into_iter().map(|(role, hidden, text)| {
-                        let m = Message::new(&key, when, role, text);
-                        if hidden { m.hidden() } else { m }
-                    }));
+                    c.messages.extend(said.into_iter().map(|m| Message { key: key.to_string(), time: when, ..m }));
                 }
                 Read::Unknown => {
                     found.unknown += 1;
@@ -310,8 +307,8 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::R
 }
 
 enum Read {
-    /// Role, hidden and text of what the part says.
-    Known(Vec<(Role, bool, String)>),
+    /// What the part says, still without its place and time.
+    Known(Vec<Message>),
     Unknown,
     Bad,
 }
@@ -352,9 +349,10 @@ fn read_part(part: &str, role: &str, summary: bool, hidden: bool) -> Read {
     }
     let Some(d) = part.data.and_then(|d| serde_json::from_str::<Data>(d.get()).ok()) else { return Read::Bad };
     let mut out = Vec::new();
+    let new = |role, text| Message::new("", None, role, text);
     let mut hide = |role, text: Raw| {
         if hidden {
-            out.extend(json::string(text).map(|t| (role, true, t)));
+            out.extend(json::string(text).map(|t| new(role, t).hidden()));
         }
     };
     match &*kind {
@@ -363,33 +361,32 @@ fn read_part(part: &str, role: &str, summary: bool, hidden: bool) -> Read {
             let Some(text) = json::string(d.text) else { return Read::Bad };
             let own = json::flag(d.hidden) || OWN_PROMPTS.iter().any(|p| text.starts_with(p));
             match role {
-                "assistant" if !summary => out.push((Role::Assistant, false, text)),
+                "assistant" if !summary => out.push(new(Role::Assistant, text)),
                 "user" if !summary && !own => match injected::typed(&text) {
                     Some(typed) => {
-                        out.push((Role::User, false, typed.into_owned()));
+                        out.push(new(Role::User, typed.into_owned()));
                         let added = injected::added(&text);
-                        out.extend(Some((Role::System, true, added)).filter(|m| hidden && !m.2.is_empty()));
+                        out.extend(Some(new(Role::System, added).hidden()).filter(|m| hidden && !m.text.is_empty()));
                     }
                     None => hide(Role::System, d.text),
                 },
-                "tool" => hide(Role::Tool, d.text),
+                "tool" if hidden => out.push(new(Role::Tool, text).output()),
+                "tool" => {}
                 _ => hide(Role::System, d.text),
             }
         }
         "reasoning" => hide(Role::Assistant, d.thinking),
         "tool_call" => hide(Role::Tool, d.input),
-        "tool_result" => hide(Role::Tool, d.content),
+        "tool_result" => out.extend(json::string(d.content).filter(|_| hidden).map(|t| new(Role::Tool, t).output())),
         // A command that the person ran from the prompt with `!`.
         "shell_command" => {
-            hide(Role::Tool, d.output);
-            if let Some(command) = json::string(d.command) {
-                out.insert(0, (Role::User, false, command));
-            }
+            out.extend(json::string(d.command).map(|command| new(Role::User, command)));
+            out.extend(json::string(d.output).filter(|_| hidden).map(|t| new(Role::Tool, t).output()));
         }
         "sub_agent_report" => hide(Role::System, d.output),
         _ => return Read::Unknown,
     }
-    out.retain(|(_, _, text)| !text.trim().is_empty());
+    out.retain(|m| !m.text.trim().is_empty());
     Read::Known(out)
 }
 

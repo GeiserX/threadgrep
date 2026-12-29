@@ -446,6 +446,12 @@ impl Out<'_> {
         }
     }
 
+    fn output(&mut self, text: &str) {
+        if self.hidden && !text.trim().is_empty() {
+            self.messages.push(Message::new(self.key, self.when, Role::Tool, text).output());
+        }
+    }
+
     fn hide(&mut self, role: Role, text: &str) {
         if self.hidden && !text.trim().is_empty() {
             self.messages.push(Message::new(self.key, self.when, role, text).hidden());
@@ -573,7 +579,7 @@ fn tool_result(result: &Value, out: &mut Out) {
         Some(one) => part(one).into_iter().collect(),
         None => vec![],
     };
-    out.hide(Role::Tool, &texts.join("\n"));
+    out.output(&texts.join("\n"));
 }
 
 #[cfg(test)]

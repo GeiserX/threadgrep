@@ -461,9 +461,9 @@ fn messages(key: &str, speaker: &str, r: &Record, ask: &Ask) -> Vec<Message> {
                     let args = call.args.map(|a| a.get().to_owned());
                     let result = Said::new(call.result, false);
                     let text = Some(result.text).filter(|t| !t.is_empty());
-                    for text in args.into_iter().chain(result.results).chain(text) {
-                        out.push(Message::new(key, when, Role::Tool, text).hidden());
-                    }
+                    out.extend(args.map(|t| Message::new(key, when, Role::Tool, t).hidden()));
+                    let output = result.results.into_iter().chain(text);
+                    out.extend(output.map(|t| Message::new(key, when, Role::Tool, t).output()));
                 }
             }
         }
@@ -477,7 +477,8 @@ fn messages(key: &str, speaker: &str, r: &Record, ask: &Ask) -> Vec<Message> {
         // history that was sent to the model.
         let calls = if r.tool_calls.is_some() { vec![] } else { said.calls };
         said.thoughts.into_iter().for_each(|t| out.push(Message::new(key, when, Role::Assistant, t).hidden()));
-        calls.into_iter().chain(said.results).for_each(|t| out.push(Message::new(key, when, Role::Tool, t).hidden()));
+        calls.into_iter().for_each(|t| out.push(Message::new(key, when, Role::Tool, t).hidden()));
+        said.results.into_iter().for_each(|t| out.push(Message::new(key, when, Role::Tool, t).output()));
     }
     out
 }
@@ -738,8 +739,9 @@ fn checkpoint(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn
         }
         if ask.hidden {
             let thoughts = said.thoughts.into_iter().map(|t| (Role::Assistant, t));
-            let tools = said.calls.into_iter().chain(said.results).map(|t| (Role::Tool, t));
-            c.messages.extend(thoughts.chain(tools).map(|(role, t)| Message::new(&key, None, role, t).hidden()));
+            let calls = said.calls.into_iter().map(|t| (Role::Tool, t));
+            c.messages.extend(thoughts.chain(calls).map(|(role, t)| Message::new(&key, None, role, t).hidden()));
+            c.messages.extend(said.results.into_iter().map(|t| Message::new(&key, None, Role::Tool, t).output()));
         }
     }
     ctx.warn_many(family.id, "entries are not valid records and were skipped", Some(&unit.path), bad);
@@ -852,6 +854,11 @@ type Home = (&'static str, PathBuf);
 thread_local! {
     /// Many session files share a home, and finding its folders takes many reads.
     static KNOWN: RefCell<HashMap<Home, Rc<Folders>>> = RefCell::default();
+}
+
+/// The next session reads the lists of folders again.
+pub(super) fn forget() {
+    KNOWN.with_borrow_mut(HashMap::clear);
 }
 
 /// The working folders behind `tmp/<name>`: one, unless a copy of a list names another.

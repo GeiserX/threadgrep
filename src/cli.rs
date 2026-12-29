@@ -8,7 +8,7 @@ use crate::index::Index;
 use crate::logins::Logins;
 use crate::output::{self, HostReport, JSON_VERSION, Placed, Results, SortedPool, Survey};
 use crate::policy::Policy;
-use crate::protocol::{Code, Failure, Request, SearchRequest, ShowRequest, VERSION};
+use crate::protocol::{Code, Failure, Request, SearchRequest, ShowRequest, VERSION, WeakCoverage};
 use crate::{gate, remote, serve, sources, time};
 use clap::{Args, Parser, Subcommand};
 use std::collections::BTreeMap;
@@ -1020,19 +1020,24 @@ fn search(a: &SearchArgs, loaded: &Loaded, env: &Env, config: Option<&str>) -> R
     );
     for (host, remote, answer) in answers {
         match answer {
-            Ok(answer) => {
+            Ok(mut answer) => {
+                // Another computer has its own settings. Here nobody wants weak results.
+                if settings.loose.below == 0 {
+                    answer.weak.clear();
+                    answer.searched.weak = WeakCoverage::default();
+                }
                 if plan.global_sort != Sort::Score && answer.conversations.len() >= plan.request.limit {
                     hit_pool = true;
                 }
-                all.extend(answer.conversations.into_iter().map(|found| Placed { host: host.into(), remote, found }));
                 reports.push(HostReport {
                     host: host.into(),
                     ok: true,
                     reason: None,
                     code: None,
                     warnings: vec![],
-                    coverage: Some(answer.searched),
+                    coverage: Some(answer.searched.clone()),
                 });
+                all.extend(answer.marked().map(|found| Placed { host: host.into(), remote, found }));
             }
             // A bad request is wrong everywhere. Say so once, as a usage error.
             Err(e) if e.code == Code::BadRequest && !remote => return Err(e.message),
@@ -1047,6 +1052,12 @@ fn search(a: &SearchArgs, loaded: &Loaded, env: &Env, config: Option<&str>) -> R
         }
     }
     let mut found = join_hosts_for(all, plan.global_sort, |p: &Placed| (&p.found, p.remote));
+    // Each computer keeps to the limit by itself. Together they must too.
+    let mut weak = 0;
+    found.retain(|p| {
+        weak += usize::from(p.found.weak);
+        !p.found.weak || weak <= settings.loose.limit
+    });
     found.truncate(plan.global_limit);
     let code = if !reports.iter().any(|r| r.ok) {
         NOTHING
@@ -1405,7 +1416,7 @@ fn index(action: IndexAction, settings: &Settings, env: &Env) -> (u8, String) {
             IndexAction::Build => Index::open(folder, settings, &ctx).map(Arc::new).and_then(|made| {
                 ctx.index = Some(made.clone());
                 let engine = Engine { settings, policy: &Policy::default(), ctx: &ctx };
-                engine.build_index(&made).map(|()| vec![]).map_err(|e| e.to_string())
+                engine.build_index(&made, name == "index.folder").map(|()| vec![]).map_err(|e| e.to_string())
             }),
         };
         let left = done.as_ref().map_or(String::new(), |names| stays(names));

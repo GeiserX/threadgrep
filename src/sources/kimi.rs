@@ -355,14 +355,18 @@ fn describe(c: &mut Conversation, session: &Path, own: &Path, ctx: &Ctx) {
 }
 
 /// Adds a newer context. It repeats the start or the last messages of the one
-/// before it, so what is known is left out until something new comes.
+/// before it, so what is known is left out until something new comes. A visible message is
+/// never known by a hidden one: it would be there only when nobody asks for hidden text. In
+/// the same way, a call is not known by an output that has the same text.
 fn add_context(all: &mut Vec<Message>, newer: Vec<Message>) {
-    let known: HashSet<String> = all.iter().map(|m| m.text.clone()).collect();
+    let known: HashSet<_> = all.iter().map(|m| (m.hidden, m.output, m.role, m.text.clone())).collect();
     let mut repeats = true;
     for m in newer {
-        if repeats && known.contains(&m.text) {
+        let key = (m.hidden, m.output, m.role, m.text);
+        if repeats && known.contains(&key) {
             continue;
         }
+        let m = Message { text: key.3, ..m };
         repeats &= m.hidden;
         all.push(m);
     }
@@ -417,7 +421,7 @@ fn context(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Vec<Message> {
                     push(&mut out, None, Role::Tool, true, arguments(call.and_then(|c| c.function)));
                 }
             }
-            "tool" if ask.hidden => push(&mut out, None, Role::Tool, true, texts(r.content).join("\n")),
+            "tool" if ask.hidden => push_output(&mut out, None, texts(r.content).join("\n")),
             "system" | "_system_prompt" if ask.hidden => {
                 push(&mut out, None, Role::System, true, texts(r.content).join("\n"));
             }
@@ -462,7 +466,7 @@ fn wire_log(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Vec<Message> {
                 if let Some(r) = r {
                     let mut all = texts(r.output);
                     all.extend(json::string(r.message));
-                    add(Role::Tool, true, Some(all.join("\n")));
+                    push_output(&mut out, when, all.join("\n"));
                 }
             }
             _ => {}
@@ -477,6 +481,12 @@ fn push(out: &mut Vec<Message>, when: Option<i64>, role: Role, hidden: bool, tex
     if !text.trim().is_empty() {
         let m = Message::new("", when, role, text);
         out.push(if hidden { m.hidden() } else { m });
+    }
+}
+
+fn push_output(out: &mut Vec<Message>, when: Option<i64>, text: String) {
+    if !text.trim().is_empty() {
+        out.push(Message::new("", when, Role::Tool, text).output());
     }
 }
 
@@ -735,6 +745,23 @@ mod tests {
         );
         assert_eq!(all[0].messages[0].key, "context_1:1");
         assert!(hidden_texts(&read(&files, true).0[0]).contains(&"summary of before"));
+    }
+
+    /// A newer context repeats messages. The same words of another speaker, or in a text that
+    /// is hidden, are no repetition.
+    #[test]
+    fn the_same_words_said_by_someone_else_are_no_repetition() {
+        let line = |role: &str, text: &str| format!("{{\"role\":\"{role}\",\"content\":\"{text}\"}}\n");
+        let first = [line("user", "Plan the beds"), line("assistant", "Roses"), line("tool", "Tulips")].concat();
+        for word in ["Roses", "Tulips", "Plan the beds"] {
+            let second = line("user", word);
+            let files = [(shop("/context_1.jsonl"), first.as_str()), (shop("/context.jsonl"), second.as_str())];
+            let mut want = vec!["User: Plan the beds".to_owned(), "Assistant: Roses".to_owned()];
+            want.extend((word != "Plan the beds").then(|| format!("User: {word}")));
+            for hidden in [false, true] {
+                assert_eq!(visible(&read(&files, hidden).0[0]), want, "{word}, {hidden}");
+            }
+        }
     }
 
     #[test]

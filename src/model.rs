@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     User,
@@ -23,6 +23,9 @@ pub struct Message {
     pub role: Role,
     /// Left out unless the caller asks for hidden text.
     pub hidden: bool,
+    /// What a tool gave back, and not how it was called. Only set by the sources that tell
+    /// the two apart.
+    pub output: bool,
     /// Said inside a subagent that is recorded in its parent's file.
     pub sidechain: bool,
     pub text: String,
@@ -30,12 +33,18 @@ pub struct Message {
 
 impl Message {
     pub fn new(key: impl ToString, time: Option<i64>, role: Role, text: impl Into<String>) -> Self {
-        Self { key: key.to_string(), time, role, hidden: false, sidechain: false, text: text.into() }
+        Self { key: key.to_string(), time, role, hidden: false, output: false, sidechain: false, text: text.into() }
     }
 
     pub fn hidden(mut self) -> Self {
         self.hidden = true;
         self
+    }
+
+    /// Hidden text that a tool gave back.
+    pub fn output(mut self) -> Self {
+        self.output = true;
+        self.hidden()
     }
 }
 

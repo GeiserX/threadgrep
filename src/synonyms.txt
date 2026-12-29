@@ -1,0 +1,966 @@
+# Words that mean the same in software and in an office, in English and Spanish and without
+# accents. Each line is a group. Other endings of a word count by themselves. A word can be
+# in several groups.
+#
+# A word belongs in a group only when a person who means one of the others would accept it in
+# a conversation about software or daily work. So there are no opposites, no words that are
+# only about the same subject, and no word that means something else in the other language,
+# such as "red", which is Spanish for a network. Words that only look like one of these are
+# in lookalikes.txt.
+# --- money and shops
+invoice bill factura
+receipt recibo
+charge cobrar cobro
+pay payment pago pagar
+refund reimburse reembolso reembolsar
+price cost precio coste
+fee tarifa
+cheap barato
+expensive caro
+tax vat iva impuesto
+money cash dinero
+budget presupuesto
+order pedido
+purchase compra
+cart basket carrito cesta
+shop store tienda
+customer client buyer cliente
+product item article producto articulo
+stock inventory existencias inventario
+discount descuento
+coupon voucher cupon
+shipping delivery shipment envio entrega
+sell selling venta vender
+revenue income ingresos
+expense spending gasto
+account cuenta
+bank banco
+subscription suscripcion
+contract contrato
+debt owe deuda
+salary wage payroll sueldo nomina salario
+profit earnings ganancia
+savings ahorro ahorrar
+waste desperdiciar desperdicio
+commission comision
+penalty multa
+insurance aseguradora
+# --- people and work
+user usuario
+employee empleado trabajador
+team equipo
+colleague coworker companero colega
+boss jefe
+owner propietario dueno
+meeting reunion
+appointment cita
+booking reservation reserva reservar
+schedule timetable horario
+calendar calendario
+task job chore tarea
+job employment empleo
+cv curriculum
+interview entrevista
+company firm empresa
+office oficina
+letter carta
+note memo nota apunte
+document documento
+report informe
+agreement acuerdo
+decide decision decidir
+approve approval aprobar aprobacion
+accept aceptar
+reject refuse deny decline rechazar denegar
+review inspect revisar
+plan planning planificar planificacion
+deadline plazo
+holiday vacation vacaciones
+announce announcement anunciar anuncio
+complain complaint queja quejarse reclamacion
+apologize apology disculpa disculpar
+convince persuade convencer
+invite invitation invitar invitacion
+celebrate celebration celebrar
+party fiesta
+birthday cumpleanos
+prepare preparation preparar preparacion
+practice practise practicar practica
+exercise ejercicio
+teacher professor profesor
+student pupil alumno estudiante
+school colegio escuela
+class clase
+lesson leccion
+university college universidad
+exam examen
+trust confiar confianza
+reliable fiable
+evaluate assess evaluar
+country pais
+city town ciudad
+village pueblo aldea
+street calle
+address direccion
+law ley
+# --- time and size
+hour hora
+week semana
+month mes
+year ano
+minute minuto
+second segundo
+night noche
+yesterday ayer
+early temprano
+delay delayed retraso retrasar
+fast quick rapido
+speed velocidad
+slow slowness lento lentitud
+latency lag latencia
+large big huge enorme
+small tiny little pequeno
+long largo
+short brief corto breve
+old viejo antiguo
+previous former anterior
+half mitad
+double twice doble
+sum suma
+amount importe
+number numero
+count contar
+average promedio
+size tamano
+percent percentage porcentaje
+# --- doing something
+add append anadir agregar
+insert insertar
+remove delete erase eliminar borrar quitar
+change modify edit cambiar cambio modificar editar
+update refresh actualizar actualizacion
+create crear
+build construir
+generate generar
+copy copiar copia
+move relocate mover trasladar
+transfer transferir transferencia
+send enviar mandar
+receive recibir
+open abrir
+close shut cerrar
+start begin launch iniciar empezar arrancar comenzar
+stop halt parar detener
+finish terminar acabar finalizar
+restart reboot reiniciar
+save guardar almacenar
+load cargar
+import importar
+export exportar
+upload subir
+download descargar
+install instalar instalacion
+setup configure configurar
+uninstall desinstalar
+search lookup buscar busqueda
+find locate encontrar localizar
+show display mostrar
+hide ocultar esconder
+hidden invisible oculto
+sort arrange ordenar
+filter filtrar filtro
+merge join combine unir fusionar juntar combinar
+split divide separate dividir separar
+share sharing compartir
+compare comparar comparacion
+measure medir medicion
+calculate compute calcular calculo
+check verify comprobar verificar
+validate validation validar validacion
+try attempt intentar intento
+retry reintentar reintento
+repeat repetir
+use usage usar uso
+write escribir
+read leer
+print imprimir
+printer impresora
+draw dibujar
+drawing sketch dibujo boceto
+paint pintar pintura
+play jugar
+click press tap pulsar clic
+wait esperar espera
+block bloquear bloqueo
+lock bloquear bloqueo
+unlock desbloquear
+allow permit permitir
+forbid prohibit prohibir
+require requerir necesitar
+choose select pick elegir escoger seleccionar
+rename renombrar
+name nombre
+replace substitute reemplazar sustituir
+swap exchange intercambiar
+reduce decrease shrink reducir disminuir
+increase aumentar incrementar
+grow growth crecer crecimiento
+improve mejorar mejora
+optimize optimise optimizar optimizacion
+avoid prevent evitar prevenir
+limit restrict limitar limite
+quota cuota
+connect connection conectar conexion
+disconnect desconectar desconexion
+warn warning avisar aviso advertencia
+notify notification alert notificar notificacion alerta
+remind reminder recordatorio
+translate translation traducir traduccion
+learn aprender
+study estudiar estudio
+explain explicar explicacion
+ask question preguntar pregunta
+answer reply respond response responder respuesta
+help assist ayuda ayudar
+support soporte
+forget olvidar
+lose lost perder perdido
+missing absent faltar faltante
+return devolver
+cancel cancelar anular
+confirm confirmation confirmar confirmacion
+register registration registrar
+enroll inscribir inscripcion
+track tracking rastrear seguimiento
+belong pertenecer
+clean cleanup limpiar limpieza
+wash lavar
+cut cortar
+trim crop recortar
+rotate rotation spin girar rotar rotacion
+overlap solapar superponer
+collide collision chocar choque colision
+hear listen oir escuchar
+speak talk hablar
+recording grabar grabacion
+transcribe transcript transcription transcribir transcripcion
+detect recognize recognise detectar reconocer
+guess adivinar
+guess suppose suponer
+appear aparecer
+disappear vanish desaparecer
+happen occur ocurrir suceder
+publish publicar publicacion
+release lanzamiento
+organize organise organizar
+collect gather recopilar recoger
+transport transportar transporte
+classify categorize clasificar clasificacion
+label tag etiqueta etiquetar
+highlight emphasize resaltar destacar
+summarize summary resumen resumir
+compress comprimir compresion
+decompress unzip descomprimir
+ignore skip ignorar omitir
+undo revert rollback deshacer revertir
+reset restablecer
+expose reveal exponer revelar
+crawl scrape rastrear
+adjust tweak ajustar ajuste
+wake despertar
+walk caminar
+run running correr
+execute run ejecutar ejecucion
+jump saltar salto
+fall caer caida
+throw lanzar
+push empujar
+drag arrastrar
+# --- when it goes wrong
+bug defect glitch fallo
+error mistake fault fallo
+problem issue trouble problema
+wrong incorrect incorrecto equivocado
+correct correcto
+fail failure failed fallar fallo
+break broken romper roto
+damaged corrupt corrupted danado corrupto
+crash cuelgue
+abort abortar
+fix repair arreglar reparar
+solve resolve solucionar resolver
+solution solucion
+flaky intermittent unstable inestable intermitente
+random aleatorio
+expire expired expiry expirar caducar caducado
+leak filtracion fuga
+full lleno
+empty blank vacio
+stuck atascado bloqueado
+hang freeze frozen colgado congelado congelar
+strange weird odd raro extrano
+attack ataque
+abuse abuso
+outage downtime
+interruption interrupcion
+accident accidente
+incident incidente
+risk danger riesgo peligro
+dangerous peligroso
+# --- computers
+server backend servidor
+service servicio
+database db
+table tabla
+row fila
+record registro
+column columna
+field campo
+query consulta
+index indice
+key clave
+value valor
+list lista
+file archivo fichero
+folder directory carpeta directorio
+disk disco
+storage almacenamiento
+memory ram memoria
+backup respaldo
+restore recover restaurar recuperar
+cable wire
+computer pc ordenador computadora
+laptop portatil
+phone mobile smartphone telefono movil celular
+screen display pantalla
+keyboard teclado
+mouse raton
+button boton
+toggle switch interruptor
+window ventana
+tab pestana
+page pagina
+site website web
+link url enlace
+browser navegador
+form formulario
+login signin
+authentication auth autenticacion
+logout signout
+session sesion
+password contrasena
+credential credencial
+secret secreto
+permission permiso
+access acceso
+security seguridad
+safe secure seguro
+certificate certificado
+email mail correo
+message mensaje
+chat conversation conversacion
+image picture photo imagen foto
+movie film pelicula
+sound audio sonido
+voice voz
+music musica
+song cancion
+subtitle caption subtitulo
+text texto
+string cadena
+word palabra
+character caracter
+language idioma
+font typeface tipografia
+color colour
+dark oscuro
+bright brillante
+white blanco
+black negro
+green verde
+blue azul
+yellow amarillo
+map mapa
+location ubicacion
+route path ruta
+game videogame juego videojuego
+player gamer jugador
+level nivel
+code codigo
+program programa
+app application aplicacion
+automation automate automatizar automatizacion
+function funcion
+method metodo
+feature functionality caracteristica funcionalidad
+library libreria biblioteca
+package parcel paquete
+dependency dependencia
+version release
+deploy deployment rollout desplegar despliegue
+branch rama
+compile build compilar compilacion
+test testing probar prueba
+example sample ejemplo
+documentation docs documentacion
+handbook guide guia
+config configuration settings configuracion ajustes
+option opcion
+preference preferencia
+log bitacora
+queue cola
+request peticion solicitud
+call llamada llamar
+container contenedor
+cloud nube
+kubernetes k8s
+process proceso
+thread hilo
+encryption encrypt cifrado cifrar
+decrypt descifrar
+chart graph plot grafico grafica
+metric metrica
+statistics stats estadistica estadisticas
+model modelo
+prediction forecast predict prediccion pronostico
+estimate estimation estimar estimacion
+data datos
+spreadsheet excel
+duplicate duplicado duplicar
+repeated repetido
+rounding round redondear redondeo
+sync synchronize synchronise sincronizar sincronizacion
+migrate migration migrar migracion
+monitor monitorizar vigilar
+robot bot
+sensor detector
+battery bateria
+electricity electricidad
+energy energia
+device gadget dispositivo aparato
+appliance electrodomestico
+performance rendimiento
+spam junk
+scheduler cron
+background fondo
+subject topic tema asunto
+style estilo
+appearance apariencia
+border borde
+margin margen
+edge borde
+corner esquina
+shadow sombra
+layer capa
+design diseno disenar
+icon icono
+symbol simbolo
+animation animacion
+motion movement movimiento
+scroll desplazar desplazamiento
+navigation navegacion
+header heading encabezado cabecera
+title titulo
+paragraph parrafo
+section seccion
+unique unico
+special especial
+accent accented acento
+encoding charset codificacion
+expression expresion
+rule regla
+policy politica
+channel canal
+camera camara
+tool utility herramienta
+expand ampliar expandir
+collapse contraer
+satellite satelite
+orbit orbita
+space espacio
+blink flicker parpadear parpadeo
+fade desvanecer
+shake temblar temblor
+noise noisy ruido
+# --- home and everyday
+house home casa hogar
+building edificio
+apartment apartamento
+rent lease alquiler alquilar
+neighbour neighbor vecino
+neighbourhood neighborhood barrio vecindario
+community comunidad
+garden yard jardin
+plant planta
+water agua
+irrigation watering riego regar
+kitchen cocina
+cook cooking cocinar
+food comida alimento
+meal comida
+recipe receta
+weather clima
+heating heater calefaccion
+heat warmth calor
+hot caliente
+cold frio
+temperature temperatura
+humidity moisture humedad
+wet damp mojado humedo
+dry drying seco secar
+sun sol
+solar photovoltaic fotovoltaico
+car vehicle coche vehiculo
+train railway tren ferrocarril
+bus autobus
+airplane aircraft avion
+flight vuelo
+airport aeropuerto
+station estacion
+platform plataforma
+trip travel journey viaje viajar
+hiking hike senderismo caminata
+ticket billete
+accommodation alojamiento
+suitcase luggage baggage maleta equipaje
+passport pasaporte
+doctor physician medico
+patient paciente
+medicine drug medication medicamento medicina
+pharmacy farmacia
+health salud
+pain ache dolor
+injury wound herida lesion
+allergy allergic alergia alergico
+book libro
+newspaper periodico
+newsletter bulletin boletin
+child kid nino
+baby bebe
+pregnant pregnancy embarazada embarazo
+family familia
+friend amigo
+mother mom mum madre
+father dad padre
+parents padres
+brother hermano
+sister hermana
+woman mujer
+man hombre
+wedding marriage boda matrimonio
+gift regalo
+clothes clothing ropa
+shoes zapatos
+room habitacion
+bedroom dormitorio
+bathroom bano
+door puerta
+wall pared muro
+fence valla
+floor suelo
+ceiling techo
+roof tejado techo
+furniture muebles
+table mesa
+chair silla
+bed cama
+sleep dormir
+tired cansado
+eat comer
+drink beber bebida
+coffee cafe
+milk leche
+cheese queso
+butter mantequilla
+meat carne
+chicken pollo
+vegetable verdura
+fruit fruta
+oven horno
+bake baking hornear
+soup sopa
+salt sal
+sugar azucar
+dog perro
+cat gato
+bird pajaro
+fish pescado pez
+animal animales
+pet mascota
+tree arbol
+forest woods bosque
+flower flor
+seed semilla
+soil earth tierra
+fertilizer fertiliser fertilizante
+island isla
+mountain montana
+hill colina
+sea ocean mar
+beach playa
+river rio
+lake lago
+star estrella
+planet planeta
+sky cielo
+snow nieve
+ice hielo
+rain lluvia
+storm tormenta
+wind viento
+fear miedo temor
+nervous nervioso
+anxiety ansiedad
+happy glad feliz contento
+sad triste
+angry enfadado
+polite courteous educado
+friendly amable
+sport deporte
+football soccer futbol
+court cancha
+bike bicycle bicicleta
+win victory ganar victoria
+opponent rival adversario
+enemy enemigo
+dungeon mazmorra
+cave cueva
+hammer martillo
+drill taladro
+brush pincel cepillo
+wood madera
+plastic plastico
+glass vidrio cristal
+television tv
+paste pegar
+resize redimensionar
+align alignment alinear alineacion
+center centre centrar
+width ancho anchura
+height altura
+depth profundidad
+weight peso
+length longitud
+distance distancia
+angle angulo
+curve curva
+circle circulo
+square cuadrado
+cell celda
+sheet hoja
+loop bucle
+integer entero
+pointer puntero
+stack pila
+node nodo
+deadlock interbloqueo
+event evento
+trigger disparador
+timer temporizador
+clock reloj
+firewall cortafuegos
+domain dominio
+wireless inalambrico
+signal senal
+role rol
+guest invitado
+admin administrator administrador
+member miembro
+profile perfil
+signature firma
+license licence licencia
+privacy privacidad
+consent consentimiento
+audit auditoria auditar
+destination destino
+goal objective objetivo
+purpose proposito
+result resultado
+default predeterminado
+customize customise personalizar personalizado
+enable activate activar habilitar
+disable deactivate desactivar deshabilitar
+available disponible
+availability disponibilidad
+busy ocupado
+pending pendiente
+incomplete incompleto
+success exito
+successful exitoso
+progress progreso avance
+status state estado
+remote remoto
+draft borrador
+repository repositorio
+comment comentario comentar
+suggest suggestion sugerir sugerencia
+propose proposal proponer propuesta
+requirement requisito
+milestone hito
+priority prioridad
+urgent urgente
+important importante
+description descripcion
+structure estructura
+pattern patron
+template plantilla
+interface interfaz
+parameter parametro
+capture capturar captura
+dropdown desplegable
+bold negrita
+italic cursiva
+underline subrayar subrayado
+shortcut atajo
+swipe deslizar
+microphone microfono
+speaker loudspeaker altavoz
+headphones headset auriculares
+mute silenciar
+silence silencio
+blurry blurred borroso
+alarm alarma
+debug depurar depuracion
+coverage cobertura
+vulnerability vulnerabilidad
+threat amenaza
+archive archivar
+schema esquema
+training entrenamiento entrenar
+accuracy exactitud
+maximum maximo
+minimum minimo
+analyze analyse analysis analizar analisis
+manage management gestionar gestion
+assign asignar
+distribute distribuir
+produce production producir produccion
+simplify simplificar
+extend extender
+shorten acortar
+attach attachment adjuntar adjunto
+embed incrustar
+nested anidado
+inherit inheritance heredar herencia
+overwrite override sobrescribir
+rewrite reescribir
+extract extraer
+assemble ensamblar
+maintain maintenance mantener mantenimiento
+match coincidir coincidencia
+scan scanner escanear escaner
+plug enchufe
+recharge recargar
+offline desconectado
+remember recordar
+understand entender comprender
+consequence consecuencia
+effect efecto
+impact impacto
+difference diferencia
+similar parecido
+easy facil sencillo
+difficult dificil
+necessary necesario
+optional opcional
+mandatory compulsory obligatorio
+strong fuerte
+weak debil
+heavy pesado
+dirty sucio
+warm calido
+worry worried preocupar preocupado preocupacion
+conflict conflicto
+discuss discussion discutir discusion
+monday lunes
+tuesday martes
+wednesday miercoles
+thursday jueves
+friday viernes
+saturday sabado
+sunday domingo
+january enero
+february febrero
+april abril
+june junio
+july julio
+august agosto
+september septiembre
+october octubre
+november noviembre
+december diciembre
+summer verano
+autumn otono
+winter invierno
+daily diario
+weekly semanal
+monthly mensual
+yearly annual anual
+hire recruit contratar contratacion
+resign dimitir
+candidate candidato
+experience experiencia
+skill habilidad
+supplier provider proveedor
+partner socio
+advertising advert publicidad
+brand marca
+market mercado
+competitor competidor
+strategy estrategia
+loan prestamo
+mortgage hipoteca
+transaction transaccion
+currency coin moneda
+bankruptcy bancarrota quiebra
+warranty guarantee garantia
+buy comprar
+spend gastar
+deliver entregar
+truck lorry camion
+road carretera
+traffic trafico
+parking aparcamiento estacionamiento
+petrol gasoline gasolina
+fuel combustible
+wheel rueda
+tyre neumatico
+brake freno
+engine motor
+boat barco
+tourist turista
+nurse enfermera enfermero
+illness disease enfermedad
+sick ill enfermo
+fever fiebre
+cough tos
+symptom sintoma
+surgery cirugia
+tooth diente
+blood sangre
+heart corazon
+eye ojo
+ear oreja
+leg pierna
+knee rodilla
+shoulder hombro
+skin piel
+hair pelo cabello
+bone hueso
+diet dieta
+breakfast desayuno
+lunch almuerzo
+dinner supper cena
+egg huevo
+rice arroz
+potato patata
+onion cebolla
+garlic ajo
+oil aceite
+cake tarta
+beer cerveza
+juice zumo jugo
+bottle botella
+cup taza
+knife cuchillo
+spoon cuchara
+fridge refrigerator nevera frigorifico
+freezer congelador
+dishwasher lavavajillas
+lamp lampara
+light luz
+mirror espejo
+curtain cortina
+carpet rug alfombra
+pillow almohada
+blanket manta
+towel toalla
+soap jabon
+stairs staircase escalera
+elevator ascensor
+landlord casero
+tenant inquilino
+plumber fontanero
+electrician electricista
+pipe tuberia
+faucet grifo
+toy juguete
+puzzle rompecabezas
+card tarjeta
+ball pelota balon
+art arte
+dance baile bailar
+sing cantar
+concert concierto
+guitar guitarra
+theatre theater teatro
+cinema cine
+museum museo
+news noticia noticias
+magazine revista
+chapter capitulo
+author autor
+novel novela
+government gobierno
+vote votar voto
+citizen ciudadano
+police policia
+thief ladron
+steal theft robar robo
+lawyer attorney abogado
+judge juez
+environment entorno
+pollution contaminacion
+screw tornillo
+nail clavo
+rope cuerda
+glue pegamento
+scissors tijeras
+paper papel
+pencil lapiz
+notebook cuaderno
+bag bolsa
+box caja
+stain mancha
+smell olor
+taste flavour flavor sabor
+horse caballo
+cow vaca
+pig cerdo
+sheep oveja
+rabbit conejo
+bee abeja
+insect insecto
+moon luna
+world mundo
+desert desierto
+farm granja
+harvest cosecha cosechar
+grass lawn cesped
+root raiz
+orange naranja
+purple morado
+pink rosa
+brown marron
+grey gray gris
+continue continuar
+drive conducir
+fly volar
+swim nadar
+destroy destruir
+burn quemar
+die death morir muerte
+divorce divorcio
+fight pelear pelea
+protect protection proteger proteccion
+fill llenar rellenar
+mix mezclar mezcla
+cover cubrir
+wrap envolver
+promise promesa prometer
+fire fuego incendio
+trash garbage rubbish basura
+vibrate vibration vibrar vibracion
+visa visado
+fatigue tiredness fatiga cansancio
+history historial

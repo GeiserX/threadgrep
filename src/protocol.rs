@@ -55,6 +55,10 @@ pub struct SearchRequest {
     pub language: Language,
     /// Archive folders on the serving side. Refused unless it allows them.
     pub archives: Vec<ArchiveRoot>,
+    /// The person at this computer asks, so the looser search may look at tool calls and
+    /// subagents without being told. It is never in a request.
+    #[serde(skip)]
+    pub is_own: bool,
 }
 
 impl Default for SearchRequest {
@@ -79,6 +83,7 @@ impl Default for SearchRequest {
             scoring: Scoring::default(),
             language: Language::default(),
             archives: vec![],
+            is_own: false,
         }
     }
 }
@@ -160,7 +165,19 @@ impl Failure {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SearchAnswer {
     pub conversations: Vec<Found>,
+    /// What only the looser search found. A caller that does not know the list shows none of
+    /// it, and cannot take one of these for a normal result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weak: Vec<Found>,
     pub searched: Coverage,
+}
+
+impl SearchAnswer {
+    /// All results, with a mark on the weak ones. They come last.
+    pub fn marked(self) -> impl Iterator<Item = Found> {
+        let mark = |weak| move |f| Found { weak, ..f };
+        self.conversations.into_iter().map(mark(false)).chain(self.weak.into_iter().map(mark(true)))
+    }
 }
 
 /// What was read, so that "nothing found" can be trusted.
@@ -186,6 +203,30 @@ pub struct Coverage {
     #[serde(default)]
     pub excluded: u64,
     pub warnings: Vec<Warning>,
+    /// What went wrong only in the second, looser search. Nothing of it touches the normal
+    /// results, so who does not want weak ones need not know it.
+    #[serde(default, skip_serializing_if = "WeakCoverage::is_whole")]
+    pub weak: WeakCoverage,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WeakCoverage {
+    /// True when weak results can be missing.
+    pub incomplete: bool,
+    pub warnings: Vec<Warning>,
+}
+
+impl WeakCoverage {
+    fn is_whole(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// There was no room for the weak results.
+    pub fn full() -> Self {
+        let message = "too many messages match loosely, so weak results are missing. Use rarer words or fewer wordings";
+        let warning = Warning { source: "search".into(), message: message.into(), count: 1, example: None };
+        Self { incomplete: true, warnings: vec![warning] }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -205,6 +246,10 @@ pub struct Found {
     pub folder: Option<String>,
     pub archived: bool,
     pub subagent: bool,
+    /// Only the looser search found it, so it can be about something else. The side that
+    /// shows it sets this, see [`SearchAnswer::weak`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub weak: bool,
     pub score: f64,
     pub link: Option<String>,
     pub resume: Option<Resume>,
@@ -216,6 +261,10 @@ pub struct Found {
     /// conversations, and this tells them apart.
     #[serde(default)]
     pub mark: String,
+    /// The same with the conversation that started it, for a subagent whose id is not unique.
+    /// An older version knows only `mark`, so two records are compared by this when both have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_mark: Option<String>,
     /// The same conversation in other sources, as `source:id`.
     pub also: Vec<String>,
     pub hits: Vec<Hit>,
@@ -227,8 +276,31 @@ pub struct Found {
     /// The time of the newest message and the number of the source, for the order.
     #[serde(skip)]
     pub newest: (i64, usize),
+    /// The score with a fixed number of messages in place of the real one. With rules, only
+    /// this one is known, so it decides whether to search again.
+    #[serde(skip)]
+    pub usual_score: f64,
+    /// The subagent that said what `hits` shows, when this is the conversation that started it.
+    #[serde(skip)]
+    pub spoken_by: Option<Speaker>,
+    /// The number of the round of a search with rules that found it.
+    #[serde(skip)]
+    pub round: usize,
     /// Marks of the texts in it that a person must have typed. Another tool can know more.
     #[serde(skip)]
+    pub typed: Vec<u64>,
+}
+
+/// A subagent whose text is shown under the conversation that started it. What may be shown can
+/// change during a request, so a last look at a result has to ask about this one too.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Speaker {
+    /// Its name in the references of the hits.
+    pub reference: String,
+    /// Every name that it has, its own first.
+    pub names: Vec<String>,
+    pub file: std::path::PathBuf,
+    /// Marks of its texts, as in [`Found::typed`].
     pub typed: Vec<u64>,
 }
 
@@ -240,6 +312,9 @@ pub struct Hit {
     pub time: Option<String>,
     pub role: Role,
     pub text: String,
+    /// A subagent of this conversation said it. The reference names the subagent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subagent: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

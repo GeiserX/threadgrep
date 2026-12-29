@@ -304,7 +304,7 @@ fn record(r: &Record, number: u64, ask: &Ask, c: &mut Conversation) {
         }
         Some("assistant") => gemini::assistant(&key, when, &said.text, ask, out),
         Some("tool_result") if ask.hidden && !said.text.trim().is_empty() => {
-            out.push(Message::new(&key, when, Role::Tool, said.text.as_str()).hidden());
+            out.push(Message::new(&key, when, Role::Tool, said.text.as_str()).output());
         }
         Some("system") => {
             if let Some(p) = payload {
@@ -315,8 +315,9 @@ fn record(r: &Record, number: u64, ask: &Ask, c: &mut Conversation) {
     }
     if ask.hidden {
         let thoughts = said.thoughts.into_iter().map(|t| (Role::Assistant, t));
-        let tools = said.calls.into_iter().chain(said.results).map(|t| (Role::Tool, t));
-        c.messages.extend(thoughts.chain(tools).map(|(role, t)| Message::new(&key, when, role, t).hidden()));
+        let calls = said.calls.into_iter().map(|t| (Role::Tool, t));
+        c.messages.extend(thoughts.chain(calls).map(|(role, t)| Message::new(&key, when, role, t).hidden()));
+        c.messages.extend(said.results.into_iter().map(|t| Message::new(&key, when, Role::Tool, t).output()));
     }
 }
 

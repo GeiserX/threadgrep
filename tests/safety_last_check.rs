@@ -70,7 +70,11 @@ fn a_thread_in_two_databases_is_found_in_both() {
 #[test]
 fn a_session_is_found_when_only_the_title_of_its_thread_is_hidden() {
     let home = Home::new();
-    let db = store(&home, T3, &[["t-0", "driver Juniper Bay", "a lantern in the thread"]]);
+    let db = store(
+        &home,
+        T3,
+        &[["t-0", "driver Juniper Bay", &format!("a lantern in the thread{}", " and more".repeat(30))]],
+    );
     let native = json!({"nativeThreadRef": {"nativeId": SESSION}}).to_string();
     let sql = "insert into orchestration_v2_projection_provider_threads values('t-0', 'claudeAgent', ?1)";
     db.execute(sql, [&native]).unwrap();

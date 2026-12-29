@@ -14,6 +14,7 @@ publish = false
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 flate2 = "1.1.11"
+foldhash = "0.2.0"
 memchr = "2.8.4"
 # It stays at 0.29: later versions have no `fstat` for a plain number, which `src/handles.rs`
 # needs, and this crate has no `unsafe`.

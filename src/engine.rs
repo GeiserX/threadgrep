@@ -1,19 +1,20 @@
 //! Searches this computer: reads the units in parallel, scores every message,
 //! and joins the records that belong to one conversation.
 
-use crate::config::{Archived, Scoring, Settings};
+use crate::config::{Archived, Loose, Scoring, Settings, Tools};
 use crate::context::{Ctx, Lost, Warning};
 use crate::exclude::{Helper, Left};
 use crate::gate::{FreshFamily, Gate};
 use crate::index::Index;
+use crate::loose::{self, Kind, Low, Worth};
 use crate::model::{Conversation, Message, Resume, Role};
 use crate::policy::{Policy, Refusal};
 use crate::protocol::{
     ArchiveRoot, Code, Coverage, Failure, Found, Hit, MAX_QUERIES, MAX_QUERY_CHARS, SearchAnswer, SearchRequest,
-    ShowAnswer, ShowRequest, Shown, SourceCount,
+    ShowAnswer, ShowRequest, Shown, SourceCount, Speaker, WeakCoverage,
 };
 use crate::sources::{self, Adapter, Ask, Configured, Link, Place, Unit};
-use crate::text::{self, Finder, Seen, Slips};
+use crate::text::{self, Finder, Seek, Seen, Slips};
 use crate::time;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -71,6 +72,10 @@ struct Wording {
     phrase: String,
     /// Indexes into the list of all terms.
     terms: Vec<usize>,
+    /// One word is written like the name of a file, a path or a code.
+    has_name: bool,
+    /// The possible misspellings of its own terms, for the excerpt.
+    slips: Slips,
 }
 
 struct Matcher {
@@ -81,6 +86,14 @@ struct Matcher {
     slips: Slips,
     fold: bool,
     snippet_chars: usize,
+    /// The second search. Then the finders and the slips are not used.
+    loose: Option<loose::Matcher>,
+}
+
+/// The same wording twice finds nothing more, but its excerpts would be kept twice.
+fn different(queries: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    queries.iter().filter(|q| seen.insert(q.trim())).cloned().collect()
 }
 
 /// A bad wording is wrong on every computer, so it is a mistake in the command.
@@ -98,6 +111,7 @@ impl Matcher {
             slips: Slips::new(&[], &request.scoring),
             fold: request.scoring.fold_accents,
             snippet_chars: request.snippet_chars,
+            loose: None,
         }
     }
 
@@ -111,14 +125,15 @@ impl Matcher {
         }
         let mut all: Vec<String> = Vec::new();
         let mut wordings = Vec::new();
-        for query in &request.queries {
+        for query in different(&request.queries) {
             if query.chars().count() > MAX_QUERY_CHARS {
                 return Err(format!("a wording has more than {MAX_QUERY_CHARS} characters"));
             }
-            let terms = text::terms(query, &request.language, s.fold_accents);
+            let terms = text::terms(&query, &request.language, s.fold_accents);
             if terms.is_empty() {
-                return Err(format!("\"{}\" has no letters or digits to search for", text::shorten(query, 40)));
+                return Err(format!("\"{}\" has no letters or digits to search for", text::shorten(&query, 40)));
             }
+            let slips = Slips::new(&terms, s);
             let terms = terms
                 .into_iter()
                 .map(|t| {
@@ -128,7 +143,8 @@ impl Matcher {
                     })
                 })
                 .collect();
-            wordings.push(Wording { phrase: text::normalize(query.trim(), s.fold_accents), terms });
+            let has_name = loose::has_name(&query, &request.language, s);
+            wordings.push(Wording { phrase: text::normalize(query.trim(), s.fold_accents), terms, has_name, slips });
         }
         if all.len() > MAX_TERMS {
             return Err(format!("the wordings have more than {MAX_TERMS} different words"));
@@ -141,7 +157,42 @@ impl Matcher {
             slips: Slips::new(&all, s),
             fold: s.fold_accents,
             snippet_chars: request.snippet_chars,
+            loose: None,
         })
+    }
+
+    /// One bit for each wording of which there is something in the message or its title.
+    fn wordings_in(&self, m: &Match) -> u32 {
+        let is_in = |w: &Wording| w.terms.iter().any(|t| has(&m.terms.exact, *t) || has(&m.terms.near, *t));
+        match &self.loose {
+            Some(_) => m.there,
+            None => self.wordings.iter().enumerate().fold(0, |all, (i, w)| all | u32::from(is_in(w)) << i),
+        }
+    }
+
+    /// The same wordings for the second search.
+    fn loosened(mut self, request: &SearchRequest, settings: &Loose) -> Self {
+        let own = loose::Matcher::new(&different(&request.queries), &request.language, &request.scoring, settings);
+        self.loose = Some(own);
+        self
+    }
+
+    /// The text as it is compared.
+    fn low(&self, text: &str) -> Low {
+        match self.loose {
+            Some(_) => Low::new(text, self.fold),
+            None => Low::plain(text, self.fold),
+        }
+    }
+
+    fn whole_phrases(&self, low: &str) -> u32 {
+        let has = |(_, w): &(usize, &Wording)| w.terms.len() > 1 && low.contains(&w.phrase);
+        self.wordings.iter().enumerate().filter(has).fold(0, |all, (i, _)| all | 1 << i)
+    }
+
+    fn numbers(&self) -> Numbers {
+        let (terms, words) = (self.finders.len(), self.loose.as_ref().map_or(0, |l| l.len()));
+        Numbers { exact: vec![0; terms], near: vec![0; terms], kinds: vec![Default::default(); words] }
     }
 
     /// The terms in a message, and the wordings that it contains whole.
@@ -176,6 +227,29 @@ struct Terms {
     near: Mask,
 }
 
+/// How many messages contain each term, as written, nearly, and for the looser search.
+#[derive(Clone, Default)]
+struct Numbers {
+    exact: Vec<u64>,
+    near: Vec<u64>,
+    kinds: loose::Counts,
+}
+
+impl Numbers {
+    fn add(&mut self, other: Self) {
+        self.exact.iter_mut().zip(other.exact).for_each(|(a, b)| *a += b);
+        self.near.iter_mut().zip(other.near).for_each(|(a, b)| *a += b);
+        self.kinds.iter_mut().flatten().zip(other.kinds.into_iter().flatten()).for_each(|(a, b)| *a += b);
+    }
+
+    fn count(&mut self, terms: &Terms) {
+        for i in 0..self.exact.len() {
+            self.exact[i] += u64::from(has(&terms.exact, i));
+            self.near[i] += u64::from(has(&terms.exact, i) || has(&terms.near, i));
+        }
+    }
+}
+
 /// A message with at least one term.
 struct Match {
     key: String,
@@ -183,20 +257,50 @@ struct Match {
     role: Role,
     chars: usize,
     terms: Terms,
+    /// For the looser search, what there is of each term.
+    kinds: Box<[Kind]>,
+    /// Said in a subagent that is recorded in the file of its parent.
+    sidechain: bool,
+    /// One bit for each wording of which there is something in the message or in the title. The
+    /// normal search does not ask, so there it is all of them.
+    there: u32,
+    /// The same without the title.
+    own: u32,
     phrases: u32,
     /// For each wording with a term in it: its number and the text to show.
     snippets: Vec<(u8, String)>,
 }
 
+impl Match {
+    /// Whether a text was kept for one of these wordings.
+    fn has_text(&self, asked: u32) -> bool {
+        self.own & asked != 0 && self.snippets.iter().any(|(i, _)| asked >> i & 1 == 1)
+    }
+}
+
+/// One bit for each wording that counts. The others are not asked for, see `find_wordings`.
+fn asked(full: &[f64]) -> u32 {
+    full.iter().enumerate().fold(0, |all, (i, full)| all | u32::from(*full > 0.0) << i)
+}
+
+/// The same when all of them count.
+fn every(matcher: &Matcher) -> u32 {
+    asked(&vec![1.0; matcher.wordings.len()])
+}
+
 /// A conversation with at least one match.
+#[derive(Clone)]
 struct Talk {
     /// Messages left by the filters, including those with no matching words.
     messages: u64,
     head: Head,
-    matches: Vec<Match>,
+    matches: Arc<Vec<Match>>,
     undated: u64,
+    /// The terms in the folder that is shown, for the looser search.
+    in_folder: Box<[Kind]>,
 }
 
+#[derive(Clone)]
 struct Head {
     source: usize,
     source_id: String,
@@ -210,9 +314,13 @@ struct Head {
     unpack: Option<String>,
     /// Every name of the conversation, its own first.
     keys: Vec<String>,
-    mark: String,
+    mark: Mark,
     latest: i64,
     file: std::path::PathBuf,
+    /// The conversation that started this subagent.
+    parent: Option<String>,
+    /// The subagent that said it, when this is the one that started it.
+    spoken_by: Option<Speaker>,
     typed: Vec<u64>,
 }
 
@@ -282,14 +390,35 @@ struct Part {
     kept: std::sync::Arc<AtomicUsize>,
     talks: Vec<Talk>,
     counts: BTreeMap<usize, (u64, u64)>,
-    /// Messages that contain each term, as written and nearly.
-    exact: Vec<u64>,
-    near: Vec<u64>,
+    numbers: Numbers,
     outside: u64,
     unknown: u64,
     undated: u64,
-    /// The marks of all conversations whose id is not unique by itself.
-    marks: HashMap<String, HashSet<u64>>,
+    marks: Marks,
+}
+
+/// The marks of all conversations whose id is not unique by itself. With each one, a bit for
+/// each wording that is there. Only the subagents that were read because of a wording have it,
+/// so that a wording which finds nothing makes no name longer. The others have all bits.
+#[derive(Clone, Default)]
+struct Marks(HashMap<String, HashMap<Mark, u32>>);
+
+impl Marks {
+    fn add(&mut self, name: String, mark: Mark, there: u32) {
+        *self.0.entry(name).or_default().entry(mark).or_default() |= there;
+    }
+
+    fn extend(&mut self, more: Self) {
+        for (name, marks) in more.0 {
+            marks.into_iter().for_each(|(mark, there)| self.add(name.clone(), mark, there));
+        }
+    }
+
+    /// Those with this name, when there are several of these wordings.
+    fn several(&self, name: &str, asked: u32) -> Option<HashSet<Mark>> {
+        let all = self.0.get(name)?.iter().filter(|(_, there)| **there & asked != 0).map(|(mark, _)| *mark);
+        Some(all.collect::<HashSet<_>>()).filter(|all| all.len() > 1)
+    }
 }
 
 pub struct Engine<'a> {
@@ -300,17 +429,16 @@ pub struct Engine<'a> {
 
 impl Part {
     fn new(matcher: &Matcher, kept: Arc<AtomicUsize>) -> Self {
-        let terms = matcher.finders.len();
-        Self { kept, exact: vec![0; terms], near: vec![0; terms], ..Self::default() }
+        Self { kept, numbers: matcher.numbers(), ..Self::default() }
     }
 }
 
 /// Gives a longer name to each conversation whose id another one has too.
-fn name_apart(found: &mut [Found], marks: &HashMap<String, HashSet<u64>>) {
+fn name_apart(found: &mut [Found], marks: &Marks, asked: u32) {
     for f in found {
-        if marks.get(&f.reference).is_some_and(|marks| marks.len() > 1) {
-            let own = marked(&f.reference, u64::from_str_radix(&f.mark, 16).unwrap_or_default());
-            for hit in &mut f.hits {
+        if let Some(all) = marks.several(&f.reference, asked) {
+            let own = marked(&f.reference, Mark::of(f).among(&all));
+            for hit in f.hits.iter_mut().filter(|hit| hit.reference.starts_with(&format!("{}@", f.reference))) {
                 hit.reference.replace_range(..f.reference.len(), &own);
             }
             f.reference = own;
@@ -321,6 +449,8 @@ fn name_apart(found: &mut [Found], marks: &HashMap<String, HashSet<u64>>) {
 /// A place in the order in which conversations are checked.
 struct Next {
     score: f64,
+    /// See `Scored`, for when it turns out that a wording says little.
+    each: Vec<f64>,
     latest: i64,
     /// Source and id.
     name: (usize, String),
@@ -333,19 +463,61 @@ enum Candidate {
     Checked(Box<Talk>),
 }
 
+/// What the wordings count when only this one is asked for.
+fn only(wording: usize, wordings: usize) -> Vec<f64> {
+    (0..wordings).map(|i| if i == wording { 1.0 } else { 0.0 }).collect()
+}
+
+/// The score when every word that is there counts as one, also with a typo or in another message,
+/// with the real limit for what is a result. This only tells whether a wording counts.
+fn alike(talk: &Talk, matcher: &Matcher, s: &Scoring, full: &[f64]) -> Option<Scored> {
+    match &matcher.loose {
+        Some(l) => score_loosely(talk, l, &LooseWeights { worth: l.plain(), top: 1.0 }, full, s),
+        None => {
+            let context_weight = if s.context_weight > 0.0 { 1.0 } else { 0.0 };
+            let s = Scoring { context_weight, ..s.clone() };
+            score_talk(talk, matcher, &vec![(1.0, 1.0); matcher.finders.len()], full, &s)
+        }
+    }
+}
+
+/// The score of a conversation without the numbers of others. Every term counts the same.
+fn guess(talk: &Talk, matcher: &Matcher, s: &Scoring, full: &[f64]) -> Option<Scored> {
+    if let Some(l) = &matcher.loose {
+        let all = LooseWeights { worth: l.alike(), top: 1.0 };
+        return score_loosely(talk, l, &all, full, s);
+    }
+    let weights = vec![(1.0, s.typo_weight); matcher.finders.len()];
+    score_talk(talk, matcher, &weights, full, &Scoring { min_share: 0.0, ..s.clone() })
+}
+
 impl Next {
-    fn new(talk: Talk, family: Option<usize>, matcher: &Matcher, s: &Scoring) -> Option<Self> {
-        // Without the numbers of other conversations, every term counts the same.
-        let weights = vec![(1.0, s.typo_weight); matcher.finders.len()];
-        let score = score_talk(&talk, matcher, &weights, &Scoring { min_share: 0.0, ..s.clone() })?.score;
+    fn new(talk: &Talk, family: Option<usize>, matcher: &Matcher, s: &Scoring, full: &[f64]) -> Option<Self> {
+        let scored = guess(talk, matcher, s, full)?;
         let (latest, name) = (talk.head.latest, (talk.head.source, talk.head.id.clone()));
         Some(Self {
-            score,
+            score: scored.score,
+            each: scored.each,
             latest,
             name,
-            what: family.map_or_else(|| Candidate::Checked(Box::new(talk)), Candidate::Family),
+            what: family.map_or_else(|| Candidate::Checked(Box::new(talk.clone())), Candidate::Family),
         })
     }
+
+    /// The same one with another weight for each wording.
+    fn again(mut self, full: &[f64]) -> Self {
+        self.score = self.each.iter().zip(full).map(|(score, full)| score * full).fold(0.0, f64::max);
+        self
+    }
+}
+
+/// The candidates that were checked and may be shown.
+struct Checked {
+    passed: Vec<Talk>,
+    /// How often each term is there.
+    numbers: Numbers,
+    /// The number of messages there, when nothing was left to check.
+    sample: Option<u64>,
 }
 
 impl Ord for Next {
@@ -445,7 +617,7 @@ impl Engine<'_> {
         another_program_writes();
         let mut late = Late::default();
         let quiet = self.ctx.quiet(None);
-        late.is_known = self.look_again(&quiet, names, &mut late).is_some();
+        late.is_known = self.ask_again(&quiet, names, &mut late).is_some();
         self.ctx.absorb_fd_flags(&quiet);
         // What was damaged at the start has its warning already. All damage counts, not only that
         // of what was found.
@@ -461,7 +633,7 @@ impl Engine<'_> {
     }
 
     /// What was found is kept, also when a later step or another database fails.
-    fn look_again(&self, quiet: &Ctx, names: &HashSet<String>, late: &mut Late) -> Option<()> {
+    fn ask_again(&self, quiet: &Ctx, names: &HashSet<String>, late: &mut Late) -> Option<()> {
         let mut all = sources::configured(self.settings, &self.ctx.env);
         all.retain(|s| s.enabled && s.adapter.drives_others());
         late.driven = all.iter().flat_map(|s| s.adapter.can_run()).map(|id| (*id).to_owned()).collect();
@@ -534,7 +706,7 @@ impl Engine<'_> {
     pub fn search(&self, request: &SearchRequest) -> Result<SearchAnswer, Failure> {
         let bad = |why: String| Failure::new(Code::BadRequest, why);
         let matcher = Matcher::new(request).map_err(bad)?;
-        self.search_with_matcher(request, &matcher)
+        self.search_with_matcher(request, matcher)
     }
 
     /// Browses recent conversations through the same engine pipeline as [`Self::search`],
@@ -544,10 +716,11 @@ impl Engine<'_> {
             return Err(Failure::new(Code::Refused, "recent is not available under serving restrictions"));
         }
         let matcher = Matcher::browse(request, sort == crate::config::Sort::Oldest);
-        self.search_with_matcher(request, &matcher)
+        self.search_with_matcher(request, matcher)
     }
 
-    fn search_with_matcher(&self, request: &SearchRequest, matcher: &Matcher) -> Result<SearchAnswer, Failure> {
+    fn search_with_matcher(&self, request: &SearchRequest, matcher: Matcher) -> Result<SearchAnswer, Failure> {
+        let bad = |why: String| Failure::new(Code::BadRequest, why);
         let all = self.sources();
         for id in &request.sources {
             if !all.iter().any(|s| s.adapter.id() == id) {
@@ -566,9 +739,13 @@ impl Engine<'_> {
         }
         // Before anything depends on what is there.
         if self.policy.is_guarded() {
-            return self.search_checked(request, matcher);
+            if self.settings.loose.below == 0 || matcher.browse {
+                return self.search_checked(request, &[&matcher]);
+            }
+            let looser = Matcher::new(request).map_err(bad)?.loosened(request, &self.settings.loose);
+            return self.search_checked(request, &[&matcher, &looser]);
         }
-        self.with_all_files(|engine| engine.search_unchecked(request, matcher, &all))
+        self.with_all_files(|engine| engine.search_unchecked(request, &matcher, &all))
     }
 
     /// Runs a request that no gate checks. With restrictions, the answer cannot name what is
@@ -608,12 +785,182 @@ impl Engine<'_> {
         if flags(&ctx).0 || is_refused && ctx.expired() { too_many() } else { answer }
     }
 
+    /// The search without an exclusion list. All that one search keeps for the next one is made
+    /// here, so when this runs again, it uses nothing of the time before.
     fn search_unchecked(
         &self,
         request: &SearchRequest,
         matcher: &Matcher,
         all: &[Configured],
     ) -> Result<SearchAnswer, Failure> {
+        let kept = Kept::new(self.links());
+        #[cfg(test)]
+        another_program_writes();
+        let mut found = self.search_with(request, matcher, all, Extra::default(), &kept)?;
+        #[cfg(test)]
+        tests::between_the_searches(1);
+        if !matcher.browse {
+            self.search_again(request, all, &mut found, &kept)?;
+        }
+        kept.databases().clear();
+        if self.policy.needs_late_look() {
+            self.late_look(&mut found, &kept.links);
+            let searched = &mut found.answer.searched;
+            // Past the time limit it can leave out more than it has to.
+            searched.incomplete |= self.ctx.expired();
+            for warning in self.warnings() {
+                let is_told = |w: &Warning| w.source == warning.source && w.message == warning.message;
+                if !searched.warnings.iter().chain(&searched.weak.warnings).any(is_told) {
+                    searched.warnings.push(warning);
+                }
+            }
+        }
+        let Ranked { mut answer, marks, weak_marks, .. } = found;
+        name_apart(&mut answer.conversations, &marks, u32::MAX);
+        name_apart(&mut answer.weak, &weak_marks, u32::MAX);
+        Ok(answer)
+    }
+
+    /// The last check of a search without an exclusion list. It comes once, after all searches.
+    /// What the caller may not see any more is left out, and the next one takes its place.
+    fn late_look(&self, found: &mut Ranked, early: &Links) {
+        let answer = &mut found.answer;
+        let mut some = [std::mem::take(&mut answer.conversations), std::mem::take(&mut answer.weak)];
+        let mut lists = [&mut answer.conversations, &mut answer.weak];
+        let places = some.each_ref().map(Vec::len);
+        // There are weak ones only when the first search left room, and then nothing waits there.
+        let waits = usize::from(places[1] > 0);
+        let mut rest = std::mem::take(&mut found.rest).into_iter();
+        let mut last: Option<Late> = None;
+        loop {
+            let names = |f: &Found| {
+                let speaker = f.spoken_by.iter().flat_map(|by| by.names.clone());
+                f.also.iter().chain([&f.reference]).cloned().chain(speaker).collect::<Vec<_>>()
+            };
+            let names = some.iter().flatten().flat_map(names).collect();
+            // One that failed is not tried again: each time can wait for a lock.
+            let late = last.take().filter(|l| !l.is_known).unwrap_or_else(|| self.late(&names, early));
+            // The own record of a tool that drives others counts only where its text is shown.
+            let is_inner = |name: &&String| early.all.contains_key(*name) || late.links.contains_key(*name);
+            let allows =
+                |name: &String, file: &Path, typed: &[u64]| late.allows(self.policy, (name, file), typed, early);
+            let is_allowed = |f: &Found| {
+                let mut own = f.also.iter().filter(is_inner).chain([&f.reference]);
+                own.all(|name| allows(name, &f.file, &f.typed))
+                    && f.spoken_by.iter().all(|by| {
+                        let mut names = by.names.iter().take(1).chain(by.names.iter().skip(1).filter(is_inner));
+                        names.all(|name| allows(name, &by.file, &by.typed))
+                    })
+            };
+            for (list, some) in lists.iter_mut().zip(&mut some) {
+                list.extend(some.drain(..).filter(is_allowed));
+            }
+            let free = places[waits] - lists[waits].len();
+            if free == 0 || rest.len() == 0 || self.ctx.expired() {
+                break;
+            }
+            some[waits].extend(rest.by_ref().take(free));
+            last = Some(late);
+        }
+    }
+
+    /// Whether the check could look at everything. If not, there is an error and no answer: one
+    /// in part would depend on how many hidden ones were in the way, and what nobody could read
+    /// would look as if it was not there.
+    fn is_whole(&self, gate: &Gate) -> Result<(), Failure> {
+        if gate.was_fd_exhausted() {
+            return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
+        }
+        if gate.was_stopped() || self.ctx.expired() {
+            return Err(Failure::new(Code::Broken, LATE));
+        }
+        Ok(())
+    }
+
+    /// How many weak results there is room for. None when the first search found enough. This
+    /// depends only on its answer, and so on what the caller sees.
+    fn room(&self, request: &SearchRequest, first: &SearchAnswer) -> usize {
+        let settings = &self.settings.loose;
+        let good = first.conversations.iter().filter(|f| f.usual_score >= loose::GOOD).count();
+        if good >= settings.below || first.searched.incomplete { 0 } else { self.free(request, first) }
+    }
+
+    /// How many places are free for weak results.
+    fn free(&self, request: &SearchRequest, first: &SearchAnswer) -> usize {
+        let free = request.limit.saturating_sub(first.conversations.len()).min(self.settings.loose.limit);
+        free.saturating_sub(first.weak.len())
+    }
+
+    /// The least score of a result, before other results are known.
+    fn least(&self, matcher: &Matcher) -> f64 {
+        if matcher.loose.is_some() { self.settings.loose.min_score.max(0.0) } else { 0.0 }
+    }
+
+    /// When the search found little, the same request is asked once more, with looser rules
+    /// for what is a hit. It takes the same way as the first one, with every filter and
+    /// every check.
+    fn search_again(
+        &self,
+        request: &SearchRequest,
+        all: &[Configured],
+        found: &mut Ranked,
+        kept: &Kept,
+    ) -> Result<(), Failure> {
+        let first = &mut found.answer;
+        let settings = &self.settings.loose;
+        let room = self.room(request, first);
+        if room == 0 {
+            return Ok(());
+        }
+        let again = SearchRequest {
+            // Those of the first search can come up again.
+            limit: room + first.conversations.len(),
+            hidden: request.hidden || request.is_own && settings.tools != Tools::None,
+            subagents: request.subagents || request.is_own && settings.subagents,
+            ..request.clone()
+        };
+        let calls_only = !request.hidden && settings.tools == Tools::Calls;
+        let alone = self.room(request, &SearchAnswer::default());
+        let extra = Extra { tools_only: !request.hidden, calls_only, to_parent: !request.subagents, alone };
+        let bad = |why: String| Failure::new(Code::BadRequest, why);
+        let matcher = Matcher::new(request).map_err(bad)?.loosened(request, settings);
+        let mut second = match self.search_with(&again, &matcher, all, extra, kept) {
+            Ok(second) => second,
+            Err(e) if e.code == Code::BadRequest => {
+                first.searched.weak = WeakCoverage::full();
+                return Ok(());
+            }
+            // The time ended. What the first search found is still true.
+            Err(_) if self.ctx.expired() => {
+                first.searched.weak.incomplete = true;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let new = std::mem::take(&mut second.answer.conversations).into_iter().chain(second.rest).collect();
+        found.rest = add_weak(first, new, room, self.settings.loose.min_score);
+        found.weak_marks = second.marks;
+        let second = second.answer;
+        // The time can also have ended after the last file.
+        first.searched.weak.incomplete = second.searched.incomplete || self.ctx.expired();
+        for warning in second.searched.warnings {
+            let is_told = |w: &Warning| w.source == warning.source && w.message == warning.message;
+            if !first.searched.warnings.iter().any(is_told) {
+                first.searched.weak.warnings.push(warning);
+            }
+        }
+        Ok(())
+    }
+
+    fn search_with(
+        &self,
+        request: &SearchRequest,
+        matcher: &Matcher,
+        all: &[Configured],
+        extra: Extra,
+        read_before: &Kept,
+    ) -> Result<Ranked, Failure> {
+        let bad = |why: String| Failure::new(Code::BadRequest, why);
         let archived = request.archived;
         let mut jobs = self.jobs(all, &request.sources, archived, &request.archives);
         let absent: Vec<Warning> = request
@@ -642,10 +989,9 @@ impl Engine<'_> {
                 jobs.retain(|(i, u)| may_be_since(&*all[*i].adapter, u, since));
             }
         }
-        let early = self.links();
+        // What was read before is judged by the same look at the other tools.
+        let early = &read_before.links;
         let links = &early.all;
-        #[cfg(test)]
-        another_program_writes();
         if !request.subagents {
             // One tool can start hundreds of subagents in another. Their files
             // would be read only to be dropped.
@@ -656,8 +1002,21 @@ impl Engine<'_> {
             });
         }
         let hidden = self.policy.hidden(request.hidden);
-        let filter = Filter { lost: Some(&early.lost), ..self.filter(request, links, all, false) };
-        let ask = Ask { hidden, subagents: request.subagents, since, ..Ask::default() };
+        let filter = Filter { lost: Some(&early.lost), ..self.filter(request, links, all, false, extra) };
+        // What the second search can need from the same files. The filter leaves it out here.
+        let loose = &self.settings.loose;
+        let is_first = matcher.loose.is_none() && loose.below > 0 && !matcher.browse;
+        let calls_only = extra.calls_only;
+        let ask = Ask { hidden, calls_only, subagents: request.subagents, since, ..Ask::default() };
+        let wants_calls =
+            is_first && !hidden && request.is_own && loose.tools != Tools::None && self.policy.hidden(true);
+        let calls_only = calls_only || wants_calls && loose.tools == Tools::Calls;
+        let for_both = Ask { hidden: hidden || wants_calls, calls_only, ..ask.clone() };
+
+        // The last look does not ask whether a message of T3 Code itself is still a typed one. So
+        // when that is a rule, the second search reads it again.
+        let may_hold = self.policy.hidden(true);
+        let holds = may_hold && loose.below > 0 && loose.keep_database_mb > 0 && !matcher.browse;
 
         let kept = std::sync::Arc::new(AtomicUsize::new(0));
         let next = AtomicUsize::new(0);
@@ -671,8 +1030,51 @@ impl Engine<'_> {
                             break;
                         }
                         let adapter = &all[*source].adapter;
-                        sources::read(&**adapter, unit, &ask, self.ctx, &mut |c| {
-                            filter.take(*source, unit, c, Left::All, matcher, &mut part);
+                        // The reader has all texts of a database in memory in any case. They stay
+                        // there until no search needs them any more.
+                        if holds && adapter.shows_all_text() {
+                            let place = (*source, unit.path.clone());
+                            let held = read_before.databases().remove(&place);
+                            let mut take = |c: &mut Conversation, mark: Mark| {
+                                filter.take(*source, unit, c, mark, Left::All, matcher, &mut part);
+                            };
+                            let only_subagents = held.is_some();
+                            let mut database = held.unwrap_or_default();
+                            database.all.iter_mut().for_each(|(mark, c)| take(c, *mark));
+                            if !only_subagents || ask.subagents && !database.subagents {
+                                database.subagents = ask.subagents;
+                                let ask = Ask { only_subagents, ..ask.clone() };
+                                sources::read(&**adapter, unit, &ask, self.ctx, &mut |mut c| {
+                                    let mark = mark_of(&c, self.policy);
+                                    take(&mut c, mark);
+                                    read_before.hold(&mut database, mark, c, loose.keep_database_mb);
+                                });
+                            }
+                            // One that gave nothing can have been locked, and is read again.
+                            if !database.all.is_empty() {
+                                read_before.databases().insert(place, database);
+                            }
+                            continue;
+                        }
+                        let mut take = |mut c: Conversation| {
+                            let mark = mark_of(&c, self.policy);
+                            filter.take(*source, unit, &mut c, mark, Left::All, matcher, &mut part);
+                        };
+                        if let Some(known) = read_before.take(*source, unit) {
+                            known.into_iter().for_each(take);
+                            continue;
+                        }
+                        // Such a file has one conversation, whoever asks, and more of its text
+                        // changes nothing else. In other sources it can: it comes from more files,
+                        // or a hidden text stands for a message that is there twice. How much
+                        // can be kept makes no difference to what is asked for.
+                        let keeps = is_first && adapter.is_one_file();
+                        let ask = if keeps { &for_both } else { &ask };
+                        sources::read(&**adapter, unit, ask, self.ctx, &mut |c| {
+                            if keeps {
+                                read_before.add(*source, unit, &c, loose.keep_mb);
+                            }
+                            take(c);
                         });
                     }
                     self.ctx.pass_on_fd_flags();
@@ -687,50 +1089,70 @@ impl Engine<'_> {
                 let sum = whole.counts.entry(source).or_default();
                 *sum = (sum.0 + c, sum.1 + m);
             }
-            whole.exact.iter_mut().zip(part.exact).for_each(|(a, b)| *a += b);
-            whole.near.iter_mut().zip(part.near).for_each(|(a, b)| *a += b);
+            whole.numbers.add(part.numbers);
             whole.outside += part.outside;
             whole.unknown += part.unknown;
             whole.undated += part.undated;
-            for (name, marks) in part.marks {
-                whole.marks.entry(name).or_default().extend(marks);
+            whole.marks.extend(part.marks);
+        }
+        let messages: u64 = whole.counts.values().map(|c| c.1).sum();
+        // A weak result is a guess either way. With the same size here and in a search with
+        // rules, a list that hides nothing does not change which ones there are.
+        let size = if matcher.loose.is_some() { USUAL_SIZE } else { messages };
+        let read = |name: &str| self.parent(name, &jobs, &filter);
+        let mut parents = HashMap::new();
+        let mut lead = |talks: &mut Vec<Talk>, full: &[f64], limit: usize| {
+            if extra.to_parent {
+                let judge = Judge::new(matcher, size, &whole.numbers, &request.scoring, full);
+                to_parents(talks, &judge, limit, &whole.marks, &mut parents, read);
             }
+        };
+        // A wording that finds nothing alone changes nothing: one word that it shares with another
+        // one is no reason to look at it. So the search goes on as if there were only the others.
+        let (count, least) = (matcher.wordings.len(), self.least(matcher));
+        let has = |talks: &[Talk], full: &[f64], i: usize, is_wanted: fn(&Talk) -> bool| {
+            let judge = Judge::new(matcher, size, &whole.numbers, &request.scoring, full);
+            talks.iter().filter(|t| is_wanted(t)).any(|t| judge.score(t).is_some_and(|s| s.each[i] >= least))
+        };
+        let mut finds = |i: usize| {
+            let full = only(i, count);
+            if !extra.to_parent {
+                return has(&whole.talks, &full, i, |_| true);
+            }
+            // What a subagent has can count less for the one that started it.
+            has(&whole.talks, &full, i, |t| !t.head.subagent)
+                || has(&whole.talks, &full, i, |t| t.head.subagent) && {
+                    let mut talks = whole.talks.clone();
+                    lead(&mut talks, &full, extra.alone);
+                    has(&talks, &full, i, |_| true)
+                }
+        };
+        let on: Vec<bool> = (0..count).map(|i| count < 2 || finds(i)).collect();
+        let is_full = whole.kept.load(Ordering::Relaxed) > MAX_KEPT;
+        if is_full && on.contains(&true) && on.contains(&false) {
+            // The texts for the wordings that find nothing took the space.
+            let queries = different(&request.queries).into_iter().zip(&on).filter(|(_, on)| **on).map(|(q, _)| q);
+            let request = SearchRequest { queries: queries.collect(), ..request.clone() };
+            let own = Matcher::new(&request).map_err(bad)?;
+            let own = if matcher.loose.is_some() { own.loosened(&request, loose) } else { own };
+            return self.search_with(&request, &own, all, extra, read_before);
         }
         self.ctx.note("search", UNDATED, None, whole.undated);
-        let messages: u64 = whole.counts.values().map(|c| c.1).sum();
-        let mut found = ranked(whole.talks, matcher, request, messages, &whole.exact, &whole.near, None);
-        if self.policy.needs_late_look() {
-            let mut rest = std::mem::take(&mut found).into_iter();
-            let mut last: Option<Late> = None;
-            loop {
-                // The next ones take the place of what is not allowed any more.
-                let mut some: Vec<Found> = rest.by_ref().take(request.limit - found.len()).collect();
-                let names = some.iter().flat_map(|f| f.also.iter().chain([&f.reference])).cloned().collect();
-                // One that failed is not tried again: each time can wait for a lock.
-                let late = last.take().filter(|l| !l.is_known).unwrap_or_else(|| self.late(&names, &early));
-                some.retain(|f| {
-                    // The own record of a tool that drives others counts only where its text is shown.
-                    let inner =
-                        f.also.iter().filter(|name| links.contains_key(*name) || late.links.contains_key(*name));
-                    let mut all = inner.chain([&f.reference]);
-                    all.all(|name| late.allows(self.policy, (name, &f.file), &f.typed, &early))
-                });
-                found.extend(some);
-                last = Some(late);
-                if found.len() >= request.limit || rest.len() == 0 || self.ctx.expired() {
-                    break;
-                }
-            }
+        if is_full {
+            return Err(bad(TOO_MANY.into()));
         }
-        found.truncate(request.limit);
-        name_apart(&mut found, &whole.marks);
-        if whole.kept.load(Ordering::Relaxed) > MAX_KEPT {
-            return Err(Failure::new(Code::BadRequest, TOO_MANY));
+        let full = fullness(matcher, messages, &whole.numbers, &request.scoring, Counted::Store, &on);
+        lead(&mut whole.talks, &full, request.limit);
+        let mut found = ranked(whole.talks, matcher, request, size, &whole.numbers, None, &full);
+        let mut rest = found.split_off(found.len().min(request.limit));
+        if !self.policy.needs_late_look() {
+            rest.clear();
         }
         let mut warnings = self.warnings();
         warnings.extend(absent);
-        Ok(SearchAnswer {
+        let answer = SearchAnswer {
             conversations: found,
+            weak: vec![],
             searched: Coverage {
                 totals_withheld: false,
                 conversations: whole.counts.values().map(|c| c.0).sum(),
@@ -749,8 +1171,34 @@ impl Engine<'_> {
                 unknown_folder: whole.unknown,
                 excluded: 0,
                 warnings,
+                weak: WeakCoverage::default(),
             },
-        })
+        };
+        Ok(Ranked { answer, rest, marks: whole.marks, weak_marks: Marks::default() })
+    }
+
+    /// The head of a conversation that started a subagent, when it passes every filter itself.
+    fn parent(&self, name: &str, jobs: &[Job], filter: &Filter) -> Option<Head> {
+        let (source, id) = name.split_once(':')?;
+        let ask = Ask { subagents: true, id: Some(id.to_owned()), ..Ask::default() };
+        let mut all: Vec<Head> = Vec::new();
+        for (i, unit) in jobs.iter().filter(|(i, _)| filter.sources[*i].adapter.id() == source) {
+            let adapter = &filter.sources[*i].adapter;
+            if !adapter.may_hold(unit, id) {
+                continue;
+            }
+            sources::read(&**adapter, unit, &ask, self.ctx, &mut |mut c| {
+                let mark = mark_of(&c, self.policy);
+                if c.id == id && filter.admits(*i, unit, &mut c, mark, &mut Part::default()) {
+                    all.push(filter.head(*i, unit, &c, mark, Left::All));
+                }
+            });
+            if self.ctx.expired() {
+                return None;
+            }
+        }
+        // It can be in the store and in an archive.
+        all.into_iter().min_by(|a, b| (a.archived, &a.file).cmp(&(b.archived, &b.file)))
     }
 
     fn filter<'b>(
@@ -759,6 +1207,7 @@ impl Engine<'_> {
         links: &'b HashMap<String, Link>,
         sources: &'b [Configured],
         is_first: bool,
+        extra: Extra,
     ) -> Filter<'b> {
         let search = &self.settings.search;
         let all = |own: &'b [String], more: &'b [String]| own.iter().chain(more).map(String::as_str).collect();
@@ -773,6 +1222,7 @@ impl Engine<'_> {
             exclude: all(&search.exclude_folders, &request.exclude_folders),
             skip: all(&search.exclude_conversations, &request.exclude_conversations),
             is_first,
+            extra,
             ctx: self.ctx,
         }
     }
@@ -781,16 +1231,23 @@ impl Engine<'_> {
     /// text alone, and then checked from the best one down, until enough of them
     /// passed. The final order and the scores come from those that passed. So the
     /// answer is the same as if the hidden ones did not exist.
-    fn search_checked(&self, request: &SearchRequest, matcher: &Matcher) -> Result<SearchAnswer, Failure> {
+    ///
+    /// The second matcher is the one of the looser search. Both have the same request, because
+    /// a caller gets tools and subagents only when it asks for them. So one reading finds the
+    /// candidates of both, and what the check of a family says counts for both.
+    fn search_checked(&self, request: &SearchRequest, matchers: &[&Matcher]) -> Result<SearchAnswer, Failure> {
         let mut gate = Gate::new(self, None)?;
         let links = self.allowed(gate.live_links());
         let all = gate.all.clone();
-        let kept = || Arc::new(AtomicUsize::new(0));
-        let first = self.filter(request, &links, &all, true);
+        let first = self.filter(request, &links, &all, true, Extra::default());
+        let (strict, looser) = (matchers[0], matchers.get(1).copied());
+        // What the survey has read stays here until the first search is known to leave room.
+        let later = Later::new(self.settings.loose.keep_mb);
+        let unwanted: Mutex<Vec<(usize, Conversation)>> = Mutex::default();
         let parts = gate.survey(
             first.hidden,
             // The filter leaves the others out, whatever is in them.
-            |c, earliest, latest| {
+            |job, c, earliest, latest| {
                 let is_agent = c.subagent || links.get(&c.key()).is_some_and(|l| l.subagent);
                 // Something else that is found can have the same id, and then needs its mark.
                 let is_apart = is_unique(&c.key()) || c.id.starts_with("agent-");
@@ -805,49 +1262,530 @@ impl Engine<'_> {
                         return false;
                     }
                 }
-                c.messages.is_empty() || self.policy.totals || !is_apart || first.may_match(c, matcher)
+                if c.messages.is_empty() || self.policy.totals || !is_apart || first.may_match(c, strict) {
+                    return true;
+                }
+                let Some(looser) = looser else { return false };
+                if later.takes(c) {
+                    unwanted.lock().unwrap_or_else(|e| e.into_inner()).push((job, c.clone()));
+                    return false;
+                }
+                first.may_match(c, looser)
             },
-            || Part::new(matcher, kept()),
-            |(source, unit), c, left, part| first.take(*source, unit, c, left, matcher, part),
+            || Both::new(matchers),
+            |job, c, left, both| first.take_both(job, c, left, matchers, &later, both),
         )?;
         if gate.has_unknown || gate.has_holes && self.policy.totals {
             self.ctx.note("search", UNCHECKED, None, 1);
         }
+        let mut unwanted = unwanted.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut marks: Vec<Marks> = matchers.iter().map(|_| Marks::default()).collect();
+        let mut candidates: Vec<Vec<Talk>> = matchers.iter().map(|_| vec![]).collect();
+        let mut waiting = Vec::new();
+        for both in parts {
+            for ((part, own), marks) in both.parts.into_iter().zip(&mut candidates).zip(&mut marks) {
+                marks.extend(part.marks);
+                own.extend(part.talks.into_iter().filter(|talk| gate.is_open(&talk.head.keys[0])));
+            }
+            waiting.extend(both.later);
+        }
+        let mut families: HashSet<usize> = HashSet::new();
+        let mut looser_marks = Marks::default();
+        let second = self.filter(request, &links, &all, false, Extra::default());
+        let mut known = Known { later, ..Known::default() };
+        let (mut answer, mut weak) = (SearchAnswer::default(), WeakCoverage::default());
         #[cfg(test)]
         begins(FIRST_CHECK);
-        let second = self.filter(request, &links, &all, false);
-        let scoring = &request.scoring;
-        let mut marks: HashMap<String, HashSet<u64>> = HashMap::new();
-        let mut heap = std::collections::BinaryHeap::new();
-        let mut candidate_families = HashSet::new();
-        for part in parts {
-            for (name, more) in part.marks {
-                marks.entry(name).or_default().extend(more);
-            }
-            for talk in part.talks {
-                let key = &talk.head.keys[0];
-                if gate.is_open(key) {
-                    let family = gate.family(key);
-                    if let Some(f) = family {
-                        candidate_families.insert(f);
-                    }
-                    heap.extend(Next::new(talk, family, matcher, scoring));
+        // Every request takes all rounds twice, whatever could not be read. A second time only for
+        // what matches would tell that something hidden does. What was checked is known by then,
+        // so this only puts it in order again.
+        for is_second in [false, true] {
+            // A matcher that found too much is not asked again in this try.
+            let mut is_full = vec![false; matchers.len()];
+            // Each round only collects and ranks. The last check comes once, after all of them.
+            let mut round = |at: usize, limit: usize, wanted: u32| {
+                if is_full[at] {
+                    return Ok((vec![], 0));
                 }
+                #[cfg(test)]
+                tests::ROUNDS.set(tests::ROUNDS.get() + 1);
+                let mut own = std::mem::take(&mut candidates[at]);
+                if at > 0 {
+                    let (waiting, unwanted) = (std::mem::take(&mut waiting), std::mem::take(&mut unwanted));
+                    let (talks, marks) = self.look_again(&gate, &first, matchers[at], waiting, unwanted);
+                    own.extend(talks);
+                    looser_marks.extend(marks);
+                }
+                families.extend(own.iter().filter_map(|talk| gate.family(&talk.head.keys[0])));
+                gate.register_candidates(&families.iter().copied().collect::<Vec<_>>());
+                let request = SearchRequest { limit, ..request.clone() };
+                let found = self.check_in_order(&request, (matchers, at), wanted, &own, &gate, &second, &mut known);
+                is_full[at] = found.is_err();
+                candidates[at] = own;
+                found
+            };
+            // Without what could not be read, the first try can find too much. The second one says.
+            let (found, is_over) = match round(0, request.limit, every(strict)) {
+                Err(e) if !is_second && e.code == Code::BadRequest => ((vec![], every(strict)), true),
+                found => (found?, false),
+            };
+            let (conversations, counted) = found;
+            answer = SearchAnswer { conversations, ..SearchAnswer::default() };
+            #[cfg(test)]
+            tests::between_the_searches(1);
+            weak = WeakCoverage::default();
+            let mut more = |answer: &SearchAnswer, at: usize, room: usize, wanted: u32| {
+                match round(at, room + answer.conversations.len() + answer.weak.len(), wanted) {
+                    // Only what may be shown takes the space, so this tells nothing about the rest.
+                    Err(e) if e.code == Code::BadRequest => {
+                        weak = WeakCoverage::full();
+                        Ok(vec![])
+                    }
+                    found => found.map(|(found, _)| found),
+                }
+            };
+            if matchers.len() > 1 && !is_over {
+                let least = self.settings.loose.min_score;
+                // That a wording has too few of its words is an estimate, and it can be wrong for a
+                // rare word. So what such wordings find alone takes places that are free.
+                let room = self.free(request, &answer);
+                if room > 0 && counted != every(strict) {
+                    let mut found = Vec::new();
+                    for i in (0..strict.wordings.len()).filter(|i| counted >> i & 1 == 0) {
+                        found.extend(more(&answer, 0, room, 1 << i)?);
+                    }
+                    add_weak(&mut answer, found, room, least);
+                    #[cfg(test)]
+                    tests::between_the_searches(2);
+                }
+                let room = self.room(request, &answer);
+                if room > 0 {
+                    let found = more(&answer, 1, room, every(strict))?;
+                    add_weak(&mut answer, found, room, least);
+                }
+            }
+            if is_second {
+                // There is no third try.
+                gate.take_unread();
+                break;
+            }
+            #[cfg(test)]
+            begins(SECOND_TRY);
+            // Before the second try. After it, the time of this would depend on what matches.
+            known.can_read = gate.can_read(|i| second.wants(i));
+            self.is_whole(&gate)?;
+            // Some could not be read at the first try. What passes now changes the scores and how
+            // much room is left.
+            known.unread = gate.take_unread();
+            known.checked.retain(|family, _| !known.unread.contains(family));
+            known.rounds.clear();
+        }
+        // The names of the looser search come after those of the first one.
+        let mut names = vec![std::mem::take(&mut marks[0])];
+        if looser.is_some() {
+            looser_marks.extend(std::mem::take(&mut marks[1]));
+            looser_marks.extend(names[0].clone());
+            names.push(looser_marks);
+        }
+        let is_whole = self.last_check(request, matchers, &gate, &second, (&known, &names), &mut answer)?;
+        let warnings = self.warnings();
+        if !self.policy.totals {
+            // These would tell that something hidden is there, or when it changes.
+            answer.searched =
+                Coverage { incomplete: !is_whole, totals_withheld: true, warnings, weak, ..Coverage::default() };
+            return Ok(answer);
+        }
+        let searched = gate.jobs.iter().map(|(i, _)| *i).collect::<std::collections::BTreeSet<_>>();
+        let searched = searched.into_iter().filter(|i| second.wants(*i));
+        let sources: Vec<SourceCount> = searched
+            .map(|i| {
+                let (conversations, messages) = gate.counts.get(&i).copied().unwrap_or_default();
+                SourceCount { source: all[i].adapter.id().to_owned(), conversations, messages }
+            })
+            .collect();
+        answer.searched = Coverage {
+            conversations: sources.iter().map(|s| s.conversations).sum(),
+            messages: sources.iter().map(|s| s.messages).sum(),
+            sources,
+            incomplete: !is_whole,
+            excluded: gate.excluded,
+            warnings,
+            weak,
+            ..Coverage::default()
+        };
+        Ok(answer)
+    }
+
+    /// The candidates of the looser search in what the survey put aside: first what a rule was
+    /// asked about already, then what the first search did not want.
+    fn look_again(
+        &self,
+        gate: &Gate,
+        filter: &Filter,
+        matcher: &Matcher,
+        waiting: Vec<Waiting>,
+        unwanted: Vec<(usize, Conversation)>,
+    ) -> (Vec<Talk>, Marks) {
+        let judged = waiting.into_iter().map(|w| (w, None));
+        let rest = unwanted.into_iter().map(|(job, c)| {
+            let mark = mark_of(&c, self.policy);
+            ((gate.jobs[job].clone(), c, Left::All, mark), Some(job))
+        });
+        let all: Mutex<Vec<_>> = Mutex::new(judged.chain(rest).collect());
+        let found = Mutex::new((Vec::new(), Marks::default()));
+        std::thread::scope(|scope| {
+            for _ in 0..self.threads() {
+                scope.spawn(|| {
+                    let mut part = Part::new(matcher, Arc::default());
+                    while !self.ctx.expired() {
+                        let Some(next) = all.lock().unwrap_or_else(|e| e.into_inner()).pop() else { break };
+                        let (((source, unit), mut c, mut left, mark), job) = next;
+                        if !gate.is_open(&c.key()) {
+                            continue;
+                        }
+                        if let Some(job) = job {
+                            left = gate.judge(job, &mut c);
+                        }
+                        if left != Left::Nothing {
+                            filter.take(source, &unit, &mut c, mark, left, matcher, &mut part);
+                        }
+                    }
+                    let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
+                    found.0.extend(part.talks);
+                    found.1.extend(part.marks);
+                });
+            }
+        });
+        found.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Which wordings something that may be shown has enough of. The others change nothing, as if
+    /// nobody had asked for them. When there is enough of none, one word is enough. It is also
+    /// enough when only the wordings that were left out before are `wanted`: then the score, which
+    /// knows how rare a word is, decides about each result.
+    ///
+    /// The words count the same here. Only a search for the wording alone would tell what each
+    /// one counts, and that can check many conversations against the rules. So this is not always
+    /// the same as "it finds something alone", which the search without rules asks: a wording
+    /// that has just enough words and only common ones still counts, and one that finds something
+    /// only because of a single rare word does not when another wording has enough.
+    #[allow(clippy::too_many_arguments)]
+    fn find_wordings(
+        &self,
+        candidates: &[Talk],
+        scoring: &Scoring,
+        (matchers, at): (&[&Matcher], usize),
+        wanted: u32,
+        gate: &Gate,
+        second: &Filter,
+        known: &mut Known,
+    ) -> Result<Vec<bool>, Failure> {
+        let matcher = matchers[at];
+        let full: Vec<f64> = (0..matcher.wordings.len()).map(|i| f64::from(wanted >> i & 1)).collect();
+        if full.len() < 2 {
+            return Ok(vec![true; full.len()]);
+        }
+        let least = self.least(matcher);
+        let over = |scored: Option<Scored>, least: f64| -> Vec<bool> {
+            scored.map(|s| s.each.iter().map(|score| *score >= least).collect()).unwrap_or_default()
+        };
+        if wanted == every(matcher) {
+            let enough = |talk: &Talk| over(alike(talk, matcher, scoring, &full), least);
+            let on = self.wordings_with(enough, candidates, scoring, (matchers, at), gate, second, known)?;
+            if on.contains(&true) {
+                return Ok(on);
             }
         }
-        let candidate_families: Vec<usize> = candidate_families.into_iter().collect();
-        gate.register_candidates(&candidate_families);
-        // How much each term counts, from what passed alone.
-        let weigh = |passed: &[Talk]| {
-            let (mut exact, mut near) = (vec![0; matcher.finders.len()], vec![0; matcher.finders.len()]);
-            for m in passed.iter().flat_map(|talk| &talk.matches) {
-                for i in 0..matcher.finders.len() {
-                    exact[i] += u64::from(has(&m.terms.exact, i));
-                    near[i] += u64::from(has(&m.terms.exact, i) || has(&m.terms.near, i));
+        let any = |talk: &Talk| over(guess(talk, matcher, scoring, &full), 0.0);
+        self.wordings_with(any, candidates, scoring, (matchers, at), gate, second, known)
+    }
+
+    /// For each wording whether something that may be shown `has` it. It checks the best
+    /// candidate of each one, which the search mostly needs anyway, and more only when a rule
+    /// hides that one.
+    #[allow(clippy::too_many_arguments)]
+    fn wordings_with(
+        &self,
+        has: impl Fn(&Talk) -> Vec<bool>,
+        candidates: &[Talk],
+        scoring: &Scoring,
+        (matchers, at): (&[&Matcher], usize),
+        gate: &Gate,
+        second: &Filter,
+        known: &mut Known,
+    ) -> Result<Vec<bool>, Failure> {
+        let (matcher, count) = (matchers[at], matchers[at].wordings.len());
+        let mut on = vec![false; count];
+        let add = |on: &mut Vec<bool>, talk: &Talk| on.iter_mut().zip(has(talk)).for_each(|(on, has)| *on |= has);
+        let mut open: Vec<std::collections::BinaryHeap<Next>> = on.iter().map(|_| Default::default()).collect();
+        for talk in candidates {
+            let family = gate.family(&talk.head.keys[0]);
+            if family.is_none() {
+                add(&mut on, talk);
+                continue;
+            }
+            for (i, _) in has(talk).into_iter().enumerate().filter(|(_, has)| *has) {
+                open[i].extend(Next::new(talk, family, matcher, scoring, &only(i, count)));
+            }
+        }
+        // First the best one of each wording, and then as many as there are threads.
+        let mut each = 1;
+        loop {
+            let mut families = Vec::new();
+            for (own, _) in open.iter_mut().zip(&on).filter(|(_, on)| !**on) {
+                for next in std::iter::from_fn(|| own.pop()).take(each) {
+                    if let Candidate::Family(family) = next.what
+                        && !families.contains(&family)
+                    {
+                        families.push(family);
+                    }
                 }
             }
-            (exact, near)
+            if families.is_empty() {
+                return Ok(on);
+            }
+            check_families(&families, gate, second, (matchers, at), known);
+            self.is_whole(gate)?;
+            for family in families {
+                let Some(Some((from, both))) = known.checked.get_mut(&family) else { continue };
+                for talk in second.ready(both, at - *from, matcher).into_iter().flatten() {
+                    add(&mut on, talk);
+                }
+            }
+            each = self.threads().max(1);
+        }
+    }
+
+    /// The results of the matcher with the number `at` from its own candidates, and the wordings
+    /// that they come from. They can only be shown after [`Self::last_check`].
+    #[allow(clippy::too_many_arguments)]
+    fn check_in_order(
+        &self,
+        request: &SearchRequest,
+        (matchers, at): (&[&Matcher], usize),
+        wanted: u32,
+        candidates: &[Talk],
+        gate: &Gate,
+        second: &Filter,
+        known: &mut Known,
+    ) -> Result<(Vec<Found>, u32), Failure> {
+        let (matcher, scoring) = (matchers[at], &request.scoring);
+        let on = self.find_wordings(candidates, scoring, (matchers, at), wanted, gate, second, known)?;
+        if !on.contains(&true) {
+            return Ok((vec![], 0));
+        }
+        // These get only free places, so many conversations with a common word are not worth it.
+        let is_brief = wanted != every(matcher);
+        let full: Vec<f64> = on.iter().map(|on| f64::from(u8::from(*on))).collect();
+        let Checked { passed, numbers, sample } =
+            self.check_wordings(request, (matchers, at), candidates, (&full, is_brief), gate, second, known)?;
+        let (mut undated, mut size) = (0, 0);
+        for talk in &passed {
+            undated += talk.undated;
+            for m in talk.matches.iter() {
+                size += m.snippets.iter().filter(|(i, _)| on[usize::from(*i)]).map(|s| s.1.len()).sum::<usize>();
+            }
+        }
+        #[cfg(not(test))]
+        let most = MAX_KEPT;
+        #[cfg(test)]
+        let most = tests::MOST_KEPT.get();
+        if size > most {
+            return Err(Failure::new(Code::BadRequest, TOO_MANY));
+        }
+        self.ctx.note("search", UNDATED, None, undated);
+        let sum = passed.iter().map(|t| t.messages).sum();
+        let full = fullness(matcher, sum, &numbers, scoring, Counted::Checked, &on);
+        let round = Round { at, full, numbers, sample };
+        let mut found = round.score(passed, matcher, request);
+        found.iter_mut().for_each(|f| f.round = known.rounds.len());
+        let asked = asked(&round.full);
+        known.rounds.push(round);
+        Ok((found, asked))
+    }
+
+    /// The last check of a search with rules, which gives the texts that are shown. It comes once,
+    /// after all rounds, for everything in the answer, so nothing gets older while a later round
+    /// goes on. What is not allowed any more is left out, and nothing takes its place. The result
+    /// is false when a database could not be read, whatever is in it.
+    fn last_check(
+        &self,
+        request: &SearchRequest,
+        matchers: &[&Matcher],
+        gate: &Gate,
+        second: &Filter,
+        (known, names): (&Known, &[Marks]),
+        answer: &mut SearchAnswer,
+    ) -> Result<bool, Failure> {
+        #[cfg(test)]
+        begins(LAST_CHECK);
+        // Each family once, with the matchers of the rounds that found something in it.
+        let mut to_refresh: Vec<(usize, Vec<bool>)> = Vec::new();
+        for f in answer.conversations.iter().chain(&answer.weak) {
+            let Some(family) = gate.family(&f.reference) else { continue };
+            let place = to_refresh.iter().position(|(known, _)| *known == family).unwrap_or_else(|| {
+                to_refresh.push((family, vec![false; matchers.len()]));
+                to_refresh.len() - 1
+            });
+            to_refresh[place].1[known.rounds[f.round].at] = true;
+        }
+        // Different families are read at the same time, each with its own connection and
+        // transaction. Only what the answer needs is kept. The whole texts of a family are gone
+        // before the same thread reads the next one.
+        let refresh = |(family, wanted): &(usize, Vec<bool>), place: &Helper| -> Option<Vec<Vec<Talk>>> {
+            let (convs, raw_links) = read_again(gate, *family, place)?;
+            let fresh_links = self.allowed(raw_links);
+            let fresh_filter = self.filter(request, &fresh_links, second.sources, false, Extra::default());
+            let mut parts = Both::new(matchers).parts;
+            for ((source, unit), mut c, left) in convs {
+                let mark = mark_of(&c, self.policy);
+                for ((matcher, part), _) in matchers.iter().zip(&mut parts).zip(wanted).filter(|(_, wanted)| **wanted) {
+                    fresh_filter.take(source, &unit, &mut c, mark, left, matcher, part);
+                }
+            }
+            Some(parts.into_iter().map(|part| part.talks).collect())
         };
+        let mut fresh: HashMap<usize, Option<Vec<Vec<Talk>>>> = HashMap::new();
+        // The normal results come last, so that a long weak one does not make them older.
+        let normal: HashSet<usize> = answer.conversations.iter().filter_map(|f| gate.family(&f.reference)).collect();
+        let (last, first): (Vec<_>, Vec<_>) = to_refresh.into_iter().partition(|(family, _)| normal.contains(family));
+        let groups = [first, last];
+        for some in &groups {
+            // A family for which too many files were open is read once more, alone.
+            let mut alone = Vec::new();
+            {
+                // Given back before a family is read alone, which needs a place of its own.
+                let places = gate.places(some.len());
+                if let [place] = &places[..] {
+                    for one in some {
+                        crate::handles::clear_fd_exhausted();
+                        let res = refresh(one, place);
+                        if crate::handles::take_fd_retry() {
+                            alone.push(one);
+                        } else {
+                            fresh.insert(one.0, res);
+                        }
+                    }
+                } else {
+                    let next = AtomicUsize::new(0);
+                    let out = Mutex::new((&mut fresh, &mut alone));
+                    std::thread::scope(|scope| {
+                        for place in places {
+                            scope.spawn(|| {
+                                let own = place;
+                                while !self.ctx.expired() && !gate.was_stopped() {
+                                    let Some(one) = some.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                                    crate::handles::clear_fd_exhausted();
+                                    let res = refresh(one, &own);
+                                    let is_refused = crate::handles::take_fd_retry();
+                                    let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+                                    if is_refused {
+                                        out.1.push(one);
+                                    } else {
+                                        out.0.insert(one.0, res);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+            if !alone.is_empty() && !self.ctx.expired() && !gate.was_stopped() {
+                crate::handles::drain_waiting();
+                let place = &gate.places(1)[0];
+                for one in alone {
+                    crate::handles::clear_fd_exhausted();
+                    let res = refresh(one, place);
+                    if crate::handles::take_fd_exhausted() {
+                        gate.mark_fd_exhausted();
+                        break;
+                    }
+                    fresh.insert(one.0, res);
+                }
+            }
+            self.is_whole(gate)?;
+        }
+        // Some could not be read just now, and get one more try.
+        let mut unread = known.unread.clone();
+        for family in gate.take_unread() {
+            unread.push(family);
+            let Some(one) = groups.iter().flatten().find(|(known, _)| *known == family) else { continue };
+            crate::handles::clear_fd_exhausted();
+            fresh.insert(family, refresh(one, &gate.places(1)[0]));
+            if crate::handles::take_fd_exhausted() {
+                gate.mark_fd_exhausted();
+            }
+        }
+        // What got a link to something else since the survey is not shown. This is asked after the
+        // last text was read.
+        let linked = gate.newly_linked();
+        let is_same = gate.is_same(|i| second.wants(i));
+        self.is_whole(gate)?;
+        // Asked in every search, so this does not tell that something was found.
+        let is_whole = known.can_read && linked.is_some();
+        if !is_whole {
+            self.ctx.note("search", UNCHECKED, None, 1);
+        }
+        // The limit counts for the whole answer. An edit can put another record of the family
+        // before the one that was found.
+        let every = SearchRequest { limit: usize::MAX, ..request.clone() };
+        let mut scored: HashMap<(usize, usize), Vec<Found>> = HashMap::new();
+        look_at_all(answer, |f| {
+            let family = gate.family(&f.reference)?;
+            if linked.as_ref().is_none_or(|new| new.contains(&family)) || !is_same && unread.contains(&family) {
+                return None;
+            }
+            let round = &known.rounds[f.round];
+            let talks = fresh.get(&family)?.as_ref()?;
+            let entries = scored
+                .entry((family, f.round))
+                .or_insert_with(|| round.score(talks[round.at].clone(), matchers[round.at], &every));
+            Some(Found { round: f.round, ..again(entries, &f)?.clone() })
+        });
+        answer.weak.retain(|f| f.score >= self.settings.loose.min_score);
+        for f in answer.conversations.iter_mut().chain(&mut answer.weak) {
+            let round = &known.rounds[f.round];
+            name_apart(std::slice::from_mut(f), &names[round.at], asked(&round.full));
+        }
+        self.is_whole(gate).map(|()| is_whole)
+    }
+
+    /// Checks the candidates for the wordings that count, from the best one down, until enough of
+    /// them passed. When it `is_brief`, it does not go on when these were not good.
+    #[allow(clippy::too_many_arguments)]
+    fn check_wordings(
+        &self,
+        request: &SearchRequest,
+        (matchers, at): (&[&Matcher], usize),
+        candidates: &[Talk],
+        (full, is_brief): (&[f64], bool),
+        gate: &Gate,
+        second: &Filter,
+        known: &mut Known,
+    ) -> Result<Checked, Failure> {
+        let (matcher, scoring) = (matchers[at], &request.scoring);
+        let mut heap = std::collections::BinaryHeap::new();
+        let on: Vec<bool> = full.iter().map(|full| *full > 0.0).collect();
+        // What each wording counts, as far as it is known.
+        let mut full = full.to_vec();
+        let mut orders = 1;
+        for talk in candidates {
+            let family = gate.family(&talk.head.keys[0]);
+            heap.extend(Next::new(talk, family, matcher, scoring, &full));
+        }
+        // How much each term counts, from what passed alone.
+        let weigh = |passed: &[Talk]| {
+            let mut numbers = matcher.numbers();
+            for m in passed.iter().flat_map(|talk| &*talk.matches) {
+                numbers.count(&m.terms);
+                matcher.loose.iter().for_each(|l| l.count(&m.kinds, &mut numbers.kinds));
+            }
+            for talk in passed {
+                matcher.loose.iter().for_each(|l| l.count(&talk.in_folder, &mut numbers.kinds));
+            }
+            numbers
+        };
+        let messages = |passed: &[Talk]| passed.iter().map(|t| t.messages).sum::<u64>();
         // More than asked for, so that the final order has something to choose from.
         let step = (3 * request.limit).max(30);
         let mut enough = step;
@@ -856,15 +1794,28 @@ impl Engine<'_> {
         let mut passed: Vec<Talk> = Vec::new();
         let mut count = 0;
         loop {
+            if count >= enough && is_brief {
+                break;
+            }
             if count >= enough {
                 // The first order is a guess. Some of these can hold too little of
                 // a wording, now that the weights are known.
-                let (exact, near) = weigh(&passed);
-                let weights = weights(USUAL_SIZE, &exact, &near, scoring);
-                let good = passed.iter().filter(|t| score_talk(t, matcher, &weights, scoring).is_some());
-                // One conversation can have a record in two tools.
-                if good.take(step).count() >= 2 * request.limit {
-                    break;
+                let numbers = weigh(&passed);
+                let now = fullness(matcher, messages(&passed), &numbers, scoring, Counted::Soon, &on);
+                let is_new = now.iter().zip(&full).any(|(now, full)| (*now < 1.0) != (*full < 1.0));
+                if is_new && orders <= on.iter().filter(|on| **on).count() {
+                    // Until now a common word alone was as good as a long wording. What it
+                    // found can hide the others, so the next ones come in a better order.
+                    orders += 1;
+                    full = now;
+                    heap = heap.into_iter().map(|next: Next| next.again(&full)).collect();
+                } else {
+                    let judge = Judge::new(matcher, USUAL_SIZE, &numbers, scoring, &full);
+                    let good = passed.iter().filter(|t| judge.score(t).is_some());
+                    // One conversation can have a record in two tools.
+                    if good.take(step).count() >= 2 * request.limit {
+                        break;
+                    }
                 }
                 enough += step;
             }
@@ -904,239 +1855,33 @@ impl Engine<'_> {
                 }
             }
             heap.extend(back);
-            let checked = gate.check(
-                &families,
-                || Part::new(matcher, kept()),
-                |(source, unit), c, left, part| second.take(*source, unit, c, left, matcher, part),
-            );
-            // An answer in part would depend on how many hidden ones were in the way.
-            if gate.was_stopped() || gate.was_fd_exhausted() {
-                break;
+            check_families(&families, gate, second, (matchers, at), known);
+            self.is_whole(gate)?;
+            for family in &families {
+                // They stay there, because the search for the next wordings needs them too.
+                let passed = known.checked.get_mut(family).and_then(Option::as_mut);
+                let talks = passed.and_then(|(from, both)| second.ready(both, at - *from, matcher));
+                for talk in talks.into_iter().flatten() {
+                    heap.extend(Next::new(talk, None, matcher, scoring, &full));
+                }
             }
             done.extend(families);
-            for talk in checked.into_iter().flatten().flatten().flat_map(|part| part.talks) {
-                heap.extend(Next::new(talk, None, matcher, scoring));
-            }
         }
-        if gate.was_fd_exhausted() {
-            return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
-        }
-        if gate.was_stopped() || self.ctx.expired() {
-            return Err(Failure::new(Code::Broken, LATE));
-        }
-        #[cfg(test)]
-        begins(SECOND_TRY);
-        // Before the second try. After it, the time of this would depend on what matches.
-        let can_read = gate.can_read(|i| second.wants(i));
-        // Some could not be read at the first try. This is the second one, and it has no third.
-        let mut unread = gate.take_unread();
-        if !unread.is_empty() {
-            let checked = gate.check(
-                &unread,
-                || Part::new(matcher, kept()),
-                |(source, unit), c, left, part| second.take(*source, unit, c, left, matcher, part),
-            );
-            for talk in checked.into_iter().flatten().flatten().flat_map(|part| part.talks) {
-                names.extend(talk.head.keys.iter().cloned());
-                passed.push(talk);
-            }
-            gate.take_unread();
-        }
+        self.is_whole(gate)?;
         // The other records of these conversations add a link or a command.
         passed.extend(heap.into_iter().filter_map(|next| match next.what {
             Candidate::Checked(talk) if talk.head.keys.iter().any(|k| names.contains(k)) => Some(*talk),
             _ => None,
         }));
-        let (exact, near) = weigh(&passed);
-        let (mut undated, mut size) = (0, 0);
-        for talk in &passed {
-            undated += talk.undated;
-            for m in &talk.matches {
-                size += m.snippets.iter().map(|s| s.1.len()).sum::<usize>();
-            }
-        }
-        if size > MAX_KEPT {
-            return Err(Failure::new(Code::BadRequest, TOO_MANY));
-        }
-        self.ctx.note("search", UNDATED, None, undated);
-        #[cfg(test)]
-        begins(LAST_CHECK);
+        let numbers = weigh(&passed);
         // If the queue ran out before we had enough hits, we checked every
         // candidate. With few visible matches, USUAL_SIZE can give rare words
         // almost the same weight as common ones. Only use the messages that
-        // passed the full check to estimate the size of the sample.
-        let sample = (count < enough && scoring.min_share > 0.0).then(|| passed.iter().map(|t| t.messages).sum());
-        let mut found = score(passed, matcher, request, USUAL_SIZE, &exact, &near, sample);
-        // Collect unique families that need a final single-transaction check and run
-        // different families in parallel, each with its own connection and transaction,
-        // then rebuild entries in the original ranked order.
-        let mut to_refresh: Vec<usize> = Vec::new();
-        for f in &found {
-            if let Some(family) = gate.family(&f.reference)
-                && gate.family_needs_fresh(family)
-                && !to_refresh.contains(&family)
-            {
-                to_refresh.push(family);
-            }
-        }
-        // Only what the answer needs is kept. The whole texts of a family are gone before
-        // the same thread reads the next one.
-        let refresh = |family: usize, place: &Helper| -> Option<Vec<Found>> {
-            let (convs, raw_links) = read_again(&gate, family, place)?;
-            let fresh_links = self.allowed(raw_links);
-            let fresh_filter = self.filter(request, &fresh_links, &all, false);
-            let mut part = Part::new(matcher, kept());
-            for ((source, unit), c, left) in convs {
-                fresh_filter.take(source, &unit, c, left, matcher, &mut part);
-            }
-            // The limit counts for the whole answer. An edit can put another record of the
-            // family before the one that was found.
-            let every = SearchRequest { limit: usize::MAX, ..request.clone() };
-            let mut entries = score(part.talks, matcher, &every, USUAL_SIZE, &exact, &near, sample);
-            let of_family = found.iter().filter(|f| gate.family(&f.reference) == Some(family));
-            let wanted: HashSet<_> = of_family.filter_map(|f| Some(name_of(again(&entries, f)?))).collect();
-            entries.retain(|e| wanted.contains(&name_of(e)));
-            Some(entries)
-        };
-        let mut places = gate.places(to_refresh.len());
-        let mut fresh: HashMap<usize, Option<Vec<Found>>> = if let [place] = &places[..] {
-            let mut out = HashMap::with_capacity(to_refresh.len());
-            for fam in to_refresh {
-                crate::handles::clear_fd_exhausted();
-                let mut res = refresh(fam, place);
-                if crate::handles::take_fd_retry() {
-                    crate::handles::drain_waiting();
-                    crate::handles::clear_fd_exhausted();
-                    res = refresh(fam, place);
-                    if crate::handles::take_fd_exhausted() {
-                        gate.mark_fd_exhausted();
-                        break;
-                    }
-                }
-                out.insert(fam, res);
-            }
-            out
-        } else {
-            let next = AtomicUsize::new(0);
-            let out = Mutex::new(HashMap::with_capacity(to_refresh.len()));
-            let retry_alone: Mutex<Vec<usize>> = Mutex::default();
-            std::thread::scope(|scope| {
-                for place in places.drain(..) {
-                    scope.spawn(|| {
-                        let own = place;
-                        while !self.ctx.expired() && !gate.was_stopped() {
-                            let Some(&fam) = to_refresh.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                            crate::handles::clear_fd_exhausted();
-                            let res = refresh(fam, &own);
-                            if crate::handles::take_fd_retry() {
-                                retry_alone.lock().unwrap_or_else(|e| e.into_inner()).push(fam);
-                            } else {
-                                out.lock().unwrap_or_else(|e| e.into_inner()).insert(fam, res);
-                            }
-                        }
-                    });
-                }
-            });
-            let mut out = out.into_inner().unwrap_or_else(|e| e.into_inner());
-            let retry_alone = retry_alone.into_inner().unwrap_or_else(|e| e.into_inner());
-            if !retry_alone.is_empty() && !self.ctx.expired() && !gate.was_stopped() {
-                crate::handles::drain_waiting();
-                let place = &gate.places(1)[0];
-                for fam in retry_alone {
-                    crate::handles::clear_fd_exhausted();
-                    let res = refresh(fam, place);
-                    if crate::handles::take_fd_exhausted() {
-                        gate.mark_fd_exhausted();
-                        break;
-                    }
-                    out.insert(fam, res);
-                }
-            }
-            out
-        };
-        if gate.was_fd_exhausted() {
-            return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
-        }
-        places.clear();
-        for family in gate.take_unread() {
-            unread.push(family);
-            crate::handles::clear_fd_exhausted();
-            fresh.insert(family, refresh(family, &gate.places(1)[0]));
-            if crate::handles::take_fd_exhausted() {
-                gate.mark_fd_exhausted();
-            }
-        }
-        let linked = gate.newly_linked();
-        let is_same = gate.is_same(|i| second.wants(i));
-        if gate.was_fd_exhausted() {
-            return Err(Failure::new(Code::Broken, crate::handles::TOO_MANY_OPEN_FILES));
-        }
-        // Asked in every search, so this does not tell that something was found.
-        let is_whole = can_read && linked.is_some();
-        if !is_whole && !self.ctx.expired() {
-            self.ctx.note("search", UNCHECKED, None, 1);
-        }
-        let mut verified = Vec::with_capacity(found.len());
-        let mut seen: HashSet<(String, String)> = HashSet::new();
-        for f in found {
-            let Some(family) = gate.family(&f.reference) else {
-                if seen.insert(name_of(&f)) {
-                    verified.push(f);
-                }
-                continue;
-            };
-            if linked.as_ref().is_none_or(|new| new.contains(&family)) || !is_same && unread.contains(&family) {
-                continue;
-            }
-            if !gate.family_needs_fresh(family) {
-                if seen.insert(name_of(&f)) {
-                    verified.push(f);
-                }
-                continue;
-            }
-            if let Some(entries) = fresh.get(&family).and_then(Option::as_ref)
-                && let Some(g) = again(entries, &f)
-                && seen.insert(name_of(g))
-            {
-                verified.push(g.clone());
-            }
-        }
-        if gate.was_stopped() || self.ctx.expired() {
-            return Err(Failure::new(Code::Broken, LATE));
-        }
-        found = verified;
-        // The text of some can have changed, and their scores with it.
-        fn place(f: &Found) -> Rank<'_> {
-            (f.score, f.newest, &f.reference, (&f.mark, f.archived, &f.file))
-        }
-        found.sort_by(|a, b| best_first(place(a), place(b)));
-        name_apart(&mut found, &marks);
-        let warnings = self.warnings();
-        if !self.policy.totals {
-            // These would tell that something hidden is there, or when it changes.
-            let searched = Coverage { incomplete: !is_whole, totals_withheld: true, warnings, ..Coverage::default() };
-            return Ok(SearchAnswer { conversations: found, searched });
-        }
-        let searched = gate.jobs.iter().map(|(i, _)| *i).collect::<std::collections::BTreeSet<_>>();
-        let searched = searched.into_iter().filter(|i| second.wants(*i));
-        let sources: Vec<SourceCount> = searched
-            .map(|i| {
-                let (conversations, messages) = gate.counts.get(&i).copied().unwrap_or_default();
-                SourceCount { source: all[i].adapter.id().to_owned(), conversations, messages }
-            })
-            .collect();
-        Ok(SearchAnswer {
-            conversations: found,
-            searched: Coverage {
-                conversations: sources.iter().map(|s| s.conversations).sum(),
-                messages: sources.iter().map(|s| s.messages).sum(),
-                sources,
-                incomplete: !is_whole,
-                excluded: gate.excluded,
-                warnings,
-                ..Coverage::default()
-            },
-        })
+        // passed the full check to estimate the size of the sample. A brief search does the same
+        // for what it has read: its stop says only how much is read.
+        let is_all = count < enough || is_brief;
+        let sample = (matcher.loose.is_none() && is_all && scoring.min_share > 0.0).then(|| messages(&passed));
+        Ok(Checked { passed, numbers, sample })
     }
 
     /// A restricted caller learns only that something could not be read: a path,
@@ -1179,7 +1924,7 @@ impl Engine<'_> {
             .filter(|_| self.policy.is_restricted())
             .map(|s| {
                 let mut gate = Gate::new(self, Some(s))?;
-                gate.survey(self.policy.hidden(request.hidden), |_, _, _| false, || (), |_, _, _, _| ())?;
+                gate.survey(self.policy.hidden(request.hidden), |_, _, _, _| false, || (), |_, _, _, _| ())?;
                 if gate.has_unknown || gate.has_holes && self.policy.totals {
                     self.ctx.note("search", UNCHECKED, None, 1);
                 }
@@ -1285,7 +2030,7 @@ impl Engine<'_> {
         let live = checked.map(|gate| self.allowed(gate.live_links())).unwrap_or_default();
         let links = early.map_or(&live, |early| &early.all);
         // More than one when several conversations have this id.
-        let mut found: Vec<(Conversation, Job, Left, u64)> = Vec::new();
+        let mut found: Vec<(Conversation, Job, Left, Mark)> = Vec::new();
         let mut take = |mut c: Conversation, job: &Job, left: Left, links: &HashMap<String, Link>| {
             c.archived |= job.1.place == Place::Archive || links.get(&c.key()).is_some_and(|l| l.archived);
             let is_allowed =
@@ -1293,8 +2038,8 @@ impl Engine<'_> {
             if c.id != id || !is_allowed {
                 return;
             }
-            let own = mark_of(&c);
-            if mark.is_some_and(|m| !marked("", own).ends_with(m)) {
+            let own = mark_of(&c, self.policy);
+            if mark.is_some_and(|m| !own.all().any(|own| hex(own).starts_with(m))) {
                 return;
             }
             match found.iter_mut().find(|f| f.3 == own || is_unique(name)) {
@@ -1318,7 +2063,7 @@ impl Engine<'_> {
             #[cfg(test)]
             begins(LAST_CHECK);
             let mut own: Vec<_> = own.into_iter().flatten().flatten().flatten().collect();
-            if !own.is_empty() && gate.family_needs_fresh(family) {
+            if !own.is_empty() {
                 let place = &gate.places(1)[0];
                 crate::handles::clear_fd_exhausted();
                 let mut refreshed = read_again(gate, family, place);
@@ -1383,13 +2128,21 @@ impl Engine<'_> {
             // There can be another one in what was not read.
             found.clear();
         }
+        if let (Some(m), true) = (mark, found.len() > 1) {
+            // The mark of a conversation can also be the older mark of a subagent.
+            let all: HashSet<Mark> = found.iter().map(|f| f.3).collect();
+            if found.iter().any(|f| hex(f.3.among(&all)).starts_with(m)) {
+                found.retain(|f| hex(f.3.among(&all)).starts_with(m));
+            }
+        }
         if found.len() > 1 {
             let message = message.map(|m| format!("@{m}")).unwrap_or_default();
-            let names: Vec<String> = found.iter().take(5).map(|f| marked(name, f.3) + &message).collect();
+            let all: HashSet<Mark> = found.iter().map(|f| f.3).collect();
+            let names: Vec<String> = found.iter().take(5).map(|f| marked(name, f.3.among(&all)) + &message).collect();
             let why = format!("{} conversations have this name. Write one of: {}", found.len(), names.join(", "));
             return Err(Failure::new(Code::BadRequest, why));
         }
-        let Some((mut c, (i, unit), left, own)) = found.pop() else {
+        let Some((mut c, (i, unit), left, _)) = found.pop() else {
             return Err(if self.ctx.was_stopped() && !restricted {
                 Failure::new(Code::Broken, "the time limit passed before the conversation was found")
             } else {
@@ -1428,7 +2181,7 @@ impl Engine<'_> {
         };
         let warnings = self.warnings();
         Ok(ShowAnswer {
-            reference: if mark.is_some() { marked(name, own) } else { c.key() },
+            reference: mark.map_or_else(|| c.key(), |mark| format!("{name}~{mark}")),
             source: c.source.clone(),
             title: head.title,
             folder: head.folder,
@@ -1503,17 +2256,20 @@ impl Engine<'_> {
             return Err(std::io::ErrorKind::TimedOut.into());
         }
         let is_on = |(i, _): &&Job| all[*i].enabled;
-        let key = |(i, unit): &Job| crate::index::key(all[*i].adapter.id(), &unit.path);
-        index.save(&jobs.iter().chain(&older).filter(is_on).map(key).collect(), quiet.deadline)
+        let keys = |(i, unit): &Job| crate::index::keys(all[*i].adapter.id(), &unit.path);
+        index.save(&jobs.iter().chain(&older).filter(is_on).flat_map(keys).collect(), quiet.deadline)
     }
 
-    /// Reads every transcript once, so that the index knows all of them.
-    pub fn build_index(&self, index: &Index) -> std::io::Result<()> {
+    /// Reads every transcript once, so that the index knows all of them. The one for `is_own`
+    /// searches also has the calls of tools, when these searches can need them.
+    pub fn build_index(&self, index: &Index, is_own: bool) -> std::io::Result<()> {
         let all = sources::configured(self.settings, &self.ctx.env);
         let (jobs, older) = self.states(&all, &[], Archived::Include, &[]);
         let jobs: Vec<Job> = jobs.into_iter().chain(older).filter(|(i, _)| all[*i].adapter.is_one_file()).collect();
         let next = AtomicUsize::new(0);
-        let ask = Ask { subagents: true, ..Ask::default() };
+        let loose = &self.settings.loose;
+        let hidden = is_own && loose.below > 0 && loose.tools == Tools::Calls;
+        let ask = Ask { subagents: true, hidden, calls_only: hidden, ..Ask::default() };
         std::thread::scope(|scope| {
             for _ in 0..self.threads() {
                 scope.spawn(|| {
@@ -1594,6 +2350,225 @@ impl Engine<'_> {
     }
 }
 
+/// What the searches without an exclusion list found, before the last look at it.
+struct Ranked {
+    answer: SearchAnswer,
+    /// The next ones after the last list of the answer, when one can still lose its place.
+    rest: Vec<Found>,
+    marks: Marks,
+    weak_marks: Marks,
+}
+
+/// The conversations that the first search has read, for the second one.
+struct Kept {
+    /// What the other tools said before any text was read. It judges every text of the request,
+    /// also one that was kept: a newer look can miss a mark that was there with the text.
+    links: Links,
+    all: Mutex<HashMap<(usize, std::path::PathBuf), Vec<Conversation>>>,
+    size: AtomicUsize,
+    /// The databases whose reader gives the same texts to both searches.
+    databases: Mutex<HashMap<(usize, std::path::PathBuf), Database>>,
+    size_of_databases: AtomicUsize,
+}
+
+/// All conversations of a database, with the marks they had when they were read.
+#[derive(Default)]
+struct Database {
+    subagents: bool,
+    all: Vec<(Mark, Conversation)>,
+    size: usize,
+    is_too_large: bool,
+}
+
+impl Kept {
+    fn new(links: Links) -> Self {
+        Self {
+            links,
+            all: Mutex::default(),
+            size: AtomicUsize::new(0),
+            databases: Mutex::default(),
+            size_of_databases: AtomicUsize::new(0),
+        }
+    }
+
+    fn databases(&self) -> std::sync::MutexGuard<'_, HashMap<(usize, std::path::PathBuf), Database>> {
+        self.databases.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keeps one more conversation of a database. Without the space for all of them, none stays.
+    fn hold(&self, database: &mut Database, mark: Mark, c: Conversation, most_mb: u64) {
+        if database.is_too_large {
+            return;
+        }
+        if fits(&self.size_of_databases, &c, most_mb) {
+            database.size += size_of_text(&c);
+            database.all.push((mark, c));
+        } else {
+            self.size_of_databases.fetch_sub(database.size, Ordering::Relaxed);
+            *database = Database { is_too_large: true, subagents: database.subagents, ..Database::default() };
+        }
+    }
+
+    fn all(&self) -> std::sync::MutexGuard<'_, HashMap<(usize, std::path::PathBuf), Vec<Conversation>>> {
+        self.all.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn add(&self, source: usize, unit: &Unit, c: &Conversation, most_mb: u64) {
+        if !fits(&self.size, c, most_mb) {
+            return;
+        }
+        self.all().entry((source, unit.path.clone())).or_default().push(c.clone());
+    }
+
+    fn take(&self, source: usize, unit: &Unit) -> Option<Vec<Conversation>> {
+        self.all().remove(&(source, unit.path.clone()))
+    }
+}
+
+fn size_of_text(c: &Conversation) -> usize {
+    c.messages.iter().map(|m| m.text.len() + size_of::<Message>()).sum()
+}
+
+/// Whether there is space for one more conversation. It then counts.
+fn fits(sum: &AtomicUsize, c: &Conversation, most_mb: u64) -> bool {
+    let size = size_of_text(c);
+    let fits = sum.fetch_add(size, Ordering::Relaxed) + size <= (most_mb as usize) << 20;
+    if !fits {
+        sum.fetch_sub(size, Ordering::Relaxed);
+    }
+    fits
+}
+
+/// How much text of a search with rules waits until the first search is known to leave room.
+/// What does not fit is looked at at once, with the same result.
+#[derive(Default)]
+struct Later {
+    size: AtomicUsize,
+    most_mb: u64,
+}
+
+impl Later {
+    fn new(most_mb: u64) -> Self {
+        Self { size: AtomicUsize::new(0), most_mb }
+    }
+
+    fn takes(&self, c: &Conversation) -> bool {
+        fits(&self.size, c, self.most_mb)
+    }
+}
+
+/// A conversation with its file, what a rule leaves of it, and its mark.
+type Waiting = (Job, Conversation, Left, Mark);
+
+/// What each matcher found, and what waits for the second one.
+struct Both {
+    parts: Vec<Part>,
+    later: Vec<Waiting>,
+}
+
+impl Both {
+    fn new(matchers: &[&Matcher]) -> Self {
+        Self { parts: matchers.iter().map(|m| Part::new(m, Arc::default())).collect(), later: vec![] }
+    }
+
+    /// What several threads found.
+    fn join(all: Vec<Self>) -> Self {
+        let mut all = all.into_iter();
+        let mut out = all.next().unwrap_or(Self { parts: vec![], later: vec![] });
+        for more in all {
+            out.parts.iter_mut().zip(more.parts).for_each(|(own, part)| own.talks.extend(part.talks));
+            out.later.extend(more.later);
+        }
+        out
+    }
+}
+
+/// What the checks of a search with rules said, for the second one: for each family that
+/// passed, the number of the first matcher that looked, and what there is for it and the next.
+#[derive(Default)]
+struct Known {
+    later: Later,
+    checked: HashMap<usize, Option<(usize, Both)>>,
+    rounds: Vec<Round>,
+    /// The families that had a second try, because one of their databases could not be read.
+    unread: Vec<usize>,
+    /// Whether every database could be read before that.
+    can_read: bool,
+}
+
+/// What gave the results of one round their scores. The last check uses the same for a text that
+/// it has read again.
+struct Round {
+    /// The number of its matcher.
+    at: usize,
+    /// What each wording counts.
+    full: Vec<f64>,
+    numbers: Numbers,
+    sample: Option<u64>,
+}
+
+impl Round {
+    fn score(&self, talks: Vec<Talk>, matcher: &Matcher, request: &SearchRequest) -> Vec<Found> {
+        score(talks, matcher, request, USUAL_SIZE, &self.numbers, self.sample, &self.full)
+    }
+}
+
+/// What each result of the answer became, whichever round found it, or nothing when it may not be
+/// shown any more. The text of some can have changed, and their scores with it.
+fn look_at_all(answer: &mut SearchAnswer, mut look: impl FnMut(Found) -> Option<Found>) {
+    let mut seen: HashSet<(String, Mark)> = HashSet::new();
+    for list in [&mut answer.conversations, &mut answer.weak] {
+        let all = std::mem::take(list).into_iter().filter_map(&mut look);
+        list.extend(all.filter(|f| seen.insert(name_of(f))));
+        list.sort_by(best_found);
+    }
+}
+
+/// Adds what later searches found and the ones before did not, unless it is much worse than the
+/// best of these. Those that found no place come back.
+fn add_weak(first: &mut SearchAnswer, mut second: Vec<Found>, room: usize, min_score: f64) -> Vec<Found> {
+    let bare = |f: &Found| unmarked(&f.reference).map_or(f.reference.clone(), |(name, _)| name.to_owned());
+    let is_one = |old: &Found, new: &Found| {
+        let is_same = bare(old) == bare(new) && (same_mark(old, new) || is_unique(&bare(old)));
+        is_same || old.also.contains(&new.reference) || new.also.contains(&old.reference)
+    };
+    second.sort_by(best_found);
+    let mut new: Vec<Found> = Vec::new();
+    for f in second {
+        if !first.conversations.iter().chain(&first.weak).chain(&new).any(|old| is_one(old, &f)) {
+            new.push(f);
+        }
+    }
+    // An exact name stands far above the others, but it need not be what somebody looked for.
+    let best = new.iter().map(|f| f.score).fold(0.0, f64::max).min(1.0);
+    new.retain(|f| f.score >= min_score.max(loose::MIN_RATIO * best));
+    let rest = new.split_off(new.len().min(room));
+    first.weak.extend(new);
+    first.weak.sort_by(best_found);
+    rest
+}
+
+/// What the second search looks at without being asked for it.
+#[derive(Clone, Copy, Default)]
+struct Extra {
+    /// Of the hidden texts, only those of tools.
+    tools_only: bool,
+    /// And of those, only how they were called.
+    calls_only: bool,
+    /// A hit in a subagent leads to the conversation that started it.
+    to_parent: bool,
+    /// How many results a wording would have at most if it was the only one.
+    alone: usize,
+}
+
+fn has_term(matcher: &Matcher, low: &Low, ctx: &Ctx) -> bool {
+    if let Some(l) = &matcher.loose {
+        return l.look(low, &|| ctx.expired()).iter().any(|k| *k != Kind::None);
+    }
+    let (terms, _) = matcher.look(&low.text);
+    terms.exact != Mask::default() || terms.near != Mask::default()
+}
+
 struct Filter<'a> {
     request: &'a SearchRequest,
     policy: &'a Policy,
@@ -1608,10 +2583,37 @@ struct Filter<'a> {
     /// With an exclusion list, everything is matched twice. The first time only
     /// ranks: its text is not checked yet, so none of it is kept.
     is_first: bool,
+    extra: Extra,
     ctx: &'a Ctx,
 }
 
 impl Filter<'_> {
+    /// Whether the request and this side let the caller see this message at all.
+    fn is_shown(&self, m: &Message) -> bool {
+        (!m.hidden
+            || self.hidden && (!self.extra.tools_only || m.role == Role::Tool) && !(self.extra.calls_only && m.output))
+            && (self.request.subagents || !m.sidechain)
+            && self.request.role.admits(m.role)
+            && !m.text.trim().is_empty()
+    }
+
+    /// Whether a turn that another agent wrote can be shown. The looser search can look at hidden
+    /// texts of tools for somebody who did not ask for hidden text, and that is less.
+    fn shows_not_typed(&self) -> bool {
+        self.hidden && !self.extra.tools_only
+    }
+
+    /// The last names of the folder that the answer shows, and of no other one.
+    fn folder_text(&self, c: &Conversation, left: Left, matcher: &Matcher) -> Option<Low> {
+        if c.no_folder || matches!(left, Left::Some { folder: false, .. }) {
+            return None;
+        }
+        let folder = c.folders.first()?;
+        let own = Path::new(folder).strip_prefix(&self.ctx.env.home).unwrap_or(Path::new(folder)).to_string_lossy();
+        let names: Vec<&str> = own.split('/').filter(|n| !n.is_empty()).collect();
+        Some(matcher.low(&names[names.len().saturating_sub(3)..].join(" ")))
+    }
+
     /// Quick conservative check whether a conversation can produce any search hit.
     /// Used in `survey` (when totals are withheld) to skip running exclusion rules
     /// on conversations that cannot match the query; `Gate::check` still checks
@@ -1622,17 +2624,11 @@ impl Filter<'_> {
         }
         let link = self.links.get(&c.key());
         let dated = self.request.since.is_some() || self.request.until.is_some();
-        let title = title_of(c, link, Left::All).map(|t| text::normalize(t, matcher.fold)).filter(|t| !t.is_empty());
-        let title_hit = title.as_deref().is_some_and(|t| {
-            let (terms, _) = matcher.look(t);
-            terms.exact != Mask::default() || terms.near != Mask::default()
-        });
+        let title = title_of(c, link, Left::All).map(|t| matcher.low(t)).filter(|t| !t.text.is_empty());
+        let folder = matcher.loose.as_ref().and_then(|_| self.folder_text(c, Left::All, matcher));
+        let title_hit = title.iter().chain(&folder).any(|t| has_term(matcher, t, self.ctx));
         for m in &c.messages {
-            if (!self.hidden && m.hidden)
-                || (!self.request.subagents && m.sidechain)
-                || !self.request.role.admits(m.role)
-                || m.text.trim().is_empty()
-            {
+            if !self.is_shown(m) {
                 continue;
             }
             if dated {
@@ -1644,44 +2640,102 @@ impl Filter<'_> {
             if title_hit {
                 return true;
             }
-            let low = text::normalize(&m.text, matcher.fold);
-            let (terms, _) = matcher.look(&low);
-            if terms.exact != Mask::default() || terms.near != Mask::default() {
+            if has_term(matcher, &matcher.low(&m.text), self.ctx) {
                 return true;
             }
         }
         false
     }
 
+    /// Looks at a conversation for the first matcher, and for the second one at once or later.
+    fn take_both(
+        &self,
+        job: &Job,
+        mut c: Conversation,
+        left: Left,
+        matchers: &[&Matcher],
+        later: &Later,
+        both: &mut Both,
+    ) {
+        let mark = mark_of(&c, self.policy);
+        self.take(job.0, &job.1, &mut c, mark, left, matchers[0], &mut both.parts[0]);
+        if let Some(looser) = matchers.get(1) {
+            if later.takes(&c) {
+                both.later.push((job.clone(), c, left, mark));
+            } else {
+                self.take(job.0, &job.1, &mut c, mark, left, looser, &mut both.parts[1]);
+            }
+        }
+    }
+
+    /// What the matcher with this number found, also in what waited for it. It stays there.
+    fn ready<'b>(&self, both: &'b mut Both, at: usize, matcher: &Matcher) -> Option<&'b mut Vec<Talk>> {
+        if at > 0 {
+            for ((source, unit), mut c, left, mark) in std::mem::take(&mut both.later) {
+                self.take(source, &unit, &mut c, mark, left, matcher, &mut both.parts[at]);
+            }
+        }
+        both.parts.get_mut(at).map(|part| &mut part.talks)
+    }
+
     /// Checks one conversation, then counts and matches its messages. What the
     /// policy refuses is dropped before anything about it is counted, because
     /// the counts influence the scores.
-    fn take(&self, source: usize, unit: &Unit, mut c: Conversation, left: Left, matcher: &Matcher, part: &mut Part) {
+    #[allow(clippy::too_many_arguments)]
+    fn take(
+        &self,
+        source: usize,
+        unit: &Unit,
+        c: &mut Conversation,
+        mark: Mark,
+        left: Left,
+        matcher: &Matcher,
+        part: &mut Part,
+    ) {
+        if self.admits(source, unit, c, mark, part) {
+            self.look(source, unit, c, mark, left, matcher, part);
+        }
+    }
+
+    /// Whether the policy and the request let this conversation through. `mark` is the one it
+    /// had before anything in it was hidden here.
+    fn admits(&self, source: usize, unit: &Unit, c: &mut Conversation, mark: Mark, part: &mut Part) -> bool {
         if !self.wants(source) {
-            return;
+            return false;
         }
         // Half a conversation does not name all of its folders.
         if self.policy.is_restricted() && self.ctx.expired() {
-            return;
+            return false;
         }
         let link = self.links.get(&c.key());
         c.archived |= unit.place == Place::Archive || link.is_some_and(|l| l.archived);
         // The gate asked this already. A rule can have removed the folder since.
-        let checked = if self.policy.is_guarded() { Ok(()) } else { self.policy.check(&c) };
+        let checked = if self.policy.is_guarded() { Ok(()) } else { self.policy.check(c) };
         match checked {
             Ok(()) => {}
-            Err(Refusal::Archived) => return,
-            Err(Refusal::Outside) => return part.outside += 1,
-            Err(Refusal::UnknownFolder) => return part.unknown += 1,
-            Err(Refusal::Unsure) => return self.ctx.note("search", UNCHECKED, None, 1),
+            Err(Refusal::Archived) => return false,
+            Err(Refusal::Outside) => {
+                part.outside += 1;
+                return false;
+            }
+            Err(Refusal::UnknownFolder) => {
+                part.unknown += 1;
+                return false;
+            }
+            Err(Refusal::Unsure) => {
+                self.ctx.note("search", UNCHECKED, None, 1);
+                return false;
+            }
         }
         let is_known = self.lost.is_none_or(|lost| self.policy.knows(&c.key(), lost));
-        if !is_known || !self.policy.admits(&c, link) {
-            return;
+        if !is_known || !self.policy.admits(c, link) {
+            return false;
         }
-        let mark = mark_of(&c);
         if !is_unique(&c.key()) {
-            part.marks.entry(c.key()).or_default().insert(mark);
+            // The survey of a search with rules leaves out a subagent with no word of the request.
+            let is_by_word =
+                self.is_first && !self.policy.totals && c.id.starts_with("agent-") && !c.messages.is_empty();
+            part.marks.add(c.key(), mark, if is_by_word { 0 } else { u32::MAX });
         }
         let subagent = c.subagent || link.is_some_and(|l| l.subagent);
         let names: Vec<&str> = c
@@ -1692,34 +2746,62 @@ impl Filter<'_> {
             .chain(link.map(|l| l.outer.as_str()).filter(|o| !o.is_empty()))
             .collect();
         let skipped = |name: &str| self.skip.contains(&name);
-        if (subagent && !self.request.subagents)
+        let is_out = (subagent && !self.request.subagents)
             || self.archived == (if c.archived { Archived::Exclude } else { Archived::Only })
             || skipped(&c.key())
-            || skipped(&marked(&c.key(), mark))
+            || mark.all().any(|mark| skipped(&marked(&c.key(), mark)))
             || skipped(&c.id)
             || names.iter().any(|n| skipped(n))
-            || !self.folder(&c)
-        {
-            return;
+            || !self.folder(c);
+        if !is_out {
+            hide_not_typed(c, link);
         }
-        hide_not_typed(&mut c, link);
+        !is_out
+    }
+
+    fn head(&self, source: usize, unit: &Unit, c: &Conversation, mark: Mark, left: Left) -> Head {
+        let link = self.links.get(&c.key());
+        let mut head = head(source, &self.sources[source], unit, c, link, self.request.title_chars, left);
+        head.unpack = head.unpack.map(|file| self.policy.unpack(file));
+        head.mark = mark;
+        head.subagent = c.subagent || link.is_some_and(|l| l.subagent);
+        if self.policy.needs_late_look() && !self.shows_not_typed() {
+            // It can be the title.
+            head.typed = typed(c).take(1).map(|m| sources::mark(&m.text)).collect();
+        }
+        head
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn look(
+        &self,
+        source: usize,
+        unit: &Unit,
+        c: &Conversation,
+        mark: Mark,
+        left: Left,
+        matcher: &Matcher,
+        part: &mut Part,
+    ) {
+        let link = self.links.get(&c.key());
+        let subagent = c.subagent || link.is_some_and(|l| l.subagent);
+        let is_late = || self.ctx.expired();
         let dated = self.request.since.is_some() || self.request.until.is_some();
         let mut undated = 0;
-        let said = |m: &Message| {
-            (self.hidden || !m.hidden)
-                && (self.request.subagents || !m.sidechain)
-                && self.request.role.admits(m.role)
-                && !m.text.trim().is_empty()
-        };
-        let title = title_of(&c, link, left).map(|t| text::normalize(t, matcher.fold)).filter(|t| !t.is_empty());
+        let folder = matcher.loose.as_ref().and_then(|l| Some(l.look(&self.folder_text(c, left, matcher)?, &is_late)));
+        let in_folder = folder.unwrap_or_default();
+        let folder_hit = in_folder.iter().any(|k| *k != Kind::None);
+        let title = title_of(c, link, left).map(|t| matcher.low(t)).filter(|t| !t.text.is_empty());
+        let no_title = Low::default();
+        let title_hit = title.as_ref().is_some_and(|t| has_term(matcher, t, self.ctx));
         let mut matches: Vec<Match> = Vec::new();
         // Messages with the same terms differ only by length in the end, so the
         // text of a few of them is enough.
         let mut best: HashMap<_, Vec<(usize, usize)>> = HashMap::new();
         let (mut count, mut latest) = (0, i64::MIN);
         let mut browse_best: Option<&Message> = None;
-        for (i, m) in c.messages.iter().filter(|m| said(m)).enumerate() {
-            if i % 256 == 255 && self.ctx.expired() {
+        for (i, m) in c.messages.iter().filter(|m| self.is_shown(m)).enumerate() {
+            if (i % 256 == 255 || matcher.loose.is_some()) && self.ctx.expired() {
                 break;
             }
             if dated {
@@ -1739,23 +2821,45 @@ impl Filter<'_> {
                 }
                 continue;
             }
-            let mut low = title.clone().unwrap_or_default();
-            low.push('\n');
-            low.push_str(&text::normalize(&m.text, matcher.fold));
-            let (terms, phrases) = matcher.look(&low);
+            let own = matcher.low(&m.text);
+            let low = title.as_ref().unwrap_or(&no_title).and(&own);
+            let (terms, kinds, phrases) = if let Some(l) = &matcher.loose {
+                let kinds = l.look(&low, &is_late);
+                l.count(&kinds, &mut part.numbers.kinds);
+                // The folder alone can be what somebody remembers. Then the first message stands for it.
+                if kinds.iter().all(|k| *k == Kind::None) && !(folder_hit && matches.is_empty()) {
+                    continue;
+                }
+                (Terms::default(), kinds, matcher.whole_phrases(&low.text))
+            } else {
+                let (terms, phrases) = matcher.look(&low.text);
+                part.numbers.count(&terms);
+                if terms.exact == Mask::default() && terms.near == Mask::default() {
+                    continue;
+                }
+                (terms, Box::default(), phrases)
+            };
             let Terms { exact, near, .. } = terms;
-            for i in 0..matcher.finders.len() {
-                part.exact[i] += u64::from(has(&exact, i));
-                part.near[i] += u64::from(has(&exact, i) || has(&near, i));
-            }
-            if exact == Mask::default() && near == Mask::default() {
-                continue;
-            }
-            let chars = low.chars().count();
+            // A look at the text alone is only needed when the title could be all there is. The
+            // answer does not show the title of a subagent, so there the message is shown.
+            let is_folder_only = matcher.loose.is_some() && kinds.iter().all(|k| *k == Kind::None);
+            let (there, own_there) = match &matcher.loose {
+                None => (u32::MAX, u32::MAX),
+                Some(_) if is_folder_only => (0, 0),
+                Some(l) if !title_hit || subagent && self.extra.to_parent => {
+                    (l.wordings_in(&kinds), l.wordings_in(&kinds))
+                }
+                Some(l) => (l.wordings_in(&kinds), l.wordings_in(&l.look(&own, &is_late))),
+            };
+            let is_own = own_there != 0;
+            let chars = low.text.chars().count();
             let weight = if self.request.scoring.length_penalty > 0.0 { chars } else { 0 };
-            let kept = best.entry((terms, phrases, m.role == Role::User)).or_default();
+            // The looser search counts the call of a tool for less than what somebody said.
+            let speaker = (m.role == Role::User, matcher.loose.is_some() && m.role == Role::Tool);
+            let kept = best.entry((terms, kinds.clone(), own_there, phrases, speaker)).or_default();
             let place = kept.partition_point(|(w, _)| *w <= weight);
-            let wanted = !self.is_first && place < self.request.hits && part.kept.load(Ordering::Relaxed) <= MAX_KEPT;
+            let wanted =
+                is_own && !self.is_first && place < self.request.hits && part.kept.load(Ordering::Relaxed) <= MAX_KEPT;
             if wanted {
                 kept.insert(place, (weight, matches.len()));
                 if kept.len() > self.request.hits
@@ -1769,17 +2873,40 @@ impl Filter<'_> {
                 .wordings
                 .iter()
                 .enumerate()
-                .filter(|(_, w)| wanted && w.terms.iter().any(|t| has(&exact, *t) || has(&near, *t)))
+                .filter(|(i, w)| match &matcher.loose {
+                    _ if !wanted => false,
+                    Some(l) => {
+                        let w = &l.wordings[*i];
+                        w.terms.iter().chain(&w.names).any(|t| kinds[*t] != Kind::None)
+                    }
+                    None => w.terms.iter().any(|t| has(&exact, *t) || has(&near, *t)),
+                })
                 .map(|(i, w)| {
-                    let finders: Vec<&Finder> = w.terms.iter().map(|t| &matcher.finders[*t]).collect();
-                    (
-                        i as u8,
-                        text::snippet(&m.text, &finders, Some(&matcher.slips), matcher.fold, matcher.snippet_chars),
-                    )
+                    if let Some(l) = &matcher.loose {
+                        let places = l.places(&m.text, &own, i, &is_late);
+                        return (
+                            i as u8,
+                            text::snippet(&m.text, &places.seek(), None, matcher.fold, matcher.snippet_chars),
+                        );
+                    }
+                    let finders: Vec<Seek> = w.terms.iter().map(|t| Seek::Term(&matcher.finders[*t])).collect();
+                    (i as u8, text::snippet(&m.text, &finders, Some(&w.slips), matcher.fold, matcher.snippet_chars))
                 })
                 .collect();
             part.kept.fetch_add(snippets.iter().map(|s| s.1.len()).sum(), Ordering::Relaxed);
-            matches.push(Match { key: m.key.clone(), time: m.time, role: m.role, chars, terms, phrases, snippets });
+            matches.push(Match {
+                key: m.key.clone(),
+                time: m.time,
+                role: m.role,
+                chars,
+                terms,
+                kinds,
+                sidechain: m.sidechain,
+                there,
+                own: own_there,
+                phrases,
+                snippets,
+            });
         }
         if matcher.browse
             && let Some(m) = browse_best
@@ -1797,6 +2924,10 @@ impl Filter<'_> {
                 role: m.role,
                 chars: 0,
                 terms: Terms::default(),
+                kinds: Box::default(),
+                sidechain: m.sidechain,
+                there: u32::MAX,
+                own: u32::MAX,
                 phrases: 0,
                 snippets: vec![(0, snippet)],
             });
@@ -1808,24 +2939,22 @@ impl Filter<'_> {
         let sum = part.counts.entry(source).or_default();
         *sum = (sum.0 + 1, sum.1 + count);
         if !matches.is_empty() {
-            let mut head = head(source, &self.sources[source], unit, &c, link, self.request.title_chars, left);
-            head.latest = latest;
-            head.unpack = head.unpack.map(|file| self.policy.unpack(file));
-            head.mark = format!("{mark:016x}");
-            head.subagent = subagent;
+            if folder_hit && let Some(l) = &matcher.loose {
+                l.count(&in_folder, &mut part.numbers.kinds);
+            }
+            if self.is_first && c.id.starts_with("agent-") {
+                part.marks.add(c.key(), mark, matches.iter().fold(0, |all, m| all | matcher.wordings_in(m)));
+            }
+            let mut head = Head { latest, ..self.head(source, unit, c, mark, left) };
             if self.policy.needs_late_look() {
-                // The first one can be the title.
-                let typed = c.messages.iter().filter(|m| !m.hidden && m.role == Role::User);
                 let keys: HashSet<&str> = matches.iter().map(|m| m.key.as_str()).collect();
                 // Who gets hidden text of any role gets it also when nobody typed it.
-                let may_stay = self.hidden && self.request.role.admits(Role::System);
-                let decides = |(i, m): &(usize, &Message)| {
-                    !may_stay && (*i == 0 && !self.hidden || keys.contains(m.key.as_str()))
-                };
-                let shown = typed.enumerate().filter(decides);
-                head.typed = shown.map(|(_, m)| sources::mark(&m.text)).collect();
+                if !(self.shows_not_typed() && self.request.role.admits(Role::System)) {
+                    let shown = typed(c).filter(|m| keys.contains(m.key.as_str()));
+                    head.typed.extend(shown.map(|m| sources::mark(&m.text)));
+                }
             }
-            part.talks.push(Talk { head, matches, undated, messages: count });
+            part.talks.push(Talk { head, matches: Arc::new(matches), undated, messages: count, in_folder });
         }
     }
 
@@ -1855,6 +2984,11 @@ impl Filter<'_> {
 }
 
 /// Another agent wrote these in the user's name.
+/// The messages that a person seems to have typed.
+fn typed(c: &Conversation) -> impl Iterator<Item = &Message> {
+    c.messages.iter().filter(|m| !m.hidden && m.role == Role::User)
+}
+
 fn hide_not_typed(c: &mut Conversation, link: Option<&Link>) {
     let Some(link) = link.filter(|l| !l.not_typed.is_empty()) else { return };
     for m in c.messages.iter_mut().filter(|m| m.role == Role::User) {
@@ -1925,39 +3059,137 @@ fn head(
         unpack: must_unpack.then(|| unit.path.display().to_string()),
         resume,
         keys,
-        mark: String::new(),
+        mark: Mark::default(),
         latest: i64::MIN,
         file: unit.path.clone(),
+        parent: c.parent.clone(),
+        spoken_by: None,
         typed: vec![],
     }
+}
+
+/// Shows hits in subagents as those of the conversation that started them, when that one
+/// passes every filter by itself. Otherwise a subagent stays what it is. Only for the best
+/// ones `read` looks up who started them, because each one can be another file.
+fn to_parents(
+    talks: &mut [Talk],
+    judge: &Judge,
+    limit: usize,
+    marks: &Marks,
+    known: &mut HashMap<String, Option<Head>>,
+    read: impl Fn(&str) -> Option<Head>,
+) {
+    let mut scores: Vec<Option<f64>> = talks.iter().map(|t| Some(judge.score(t)?.score)).collect();
+    let mut asked = vec![false; talks.len()];
+    loop {
+        let mut order: Vec<usize> = (0..talks.len()).filter(|i| scores[*i].is_some()).collect();
+        let place = |i: usize| (scores[i].unwrap_or(0.0), &talks[i].head);
+        order.sort_by(|a, b| best_talk_first(place(*a), place(*b)));
+        let mut names = HashSet::new();
+        // Records of two tools can become one, so a few more than asked for.
+        let is_near = |i: &usize| {
+            names.insert((talks[*i].head.source, talks[*i].head.id.clone()));
+            names.len() <= 2 * limit
+        };
+        let near: Vec<usize> = order.into_iter().take_while(is_near).collect();
+        let new: Vec<usize> = near.into_iter().filter(|i| talks[*i].head.subagent && !asked[*i]).collect();
+        if new.is_empty() {
+            return;
+        }
+        for i in new {
+            asked[i] = true;
+            let mut parent = talks[i].head.parent.clone();
+            // A subagent can start another one.
+            for _ in 0..8 {
+                let Some(name) = parent else { break };
+                let Some(up) = known.entry(name.clone()).or_insert_with(|| read(&name)).clone() else { break };
+                if !up.subagent {
+                    lead_to(&mut talks[i], up, marks);
+                    scores[i] = judge.score(&talks[i]).map(|s| s.score);
+                    break;
+                }
+                parent = up.parent;
+            }
+        }
+    }
+}
+
+/// Checks the families that are not known yet, for the matcher with the number `at` and the ones
+/// after it. When the time is over, nothing is added.
+fn check_families(
+    families: &[usize],
+    gate: &Gate,
+    second: &Filter,
+    (matchers, at): (&[&Matcher], usize),
+    known: &mut Known,
+) {
+    // One that only a later matcher has looked at is checked again for this one.
+    let is_known = |f: &usize| known.checked.get(f).is_some_and(|k| k.as_ref().is_none_or(|(from, _)| *from <= at));
+    let new: Vec<usize> = families.iter().copied().filter(|f| !is_known(f)).collect();
+    // Nobody comes after the last matcher who could need the same family.
+    let own = &matchers[at..];
+    let checked = gate.check(
+        &new,
+        || Both::new(own),
+        |job, c, left, both| second.take_both(job, c, left, own, &known.later, both),
+    );
+    if gate.was_stopped() || gate.was_fd_exhausted() {
+        return;
+    }
+    for (family, parts) in new.into_iter().zip(checked) {
+        known.checked.insert(family, parts.map(|parts| (at, Both::join(parts))));
+    }
+}
+
+fn lead_to(talk: &mut Talk, up: Head, marks: &Marks) {
+    let own = format!("{}:{}", talk.head.source_id, talk.head.id);
+    // Two sessions can have a subagent with the same id.
+    let own = match marks.several(&own, u32::MAX) {
+        Some(all) => marked(&own, talk.head.mark.among(&all)),
+        None => own,
+    };
+    // The answer shows the folder of the parent, so only that one can be a reason.
+    if talk.head.folder != up.folder {
+        talk.in_folder = Box::default();
+    }
+    let spoken_by = Speaker {
+        reference: own,
+        names: std::mem::take(&mut talk.head.keys),
+        file: std::mem::take(&mut talk.head.file),
+        typed: std::mem::take(&mut talk.head.typed),
+    };
+    talk.head = Head { spoken_by: Some(spoken_by), latest: talk.head.latest, ..up };
 }
 
 struct Scored {
     score: f64,
     /// Score, match and wording of the messages, best first.
     hits: Vec<(f64, usize, u8)>,
+    /// The best score of each wording, before it counts less than another one. Below 0 for one
+    /// that is not found or not asked for.
+    each: Vec<f64>,
 }
 
 /// The score of a message for a wording is the share of the wording that it
 /// contains, with rare terms counting more, then adjusted for an exact phrase,
 /// for the speaker and for the length.
-fn score_talk(talk: &Talk, matcher: &Matcher, weights: &[(f64, f64)], s: &Scoring) -> Option<Scored> {
+fn score_talk(talk: &Talk, matcher: &Matcher, weights: &[(f64, f64)], full: &[f64], s: &Scoring) -> Option<Scored> {
     // Count each term once across the messages that passed the filters.
     // A typo alone cannot supply a detail from another message.
     let mut covered = Mask::default();
     let mut written = Mask::default();
     if s.context_weight > 0.0 && talk.matches.len() > 1 {
-        for m in &talk.matches {
+        for m in talk.matches.iter() {
             for i in 0..covered.len() {
                 covered[i] |= m.terms.exact[i];
                 written[i] |= m.terms.exact[i] & !m.terms.forms[i];
             }
         }
     }
-    let mut hits = Vec::new();
+    let (mut hits, mut each) = (Vec::new(), vec![-1.0f64; full.len()]);
     for (at, m) in talk.matches.iter().enumerate() {
         let mut best: Option<(f64, u8)> = None;
-        for (i, w) in matcher.wordings.iter().enumerate() {
+        for (i, w) in matcher.wordings.iter().enumerate().filter(|(i, _)| full[*i] > 0.0) {
             // Another form of a word lowers the score, not the share.
             let (mut sum, mut total, mut lower) = (0.0, 0.0, 0.0);
             let (mut here, mut elsewhere, mut other_forms) = (0, 0.0, 0.0);
@@ -1996,6 +3228,8 @@ fn score_talk(talk: &Talk, matcher: &Matcher, weights: &[(f64, f64)], s: &Scorin
                 score *= s.user_boost;
             }
             score /= 1.0 + s.length_penalty * (1.0 + m.chars as f64 / s.length_unit).ln();
+            each[i] = score.max(each[i]);
+            score *= full[i];
             if best.is_none_or(|(b, _)| score > b) {
                 best = Some((score, i as u8));
             }
@@ -2003,9 +3237,199 @@ fn score_talk(talk: &Talk, matcher: &Matcher, weights: &[(f64, f64)], s: &Scorin
         hits.extend(best.map(|(score, wording)| (score, at, wording)));
     }
     // Of equal ones, those come first whose text was kept.
-    let has_text = |at: usize| !talk.matches[at].snippets.is_empty();
+    let asked = asked(full);
+    let has_text = |at: usize| talk.matches[at].has_text(asked);
     hits.sort_by(|a, b| b.0.total_cmp(&a.0).then(has_text(b.1).cmp(&has_text(a.1))).then(a.1.cmp(&b.1)));
-    Some(Scored { score: hits.first()?.0, hits })
+    Some(Scored { score: hits.first()?.0, hits, each })
+}
+
+/// A wording counts in full when it has this part of what the one with the most has.
+const FULL_WORDING: f64 = 0.5;
+/// Or when it has a word that is worth this part of the most that a word can count.
+const TELLING_WORD: f64 = 0.6;
+/// A store is taken for so many times what a search with rules has checked. This is a rough
+/// estimate, because only that sample is counted.
+const SAMPLE_PART: u64 = 4;
+
+/// Where the numbers of the words are from.
+#[derive(Clone, Copy, PartialEq)]
+enum Counted {
+    Store,
+    /// With rules: the candidates that were checked and may be shown.
+    Checked,
+    /// The same, to choose which candidates to check next. A word that none of them has can be
+    /// in one of those. No score comes from this.
+    Soon,
+}
+
+/// What each wording counts next to the others. A single common word is found whole all over a
+/// store, and must not stand above most of a long wording. How rare the words are decides that
+/// and not their number, so one rare name counts in full. A single wording always does.
+///
+/// With rules, `messages` are only those of the conversations that were checked and may be
+/// shown, so the score tells nothing about the others. These were chosen because they have some
+/// of the words, so each word looks more common there than it is. They count as a part of a
+/// larger store, and it is enough that a word is written like a name.
+///
+/// A word that nobody wrote says nothing about the other wordings, so it does not count. With
+/// rules, that is a word that was not in what was checked.
+///
+/// `on` tells which wordings are asked for. The others count nothing and change nothing.
+fn fullness(matcher: &Matcher, messages: u64, n: &Numbers, s: &Scoring, from: Counted, on: &[bool]) -> Vec<f64> {
+    if on.iter().filter(|on| **on).count() < 2 {
+        return on.iter().map(|on| f64::from(u8::from(*on))).collect();
+    }
+    let is_sample = from != Counted::Store;
+    let messages = if is_sample { SAMPLE_PART * messages } else { messages };
+    let is_there = |wording: usize, n: u64| on[wording] && (n > 0 || from == Counted::Soon);
+    let top = (1.0 + messages as f64).ln();
+    let mut has_rare_name = vec![false; matcher.wordings.len()];
+    let words: Vec<Vec<f64>> = match &matcher.loose {
+        Some(l) => {
+            let worth = l.weigh(messages, &n.kinds);
+            let is_rare = |t: &usize| worth[*t].whole >= loose::RARE_NAME * top;
+            has_rare_name = l.wordings.iter().map(|w| w.names.iter().any(is_rare)).collect();
+            let whole = |i, t: usize| if is_there(i, n.kinds[t].iter().sum()) { worth[t].whole } else { 0.0 };
+            let of = |(i, w): (usize, &loose::Wording)| w.terms.iter().map(|t| whole(i, *t)).collect();
+            l.wordings.iter().enumerate().map(of).collect()
+        }
+        None => {
+            let worth = weights(messages, &n.exact, &n.near, s);
+            let whole = |i, t: usize| if is_there(i, n.exact[t] + n.near[t]) { worth[t].0 } else { 0.0 };
+            let of = |(i, w): (usize, &Wording)| w.terms.iter().map(|t| whole(i, *t)).collect();
+            matcher.wordings.iter().enumerate().map(of).collect()
+        }
+    };
+    let sum = |w: &Vec<f64>| w.iter().sum::<f64>();
+    let most = words.iter().map(sum).fold(0.0, f64::max);
+    let part = |(((w, wording), named), on): (((&Vec<f64>, &Wording), bool), &bool)| {
+        if !on {
+            return 0.0;
+        }
+        // Many calls can be about the same file, so a name need not be as rare as a word.
+        let least = top * if wording.has_name { loose::RARE_NAME } else { TELLING_WORD };
+        let is_telling = named || w.iter().any(|one| *one >= least) || is_sample && wording.has_name;
+        if is_telling || most <= 0.0 { 1.0 } else { (sum(w) / (FULL_WORDING * most)).min(1.0) }
+    };
+    words.iter().zip(&matcher.wordings).zip(has_rare_name).zip(on).map(part).collect()
+}
+
+struct LooseWeights {
+    worth: Vec<Worth>,
+    /// The most that a word can count.
+    top: f64,
+}
+
+/// The same for the looser search. A term counts by how it is there: as a word, in
+/// another form, as another word for it, misspelled, or only in part.
+fn score_loosely(talk: &Talk, matcher: &loose::Matcher, w: &LooseWeights, full: &[f64], s: &Scoring) -> Option<Scored> {
+    let worth = |t: usize, kinds: &[Kind]| kinds.get(t).map_or(0.0, |k| w.worth[t].by_kind[*k as usize]);
+    let around: Vec<f64> =
+        (0..matcher.len()).map(|t| talk.matches.iter().map(|m| worth(t, &m.kinds)).fold(0.0, f64::max)).collect();
+    let (mut hits, mut each) = (Vec::new(), vec![-1.0f64; full.len()]);
+    let asked = asked(full);
+    // A message with no word of these wordings can only be the first one, which stands for the folder.
+    for (at, m) in talk.matches.iter().enumerate().filter(|(at, m)| *at == 0 || m.there & asked != 0) {
+        let mut best: Option<(f64, u8)> = None;
+        for (i, wording) in matcher.wordings.iter().enumerate().filter(|(i, _)| full[*i] > 0.0) {
+            let (mut sum, mut total, mut is_rare) = (0.0, 0.0, false);
+            let (mut different, mut telling) = (0, 0);
+            for &t in &wording.terms {
+                total += w.worth[t].whole;
+                let here = worth(t, &m.kinds);
+                let folder = loose::FOLDER * worth(t, &talk.in_folder);
+                let other = (loose::CONTEXT * around[t]).max(folder);
+                sum += here.max(other);
+                different += usize::from(here > 0.0 || folder > 0.0);
+                telling += usize::from(here.max(other) > 0.0 && !matcher.is_common(t));
+                is_rare |= w.worth[t].is_rare && here.max(folder) >= 0.6 * w.worth[t].whole;
+            }
+            let share = if total > 0.0 { sum / total } else { 0.0 };
+            // One word of a long wording is there by chance. For a shorter one it can be a rare one.
+            let is_enough = different > 1 || wording.says < 3 || is_rare;
+            let is_told = telling > 1 || wording.says < loose::MANY;
+            let is_exact = |t: &&usize| w.worth[**t].whole >= loose::RARE_NAME * w.top;
+            let exact = || wording.names.iter().filter(is_exact);
+            let names = exact().filter(|t| worth(**t, &m.kinds) > 0.0).count();
+            let is_named = names > 0 || exact().any(|t| worth(*t, &talk.in_folder) > 0.0);
+            if share <= 0.0 || different == 0 || !(is_named || is_enough && is_told) {
+                continue;
+            }
+            // Words that are together say more than the same ones all over a conversation.
+            let together = different as f64 / wording.terms.len() as f64;
+            let mut score = share * (1.0 - loose::TOGETHER * (1.0 - together));
+            if m.phrases >> i & 1 == 1 {
+                score *= s.phrase_boost;
+            }
+            if m.role == Role::User {
+                score *= s.user_boost;
+            }
+            if m.role == Role::Tool {
+                score *= loose::TOOL;
+            }
+            score /= 1.0 + s.length_penalty * (1.0 + m.chars as f64 / s.length_unit).ln();
+            if names > 0 {
+                score += loose::NAME * (1.0 + names as f64 / wording.names.len() as f64);
+            }
+            each[i] = score.max(each[i]);
+            score *= full[i];
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, i as u8));
+            }
+        }
+        hits.extend(best.map(|(score, wording)| (score, at, wording)));
+    }
+    let has_text = |at: usize| talk.matches[at].has_text(asked);
+    hits.sort_by(|a, b| b.0.total_cmp(&a.0).then(has_text(b.1).cmp(&has_text(a.1))).then(a.1.cmp(&b.1)));
+    Some(Scored { score: hits.first()?.0, hits, each })
+}
+
+/// Scores conversations with what is known about how often each term is there.
+struct Judge<'a> {
+    matcher: &'a Matcher,
+    weights: Vec<(f64, f64)>,
+    /// What each wording counts.
+    full: &'a [f64],
+    loose: LooseWeights,
+    scoring: &'a Scoring,
+}
+
+impl<'a> Judge<'a> {
+    fn new(matcher: &'a Matcher, messages: u64, n: &Numbers, scoring: &'a Scoring, full: &'a [f64]) -> Self {
+        let worth = matcher.loose.as_ref().map(|l| l.weigh(messages, &n.kinds)).unwrap_or_default();
+        let weights = weights(messages, &n.exact, &n.near, scoring);
+        Self { matcher, weights, full, loose: LooseWeights { worth, top: (1.0 + messages as f64).ln() }, scoring }
+    }
+
+    fn score(&self, talk: &Talk) -> Option<Scored> {
+        match &self.matcher.loose {
+            Some(l) => score_loosely(talk, l, &self.loose, self.full, self.scoring),
+            None => score_talk(talk, self.matcher, &self.weights, self.full, self.scoring),
+        }
+    }
+}
+
+/// The same for the answer. A search with rules that checked every candidate asks once more, with
+/// the size of what it checked.
+struct Final<'a>(Judge<'a>, Option<Judge<'a>>);
+
+impl<'a> Final<'a> {
+    fn new(
+        matcher: &'a Matcher,
+        messages: u64,
+        n: &Numbers,
+        s: &'a Scoring,
+        sample: Option<u64>,
+        full: &'a [f64],
+    ) -> Self {
+        let judge = |messages| Judge::new(matcher, messages, n, s, full);
+        Self(judge(messages), sample.map(judge))
+    }
+
+    /// Keeps the original score of every hit and the requested cutoff.
+    fn score(&self, talk: &Talk) -> Option<Scored> {
+        self.0.score(talk).or_else(|| self.1.as_ref()?.score(talk))
+    }
 }
 
 /// What each term counts, and what a possible misspelling of it does.
@@ -2019,11 +3443,11 @@ fn weights(messages: u64, exact: &[u64], near: &[u64], s: &Scoring) -> Vec<(f64,
 /// The order of an answer: by score, then the newest, then by source and by id. Several
 /// records can have the same id. Then their first message decides, and a live one is before its
 /// copy in an archive. The file comes last, so that the order never depends on the threads.
-type Rank<'a> = (f64, (i64, usize), &'a str, (&'a str, bool, &'a std::path::Path));
+type Rank<'a> = (f64, (i64, usize), &'a str, (Mark, bool, &'a std::path::Path));
 
 impl Head {
     fn place(&self, score: f64, latest: i64) -> Rank<'_> {
-        (score, (latest, self.source), &self.id, (&self.mark, self.archived, &self.file))
+        (score, (latest, self.source), &self.id, (self.mark, self.archived, &self.file))
     }
 }
 
@@ -2033,17 +3457,33 @@ fn best_first(a: Rank, b: Rank) -> std::cmp::Ordering {
     by_place.then_with(|| (id_a, record_a).cmp(&(id_b, record_b)))
 }
 
+fn best_found(a: &Found, b: &Found) -> std::cmp::Ordering {
+    fn place(f: &Found) -> Rank<'_> {
+        (f.score, f.newest, &f.reference, (Mark::of(f), f.archived, &f.file))
+    }
+    best_first(place(a), place(b))
+}
+
+/// The same for two records, of which several can be shown as one conversation: what two of its
+/// subagents said is in one file.
+fn best_talk_first((x, a): (f64, &Head), (y, b): (f64, &Head)) -> std::cmp::Ordering {
+    best_first(a.place(x, a.latest), b.place(y, b.latest)).then_with(|| {
+        let name = |by: &Speaker| by.reference.clone();
+        a.spoken_by.as_ref().map(name).cmp(&b.spoken_by.as_ref().map(name))
+    })
+}
+
 /// The best conversations, not more than the limit.
 fn score(
     talks: Vec<Talk>,
     matcher: &Matcher,
     request: &SearchRequest,
     messages: u64,
-    exact: &[u64],
-    near: &[u64],
+    numbers: &Numbers,
     sample: Option<u64>,
+    full: &[f64],
 ) -> Vec<Found> {
-    let mut out = ranked(talks, matcher, request, messages, exact, near, sample);
+    let mut out = ranked(talks, matcher, request, messages, numbers, sample, full);
     out.truncate(request.limit);
     out
 }
@@ -2054,9 +3494,9 @@ fn ranked(
     matcher: &Matcher,
     request: &SearchRequest,
     messages: u64,
-    exact: &[u64],
-    near: &[u64],
+    numbers: &Numbers,
     sample: Option<u64>,
+    full: &[f64],
 ) -> Vec<Found> {
     if matcher.browse {
         let by_time = |a: Option<i64>, b: Option<i64>| {
@@ -2068,21 +3508,26 @@ fn ranked(
             by_time(time(a), time(b)).then_with(|| best_first(a.head.place(0.0, 0), b.head.place(0.0, 0)))
         });
         let found = talks.into_iter().map(|talk| {
-            let Talk { head, mut matches, messages, .. } = talk;
+            let Talk { head, matches, messages, .. } = talk;
             let reference = format!("{}:{}", head.source_id, head.id);
             let hits: Vec<Hit> = matches
-                .drain(..)
+                .iter()
                 .take(1)
-                .map(|mut m| Hit {
+                .map(|m| Hit {
                     reference: format!("{reference}@{}", m.key),
+                    subagent: false,
                     time: m.time.map(time::iso),
                     role: m.role,
-                    text: m.snippets.pop().map_or_else(String::new, |(_, t)| t),
+                    text: m.snippets.last().map_or_else(String::new, |(_, t)| t.clone()),
                 })
                 .collect();
             Found {
+                round: 0,
+                spoken_by: None,
+                usual_score: 0.0,
                 also: head.keys.into_iter().skip(1).collect(),
-                mark: head.mark,
+                mark: hex(head.mark.first),
+                parent_mark: head.mark.parent.map(hex),
                 file: head.file,
                 newest: (head.latest, head.source),
                 reference,
@@ -2091,6 +3536,7 @@ fn ranked(
                 folder: head.folder,
                 archived: head.archived,
                 subagent: head.subagent,
+                weak: false,
                 score: 0.0,
                 link: head.link,
                 resume: head.resume,
@@ -2108,32 +3554,37 @@ fn ranked(
         return out;
     }
     let s = &request.scoring;
-    let retry = sample.map(|n| weights(n, exact, near, s));
-    let weights = weights(messages, exact, near, s);
+    let judge = Final::new(matcher, messages, numbers, s, sample, full);
+    let usual = Judge::new(matcher, USUAL_SIZE, numbers, s, full);
     let mut scored: Vec<(Talk, Scored)> = talks
         .into_iter()
         .filter_map(|t| {
-            // Keep the original score of every hit and the requested cutoff.
-            let hit = score_talk(&t, matcher, &weights, s).or_else(|| score_talk(&t, matcher, retry.as_deref()?, s))?;
+            let hit = judge.score(&t)?;
             Some((t, hit))
         })
         .collect();
-    scored.sort_by(|(a, x), (b, y)| {
-        let ((a, x), (b, y)) = ((&a.head, x.score), (&b.head, y.score));
-        best_first(a.place(x, a.latest), b.place(y, b.latest))
-    });
+    scored.sort_by(|(a, x), (b, y)| best_talk_first((x.score, &a.head), (y.score, &b.head)));
+    let (is_loose, asked) = (matcher.loose.is_some(), asked(full));
     let found = scored.into_iter().map(|(talk, scored)| {
-        let Talk { head, mut matches, .. } = talk;
+        let usual_score = usual.score(&talk).map_or(0.0, |s| s.score);
+        let Talk { head, matches, .. } = talk;
         let reference = format!("{}:{}", head.source_id, head.id);
-        let hits: Vec<Hit> = scored
-            .hits
-            .iter()
+        // An excerpt of a guess that has no searched word tells nothing. When only the title has
+        // one, one hit without a text names the place where reading can begin.
+        let mut own: Vec<_> = scored.hits.iter().filter(|(_, at, _)| matches[*at].own & asked != 0).collect();
+        if own.is_empty() {
+            own.extend(scored.hits.first());
+        }
+        let more = own.len().saturating_sub(request.hits) as u64;
+        let hits: Vec<Hit> = own
+            .into_iter()
             .take(request.hits)
             .map(|(_, at, wording)| {
-                let m = &mut matches[*at];
-                let text = m.snippets.iter_mut().find(|(i, _)| i == wording).map(|(_, t)| std::mem::take(t));
+                let m = &matches[*at];
+                let text = m.snippets.iter().find(|(i, _)| i == wording && m.own & asked != 0).map(|(_, t)| t.clone());
                 Hit {
-                    reference: format!("{reference}@{}", m.key),
+                    reference: format!("{}@{}", head.spoken_by.as_ref().map_or(&reference, |by| &by.reference), m.key),
+                    subagent: head.spoken_by.is_some() || is_loose && m.sidechain,
                     time: m.time.map(time::iso),
                     role: m.role,
                     text: text.unwrap_or_default(),
@@ -2141,8 +3592,12 @@ fn ranked(
             })
             .collect();
         Found {
+            round: 0,
+            spoken_by: head.spoken_by,
+            usual_score,
             also: head.keys.into_iter().skip(1).collect(),
-            mark: head.mark,
+            mark: hex(head.mark.first),
+            parent_mark: head.mark.parent.map(hex),
             file: head.file,
             newest: (head.latest, head.source),
             typed: head.typed,
@@ -2152,11 +3607,12 @@ fn ranked(
             folder: head.folder,
             archived: head.archived,
             subagent: head.subagent,
+            weak: false,
             score: scored.score,
             link: head.link,
             resume: head.resume,
             unpack: head.unpack,
-            more: (scored.hits.len() - hits.len()) as u64,
+            more,
             hits,
         }
     });
@@ -2173,7 +3629,7 @@ fn may_be_since(adapter: &dyn Adapter, unit: &Unit, since: i64) -> bool {
 /// The name of a conversation with the start of its mark, for an id that several
 /// conversations have.
 fn marked(reference: &str, mark: u64) -> String {
-    format!("{reference}~{}", &format!("{mark:016x}")[..8])
+    format!("{reference}~{}", &hex(mark)[..8])
 }
 
 /// Splits what `marked` made. An id can also end like that by itself.
@@ -2182,11 +3638,54 @@ fn unmarked(reference: &str) -> Option<(&str, &str)> {
     (mark.len() == 8 && mark.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some((name, mark))
 }
 
-/// What tells two conversations with the same id apart: the first message and
-/// its time.
-fn mark_of(c: &Conversation) -> u64 {
+/// What tells two conversations with the same id apart.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Mark {
+    /// The first message and its time.
+    first: u64,
+    /// The same with who started it, for a subagent whose id is not unique: several can start
+    /// with the same words at the same time. An archived copy names the same one.
+    parent: Option<u64>,
+}
+
+impl Mark {
+    /// The one to write into a reference, next to the others with this id. Where the first
+    /// message is enough, it is what older versions write too.
+    fn among(self, all: &HashSet<Self>) -> u64 {
+        let is_enough = all.iter().all(|other| *other == self || other.first != self.first);
+        if is_enough { self.first } else { self.parent.unwrap_or(self.first) }
+    }
+
+    /// Whether `name` with this mark can stand for the conversation.
+    fn all(self) -> impl Iterator<Item = u64> {
+        std::iter::once(self.first).chain(self.parent)
+    }
+
+    fn of(found: &Found) -> Self {
+        let number = |hex: &str| u64::from_str_radix(hex, 16).unwrap_or_default();
+        Self { first: number(&found.mark), parent: found.parent_mark.as_deref().map(number) }
+    }
+}
+
+fn hex(mark: u64) -> String {
+    format!("{mark:016x}")
+}
+
+fn mark_of(c: &Conversation, policy: &Policy) -> Mark {
     let first = c.messages.iter().find(|m| !m.hidden);
-    first.map_or(0, |m| sources::mark(&m.text) ^ (m.time.unwrap_or(0) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    let first =
+        first.map_or(0, |m| sources::mark(&m.text) ^ (m.time.unwrap_or(0) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let parent = c.parent.as_deref().filter(|_| c.subagent && !is_unique(&c.key()) && policy.may_tell_parent());
+    Mark { first, parent: parent.map(|parent| sources::mark(&(hex(first) + parent))) }
+}
+
+/// Whether two records with the same id are one conversation. A computer with an older version
+/// does not say who started a subagent.
+fn same_mark(a: &Found, b: &Found) -> bool {
+    match (&a.parent_mark, &b.parent_mark) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.mark == b.mark,
+    }
 }
 
 /// An id that no other conversation has, on any computer.
@@ -2202,15 +3701,15 @@ fn read_again(gate: &Gate, family: usize, place: &Helper) -> Option<FreshFamily>
     gate.check_family_fresh(family, place)
 }
 
-fn name_of(found: &Found) -> (String, String) {
-    (found.reference.clone(), found.mark.clone())
+fn name_of(found: &Found) -> (String, Mark) {
+    (found.reference.clone(), Mark::of(found))
 }
 
 /// The record that `old` became when it was read again. Its first message can have
 /// changed, and with it the mark. Another conversation with the same id does not count,
 /// unless a session joined both of them to one record.
 fn again<'a>(all: &'a [Found], old: &Found) -> Option<&'a Found> {
-    let rank = |new: &Found| match (new.reference == old.reference, new.file == old.file, new.mark == old.mark) {
+    let rank = |new: &Found| match (new.reference == old.reference, new.file == old.file, same_mark(new, old)) {
         (true, true, true) => Some(0),
         (true, true, false) => Some(1),
         (true, false, true) => Some(2),
@@ -2225,7 +3724,7 @@ fn again<'a>(all: &'a [Found], old: &Found) -> Option<&'a Found> {
 /// Two records with the same reference are the same conversation when they also
 /// start with the same message. Some tools count their ids from 1.
 fn same(a: &Found, b: &Found) -> bool {
-    a.reference == b.reference && (a.mark == b.mark || is_unique(&a.reference))
+    a.reference == b.reference && (same_mark(a, b) || is_unique(&a.reference))
 }
 
 /// Joins the records of one conversation. The list is sorted, so the best
@@ -2266,6 +3765,7 @@ pub fn join(sorted: impl IntoIterator<Item = Found>) -> Vec<Found> {
                 if late.hits.len() as u64 + late.more > keep.hits.len() as u64 + keep.more {
                     std::mem::swap(&mut keep.hits, &mut late.hits);
                     std::mem::swap(&mut keep.more, &mut late.more);
+                    std::mem::swap(&mut keep.spoken_by, &mut late.spoken_by);
                 }
             }
             keep.link = keep.link.take().or(late.link);
@@ -2301,6 +3801,15 @@ pub fn hit_date(found: &Found, sort: crate::config::Sort) -> Option<&str> {
     best.map(|(_, raw)| raw)
 }
 
+/// Whether two records have the same hits and no others. Anything less can be another subagent.
+fn has_same_hits(a: &Found, b: &Found) -> bool {
+    let count = |of: &Found, hit: &Hit| {
+        of.hits.iter().filter(|h| (&h.time, h.role, &h.text) == (&hit.time, hit.role, &hit.text)).count()
+    };
+    let is_whole = |f: &Found| !f.hits.is_empty() && f.more == 0;
+    is_whole(a) && is_whole(b) && a.hits.len() == b.hits.len() && a.hits.iter().all(|h| count(a, h) == count(b, h))
+}
+
 /// Joins what several computers found, each list already joined. Only the same
 /// record on two computers is one entry, and it stays as one of them sent it: a
 /// computer cannot change what another one says.
@@ -2317,31 +3826,57 @@ pub fn join_hosts_for<T>(mut all: Vec<T>, sort: crate::config::Sort, found: impl
             key(fa).cmp(&key(fb)).then_with(|| fb.score.total_cmp(&fa.score))
         }
     };
-    // First decide the copies: local first, and between two remote copies the order decides.
+    // The normal results of all computers before the weak ones: a guess on this computer must
+    // not hide what another one has found word for word. Then this computer first, so that no
+    // other one can take its place, and between two others the order decides.
     all.sort_by(|a, b| {
-        let ((fa, a_remote), (fb, b_remote)) = (found(a), found(b));
-        a_remote.cmp(&b_remote).then_with(|| order(fa, fb))
+        let ((a, a_remote), (b, b_remote)) = (found(a), found(b));
+        a.weak.cmp(&b.weak).then(a_remote.cmp(&b_remote)).then_with(|| order(a, b))
     });
-    let mut out: Vec<T> = Vec::new();
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
-    for item in all {
-        let (new, remote) = found(&item);
+    for (at, item) in all.iter().enumerate() {
+        let new = found(item).0;
         // One computer can have to tell two conversations apart and another not.
         let name = unmarked(&new.reference).map_or(new.reference.as_str(), |(name, _)| name);
-        let known = by_name.entry(name.to_owned()).or_default();
-        let twin = |i: &usize| {
-            let (old, _) = found(&out[*i]);
-            !old.mark.is_empty() && old.mark == new.mark
-        };
-        if remote && known.iter().any(twin) {
-            continue;
-        }
-        known.push(out.len());
-        out.push(item);
+        by_name.entry(name.to_owned()).or_default().push(at);
     }
+    let mut is_shown = vec![false; all.len()];
+    for (name, places) in by_name {
+        // Who may not have told all that tells it from another one with the same id and the same
+        // first message: an older version, or a computer whose rules hide who started it.
+        let is_vague = |new: &Found| new.subagent && new.parent_mark.is_none() && !is_unique(&name);
+        let (vague, clear): (Vec<usize>, Vec<usize>) = places.into_iter().partition(|at| is_vague(found(&all[*at]).0));
+        // Each entry with all of its rows, the best place first. The vague ones find theirs
+        // when all others are known, so the order of the computers makes no difference.
+        let mut entries: Vec<Vec<usize>> = Vec::new();
+        for at in clear.into_iter().chain(vague) {
+            let (new, remote) = found(&all[at]);
+            let is_same = |old: &Found| {
+                let is_known = !is_vague(new) && !is_vague(old);
+                same_mark(old, new) && !old.mark.is_empty() && (is_known || has_same_hits(old, new))
+            };
+            // Two records of this computer are two conversations.
+            let is_twin = |rows: &Vec<usize>| {
+                let mut rows = rows.iter().map(|other| found(&all[*other]));
+                rows.clone().all(|(_, old_remote)| remote || old_remote) && rows.any(|(old, _)| is_same(old))
+            };
+            let twins: Vec<usize> = (0..entries.len()).filter(|i| is_twin(&entries[*i])).collect();
+            match twins[..] {
+                // It can be a copy of each of them, or of none. Rather twice than not at all.
+                [_, _, ..] if is_vague(new) => entries.push(vec![at]),
+                [one, ..] => entries[one].push(at),
+                [] => entries.push(vec![at]),
+            }
+        }
+        entries.iter().filter_map(|rows| rows.iter().min()).for_each(|at| is_shown[*at] = true);
+    }
+    let mut is_shown = is_shown.into_iter();
+    all.retain(|_| is_shown.next().unwrap_or_default());
+    let mut out = all;
+    // Weak results come last, whatever the order is.
     out.sort_by(|a, b| {
-        let ((fa, a_remote), (fb, b_remote)) = (found(a), found(b));
-        order(fa, fb).then_with(|| a_remote.cmp(&b_remote))
+        let ((a, a_remote), (b, b_remote)) = (found(a), found(b));
+        a.weak.cmp(&b.weak).then_with(|| order(a, b)).then(a_remote.cmp(&b_remote))
     });
     out
 }
@@ -2372,12 +3907,15 @@ mod tests {
     /// In place of the number of a reading: when everything was checked once, and nobody has
     /// asked yet what needs a last check. It does not depend on how often something is read.
     pub const LAST_CHECK: usize = usize::MAX;
+    /// The same after the first round of a search with rules, and after the one for free places.
+    const ROUND_1: usize = usize::MAX - 1;
+    const ROUND_2: usize = usize::MAX - 2;
     /// After the survey, and before anything is checked.
-    pub const FIRST_CHECK: usize = usize::MAX - 1;
+    pub const FIRST_CHECK: usize = usize::MAX - 3;
     /// After the first check, and before anyone asks which databases can be read.
-    pub const SECOND_TRY: usize = usize::MAX - 2;
+    pub const SECOND_TRY: usize = usize::MAX - 4;
     /// Between the two readings of the last look at T3 Code, which must be one moment.
-    pub const BETWEEN: usize = usize::MAX - 3;
+    pub const BETWEEN: usize = usize::MAX - 5;
 
     pub fn a_step_ends() -> rusqlite::Result<()> {
         let Some(left) = STEPS.get() else { return Ok(()) };
@@ -2480,6 +4018,229 @@ mod tests {
     fn say(db: &Connection, id: &str, text: &str) {
         let sql = "update orchestration_v2_projection_messages set payload_json = ?2 where thread_id = ?1";
         assert_eq!(db.execute(sql, [id, &json!({"text": text}).to_string()]).unwrap(), 1);
+    }
+
+    thread_local! {
+        static LIMIT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Waits until the time limit that a test has set here, or another program writes.
+    pub(super) fn between_the_searches(round: usize) {
+        begins(usize::MAX - round);
+        if let Some(end) = LIMIT.take() {
+            std::thread::sleep(end.saturating_duration_since(std::time::Instant::now()));
+        }
+    }
+
+    /// Both searches have one time limit. When it ends in the second one, a guarded
+    /// answer is an error, because it would depend on how much hidden text there is.
+    #[test]
+    fn a_time_limit_in_the_second_search_is_an_error_when_guarded() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(".claude/projects/p");
+        std::fs::create_dir_all(&folder).unwrap();
+        let line = json!({"type": "user", "cwd": "/w/open", "message": {"role": "user", "content": "la factura"}});
+        std::fs::write(folder.join("a.jsonl"), format!("{line}\n")).unwrap();
+        let env = crate::context::Env { home: home.path().into(), ..Default::default() };
+        let settings = Settings::default();
+        let request = SearchRequest { queries: vec!["invoice".into()], ..SearchRequest::default() };
+        let all = sources::configured(&settings, &env);
+        let mut guarded = Policy::default();
+        guarded.hide_parents = true;
+        for (policy, is_late) in
+            [(&guarded, true), (&guarded, false), (&Policy::default(), true), (&Policy::default(), false)]
+        {
+            // Long enough for the first search, which finds nothing.
+            let limit = std::time::Duration::from_millis(if policy.is_guarded() { 1500 } else { 0 });
+            let late = is_late.then(|| std::time::Instant::now() + limit);
+            let ctx = Ctx::new(env.clone(), late);
+            let engine = Engine { settings: &settings, policy, ctx: &ctx };
+            let got = if policy.is_guarded() {
+                LIMIT.set(late);
+                let got = engine.search(&request);
+                assert!(LIMIT.take().is_none(), "the second search was reached");
+                got
+            } else {
+                let (marks, weak_marks) = Default::default();
+                let mut found = Ranked { answer: SearchAnswer::default(), rest: vec![], marks, weak_marks };
+                let kept = Kept::new(engine.links());
+                engine.search_again(&request, &all, &mut found, &kept).map(|()| found.answer)
+            };
+            match (policy.is_guarded(), is_late) {
+                (true, true) => assert!(got.is_err()),
+                (false, true) => {
+                    let searched = got.unwrap().searched;
+                    assert!(searched.weak.incomplete && !searched.incomplete, "the first one was whole");
+                }
+                _ => assert_eq!(got.unwrap().weak.len(), 1),
+            }
+        }
+    }
+
+    type Heard = Arc<Mutex<Vec<(PathBuf, Ask)>>>;
+
+    /// Notes what each reading asks for.
+    struct Listens(Box<dyn sources::Adapter>, Heard);
+
+    /// The sources of this home, where the readings of one of them are noted.
+    fn listening(settings: &Settings, env: &crate::context::Env, id: &str) -> (Vec<Configured>, Heard) {
+        let mut all = sources::configured(settings, env);
+        let heard: Arc<Mutex<Vec<_>>> = Arc::default();
+        let at = all.iter_mut().find(|s| s.adapter.id() == id).unwrap();
+        let own = std::mem::replace(&mut at.adapter, sources::builtin().remove(0));
+        at.adapter = Box::new(Listens(own, heard.clone()));
+        (all, heard)
+    }
+
+    impl sources::Adapter for Listens {
+        fn id(&self) -> &str {
+            self.0.id()
+        }
+        fn label(&self) -> &str {
+            self.0.label()
+        }
+        fn default_roots(&self, env: &crate::context::Env) -> Vec<std::path::PathBuf> {
+            self.0.default_roots(env)
+        }
+        fn files(&self) -> Vec<String> {
+            self.0.files()
+        }
+        fn is_one_file(&self) -> bool {
+            self.0.is_one_file()
+        }
+        fn shows_all_text(&self) -> bool {
+            self.0.shows_all_text()
+        }
+        fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
+            self.1.lock().unwrap().push((unit.path.clone(), ask.clone()));
+            self.0.read(unit, ask, ctx, sink);
+        }
+    }
+
+    /// The setting is about memory. What was read once can then be used for something else,
+    /// whatever it is set to.
+    #[test]
+    fn the_first_search_asks_for_the_same_text_whatever_is_kept() {
+        let home = tempfile::tempdir().unwrap();
+        for i in 0..4 {
+            claude(home.path(), &format!("s{i}"), &"a lantern ".repeat(60_000));
+        }
+        let env = crate::context::Env { home: home.path().into(), ..Default::default() };
+        let request = SearchRequest { queries: vec!["lantern".into()], is_own: true, ..SearchRequest::default() };
+        for keep_mb in [0, 1, 32] {
+            let mut settings = Settings::default();
+            settings.loose.keep_mb = keep_mb;
+            let (all, heard) = listening(&settings, &env, "claude");
+            let (policy, ctx) = (Policy::default(), Ctx::new(env.clone(), None));
+            let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+            let matcher = Matcher::new(&request).unwrap();
+            let found =
+                engine.search_with(&request, &matcher, &all, Extra::default(), &Kept::new(engine.links())).unwrap();
+            assert_eq!(found.answer.conversations.len(), 4);
+            let heard: Vec<_> = heard.lock().unwrap().iter().map(|(_, a)| (a.hidden, a.calls_only)).collect();
+            assert_eq!(heard, [(true, true); 4], "keep_mb = {keep_mb}");
+        }
+    }
+
+    /// Two databases of T3 Code. In each one, a person and a subagent say another word for it. The
+    /// person says it as often as wanted.
+    fn two_databases(home: &Path, times: [usize; 2]) -> crate::context::Env {
+        for (folder, times) in [".t3", "two"].into_iter().zip(times) {
+            let ids = ["main", "agent", "other"].map(|name| format!("{folder}-{name}"));
+            let text = "la factura del puerto ".repeat(times);
+            let db = t3(home, folder, &[[&ids[0], &text], [&ids[1], "the bill is late"], [&ids[2], "a lantern"]]);
+            let agent = json!({"lineage": {"relationshipToParent": "subagent", "parentThreadId": ids[2]}});
+            let sql = "update orchestration_v2_projection_threads set payload_json = ?2 where thread_id = ?1";
+            assert_eq!(db.execute(sql, [&ids[1], &agent.to_string()]).unwrap(), 1);
+        }
+        let mut env = crate::context::Env { home: home.into(), ..Default::default() };
+        env.vars.insert("T3CODE_HOME".into(), home.join("two").display().to_string());
+        env
+    }
+
+    /// The second search reads only what the first one left out: the subagents. All databases
+    /// together have one limit, and one that is too large for it is read again as a whole.
+    #[test]
+    fn a_database_is_read_once_for_both_searches() {
+        // Whether subagents are asked for, and whether nothing else is.
+        let (whole, wider, rest) = ((false, false), (true, false), (true, true));
+        let (once, again) = (vec![whole, rest], vec![whole, wider]);
+        // About 1.3 MB.
+        const LARGE: usize = 60_000;
+        for times in [[1, 9], [LARGE, 1], [1, LARGE], [LARGE, LARGE]] {
+            let home = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(home.path()).unwrap();
+            let env = two_databases(home.path(), times);
+            let request = SearchRequest { queries: vec!["invoice".into()], is_own: true, ..SearchRequest::default() };
+            let mut answers = vec![];
+            for (below, keep_database_mb) in [(3, 256), (3, 2), (3, 1), (3, 0), (0, 256)] {
+                let mut settings = Settings::default();
+                (settings.loose.below, settings.loose.keep_database_mb) = (below, keep_database_mb);
+                // With more threads, it can be either of two databases that has no space.
+                settings.search.threads = 1;
+                let (all, heard) = listening(&settings, &env, "t3code");
+                let (policy, ctx) = (Policy::default(), Ctx::new(env.clone(), None));
+                let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+                let answer = engine.search_unchecked(&request, &Matcher::new(&request).unwrap(), &all).unwrap();
+                let heard = heard.lock().unwrap();
+                let asked = |folder: &str| -> Vec<_> {
+                    // The parent of a subagent is looked up by its id.
+                    let of = heard.iter().filter(|(path, a)| path.starts_with(root.join(folder)) && a.id.is_none());
+                    of.map(|(_, a)| (a.subagents, a.only_subagents)).collect()
+                };
+                let (mut got, mb) = ([asked(".t3"), asked("two")], keep_database_mb);
+                let mut wanted = times.map(|n| if mb == 0 || mb == 1 && n == LARGE { &again } else { &once }.clone());
+                if below == 0 {
+                    wanted = [vec![whole], vec![whole]];
+                } else if mb == 2 && times == [LARGE, LARGE] {
+                    wanted = [once.clone(), again.clone()];
+                    got.sort_by_key(|asked| *asked == again);
+                }
+                assert_eq!(got, wanted, "{times:?}, below = {below}, keep_database_mb = {mb}");
+                assert_eq!(answer.weak.len(), if below == 0 { 0 } else { 4 });
+                answers.push(answer.weak);
+            }
+            assert!(answers[..4].iter().all(|a| *a == answers[0]), "{times:?}");
+        }
+    }
+
+    /// A database that turns out to be too large leaves its space to the next one.
+    #[test]
+    fn a_database_that_does_not_fit_takes_no_space() {
+        let kept = Kept::new(Links { all: HashMap::new(), is_known: true, lost: Lost::default() });
+        let half = || {
+            let mut c = Conversation::new("t3code", "a");
+            let text = "x".repeat(600 << 10);
+            let (key, role) = ("m".into(), Role::User);
+            c.messages.push(Message { key, role, text, time: None, hidden: false, output: false, sidechain: false });
+            c
+        };
+        let (mut large, mut small) = (Database::default(), Database::default());
+        for wanted in [1, 0, 0] {
+            kept.hold(&mut large, Mark::default(), half(), 1);
+            assert_eq!(large.all.len(), wanted);
+        }
+        kept.hold(&mut small, Mark::default(), half(), 1);
+        assert_eq!(small.all.len(), 1);
+    }
+
+    /// With too many excerpts, a search runs once more with fewer wordings.
+    #[test]
+    fn a_search_that_runs_once_more_reads_no_database_again() {
+        let home = tempfile::tempdir().unwrap();
+        let env = two_databases(home.path(), [1, 1]);
+        std::fs::remove_dir_all(home.path().join("two")).unwrap();
+        let request = SearchRequest { queries: vec!["factura".into()], ..SearchRequest::default() };
+        let settings = Settings::default();
+        let (all, heard) = listening(&settings, &env, "t3code");
+        let (policy, ctx) = (Policy::default(), Ctx::new(env.clone(), None));
+        let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+        let (matcher, kept) = (Matcher::new(&request).unwrap(), Kept::new(engine.links()));
+        let ask = || engine.search_with(&request, &matcher, &all, Extra::default(), &kept).unwrap().answer;
+        let first = format!("{:?}", ask().conversations);
+        assert!(first.contains(".t3-main"), "{first}");
+        assert_eq!(format!("{:?}", ask().conversations), first);
+        assert_eq!(heard.lock().unwrap().len(), 1);
     }
 
     /// The answer when another program writes before the last check.
@@ -2593,7 +4354,8 @@ mod tests {
     /// by the order of the threads when both are equally good.
     #[test]
     fn a_record_of_two_threads_with_one_session_is_found_when_the_other_one_is_better() {
-        let long = "a lantern with many more words after it, so that it counts for less";
+        let long =
+            &*format!("a lantern{}", " with many more words after it, so that it counts for less".repeat(6)).leak();
         for is_first in [true, false] {
             let home = tempfile::tempdir().unwrap();
             let home = home.path();
@@ -2609,7 +4371,7 @@ mod tests {
     /// Nothing joins them, so an edit in one of them does not lose it or show the other one twice.
     #[test]
     fn two_threads_with_the_same_id_and_no_common_session_stay_two() {
-        let edited = "a lantern three and even some more words";
+        let edited = &*format!("a lantern three{}", " and even some more words".repeat(6)).leak();
         for is_first in [true, false] {
             let home = tempfile::tempdir().unwrap();
             let home = home.path();
@@ -3974,6 +5736,34 @@ mod tests {
         }
     }
 
+    /// The looser search looks at tool calls for the person at this computer, who did not ask for
+    /// hidden text. A turn that nobody typed is still hidden there. With hidden text it stays.
+    #[test]
+    fn a_turn_that_nobody_typed_is_no_weak_result_only_because_tools_are_searched() {
+        for (hidden, changes) in [(false, false), (false, true), (true, false), (true, true)] {
+            let home = tempfile::tempdir().unwrap();
+            let db = t3(home.path(), ".t3", &[["root", "wool"]]);
+            claude(home.path(), SESSION, "a factura");
+            let env = crate::context::Env { home: home.path().into(), ..Default::default() };
+            let mut settings = Settings::default();
+            settings.serve.archive = false;
+            let policy = Policy::new(&settings.serve, &env).unwrap();
+            let ctx = Ctx::new(env, None);
+            let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+            let request =
+                SearchRequest { queries: vec!["invoice".into()], is_own: true, hidden, ..SearchRequest::default() };
+            let write = move || {
+                if changes {
+                    inject(&db, "a factura");
+                }
+            };
+            WRITE.set(Some((ROUND_1, Box::new(write))));
+            let got = engine.search(&request).unwrap();
+            assert!(WRITE.take().is_none(), "there was no second search");
+            assert_eq!(got.weak.len(), usize::from(hidden || !changes), "{hidden}, {changes}: {:?}", got.weak);
+        }
+    }
+
     const OPENCODE: &str = r#"create table session(id text primary key, project_id text, parent_id text, slug text,
             directory text, title text, version text, time_created integer, time_updated integer, time_archived integer);
         create table message(id text primary key, session_id text, time_created integer, time_updated integer, data text);
@@ -4210,8 +6000,9 @@ mod tests {
                 Some(without_names(answer_at(reading, home.path(), ask.clone(), write)?).replace(&base, ""))
             };
             // Before reading 1 the first text is read, then T3 Code (2), then the file again (3),
-            // and the links (4).
-            assert!(get(5).is_none(), "{case}: there are more readings");
+            // and the links (4). One case also writes before the reading that comes next.
+            let last = 4 - usize::from(*case == "gone for a moment");
+            assert_eq!([last, last + 1].map(|at| get(at).is_some()), [true, false], "{case}: the readings");
             if *case == "gone for a moment" {
                 let got = get(1).unwrap();
                 assert!(!got.contains("a lantern"), "a text that the first reading did not see: {got}");
@@ -4226,7 +6017,7 @@ mod tests {
                 without_names(answer(home.path(), ask.clone(), || ()))
             };
             assert!(quiet.contains("a lantern"), "{quiet}");
-            for reading in [2, 3] {
+            for reading in 2..=last {
                 assert_eq!(get(reading).unwrap(), quiet, "{case}, before reading {reading}: {ask}");
             }
             assert_ne!(get(1).unwrap(), quiet, "{case}: the control, it is there in both readings: {ask}");
@@ -4399,6 +6190,237 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// The same for a word that comes while a later round runs. What an earlier round found, and
+    /// checked, is checked again after all of them, also when no weak result is shown.
+    #[test]
+    fn a_word_that_comes_during_a_later_round_hides_what_was_found_before() {
+        let file = SESSION.replace("001", "700");
+        let (one, two) = (vec!["invoice"], vec!["payment declined", "card charge Stripe"]);
+        let mut wrong = Vec::new();
+        for (round, queries, at) in [("looser", &one, ROUND_1), ("free", &two, ROUND_1), ("third", &two, ROUND_2)] {
+            for place in ["nowhere", "title", "session", "weak"] {
+                for has_weak in [true, false] {
+                    if place == "weak" && !(has_weak && round == "third") {
+                        continue;
+                    }
+                    let home = tempfile::tempdir().unwrap();
+                    let home = home.path();
+                    let text = if round == "looser" { "an invoice" } else { "payment declined while syncing" };
+                    let db = t3(home, ".t3", &[["root", text]]);
+                    claude(home, &file, text);
+                    if has_weak && round == "looser" {
+                        claude(home, "weak", "a factura");
+                    } else if has_weak {
+                        claude(home, "weak", "Stripe webhook rejects the transaction");
+                        for i in 0..4 {
+                            claude(home, &format!("c{i}"), ["which card did you use", "where is the charge"][i % 2]);
+                        }
+                    }
+                    let (path, name) = (home.to_owned(), file.clone());
+                    let write = move || match place {
+                        "title" => {
+                            let sql = "update orchestration_v2_projection_threads set title = 'Juniper Bay'";
+                            db.execute(sql, []).unwrap();
+                        }
+                        "session" => claude(&path, &name, &format!("{text} at Juniper Bay")),
+                        "weak" => claude(&path, "weak", "Stripe webhook at Juniper Bay"),
+                        _ => {}
+                    };
+                    let ask = json!({"version": 1, "search": {"queries": queries, "limit": 10}});
+                    let got = answer_at(at, home, ask, write).expect("this round was not reached").search.unwrap();
+                    let is_there = |all: &[Found], name: &str| all.iter().any(|f| f.reference.ends_with(name));
+                    let good = &got.conversations;
+                    let shown = [is_there(good, ":root"), is_there(good, &file), is_there(&got.weak, ":weak")];
+                    let wanted = [place != "title", place != "session", has_weak && place != "weak"];
+                    if shown != wanted {
+                        wrong.push(format!("{round}, {place}, weak: {has_weak}: {shown:?} and not {wanted:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The last check reads the normal results after the weak ones, which can be long.
+    #[test]
+    fn a_weak_result_does_not_make_a_normal_one_older() {
+        // Two hooks for each thread, and one for the links.
+        for (reading, stays) in [(0, false), (1, false), (2, false), (3, false), (4, true)] {
+            let home = tempfile::tempdir().unwrap();
+            let db = t3(home.path(), ".t3", &[["one", "an invoice"], ["two", "a factura"]]);
+            let write = move || {
+                let sql =
+                    "update orchestration_v2_projection_threads set title = 'Juniper Bay' where thread_id = 'one'";
+                assert_eq!(db.execute(sql, []).unwrap(), 1);
+            };
+            let ask = json!({"version": 1, "search": {"queries": ["invoice"]}});
+            let got = answer_at(reading, home.path(), ask, write).unwrap().search.unwrap();
+            assert_eq!((got.conversations.len(), got.weak.len()), (usize::from(stays), 1), "before reading {reading}");
+        }
+    }
+
+    /// One reading of a file is enough for both searches. T3 Code said that nobody typed a turn in
+    /// it. Then the turn leaves the file, and after that the mark leaves T3 Code. At no moment
+    /// might the text be shown.
+    #[test]
+    fn a_text_that_was_kept_is_judged_by_what_was_known_when_it_was_read() {
+        for (is_restricted, is_marked) in [(false, false), (false, true), (true, false), (true, true)] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().to_owned();
+            let db = t3(&path, ".t3", &[["root", "wool"]]);
+            if is_marked {
+                inject(&db, "a factura");
+            }
+            claude(&path, SESSION, "a factura");
+            let env = crate::context::Env { home: path.clone(), ..Default::default() };
+            let mut settings = Settings::default();
+            settings.serve.hidden = !is_restricted;
+            let policy = Policy::new(&settings.serve, &env).unwrap();
+            assert_eq!((policy.is_restricted(), policy.is_guarded()), (is_restricted, false));
+            let ctx = Ctx::new(env, None);
+            let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+            let request = SearchRequest { queries: vec!["invoice".into()], ..SearchRequest::default() };
+            let write = move || {
+                if is_marked {
+                    claude(&path, SESSION, "silk");
+                    let sql = "delete from orchestration_v2_projection_messages where message_id = 'm'";
+                    assert_eq!(db.execute(sql, []).unwrap(), 1);
+                }
+            };
+            WRITE.set(Some((ROUND_1, Box::new(write))));
+            let got = engine.search(&request).unwrap();
+            assert!(WRITE.take().is_none(), "there was no second search");
+            assert!(got.conversations.is_empty());
+            assert_eq!(got.weak.len(), usize::from(!is_marked), "restricted: {is_restricted}: {:?}", got.weak);
+        }
+    }
+
+    /// Between the searches, T3 Code says that nobody typed a message. When hidden text is
+    /// forbidden, the second search sees that.
+    #[test]
+    fn a_message_that_nobody_typed_is_not_kept_for_the_second_search() {
+        for changes in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let db = t3(home.path(), ".t3", &[["one", "a factura"]]);
+            let env = crate::context::Env { home: home.path().into(), ..Default::default() };
+            let mut settings = Settings::default();
+            settings.serve.hidden = false;
+            let policy = Policy::new(&settings.serve, &env).unwrap();
+            let ctx = Ctx::new(env, None);
+            let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+            let request = SearchRequest { queries: vec!["invoice".into()], ..SearchRequest::default() };
+            let write = move || {
+                let sql = "update orchestration_v2_projection_messages
+                     set payload_json = json_set(payload_json, '$.createdBy', 'agent') where ?1";
+                assert_eq!(db.execute(sql, [changes]).unwrap(), usize::from(changes));
+            };
+            WRITE.set(Some((ROUND_1, Box::new(write))));
+            let got = engine.search(&request).unwrap();
+            assert!(WRITE.take().is_none(), "there was no second search");
+            assert_eq!(got.weak.len(), usize::from(!changes), "{:?}", got.weak);
+        }
+    }
+
+    /// Without a list too, the last look comes after all searches and is about all results.
+    #[test]
+    fn a_thread_that_goes_to_the_archive_during_the_second_search_is_not_shown() {
+        for goes in [None, Some("one"), Some("two")] {
+            let home = tempfile::tempdir().unwrap();
+            let db = t3(home.path(), ".t3", &[["one", "an invoice"], ["two", "a factura"]]);
+            let env = crate::context::Env { home: home.path().into(), ..Default::default() };
+            let mut settings = Settings::default();
+            settings.serve.archive = false;
+            let policy = Policy::new(&settings.serve, &env).unwrap();
+            assert!(policy.needs_late_look());
+            let ctx = Ctx::new(env, None);
+            let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+            let request = SearchRequest { queries: vec!["invoice".into()], ..SearchRequest::default() };
+            let write = move || {
+                let sql =
+                    "update orchestration_v2_projection_threads set archived_at = '2030-01-03' where thread_id = ?1";
+                assert_eq!(db.execute(sql, [goes]).unwrap(), usize::from(goes.is_some()));
+            };
+            WRITE.set(Some((ROUND_1, Box::new(write))));
+            let got = engine.search(&request).unwrap();
+            assert!(WRITE.take().is_none(), "there was no second search");
+            let shown = [&got.conversations, &got.weak].map(|all| all.iter().map(|f| f.reference.as_str()).collect());
+            let wanted = |id: &'static str| if goes == Some(id) { vec![] } else { vec![format!("t3code:{id}")] };
+            assert_eq!(shown.map(|all: Vec<&str>| all.join(" ")), ["one", "two"].map(|id| wanted(id).join(" ")));
+        }
+    }
+
+    /// What a subagent said stands under its parent. The last look asks about both, and the next
+    /// result takes the place of one that is gone.
+    #[test]
+    fn the_last_look_asks_about_the_subagent_that_said_what_is_shown() {
+        let home = tempfile::tempdir().unwrap();
+        let db = t3(home.path(), ".t3", &[["root", "wool"], ["child", "silk"]]);
+        let sql = "insert into orchestration_v2_projection_messages values('m', 'child', 'user', '2030-01-02', ?1)";
+        db.execute(sql, [json!({"text": "a factura", "createdBy": "agent"}).to_string()]).unwrap();
+        let env = crate::context::Env { home: home.path().into(), ..Default::default() };
+        let mut settings = Settings::default();
+        settings.serve.hidden = false;
+        let policy = Policy::new(&settings.serve, &env).unwrap();
+        let ctx = Ctx::new(env, None);
+        let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+        let name = |id: &str| format!("claude:{}", SESSION.replace("001", id));
+        let result = |id: &str, speaker: Option<(&str, &str)>| Found {
+            reference: name(id),
+            spoken_by: speaker.map(|(id, text)| crate::protocol::Speaker {
+                names: vec![name(id)],
+                typed: vec![sources::mark(text)],
+                ..Default::default()
+            }),
+            ..Found::default()
+        };
+        let cases = [(None, "001"), (Some(("002", "a lantern")), "001"), (Some(("002", "a factura")), "900")];
+        for (speaker, want) in cases {
+            for is_weak in [false, true] {
+                let mut answer = SearchAnswer::default();
+                let list = if is_weak { &mut answer.weak } else { &mut answer.conversations };
+                list.push(result("001", speaker));
+                let (marks, weak_marks) = Default::default();
+                let mut found = Ranked { answer, rest: vec![result("900", None)], marks, weak_marks };
+                engine.late_look(&mut found, &engine.links());
+                let (list, other) = (found.answer.conversations, found.answer.weak);
+                let (list, other) = if is_weak { (other, list) } else { (list, other) };
+                let shown: Vec<_> = list.iter().map(|f| f.reference.clone()).collect();
+                assert_eq!((shown, other.len()), (vec![name(want)], 0), "{speaker:?}, weak: {is_weak}");
+            }
+        }
+    }
+
+    /// The answer shows the parent of a subagent, with what the subagent said. Whatever is asked
+    /// about the result later has to be asked about both.
+    #[test]
+    fn a_result_knows_the_subagent_that_said_what_it_shows() {
+        for has_own in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            claude(&home, SESSION, if has_own { "a factura" } else { "wool" });
+            let file = home.join(".claude/projects/p").join(SESSION).join("subagents/agent-7.jsonl");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let said = ["the factura", "one more factura"].map(|text| {
+                json!({"type": "user", "cwd": "/w/open", "timestamp": "2030-01-02T10:00:00.000Z", "sessionId": SESSION,
+                    "agentId": "7", "isSidechain": true, "uuid": text, "message": {"role": "user", "content": text}})
+            });
+            std::fs::write(&file, said.map(|line| format!("{line}\n")).concat()).unwrap();
+            let env = crate::context::Env { home: home.clone(), ..Default::default() };
+            let (settings, policy, ctx) = (Settings::default(), Policy::default(), Ctx::new(env, None));
+            let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+            let request = SearchRequest { queries: vec!["invoice".into()], is_own: true, ..SearchRequest::default() };
+            let got = engine.search(&request).unwrap().weak;
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert_eq!(got[0].reference, format!("claude:{SESSION}"));
+            assert!(
+                got[0].hits.iter().all(|hit| hit.subagent && hit.reference.starts_with("claude:agent-7@")),
+                "{got:?}"
+            );
+            let by = got[0].spoken_by.as_ref().expect("the name of the subagent");
+            assert_eq!((by.names[0].as_str(), &by.file), ("claude:agent-7", &file));
+        }
+    }
+
     /// The same tests with a database that has a log, which is what T3 Code uses. Such a
     /// database can be read in another way, so the others say nothing about it.
     mod with_a_log {
@@ -4412,6 +6434,7 @@ mod tests {
         }
         again! {
             a_word_that_comes_before_the_last_check_hides_the_family
+            a_word_that_comes_during_a_later_round_hides_what_was_found_before
             the_last_check_finds_a_thread_with_the_same_id_in_its_own_database
             a_record_of_two_threads_with_one_session_is_found_when_the_other_one_is_better
             two_threads_with_the_same_id_and_no_common_session_stay_two
@@ -4594,6 +6617,98 @@ mod tests {
         );
     }
 
+    /// A row about the subagent `child`, from a computer that says who started it or not.
+    fn agent_row(child: &str, says_parent: bool, more: &[&str]) -> Found {
+        let hit = |text: &str| Hit {
+            reference: "claude:agent-x@1".into(),
+            time: Some("2030-01-02T10:00:00Z".into()),
+            role: Role::User,
+            text: text.into(),
+            subagent: false,
+        };
+        Found {
+            subagent: true,
+            mark: "m".into(),
+            parent_mark: says_parent.then(|| child.to_owned()),
+            hits: std::iter::once(child).chain(more.iter().copied()).map(hit).collect(),
+            ..found("claude:agent-x", &[], 0.5)
+        }
+    }
+
+    /// Who is shown when these rows come from another computer each, the first from this one
+    /// when `here` is set.
+    fn joined(rows: &[Found], here: bool) -> Vec<(String, usize)> {
+        let all: Vec<_> = rows.iter().enumerate().map(|(i, row)| (row, !here || i > 0, i)).collect();
+        let mut out: Vec<_> = join_hosts_for(all, crate::config::Sort::Score, |x| (x.0, x.1))
+            .iter()
+            .map(|x| (x.0.hits[0].text.clone(), x.2))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Each side can be an older version, which does not send who started a subagent.
+    #[test]
+    fn a_subagent_is_joined_with_its_copy_whichever_version_sent_it() {
+        for here in [true, false] {
+            for (one, two) in [(true, true), (true, false), (false, true), (false, false)] {
+                let rows = [agent_row("a", one, &[]), agent_row("a", two, &[])];
+                assert_eq!(joined(&rows, here), [("a".into(), 0)], "{here} {one} {two}");
+                // The other one can have an older state of it, or a newer one. When one of them
+                // does not say who started it, that can as well be another subagent.
+                let shown = if one && two { 1 } else { 2 };
+                for (x, y) in [
+                    (&["b"][..], &[][..]),
+                    (&[], &["b"]),
+                    (&["b"], &["c"]),
+                    (&["b", "b"], &["b"]),
+                    (&["a", "b"], &["b", "b"]),
+                ] {
+                    let rows = [agent_row("a", one, x), agent_row("a", two, y)];
+                    assert_eq!(joined(&rows, here).len(), shown, "{here} {one} {two} {x:?} {y:?}");
+                }
+                let mut rows = [agent_row("a", one, &["b", "c"]), agent_row("a", two, &["c", "b"])];
+                assert_eq!(joined(&rows, here), [("a".into(), 0)], "{here} {one} {two}");
+                // Nobody knows what the others are.
+                rows.iter_mut().for_each(|row| row.more = 1);
+                assert_eq!(joined(&rows, here).len(), shown, "{here} {one} {two}");
+            }
+        }
+    }
+
+    /// Two subagents with the same id and the same first message, in each order of the computers.
+    #[test]
+    fn a_subagent_does_not_hide_another_one_whichever_version_sent_it() {
+        let (a, b) = (|says| agent_row("a", says, &[]), |says| agent_row("b", says, &[]));
+        let names = |rows: &[Found], here| joined(rows, here).into_iter().map(|x| x.0).collect::<Vec<_>>();
+        for here in [true, false] {
+            for rows in [
+                vec![a(false), a(true), b(true)],
+                vec![a(true), a(false), b(true)],
+                vec![a(true), b(true), a(false)],
+                vec![b(true), a(true), a(false)],
+                vec![b(true), a(false), a(true)],
+                vec![a(false), b(true), a(true)],
+                vec![a(true), b(true)],
+                vec![a(false), b(true)],
+                vec![a(true), b(false)],
+                vec![a(false), b(false)],
+                vec![a(false), b(false), b(true)],
+                vec![a(false), b(true), a(false), b(false), a(true)],
+            ] {
+                let who: Vec<_> = rows.iter().map(|r| (&r.parent_mark, &r.hits[0].text)).collect();
+                assert_eq!(names(&rows, here), ["a", "b"], "{here} {who:?}");
+            }
+        }
+        // All that was found is in both, so nothing tells whose copy the last one is.
+        let mut rows = [a(true), b(true), a(false)];
+        rows.iter_mut().for_each(|r| r.hits[0].text = "the same start".into());
+        assert_eq!(joined(&rows, true).len(), 3);
+        // Two rows of one computer are two subagents.
+        let rows = [(a(true), false), (a(false), false)];
+        assert_eq!(join_hosts_for(rows.to_vec(), crate::config::Sort::Score, |x| (&x.0, x.1)).len(), 2);
+    }
+
     #[test]
     fn a_live_record_is_not_archived_by_its_old_copy() {
         let old = Found { archived: true, more: 1, ..found("claude:a", &[], 0.9) };
@@ -4629,6 +6744,7 @@ mod tests {
             time: Some(t.into()),
             role: Role::User,
             text: "lantern".into(),
+            subagent: false,
         };
         let local = Found {
             title: "local title".into(),
@@ -4767,6 +6883,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A file that the system refuses in the free places or in the second search ends the request
+    /// with the error. Without it, the answer would say that nobody wrote about this.
+    #[test]
+    fn a_refused_file_in_the_second_search_is_an_error_and_not_an_empty_answer() {
+        use crate::handles::{TOO_MANY_OPEN_FILES, inject_emfile};
+        use crate::index::tests::{before, is_waiting};
+        let dir = tempfile::tempdir().unwrap();
+        let home = &*dir.path().canonicalize().unwrap();
+        (0..3).for_each(|i| claude(home, &format!("a{i}"), &format!("payment declined while syncing {i}")));
+        claude(home, "b", "Stripe webhook rejects the transaction");
+        for i in 0..4 {
+            claude(home, &format!("c{i}"), &format!("which card did you use {i}"));
+            claude(home, &format!("d{i}"), &format!("where is the charge {i}"));
+        }
+        claude(home, "f", "la factura");
+        let ask = |queries: &[&str]| json!({"version": 1, "search": {"queries": queries, "limit": 10}});
+        let text = |answer: &crate::protocol::Response| serde_json::to_string(answer).unwrap();
+        // The first one is found alone in a free place, and the other one by the looser rules.
+        for (id, ask) in [("b", ask(&["payment declined", "card charge Stripe"])), ("f", ask(&["invoice"]))] {
+            let path = home.join(".claude/projects/p").join(id).with_extension("jsonl");
+            let refuse = || before("check", &path, || inject_emfile(100));
+            let normal = answer(home, ask.clone(), || ());
+            let weak = &normal.search.as_ref().unwrap().weak;
+            assert!(weak.len() == 1 && weak[0].reference == format!("claude:{id}"), "the control: {weak:?}");
+            // Refused again and again.
+            refuse();
+            refuse();
+            let only_first = answer_with(|s| s.loose.below = 0, 0, home, ask.clone(), || ()).unwrap();
+            assert!(only_first.error.is_none() && is_waiting(&path), "the control: the first search does not check it");
+            let got = answer_at(ROUND_1, home, ask.clone(), || ()).unwrap();
+            inject_emfile(0);
+            let error = got.error.as_ref().unwrap_or_else(|| panic!("{id}: {}", text(&got)));
+            assert_eq!((error.code, error.message.as_str()), (Code::Broken, TOO_MANY_OPEN_FILES), "{id}");
+            assert!(!is_waiting(&path) && got.search.is_none(), "{id}");
+            // Only once.
+            refuse();
+            assert_eq!(text(&answer(home, ask, || ())), text(&normal), "{id}");
+            assert!(!is_waiting(&path), "{id}");
+        }
+    }
+
+    /// The same for each reading of the last check of a weak result, and of the links after it.
+    #[test]
+    fn a_refused_file_in_the_last_check_of_a_weak_result_is_an_error() {
+        use crate::handles::{TOO_MANY_OPEN_FILES, inject_emfile};
+        let home = tempfile::tempdir().unwrap();
+        let _db = t3(home.path(), ".t3", &[["root", "wool"]]);
+        claude(home.path(), SESSION, "la factura");
+        let ask = json!({"version": 1, "search": {"queries": ["invoice"], "limit": 10}});
+        let text = |answer: &crate::protocol::Response| serde_json::to_string(answer).unwrap();
+        let normal = answer(home.path(), ask.clone(), || ());
+        assert_eq!(normal.search.as_ref().unwrap().weak.len(), 1, "the control: {}", text(&normal));
+        let refused = |reading: usize, count: usize| {
+            let got = answer_at(reading, home.path(), ask.clone(), move || {
+                crate::db::clear_last_conn();
+                crate::handles::drain_waiting();
+                inject_emfile(count);
+            });
+            inject_emfile(0);
+            got
+        };
+        let mut readings = 0;
+        while let Some(got) = refused(readings, 100) {
+            let error = got.error.as_ref().unwrap_or_else(|| panic!("{readings}: {}", text(&got)));
+            assert_eq!((error.code, error.message.as_str()), (Code::Broken, TOO_MANY_OPEN_FILES), "{readings}");
+            assert_eq!(text(&refused(readings, 1).unwrap()), text(&normal), "{readings}");
+            readings += 1;
+        }
+        // The start of the last check and its three readings, and the links.
+        assert_eq!(readings, 5);
     }
 
     /// The last look for a name that is not there: the system refuses to open a file, and that
@@ -4954,6 +7142,13 @@ mod tests {
         assert_eq!(convs.len(), 1, "healthy Claude session must stay visible");
     }
 
+    thread_local! {
+        /// How many rounds the searches of this thread took.
+        pub(super) static ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// In place of [`MAX_KEPT`] for one round, which no small store reaches.
+        pub(super) static MOST_KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_KEPT) };
+    }
+
     const OPENCODE_AT: &str = ".local/share/opencode/opencode.db";
     const T3_AT: &str = ".t3/userdata/statev2.sqlite";
 
@@ -5022,6 +7217,10 @@ mod tests {
     /// Another program locks the database when the first check begins, for this many
     /// milliseconds or until the answer.
     fn lock_for(path: &Path, millis: Option<u64>) {
+        lock_at(FIRST_CHECK, path, millis);
+    }
+
+    fn lock_at(moment: usize, path: &Path, millis: Option<u64>) {
         let path = path.to_owned();
         let write = move || {
             let db = Connection::open(&path).unwrap();
@@ -5032,7 +7231,7 @@ mod tests {
                 drop(db);
             });
         };
-        WRITE.set(Some((FIRST_CHECK, Box::new(write))));
+        WRITE.set(Some((moment, Box::new(write))));
     }
 
     /// Whether the answer says that something is missing depends on the lock, and not on what
@@ -5261,5 +7460,444 @@ mod tests {
             ask["search"]["sources"] = json!([source]);
             assert_eq!(found_and_told(&ask_with_list(home.path(), &ask)), (vec![], wanted), "{source}");
         }
+    }
+
+    /// Whether something hidden matches changes neither the answer nor a warning: not when the
+    /// database is locked from the start, and not when the lock begins after all of them were asked.
+    #[test]
+    fn search_warning_under_locked_opencode_is_independent_of_matches() {
+        let run = |moment: usize, word: &'static str, is_there: bool| {
+            let home = tempfile::tempdir().unwrap();
+            let path = opencode_with_a_hidden_word(home.path());
+            let db = Connection::open(&path).unwrap();
+            if is_there {
+                // Now both hidden sessions match everything that the visible one does.
+                let more = json!({"type": "text", "text": "a lantern"}).to_string();
+                for id in ["tool", "text"] {
+                    db.execute("insert into part values(?1 || 'more', ?1, ?1, 9, ?2)", [id, &more]).unwrap();
+                }
+            }
+            drop(db);
+            // The last check reads the visible one again because of its thread.
+            let db = t3(home.path(), ".t3", &[["root", "wool"]]);
+            let link = json!({"nativeThreadRef": {"nativeId": "open"}}).to_string();
+            let sql = "update orchestration_v2_projection_provider_threads set driver = 'opencode', payload_json = ?1";
+            db.execute(sql, [link]).unwrap();
+            drop(db);
+            lock_at(moment, &path, None);
+            let answer = ask_with_list(home.path(), &search_for(word));
+            assert!(WRITE.take().is_none(), "nothing was locked");
+            let (_, is_told) = found_and_told(&answer);
+            (serde_json::to_string(&answer.search).unwrap(), is_told)
+        };
+        std::thread::scope(|scope| {
+            for moment in [FIRST_CHECK, LAST_CHECK] {
+                let ask = |word, is_there| scope.spawn(move || run(moment, word, is_there));
+                let same = [ask("nothing", false), ask("orchid", false), ask("violet", false)];
+                let both = [ask("lantern", false), ask("lantern", true)];
+                let [none, tool, text] = same.map(|t| t.join().unwrap());
+                assert_eq!(none.1, moment == FIRST_CHECK, "the warning about a lock from the start");
+                assert_eq!(none, tool, "a hidden word in a tool");
+                assert_eq!(none, text, "a hidden word in a text");
+                let [alone, beside] = both.map(|t| t.join().unwrap());
+                assert_eq!(alone, beside, "a hidden match beside a visible one");
+            }
+        });
+    }
+
+    /// How often a search goes over what it found must not tell that something hidden matches.
+    #[test]
+    fn a_hidden_match_that_cannot_be_read_causes_no_more_rounds() {
+        let rounds = |word: &str, is_broken: bool| {
+            let home = tempfile::tempdir().unwrap();
+            let path = opencode_with_a_hidden_word(home.path());
+            if is_broken {
+                is_broken_between(path, FIRST_CHECK, SECOND_TRY);
+            }
+            ROUNDS.set(0);
+            assert_eq!(found_and_told(&ask_with_list(home.path(), &search_for(word))), (vec![], false), "{word}");
+            assert!(WRITE.take().is_none());
+            ROUNDS.get()
+        };
+        let none = rounds("nothing", false);
+        assert!(none > 0);
+        for word in ["nothing", "orchid", "violet"] {
+            assert_eq!([rounds(word, false), rounds(word, true)], [none; 2], "{word}");
+        }
+    }
+
+    /// The second pass must meet the same limit as the first one, and say so again.
+    #[test]
+    fn a_round_with_too_much_text_is_told_and_takes_nothing_else_away() {
+        // With two wordings, the second one alone finds too much for the free places, and the
+        // looser round does too. With one, only the looser round finds anything.
+        for (queries, wanted) in [(&["lantern", "wool factura cedar"][..], 1), (&["la factura pagada dos veces"], 0)] {
+            for is_broken in [false, true] {
+                let home = tempfile::tempdir().unwrap();
+                let path = opencode_with_a_hidden_word(home.path());
+                for n in 2..8 {
+                    let text =
+                        if wanted == 0 { "the invoice was paid twice" } else { "a cart with wool and an invoice" };
+                    session(home.path(), ".claude/projects/p", &SESSION.replace("001", &format!("{n:03}")), text);
+                }
+                if is_broken {
+                    is_broken_between(path, FIRST_CHECK, SECOND_TRY);
+                }
+                let ask = |most: usize| {
+                    MOST_KEPT.set(most);
+                    let answer = ask_with_list(home.path(), &json!({"search": {"queries": queries}}));
+                    MOST_KEPT.set(MAX_KEPT);
+                    answer.search.unwrap_or_else(|| panic!("{queries:?}: {:?}", answer.error))
+                };
+                let little = ask(60);
+                assert!(WRITE.take().is_none());
+                assert_eq!(little.searched.weak, WeakCoverage::full(), "{queries:?}, {is_broken}");
+                assert_eq!(little.conversations.len(), wanted, "{queries:?}, {is_broken}");
+                let all = ask(MAX_KEPT);
+                assert_eq!(all.searched.weak, WeakCoverage::default(), "the control: {queries:?}");
+                assert!(all.conversations.len() == wanted && !all.weak.is_empty(), "the control: {all:?}");
+            }
+        }
+    }
+
+    /// The files of one conversation with this title, or another one, and these messages.
+    fn files_of(tool: &str, title: Option<&str>, said: &[&str]) -> Vec<(String, String)> {
+        let lines = |all: Vec<serde_json::Value>| all.iter().map(|line| format!("{line}\n")).collect::<String>();
+        let each = |of: &dyn Fn(&str) -> serde_json::Value| said.iter().map(|text| of(text)).collect::<Vec<_>>();
+        // As long as the forbidden one, so that nothing moves when it is written over this one.
+        let title = title.unwrap_or("Walnut Tree");
+        let entry = json!({"id": SESSION, "ts": 1, "task": title});
+        let task = || {
+            let said = each(&|text| json!({"ts": 1, "type": "say", "say": "text", "text": text}));
+            (format!(".cline/data/tasks/{SESSION}/ui_messages.json"), json!(said).to_string())
+        };
+        match tool {
+            "kimi" => vec![
+                (
+                    format!(".kimi/sessions/p/{SESSION}/context.jsonl"),
+                    lines(each(&|text| json!({"role": "user", "content": text}))),
+                ),
+                (format!(".kimi/sessions/p/{SESSION}/state.json"), json!({"custom_title": title}).to_string()),
+            ],
+            "codex" => {
+                let of = |text: &str| {
+                    let content = json!([{"type": "input_text", "text": text}]);
+                    json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": content}})
+                };
+                let index = lines(vec![json!({"id": SESSION, "thread_name": title})]);
+                vec![
+                    (format!(".codex/sessions/rollout-{SESSION}.jsonl"), lines(each(&of))),
+                    (".codex/session_index.jsonl".into(), index),
+                ]
+            }
+            "cline" => vec![task(), (format!(".cline/data/tasks/{SESSION}/history_item.json"), entry.to_string())],
+            "cline, in the list" => {
+                vec![task(), (".cline/data/state/taskHistory.json".into(), json!([entry]).to_string())]
+            }
+            "qwen" => {
+                let reference = json!({"domain": "session_metadata", "recordRef": {"resourceId": "t", "kind": "meta"}});
+                let event = json!({"type": "system", "subtype": "managed_session_event_v1", "cwd": "/w/open",
+                    "managedSession": {"kind": "domain.committed", "payload": reference}});
+                let mut all =
+                    each(&|text| json!({"type": "user", "cwd": "/w/open", "message": {"parts": [{"text": text}]}}));
+                all.insert(1, event);
+                vec![
+                    (format!(".qwen/projects/p/chats/{SESSION}.jsonl"), lines(all)),
+                    (format!(".qwen/projects/p/resources/{SESSION}/meta/t"), json!({"title": title}).to_string()),
+                ]
+            }
+            "opencode" => {
+                let at = ".local/share/opencode/storage";
+                let session = json!({"id": SESSION, "projectID": "p", "directory": "/w/open", "title": title,
+                    "time": {"created": 1, "updated": 1}});
+                let message = json!({"id": "m", "sessionID": SESSION, "role": "user", "time": {"created": 1}});
+                let mut all = vec![
+                    (format!("{at}/session/p/{SESSION}.json"), session.to_string()),
+                    (format!("{at}/message/{SESSION}/m.json"), message.to_string()),
+                ];
+                for (i, text) in [said[0], said.get(1).unwrap_or(&"nothing yet")].iter().enumerate() {
+                    let part = json!({"id": i.to_string(), "messageID": "m", "sessionID": SESSION, "type": "text",
+                        "text": text});
+                    all.push((format!("{at}/part/m/{i}.json"), part.to_string()));
+                }
+                all
+            }
+            "claude, a large file" => {
+                let of = |role: &str, text: &str| json!({"type": role, "cwd": "/w/open", "message": {"role": role, "content": text}});
+                let mut all = vec![json!({"type": "custom-title", "customTitle": title}), of("user", said[0])];
+                // More than one reading of the file takes at once.
+                all.extend((0..300).map(|_| of("assistant", &"padding ".repeat(128))));
+                all.extend(said[1..].iter().map(|text| of("user", text)));
+                vec![(format!(".claude/projects/p/{SESSION}.jsonl"), lines(all))]
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Something that a list forbids is written, and only then something new. No state of the files
+    /// has the new text without the other one, but one reading of them can: it takes one file after
+    /// the other, and a large one piece by piece. Here both are written before each of the readings
+    /// that a request does.
+    #[test]
+    fn nothing_new_is_shown_without_what_was_written_before_it() {
+        use crate::index::tests::{before, is_waiting};
+        const OLD: &str = "an invoice of old";
+        const NEW: &str = "an invoice of the new plan";
+        const BAD: &str = "Juniper Bay";
+        type State = (Option<&'static str>, &'static [&'static str]);
+        let changes: [&[State]; 3] = [
+            &[(Some(BAD), &[OLD]), (Some(BAD), &[OLD, NEW])],
+            &[(None, &[OLD, BAD]), (Some(NEW), &[OLD, BAD])],
+            // One that forbids nothing comes first, and the others one reading later.
+            &[(Some("Maple Grove"), &[OLD]), (Some(BAD), &[OLD]), (Some(BAD), &[OLD, NEW])],
+        ];
+        let tools = [
+            ("kimi", "kimi"),
+            ("codex", "codex"),
+            ("cline", "cline"),
+            ("cline, in the list", "cline"),
+            ("qwen", "qwen"),
+            ("opencode", "opencode"),
+            ("claude, a large file", "claude"),
+        ];
+        let write = |home: &Path, tool: &str, (title, said): State| {
+            for (path, text) in files_of(tool, title, said) {
+                let path = home.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                if !std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+                    std::fs::write(path, text).unwrap();
+                }
+            }
+        };
+        let wrong: Mutex<Vec<String>> = Mutex::default();
+        let run = |tool: &str, source: &str| {
+            let asks = [
+                ("search", json!({"search": {"queries": ["invoice"]}})),
+                ("limit 1", json!({"search": {"queries": ["invoice"], "limit": 1}})),
+                ("weak", json!({"search": {"queries": ["factura"]}})),
+                ("show", json!({"show": {"ref": format!("{source}:{SESSION}"), "after": 500}})),
+            ];
+            for (kind, mut ask) in asks {
+                ask["version"] = json!(1);
+                for (which, change) in changes.iter().enumerate() {
+                    for at in 0..files_of(tool, None, &[OLD]).len() {
+                        for turn in 0.. {
+                            let home = tempfile::tempdir().unwrap();
+                            let home = &*home.path().canonicalize().unwrap();
+                            write(home, tool, (None, &[OLD]));
+                            std::fs::write(home.join("list.toml"), format!("[[terms]]\nwords = [\"{BAD}\"]\n"))
+                                .unwrap();
+                            let path = home.join(&files_of(tool, None, &[OLD])[at].0);
+                            (0..turn).for_each(|_| before("read", &path, || ()));
+                            let (first, rest) = change.split_at(change.len() - 2);
+                            for states in [first, rest].into_iter().filter(|states| !states.is_empty()) {
+                                let (home, tool) = (home.to_owned(), tool.to_owned());
+                                before("read", &path, move || {
+                                    states.iter().for_each(|state| write(&home, &tool, *state));
+                                });
+                            }
+                            let mut settings = Settings::default();
+                            settings.search.threads = 1;
+                            settings.serve.exclude_file = "~/list.toml".into();
+                            let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+                            let options =
+                                crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+                            let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+                            let is_weak = answer.search.as_ref().is_some_and(|search| !search.weak.is_empty());
+                            let mut answer = serde_json::to_string(&answer).unwrap();
+                            let [has_old, has_new] = [OLD, NEW].map(|text| answer.contains(text));
+                            answer.truncate(300);
+                            let what = format!("{tool}, {kind}, change {which}, file {at}, reading {turn}");
+                            if is_waiting(&path) {
+                                // The control: all is as at the start. A list of titles can be read once for
+                                // all, and the text is read each time.
+                                assert!(
+                                    turn > (if at == 0 { 3 } else { 0 }) && has_old && !has_new,
+                                    "{what}: {answer}"
+                                );
+                                assert_eq!(is_weak, kind == "weak", "{what}: {answer}");
+                                break;
+                            }
+                            if has_new {
+                                wrong.lock().unwrap().push(what);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        std::thread::scope(|s| tools.iter().for_each(|(tool, source)| _ = s.spawn(|| run(tool, source))));
+        let wrong = wrong.into_inner().unwrap();
+        assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+    }
+
+    /// The same, when a list says something about two conversations, and is written while the other
+    /// one is checked. What was read of it for that one is old by then.
+    #[test]
+    fn a_list_that_changes_after_the_check_of_another_conversation_hides() {
+        use crate::index::tests::{before, is_waiting};
+        const IDS: [&str; 2] = ["11111111-aaaa-4bbb-8ccc-000000000001", "22222222-aaaa-4bbb-8ccc-000000000002"];
+        const OLD: &str = "an invoice of old";
+        const NEW: &str = "an invoice of the new plan";
+        // The list, with this folder or title for each of the two.
+        let list_of = |tool: &str, of: [&str; 2]| match tool {
+            "gemini" | "qwen" => {
+                (0..2).map(|at| (format!(".{tool}/tmp/p{at}/.project_root"), format!("/w/{}", of[at]))).collect()
+            }
+            "gemini, projects" => {
+                // One folder has one name, so these two are never the same.
+                let all: serde_json::Map<_, _> =
+                    (0..2).map(|at| (format!("/w/{at}/{}", of[at]), json!(format!("p{at}")))).collect();
+                vec![(".gemini/projects.json".to_owned(), json!({"projects": all}).to_string())]
+            }
+            "codex" => {
+                let line = |at: usize| format!("{}\n", json!({"id": IDS[at], "thread_name": of[at]}));
+                vec![(".codex/session_index.jsonl".to_owned(), line(0) + &line(1))]
+            }
+            _ => {
+                let entry = |at: usize| json!({"id": IDS[at], "ts": 1, "task": of[at]});
+                let all = json!([entry(0), entry(1)]).to_string();
+                vec![(".cline/data/state/taskHistory.json".to_owned(), all)]
+            }
+        };
+        let talk_of = |tool: &str, at: usize, said: &[&str]| {
+            let id = IDS[at];
+            let each = |of: &dyn Fn(&str) -> serde_json::Value| said.iter().map(|text| of(text)).collect::<Vec<_>>();
+            match tool.split(',').next().unwrap() {
+                "codex" => {
+                    let of = |text: &str| {
+                        let content = json!([{"type": "input_text", "text": text}]);
+                        json!({"type": "response_item",
+                            "payload": {"type": "message", "role": "user", "content": content}})
+                    };
+                    let lines = each(&of).iter().map(|line| format!("{line}\n")).collect();
+                    (format!(".codex/sessions/rollout-{id}.jsonl"), lines)
+                }
+                "cline" => {
+                    let all = each(&|text| json!({"ts": 1, "type": "say", "say": "text", "text": text}));
+                    (format!(".cline/data/tasks/{id}/ui_messages.json"), json!(all).to_string())
+                }
+                tool => {
+                    let all = each(&|text| json!({"id": text, "type": "user", "content": text}));
+                    let name = format!(".{tool}/tmp/p{at}/chats/session-2030-01-02T10-00-{}.json", &id[..8]);
+                    (name, json!({"sessionId": id, "messages": all}).to_string())
+                }
+            }
+        };
+        let put = |home: &Path, (path, text): (String, String)| {
+            let path = home.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let wrong: Mutex<Vec<String>> = Mutex::default();
+        let run = |tool: &'static str| {
+            for (word, changed) in [("invoice", 0), ("invoice", 1), ("factura", 0), ("factura", 1)] {
+                for turn in 0.. {
+                    let home = tempfile::tempdir().unwrap();
+                    let home = &*home.path().canonicalize().unwrap();
+                    list_of(tool, ["open", "open"]).into_iter().for_each(|file| put(home, file));
+                    (0..2).for_each(|at| put(home, talk_of(tool, at, &[OLD])));
+                    std::fs::write(home.join("list.toml"), "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+                    let path = home.join(talk_of(tool, 1 - changed, &[]).0);
+                    (0..turn).for_each(|_| before("read", &path, || ()));
+                    let mut of = ["open", "open"];
+                    of[changed] = "Juniper Bay";
+                    let all: Vec<_> =
+                        list_of(tool, of).into_iter().chain([talk_of(tool, changed, &[OLD, NEW])]).collect();
+                    let to = home.to_owned();
+                    before("read", &path, move || all.into_iter().for_each(|file| put(&to, file)));
+                    let mut settings = Settings::default();
+                    settings.search.threads = 1;
+                    settings.serve.exclude_file = "~/list.toml".into();
+                    let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+                    let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+                    let ask = json!({"version": 1, "search": {"queries": [word]}}).to_string();
+                    let found = crate::serve::answer(ask.as_bytes(), &settings, &options, env).search.unwrap();
+                    let answer = serde_json::to_string(&found).unwrap();
+                    let what = format!("{tool}, {word}, conversation {changed}, reading {turn}");
+                    if is_waiting(&path) {
+                        // The control: all is as at the start.
+                        let count = if word == "invoice" { found.conversations.len() } else { found.weak.len() };
+                        assert!(turn > 3 && count == 2 && !answer.contains(NEW), "{what}: {answer}");
+                        break;
+                    }
+                    if answer.contains(NEW) {
+                        wrong.lock().unwrap().push(what);
+                    }
+                }
+            }
+        };
+        let tools = ["gemini", "gemini, projects", "qwen", "codex", "cline"];
+        std::thread::scope(|s| tools.iter().for_each(|tool| _ = s.spawn(|| run(tool))));
+        let wrong = wrong.into_inner().unwrap();
+        assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
+    }
+
+    /// The looser round can be the first one that checks a conversation. The second pass can then
+    /// ask for it with the first matcher, for which nothing is kept.
+    #[test]
+    fn what_only_the_looser_round_checked_is_checked_again_for_the_first_one() {
+        let home = tempfile::tempdir().unwrap();
+        opencode_with_a_hidden_word(home.path());
+        let list = home.path().join("list.toml");
+        std::fs::write(&list, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+        let mut settings = Settings::default();
+        settings.search.threads = 1;
+        settings.serve.exclude_file = list.display().to_string();
+        let env = crate::context::Env { home: home.path().to_owned(), ..Default::default() };
+        let policy = Policy::new(&settings.serve, &env).unwrap();
+        let ctx = Ctx::new(env, None);
+        let engine = Engine { settings: &settings, policy: &policy, ctx: &ctx };
+        let request = SearchRequest { queries: vec!["lantern".into()], limit: 10, ..SearchRequest::default() };
+        let strict = Matcher::new(&request).unwrap();
+        let looser = Matcher::new(&request).unwrap().loosened(&request, &settings.loose);
+        let matchers = [&strict, &looser];
+        let mut gate = Gate::new(&engine, None).unwrap();
+        gate.survey(false, |_, _, _, _| true, || (), |_, _, _, _| ()).unwrap();
+        let (links, all) = (HashMap::new(), gate.all.clone());
+        let second = engine.filter(&request, &links, &all, false, Extra::default());
+        let family = |id: &str| gate.family(&format!("opencode:{id}")).unwrap();
+        let (open, hidden) = (family("open"), family("tool"));
+        let mut known = Known::default();
+        check_families(&[open, hidden], &gate, &second, (&matchers, 1), &mut known);
+        let kept =
+            |known: &Known, family| known.checked[&family].as_ref().map(|(from, both)| (*from, both.parts.len()));
+        assert_eq!((kept(&known, open), kept(&known, hidden)), (Some((1, 1)), None));
+        check_families(&[open, hidden], &gate, &second, (&matchers, 0), &mut known);
+        assert_eq!((kept(&known, open), kept(&known, hidden)), (Some((0, 2)), None));
+        let (_, both) = known.checked.get_mut(&open).unwrap().as_mut().unwrap();
+        for (at, matcher) in matchers.into_iter().enumerate() {
+            assert_eq!(second.ready(both, at, matcher).map(|talks| talks.len()), Some(1), "{at}");
+        }
+    }
+
+    /// What the second try finds changes the scores and how much room there is. So the answer is
+    /// the one that comes when nothing was wrong, with every round.
+    #[test]
+    fn a_second_try_gives_the_same_answer_as_a_first_one_that_worked() {
+        let (mut weak, mut full) = (0, 0);
+        for queries in
+            [&["lantern"][..], &["lantrn"], &["lantern", "wool socks"], &["orchid"], &["wool lantern orchid"]]
+        {
+            let ask = json!({"search": {"queries": queries}});
+            let answers = [false, true].map(|is_broken| {
+                let home = tempfile::tempdir().unwrap();
+                let path = opencode_with_a_hidden_word(home.path());
+                session(home.path(), ".claude/projects/p", SESSION, "a lanterns shop with one wool sock");
+                if is_broken {
+                    is_broken_between(path, FIRST_CHECK, SECOND_TRY);
+                }
+                let answer = ask_with_list(home.path(), &ask);
+                assert!(WRITE.take().is_none(), "{queries:?}: a moment did not come");
+                let search = answer.search.unwrap_or_else(|| panic!("{queries:?}: {:?}", answer.error));
+                assert!(!search.searched.incomplete, "{queries:?}");
+                let is_ours = |f: &Found| f.reference == "opencode:open";
+                full += usize::from(search.conversations.iter().any(is_ours));
+                weak += usize::from(search.weak.iter().any(is_ours));
+                serde_json::to_value(search).unwrap().to_string().replace(&home.path().display().to_string(), "")
+            });
+            assert_eq!(answers[0], answers[1], "{queries:?}");
+        }
+        assert!(full > 0 && weak > 0, "the control: {full}, {weak}");
     }
 }

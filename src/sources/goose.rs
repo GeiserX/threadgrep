@@ -347,7 +347,8 @@ fn messages(
         .and_then(|m| serde_json::from_str::<Fields>(m.get()).ok())
         .is_some_and(|m| m.get("userVisible").is_some_and(|v| v.get() == "false"));
     let mut said: Vec<String> = Vec::new();
-    let mut hidden: Vec<(Role, String)> = Vec::new();
+    let mut hidden: Vec<Message> = Vec::new();
+    let hide = |role, text: String| Message::new(key, when, role, text).hidden();
     let mut bad = false;
     for block in blocks {
         let Some((kind, fields)) = block_of(block) else {
@@ -357,27 +358,28 @@ fn messages(
         let get = |name: &str| fields.get(name).copied();
         match kind.as_str() {
             "text" => match json::string(get("text")) {
-                Some(text) if unseen || !for_user(get("annotations")) => hidden.push((Role::System, text)),
+                Some(text) if unseen || !for_user(get("annotations")) => hidden.push(hide(Role::System, text)),
                 Some(text) => said.push(text),
                 None => bad = true,
             },
             _ if !ask.hidden => {}
-            "thinking" => hidden.extend(json::string(get("thinking")).map(|t| (Role::Assistant, t))),
-            "reasoning" => hidden.extend(json::string(get("text")).map(|t| (Role::Assistant, t))),
+            "thinking" => hidden.extend(json::string(get("thinking")).map(|t| hide(Role::Assistant, t))),
+            "reasoning" => hidden.extend(json::string(get("text")).map(|t| hide(Role::Assistant, t))),
             "toolResponse" | "toolResult" => {
                 let mut texts = Vec::new();
                 if let Some(value) = json::value(Some(block)) {
                     collect(&value, &mut texts);
                 }
-                hidden.push((Role::Tool, texts.join("\n")));
+                hidden.push(Message::new(key, when, Role::Tool, texts.join("\n")).output());
             }
             "image" | "document" | "redactedThinking" => {}
             "toolRequest" | "toolUse" | "frontendToolRequest" | "toolConfirmationRequest" | "actionRequired" => {
-                hidden.push((Role::Tool, block.get().to_owned()));
+                hidden.push(hide(Role::Tool, block.get().to_owned()));
             }
             // Notices to the user, such as an error or a finished compaction.
-            _ => hidden
-                .extend(json::string(get("msg")).or_else(|| json::string(get("message"))).map(|t| (Role::System, t))),
+            _ => hidden.extend(
+                json::string(get("msg")).or_else(|| json::string(get("message"))).map(|t| hide(Role::System, t)),
+            ),
         }
     }
     let said = said.join("\n");
@@ -388,15 +390,14 @@ fn messages(
         "user" => match injected::typed(&said) {
             Some(typed) => {
                 out.push(Message::new(key, when, Role::User, typed));
-                hidden.push((Role::System, injected::added(&said)));
+                hidden.push(hide(Role::System, injected::added(&said)));
             }
-            None => hidden.push((Role::System, said)),
+            None => hidden.push(hide(Role::System, said)),
         },
-        _ => hidden.push((Role::System, said)),
+        _ => hidden.push(hide(Role::System, said)),
     }
     if ask.hidden {
-        let some = hidden.into_iter().filter(|(_, text)| !text.trim().is_empty());
-        out.extend(some.map(|(role, text)| Message::new(key, when, role, text).hidden()));
+        out.extend(hidden.into_iter().filter(|m| !m.text.trim().is_empty()));
     }
     (!bad).then_some(())
 }

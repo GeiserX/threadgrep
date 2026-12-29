@@ -295,6 +295,10 @@ impl Adapter for T3Code {
         db::listen_to_many(ID, &unit.path, &OWNERS, ids, ctx, left)
     }
 
+    fn shows_all_text(&self) -> bool {
+        true
+    }
+
     fn read_family(
         &self,
         unit: &Unit,
@@ -734,11 +738,12 @@ fn threads_on(db: &rusqlite::Connection, ask: &Ask, ctx: &Ctx) -> rusqlite::Resu
                 json_extract(t.payload_json,'$.delegatedFrom.threadId'), \
                 t.deleted_at is not null, json_extract(t.payload_json,'$.providerInstanceId'), {project} \
          from {THREADS} t where (?3 or t.deleted_at is null) and json_valid(t.payload_json) \
-           and typeof(t.thread_id) = 'text' and (?1 or not {SUBAGENT}) and {own} order by t.rowid",
+           and typeof(t.thread_id) = 'text' and (?1 or not {SUBAGENT}) and (not ?4 or {SUBAGENT}) and {own} order by t.rowid",
         folder(db)?
     );
     let mut stmt = db.prepare_cached(&query)?;
-    let mut rows = stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id, ctx.is_ruled])?;
+    let mut rows =
+        stmt.query(rusqlite::params![ask.subagents || ask.id.is_some(), ask.id, ctx.is_ruled, ask.only_subagents])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         let mut c = Conversation::new(ID, row.get::<_, String>(0)?);

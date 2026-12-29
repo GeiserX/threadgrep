@@ -201,8 +201,20 @@ fn a_host_gets_no_more_room_than_was_asked_for() {
         "unknown_folder": 1, "excluded": 4,
         "warnings": vec![serde_json::json!({"source": "x", "message": "m".repeat(9000), "count": 1}); 90],
     }}});
-    me.write("answer", format!("{answer}\n"));
     ssh(&me, &format!("cat '{}'", me.path("answer").display()));
+    // The same for weak results, where the list is shorter than the limit of the answer.
+    let mut weak = answer.clone();
+    weak["search"]["weak"] = weak["search"]["conversations"].take();
+    weak["search"]["conversations"] = serde_json::json!([]);
+    me.write("answer", format!("{weak}\n"));
+    let v = me.json(&["--limit", "7", "--set", "loose.limit=50", "cart"]);
+    let all = v["conversations"].as_array().unwrap();
+    assert!(all.len() == 7 && all[1..].iter().all(|c| c["weak"] == true && c["host"] == "desktop"), "{all:?}");
+    let far = &all[6];
+    assert!(far["score"].as_f64().unwrap() <= 100.0);
+    assert!(far["hits"].as_array().unwrap().len() == 3 && v.to_string().len() < 50_000);
+    assert_eq!(far["resume"]["env"], serde_json::json!({"CLAUDE_CONFIG_DIR": "/w/claude"}));
+    me.write("answer", format!("{answer}\n"));
     let v = me.json(&["cart"]);
     let all = v["conversations"].as_array().unwrap();
     assert_eq!(all.len(), 10);
@@ -232,10 +244,15 @@ fn every_way_through_another_computer_is_tried() {
 #[test]
 fn a_host_cannot_choose_what_a_link_opens() {
     let (me, _desktop) = fleet(DESKTOP);
-    let link_of = |link: &str| {
+    let link_in = |list: &str, link: &str| {
         let found = r#"{"version":1,"tool":"x","search":{"conversations":[{"ref":"claude:a","source":"claude","title":"cart","folder":"/w","archived":false,"subagent":false,"score":1.0,"link":"LINK","resume":null,"also":[],"hits":[],"more":0}],"searched":{"conversations":1,"messages":1,"sources":[],"incomplete":false,"outside_folder":0,"unknown_folder":0,"warnings":[]}}}"#;
-        ssh(&me, &format!("cat <<'EOF'\n{}\nEOF", found.replace("LINK", link)));
+        ssh(&me, &format!("cat <<'EOF'\n{}\nEOF", found.replace("LINK", link).replace(r#""conversations":[{"#, list)));
         me.json(&["--host", "desktop", "cart"])["conversations"][0]["link"].clone()
+    };
+    let link_of = |link: &str| {
+        let links = [r#""conversations":[{"#, r#""conversations":[],"weak":[{"#].map(|list| link_in(list, link));
+        assert_eq!(links[0], links[1], "a weak result is not trusted more: {link}");
+        links[0].clone()
     };
     for good in ["t3-thread://v2/env-1/t1", "https://example.com/a", "HTTP://example.com"] {
         assert_eq!(link_of(good), good);

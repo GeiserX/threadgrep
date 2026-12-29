@@ -242,6 +242,11 @@ fn push_hidden(out: &mut Vec<Message>, number: u64, when: Option<i64>, role: Rol
     out.extend(texts.map(|t| Message::new(number, when, role, t).hidden()));
 }
 
+fn push_output(out: &mut Vec<Message>, number: u64, when: Option<i64>, texts: Vec<String>) {
+    let texts = texts.into_iter().filter(|t| !t.trim().is_empty());
+    out.extend(texts.map(|t| Message::new(number, when, Role::Tool, t).output()));
+}
+
 fn message(body: &Body, number: u64, when: Option<i64>, ask: &Ask, out: &mut Vec<Message>) {
     let Some(role) = json::cow(body.role) else { return };
     match &*role {
@@ -277,11 +282,11 @@ fn message(body: &Body, number: u64, when: Option<i64>, ask: &Ask, out: &mut Vec
                 out.push(Message::new(number, when, Role::User, command));
             }
             if ask.hidden {
-                push_hidden(out, number, when, Role::Tool, json::string(body.output).into_iter().collect());
+                push_output(out, number, when, json::string(body.output).into_iter().collect());
             }
         }
         _ if !ask.hidden => {}
-        "toolResult" => push_hidden(out, number, when, Role::Tool, texts(body.content)),
+        "toolResult" => push_output(out, number, when, texts(body.content)),
         // `system`, `custom`, `hookMessage` (its name before version 3) and the
         // two kinds of summaries.
         _ => {

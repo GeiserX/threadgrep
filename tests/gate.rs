@@ -1174,3 +1174,62 @@ fn codex_file_with_another_id_inside_is_hidden_with_all_that_names_it() {
     assert_eq!(left(&named, "open", &["--only-under", "@open"]), all);
     assert_eq!(left(&named.to_uppercase(), "open", &["--only-under", "@open"]), all);
 }
+
+/// A rule that looks at each conversation alone warns about such a file. One that also hides what
+/// belongs to it does not, because the caller would learn of it. Only `totals` allows that.
+#[test]
+fn codex_file_with_another_id_inside_is_told_only_where_the_caller_may_know() {
+    let id = |n: u32| format!("{n:08}-aaaa-4bbb-8ccc-{n:012}");
+    let (first, named) = (id(1), id(10));
+    let warned = |inside: &str, rules: &str, totals: bool| {
+        let home = Home::new();
+        std::fs::create_dir_all(home.path("open")).unwrap();
+        // Strict mode needs the database of T3 Code.
+        drop(whole_t3(&home, "human"));
+        for (name, inside) in [(first.as_str(), first.as_str()), (&named, inside)] {
+            let meta = json!({"id": inside, "cwd": home.path("open"), "source": "cli"});
+            let meta = json!({"type": "session_meta", "payload": meta}).to_string();
+            let said = codex(name, "a lantern").lines().last().unwrap().to_owned();
+            home.write(
+                &format!(".codex/sessions/rollout-2030-01-02T10-00-00-{name}.jsonl"),
+                format!("{meta}\n{said}\n"),
+            );
+        }
+        home.write("list", "titles = [\"Juniper Bay*\"]");
+        home.write("logins", "~/.codex me\n");
+        let rules = rules.split(' ').map(|rule| match rule.strip_prefix('@') {
+            Some(file) => home.path(file).display().to_string(),
+            None => rule.to_owned(),
+        });
+        let args: Vec<String> = rules.chain(["--set".into(), format!("serve.totals={totals}")]).collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let answer = home.serve(&args, &search(&["lantern"])).0;
+        let shown = refs(&answer);
+        assert!(shown.contains(&format!("codex:{first}")), "the control: {args:?}: {answer:#}");
+        assert_eq!(shown.contains(&format!("codex:{named}")), inside == named, "{args:?}: {answer:#}");
+        let warnings = answer["search"]["searched"]["warnings"].to_string();
+        assert!(!warnings.contains(&named) && !warnings.contains(&id(11)), "{args:?}: {warnings}");
+        warnings.contains("some data could not be read to check what may be shown")
+    };
+    let mut wrong = Vec::new();
+    for (rules, is_told) in [
+        ("--only-under @open", true),
+        ("--no-archive", true),
+        ("--no-subagents", true),
+        ("--exclude-file @list", false),
+        ("--strict", false),
+        ("--only-login me --login-of @logins", false),
+        ("--hide-parents", false),
+    ] {
+        for totals in [false, true] {
+            // A file with one id in both places never brings the warning.
+            for (inside, want) in [(named.clone(), false), (id(11), is_told || totals)] {
+                let got = warned(&inside, rules, totals);
+                if got != want {
+                    wrong.push(format!("{rules}, totals {totals}, one id {}: warns {got}", inside == named));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

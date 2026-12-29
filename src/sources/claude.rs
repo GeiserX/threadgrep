@@ -461,16 +461,16 @@ fn messages(kind: &str, r: &Record, number: u64, ask: &Ask, out: &mut Vec<Messag
     let when = json::time(r.timestamp);
     let mut user = |text: &str, injected: bool| {
         if injected {
-            if ask.hidden {
+            if ask.everything() {
                 out.push(Message::new(number, when, Role::System, text).hidden());
             }
         } else if let Some(typed) = injected::typed(text) {
             out.push(Message::new(number, when, Role::User, typed));
-            let added = if ask.hidden { injected::added(text) } else { String::new() };
+            let added = if ask.everything() { injected::added(text) } else { String::new() };
             out.extend(
                 Some(added).filter(|t| !t.is_empty()).map(|t| Message::new(number, when, Role::System, t).hidden()),
             );
-        } else if ask.hidden && !text.trim().is_empty() {
+        } else if ask.everything() && !text.trim().is_empty() {
             out.push(Message::new(number, when, Role::System, text).hidden());
         }
     };
@@ -501,12 +501,12 @@ fn messages(kind: &str, r: &Record, number: u64, ask: &Ask, out: &mut Vec<Messag
             for text in said_to_tool(r, &body.content) {
                 out.push(Message::new(number, when, Role::User, text));
             }
-            if ask.hidden
+            if ask.everything()
                 && let Content::Blocks(blocks) = &body.content
             {
                 for block in blocks.iter().filter(|b| json::cow(b.kind).as_deref() == Some("tool_result")) {
                     let text = texts(block.content).join("\n");
-                    out.push(Message::new(number, when, Role::Tool, text).hidden());
+                    out.push(Message::new(number, when, Role::Tool, text).output());
                 }
             }
         }
@@ -520,7 +520,9 @@ fn messages(kind: &str, r: &Record, number: u64, ask: &Ask, out: &mut Vec<Messag
                 && let Content::Blocks(blocks) = &body.content
             {
                 for block in blocks {
-                    if let Some(text) = json::string(block.thinking).filter(|t| !t.trim().is_empty()) {
+                    if let Some(text) =
+                        json::string(block.thinking).filter(|t| ask.everything() && !t.trim().is_empty())
+                    {
                         out.push(Message::new(number, when, Role::Assistant, text).hidden());
                     } else if let Some(input) = block.input {
                         out.push(Message::new(number, when, Role::Tool, input.get()).hidden());

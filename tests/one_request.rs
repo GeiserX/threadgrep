@@ -114,7 +114,8 @@ fn a_run_that_nobody_asked_for_is_not_read_to_its_end() {
     home.claude("ok", "/work", &["a lantern"]);
     codex(&home, AGENT, "exec", "/work", "not a record");
     let warnings = |args: &[&str]| home.json(args)["hosts"][0]["coverage"]["warnings"].as_array().unwrap().len();
-    assert_eq!(warnings(&["lantern"]), 0);
+    assert_eq!(warnings(&["--set", "loose.subagents=false", "lantern"]), 0);
+    assert_eq!(warnings(&["--set", "loose.below=0", "lantern"]), 0);
     assert_eq!(warnings(&["--subagents", "lantern"]), 1, "the control");
 }
 

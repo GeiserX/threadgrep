@@ -313,7 +313,6 @@ pub fn answer(bytes: &[u8], settings: &Settings, options: &Options, env: Env) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn watchdog_phase1_is_30s_and_replace_extends_deadline() {
@@ -381,30 +380,45 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "a second answer was written");
     }
 
+    /// The writer lets the time end itself and waits for that, so a busy computer changes nothing.
     #[test]
     fn watchdog_stays_armed_while_writing_and_flushing_response() {
-        struct SlowWriter(Duration);
-        impl Write for SlowWriter {
+        struct Blocked<'a> {
+            watchdog: &'a Watchdog,
+            fired: mpsc::Receiver<bool>,
+            in_flush: bool,
+            is_ended: bool,
+        }
+        impl Blocked<'_> {
+            fn wait(&mut self) {
+                let is_armed = self.watchdog.replace(Instant::now());
+                self.is_ended = is_armed && self.fired.recv_timeout(Duration::from_secs(20)).is_ok();
+            }
+        }
+        impl Write for Blocked<'_> {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                std::thread::sleep(self.0);
+                if !self.in_flush {
+                    self.wait();
+                }
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
+                if self.in_flush {
+                    self.wait();
+                }
                 Ok(())
             }
         }
 
-        let fired = Arc::new(AtomicBool::new(false));
-        let fired_bg = Arc::clone(&fired);
-        let started = Instant::now();
-        let w = Watchdog::start_with(started, Duration::from_secs(30), move |_| {
-            fired_bg.store(true, Ordering::SeqCst);
-        });
-        assert!(w.replace(started + Duration::from_millis(40)));
-        let mut slow = SlowWriter(Duration::from_millis(120));
-        let response = Response::failure(Code::Broken, "the config could not be read in time");
-        let code = w.finish_to(&response, &mut slow);
-        assert_eq!(code, 2);
-        assert!(fired.load(Ordering::SeqCst), "watchdog was disarmed before writing and flushing finished");
+        for in_flush in [false, true] {
+            let (tx, fired) = mpsc::channel();
+            let watchdog = Watchdog::start_with(Instant::now(), Duration::from_secs(600), move |phase1| {
+                let _ = tx.send(phase1);
+            });
+            let mut blocked = Blocked { watchdog: &watchdog, fired, in_flush, is_ended: false };
+            let response = Response::failure(Code::Broken, "the config could not be read in time");
+            assert_eq!(watchdog.finish_to(&response, &mut blocked), 2);
+            assert!(blocked.is_ended, "disarmed before the end of writing and flushing, in flush: {in_flush}");
+        }
     }
 }

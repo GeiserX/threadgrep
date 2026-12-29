@@ -93,7 +93,9 @@ fn the_last_set_of_a_setting_wins() {
     let limit = |args: &[&str]| {
         let shown = home.run(args);
         assert_eq!(shown.code, 0, "{args:?}: {shown:?}");
-        shown.out.lines().find(|l| l.starts_with("limit = ")).unwrap().to_owned()
+        // Another section has a limit too.
+        let mut search = shown.out.lines().skip_while(|l| !l.starts_with("[search]"));
+        search.find(|l| l.starts_with("limit = ")).unwrap().to_owned()
     };
     let (three, four) = ("search.limit=3", "search.limit=4");
     for args in [

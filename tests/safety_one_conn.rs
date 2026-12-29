@@ -177,7 +177,7 @@ fn search(subagents: bool) -> Vec<u8> {
 }
 
 fn refs(answer: &Response) -> BTreeSet<String> {
-    answer.search.iter().flat_map(|s| &s.conversations).map(|c| c.reference.clone()).collect()
+    answer.search.iter().flat_map(|s| s.conversations.iter().chain(&s.weak)).map(|c| c.reference.clone()).collect()
 }
 
 fn t3(home: &Home, notes: usize, threads: usize, indexed: bool) -> (PathBuf, Connection) {
@@ -1027,9 +1027,13 @@ fn linked_t3_title_never_leaks_under_external_writer() {
                         .stderr(Stdio::null()),
                 );
 
-                let title_query = json!({"version": 1, "search": {"queries": ["secret_title_9921"], "limit": 10}})
-                    .to_string()
-                    .into_bytes();
+                let title_query = |word: &str| {
+                    json!({"version": 1, "search": {"queries": [word], "limit": 10}}).to_string().into_bytes()
+                };
+                // Both titles have the word "title", which the looser search takes as a hit of its
+                // own. So it gets a word that only the hidden title has.
+                let mut strict = settings.clone();
+                strict.loose.below = 0;
                 let show_req = json!({"version": 1, "show": {"ref": show_ref}}).to_string().into_bytes();
                 for _ in writer.rounds(25) {
                     let ans = home.ask(&settings);
@@ -1038,16 +1042,18 @@ fn linked_t3_title_never_leaks_under_external_writer() {
                         !txt.contains("secret_title_9921") && !txt.contains(SECRET_WORD),
                         "search leaked old T3 title for {inner_src}/{mode}/{journal}: {txt}"
                     );
-                    let title_ans = serve::answer(
-                        &title_query,
-                        &settings,
-                        &Options { allow_caller_roots: false, allow_caller_rules: false },
-                        home.env(),
-                    );
-                    assert!(
-                        refs(&title_ans).is_empty(),
-                        "title-only search matched old hidden T3 title for {inner_src}/{mode}/{journal}: {title_ans:?}"
-                    );
+                    for (word, settings) in [("secret_title_9921", &strict), ("9921", &settings)] {
+                        let title_ans = serve::answer(
+                            &title_query(word),
+                            settings,
+                            &Options { allow_caller_roots: false, allow_caller_rules: false },
+                            home.env(),
+                        );
+                        assert!(
+                            refs(&title_ans).is_empty(),
+                            "title-only search matched old hidden T3 title for {inner_src}/{mode}/{journal}: {title_ans:?}"
+                        );
+                    }
                     let show_ans = serve::answer(
                         &show_req,
                         &settings,

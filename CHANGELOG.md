@@ -4,23 +4,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Changed
-
-- With an exclusion list, `serve` checks one long transcript with several threads. Until now, one thread did all of it while the others waited. If such a transcript has a text with too many levels of escapes, it is read a second time. The conversation is hidden if one of its files changes until then, or changed less than 2 seconds before.
-- `threadgrep recent` and `threadgrep resume` are now subcommands; to search for the literal word `recent` or `resume`, use `threadgrep search recent` or `threadgrep search resume`.
-- `--color` before and after the command is an error now, as it is for `--config`. Until now, the first one was ignored. The same goes for the new `--profile` and `--format`.
-- When a search finds no match (and no host withholds totals under `serve`), text output now explains which active filters excluded results and suggests helpful flags such as `--include-hidden` and `--subagents`.
-
 ### Added
 
+- A second, looser search when the first one finds little. It accepts other words for the same thing in English and Spanish, other forms of a word, more misspellings, parts of long words and of names such as `refreshLeader`, the name of the project folder, file names and commands in tool calls, and what subagents said. It adds up to 5 results after the normal ones and marks them: `(weak match)` in the text, `"weak": true` in JSON. An exact name, such as a file or an error code, stands first among them. It does not change the normal results. [`[loose]`](docs/configuration.md#the-second-looser-search) has the settings, `loose.min_score` leaves out the weakest, and `loose.below = 0` switches it off.
+- `threadgrep serve` returns weak results in a list of their own, `search.weak`. An older version ignores it and shows what it showed before. The rules of `serve` hold in both searches, which share one reading and one check of each conversation.
+- `coverage.weak` in JSON says what only the second search could not finish or read. The normal results are whole then.
+- `parent_mark` in JSON tells two subagents apart that have the same name, the same first words and the same time.
+- A hit from a subagent of the conversation has `"subagent": true` in JSON.
 - Named profiles (`fast`, `balanced`, `thorough`, plus custom `[profiles.<name>]` with `extends`, `--profile` and `THREADGREP_PROFILE`). `threadgrep serve` never uses profiles, and any `[serve]` key inside a profile is refused.
 - `threadgrep config init`, `threadgrep config list [FILTER]`, `threadgrep config completions <bash|zsh|fish>`, and nearest-name suggestions for mistyped settings.
 - `search.since` and `search.until` in config (accepting ISO dates and plain relative dates such as `yesterday`, `today`, `7d`, `3 days ago`), `[searches.<name>]` saved searches (`--saved`), `output.sort` (`--sort score|date|oldest`), `output.group` (`--group`), `output.format = "compact"`, `output.template`, and `output.columns`.
 - `threadgrep recent` to browse recent conversations without a query, `threadgrep resume REF [--print]`, bare/prefix id resolution in `show` and `resume`, excerpt match highlighting following `--color`, no-match filter diagnostics, mistyped-command hints, and a read-only Claude Code `cleanupPeriodDays` hint in `threadgrep sources`.
 - [A search index](docs/search-index.md), off by default. It makes repeated searches of large histories faster and holds no text. `index.folder` switches it on for your own searches and `serve.index` for `serve`. `threadgrep index` builds it, shows its state or deletes it.
 
+### Changed
+
+- Results with the same shown score now come in a fixed order: the newest first. Before, a difference in the third decimal decided, which looked like no order at all.
+- A text in the results always contains a searched word. A conversation that only its title matched has an empty text, and `more` counts only messages that have a word themselves.
+- With several wordings, one of a common word counts less, because it is found whole in many conversations and hid better results. A single rare word or name still counts in full. Nothing changes with one wording or with [wordings of about the same content](docs/configuration.md#several-wordings).
+- The same wording given several times is searched once. Many repetitions ended with an error before.
+- With an exclusion list, `serve` checks one long transcript with several threads. Until now, one thread did all of it while the others waited. If such a transcript has a text with too many levels of escapes, it is read a second time. The conversation is hidden if one of its files changes until then, or changed less than 2 seconds before.
+- `threadgrep recent` and `threadgrep resume` are now subcommands; to search for the literal word `recent` or `resume`, use `threadgrep search recent` or `threadgrep search resume`.
+- `--color` before and after the command is an error now, as it is for `--config`. Until now, the first one was ignored. The same goes for the new `--profile` and `--format`.
+- When a search finds no match (and no host withholds totals under `serve`), text output now explains which active filters excluded results and suggests helpful flags such as `--include-hidden` and `--subagents`.
+
 ### Fixed
 
+- A reference to a subagent could open another subagent with the same name, the same first words and the same time.
+- Kimi Code: a message was left out when an earlier one of the other speaker, or a hidden text, was the same. It is now a hit of its own, so such a conversation can have more messages and another score.
 - Results that are equal in score, time and id are always in the same order. Until now, it could change from one search to the next.
 - `serve` ends with an error when reading its config takes longer than 30 seconds. Until now, it could wait forever.
 - When a thread is in two databases of T3 Code, its title, its folder and its mark as a subagent no longer depend on which database is larger. `show` takes them from the same database as a search.
@@ -35,6 +46,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `threadgrep sources` did not name a folder in the place of a database, or links of T3 Code that cannot be read, although the warning of `serve` says that it does.
 - A conversation that is hidden only because of a row in the T3 Code database could be returned when that row was damaged. This was so with `--no-archive`, `--no-subagents` and `--no-hidden`, and for the parent of a subagent with an exclusion list or `--hide-parents`. Now `serve` hides every conversation that the row can be about, and warns. `threadgrep sources` names the row.
 - 0.2.0 could show a conversation that is hidden only because of its thread in T3 Code, without a warning, when the database has threads but no table of links that threadgrep knows. This was so with `--no-archive`, `--no-subagents`, `--no-hidden` and an exclusion list. No version of T3 Code stores its data like that until now, but a later one can. Now `serve` leaves out the threads of T3 Code and all sessions of Claude Code, Codex, Gemini CLI and OpenCode. The answer says why, and that updating threadgrep helps.
+- With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, `serve` could return a new message although something that hides the conversation was written just before it, during the same request.
 - With restrictions, sessions of OpenCode were left out when a broken database of another tool was in the same folder.
 - With restrictions, a thread of Zed could be left out of one answer while another program changed the link to the sidebar database.
 - `serve` now leaves out a Codex file with another id inside than in its name when `--only-under`, `--no-archive`, `--no-subagents`, `--only-login`, `--hide-parents`, `--strict` or an exclusion list is on.

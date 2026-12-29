@@ -1,0 +1,51 @@
+# Words that look like one family and are not, in English and Spanish and without accents.
+# "correo" is mail and "correr" is to run. The words on one side of the colon have nothing to
+# do with those on the other side. Simple forms, such as a plural, count by themselves.
+star : start
+pain : paint
+fall : fallo fallar
+correo : correr
+colega : colegio
+contraer : contrato contratar contratacion contract
+carpet : carpeta
+cargo : carga cargar cargador
+audio : audit auditar auditoria auditor
+station : state stats statistics
+estacion : estado estadistica estacionamiento
+estado : estadistica
+plan planning planificar planificacion : plant planta
+robo robar : robot
+sueldo : suelo
+thread : threat
+hear : heart
+list lista : listen
+play player : playa
+cart : carta
+policy : police policia
+auth : author
+import importar importe : important importante importancia
+comida : comision
+medicion : medico medicina medicine medicamento medication
+happy : happen
+button : butter
+guess : guest
+form : former
+customer : customize customise
+vaca : vacation vacaciones
+stain : stairs
+salt : salto saltar
+clave : clavo
+queso : question
+ordenar : ordenador
+borrar : borrador
+hombre : hombro
+large : largo
+record recording : recordar
+proposito : propose proposal propuesta proponer
+firm : firma
+negro : negrita
+cama : camara camera
+bebe : beber bebida
+interruptor : interrupcion interruption interrupt
+desplegar : desplegable
+product producto : produce producir production produccion

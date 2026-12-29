@@ -978,32 +978,45 @@ fn forged(good: &[u8]) -> Vec<u8> {
 }
 
 /// What the index says decides nothing about what may be shown, and the text of an answer
-/// never comes from the reading that used it.
+/// never comes from the reading that used it. The same goes for the entries with the calls of
+/// tools, which a search of the user makes.
 #[test]
 fn an_index_made_by_hand_shows_nothing_hidden() {
-    let home = Home::new();
-    home.config(QUIET);
-    let late = |folder: &str, said: &str| {
-        claude("/work/shop", &["the lantern report"]) + &claude(folder, &["it is late", said])
-    };
-    let file = |id: &str| format!(".claude/projects/p/{id}.jsonl");
-    home.write(&file("open"), late("/work/shop", "a report on the second lantern"));
-    home.write(&file("closed"), late("/work/vault", "nothing"));
-    home.write(&file("told"), late("/work/shop", "ask Juniper Bay"));
-    home.write("list.toml", LISTS[1]);
+    let homes = [false, true].map(|has_calls| {
+        let home = Home::new();
+        home.config(QUIET);
+        let late = |folder: &str, said: &str| {
+            claude("/work/shop", &["the lantern report"]) + &claude(folder, &["it is late", said])
+        };
+        let file = |id: &str| format!(".claude/projects/p/{id}.jsonl");
+        home.write(&file("open"), late("/work/shop", "a report on the second lantern"));
+        home.write(&file("closed"), late("/work/vault", "nothing"));
+        home.write(&file("told"), late("/work/shop", "ask Juniper Bay"));
+        home.write("list.toml", LISTS[1]);
+        (home, has_calls)
+    });
     std::thread::sleep(SETTLE);
-    let set = format!("serve.index={}", home.path("index").display());
-    let want = guarded(&home, &set);
-    check_guarded(&want, "a good index");
-    let index = home.path(FILE);
-    let bad = forged(&fs::read(&index).unwrap());
-    fs::write(&index, &bad).unwrap();
-    let own = home.run(&["--json", "--set", &set.replace("serve.index", "index.folder"), "second lantern"]);
-    assert!(!own.out.contains("a report on the second"), "the control: this index is believed: {own:?}");
-    let run = guarded(&home, &set);
-    check_guarded(&run, "made by hand");
-    assert_eq!(run.out, want.out);
-    assert_eq!(fs::read(&index).unwrap(), bad, "the control: it was used and not replaced");
+    for (home, has_calls) in &homes {
+        let set = format!("serve.index={}", home.path("index").display());
+        // Without the second search, a search of the user needs no calls.
+        let below = if *has_calls { "loose.below=3" } else { "loose.below=0" };
+        let folder = set.replace("serve.index", "index.folder");
+        let own = || home.run(&["--json", "--set", &folder, "--set", below, "second lantern"]);
+        if *has_calls {
+            assert!(own().out.contains("a report on the second"), "the control: {:?}", own());
+        }
+        let want = guarded(home, &set);
+        check_guarded(&want, "a good index");
+        let index = home.path(FILE);
+        let bad = forged(&fs::read(&index).unwrap());
+        fs::write(&index, &bad).unwrap();
+        let own = own();
+        assert!(!own.out.contains("a report on the second"), "the control: this index is believed: {own:?}");
+        let run = guarded(home, &set);
+        check_guarded(&run, "made by hand");
+        assert_eq!(run.out, want.out, "calls: {has_calls}");
+        assert_eq!(fs::read(&index).unwrap(), bad, "the control: it was used and not replaced");
+    }
 }
 
 #[test]

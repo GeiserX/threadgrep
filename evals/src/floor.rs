@@ -93,7 +93,7 @@ mod tests {
     use crate::measure::{NoAnswer, Score};
 
     fn outcome(top: f64, queries: usize, false_hits: f64, mixed_false_hits: f64) -> Outcome {
-        let score = Score { queries, top1: top, top3: top, top10: top, mrr: top, empty: 0.0 };
+        let score = Score { queries, top1: top, top3: top, top10: top, mrr: top, empty: 0.0, weak: 0.0 };
         Outcome {
             size: 1,
             seed: 1,
@@ -103,8 +103,8 @@ mod tests {
             sampled: false,
             classes: CLASSES.iter().map(|c| (*c, score)).collect(),
             overall: score,
-            none: NoAnswer { queries, false_hits, above_median: 0.0 },
-            none_mixed: NoAnswer { queries, false_hits: mixed_false_hits, above_median: 0.0 },
+            none: NoAnswer { queries, false_hits, weak_only: 0.0, above_median: 0.0 },
+            none_mixed: NoAnswer { queries, false_hits: mixed_false_hits, weak_only: 0.0, above_median: 0.0 },
             seconds: 0.0,
             misses: vec![],
         }

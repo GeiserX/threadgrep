@@ -118,17 +118,20 @@ pub fn fnv(parts: &[&[u8]]) -> u64 {
     parts.iter().fold(0xcbf2_9ce4_8422_2325, |hash, part| step(part.iter().fold(hash, step), &0xff))
 }
 
-/// Names a transcript. The path itself is not stored.
-pub fn key(source: &str, path: &Path) -> u64 {
-    fnv(&[source.as_bytes(), path.as_os_str().as_encoded_bytes()])
+/// Names a transcript, for an entry with the lines of what was said, and for one that has the
+/// lines of the calls of tools too. The path itself is not stored.
+pub fn keys(source: &str, path: &Path) -> [u64; 2] {
+    let of = |more: &[&[u8]]| fnv(&[&[source.as_bytes(), path.as_os_str().as_encoded_bytes()], more].concat());
+    [of(&[]), of(&[b"calls"])]
 }
 
 /// Whether the index may stand in for a part of this reading. A reading that decides what
-/// may be shown never uses it, and neither does one that wants more than visible text.
+/// may be shown never uses it, and neither does one that wants more than visible text and the
+/// calls of tools.
 pub fn serves(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx) -> bool {
     adapter.is_one_file()
         && unit.pack.is_none()
-        && !(ask.hidden || ask.whole || ask.only_id)
+        && !(ask.everything() || ask.whole || ask.only_id)
         && !ctx.checks()
         && !ctx.listens()
 }
@@ -168,10 +171,11 @@ impl Index {
 
     /// Reads one unit, and only the lines that are needed when they are known.
     pub fn read(&self, adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
-        let key = key(adapter.id(), &unit.path);
-        lock(&self.seen).insert(key);
+        let [said, calls] = keys(adapter.id(), &unit.path);
+        lock(&self.seen).extend([said, calls]);
+        let key = if ask.hidden { calls } else { said };
         // Until something better is known about it, a file that changed is unknown.
-        let forget = || self.remember(key, None);
+        let forget = || [said, calls].into_iter().for_each(|key| self.remember(key, None));
         let Some(state) = State::of(&unit.path) else {
             forget();
             return adapter.read(unit, ask, ctx, sink);
@@ -183,7 +187,8 @@ impl Index {
             adapter.read(unit, ask, part, &mut |c| found.push(c));
             found
         };
-        let entry = self.old.get(key).filter(|e| e.state == state);
+        // An entry with more lines than this reading needs gives the same.
+        let entry = [key, calls].into_iter().find_map(|key| self.old.get(key).filter(|e| e.state == state));
         let is_short = |e: &Entry| e.longest <= ctx.max_line as u64;
         // With another limit, it can be used again.
         let stays = entry.as_ref().is_some_and(|e| !is_short(e));
@@ -273,6 +278,8 @@ fn place(folder: &str, settings: &Settings, ctx: &Ctx) -> Result<PathBuf, String
 pub mod tests {
     use super::*;
     use crate::context::Env;
+    use crate::engine::Engine;
+    use crate::protocol::SearchRequest;
     use crate::serve::{Options, answer};
     use crate::sources::testing::unit_at;
     use proptest::prelude::*;
@@ -397,25 +404,75 @@ pub mod tests {
         std::fs::write(dir.join(format!("{id}.jsonl")), lines.join("\n") + "\n").unwrap();
     }
 
+    /// Runs the test with this name again in a process of its own, because other tests read too.
+    /// Says whether this is that process.
+    fn is_alone(name: &str) -> bool {
+        const ALONE: &str = "THREADGREP_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("index::tests::{name}"), "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout);
+        let is_good = run.status.success() && said.contains("1 passed");
+        assert!(is_good, "{said}{}", String::from_utf8_lossy(&run.stderr));
+        false
+    }
+
+    /// Your own search reads the calls of tools together with the rest, for a second search.
+    #[test]
+    fn a_search_that_can_need_tool_calls_uses_it_too() {
+        if !is_alone("a_search_that_can_need_tool_calls_uses_it_too") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        talk(home, "said", "/w/open", "a lantern in the cart");
+        let call = json!({"type": "assistant", "cwd": "/w/open", "message": {"role": "assistant", "content":
+            [{"type": "tool_use", "name": "Bash", "input": {"command": "cat zeppelin.toml"}}]}});
+        let path = home.join(".claude/projects/p/said.jsonl");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{text}{call}\n")).unwrap();
+        std::thread::sleep(Duration::from_millis(2300));
+
+        let folder = home.join("index").display().to_string();
+        let ask = |word: &str, below: usize| {
+            let mut settings = Settings::default();
+            settings.loose.below = below;
+            let mut ctx = Ctx::new(Env { home: home.to_owned(), ..Env::default() }, None);
+            ctx.index = Index::start(&folder, &settings, &ctx);
+            let engine = Engine { settings: &settings, policy: &policy::Policy::default(), ctx: &ctx };
+            let queries = vec![word.to_owned()];
+            READ.store(0, Ordering::Relaxed);
+            let found = engine.search(&SearchRequest { queries, is_own: true, ..SearchRequest::default() }).unwrap();
+            engine.keep_index();
+            (found.conversations.len(), found.weak.len(), READ.load(Ordering::Relaxed))
+        };
+        let count = || {
+            let ctx = Ctx::new(Env { home: home.to_owned(), ..Env::default() }, None);
+            Index::status(&folder, &Settings::default(), &ctx).unwrap().holds.unwrap().0
+        };
+        let is_full = |got: (usize, usize, usize), want: (usize, usize)| {
+            assert_eq!((got.0, got.1), want);
+            got.2 > 1_000_000
+        };
+        // Without the second search, nobody needs the calls.
+        assert!(is_full(ask("lantern", 0), (1, 0)) && !is_full(ask("lantern", 0), (1, 0)));
+        assert!(is_full(ask("zeppelin", 3), (0, 1)), "the control: the calls are not in it yet");
+        assert!(!is_full(ask("zeppelin", 3), (0, 1)) && !is_full(ask("lantern", 3), (1, 0)));
+        // The same entry is good for both.
+        assert!(!is_full(ask("lantern", 0), (1, 0)));
+        assert_eq!(count(), 1);
+    }
+
     /// Without the text of tools, little is left to read. So a caller could see from the
     /// work whether a word is in a conversation that is hidden.
     #[test]
     fn a_word_that_only_hidden_conversations_have_costs_no_reading() {
-        // Other tests in the same process read too.
-        const ALONE: &str = "THREADGREP_TEST_ALONE";
-        if std::env::var_os(ALONE).is_none() {
-            let name = "index::tests::a_word_that_only_hidden_conversations_have_costs_no_reading";
-            let run = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name, "--nocapture"])
-                .env(ALONE, "1")
-                .output()
-                .unwrap();
-            let said = String::from_utf8_lossy(&run.stdout);
-            assert!(
-                run.status.success() && said.contains("1 passed"),
-                "{said}{}",
-                String::from_utf8_lossy(&run.stderr)
-            );
+        if !is_alone("a_word_that_only_hidden_conversations_have_costs_no_reading") {
             return;
         }
         let home = tempfile::tempdir().unwrap();
@@ -474,7 +531,7 @@ pub mod tests {
         };
         let first = open();
         read(&first);
-        first.save(&HashSet::from([key("claude", &path)]), None).unwrap();
+        first.save(&HashSet::from(keys("claude", &path)), None).unwrap();
         let index = open();
         READ.store(0, Ordering::Relaxed);
         assert_eq!(read(&index), ["a lantern", "a cart"]);
@@ -512,7 +569,7 @@ pub mod tests {
             index.read(adapter, &unit, &Ask::default(), &ctx, &mut |c| {
                 said.extend(c.messages.into_iter().map(|m| m.text))
             });
-            index.save(&HashSet::from([key("claude", &path)]), None).unwrap();
+            index.save(&HashSet::from(keys("claude", &path)), None).unwrap();
             (said, index.old.len())
         };
         before("state", &path, swap(&one, &two));
@@ -579,9 +636,9 @@ pub mod tests {
             refuse();
             index.read(adapter, &unit, &Ask::default(), &own, &mut |c| found.push(c));
             inject_emfile(0);
-            index.save(&HashSet::from([key("codex", &path)]), None).unwrap();
+            index.save(&HashSet::from(keys("codex", &path)), None).unwrap();
             let index = Index::open(&folder.display().to_string(), &settings, &ctx).unwrap();
-            (found, own.is_clean(), index.old.get(key("codex", &path)))
+            (found, own.is_clean(), index.old.get(keys("codex", &path)[0]))
         };
         let nothing = || {};
         let (want, is_clean, known) = read(&nothing);
@@ -759,6 +816,16 @@ pub mod tests {
             codex("event_msg", json!({"type": "agent_message", "message": wool})),
             codex("event_msg", json!({"type": "thread_name_updated", "thread_name": "one title"})),
             codex("response_item", json!({"type": "function_call_output", "output": wool})),
+            claude("assistant", "")
+                .as_object()
+                .map(|line| {
+                    let content = json!([{"type": "tool_use", "name": "Bash", "input": {"command": "cat a.toml"}}]);
+                    let mut line = line.clone();
+                    line["message"]["content"] = content;
+                    line.into()
+                })
+                .unwrap(),
+            codex("response_item", json!({"type": "function_call", "name": "shell", "arguments": "cat a.toml"})),
         ];
         let mut all: Vec<Vec<u8>> = json.iter().map(|v| v.to_string().into_bytes()).collect();
         let good = all[0].clone();
@@ -844,14 +911,15 @@ pub mod tests {
             Ask::default(),
             Ask { since: Some(1), ..Ask::default() },
             Ask { old_titles: true, ..Ask::default() },
+            Ask { hidden: true, calls_only: true, subagents: true, ..Ask::default() },
         ];
         let mut known = 0;
-        for (learn, with) in [(crate::lines::MAX_LINE, &asks[0]), (1000, &asks[1])] {
+        for (learn, with) in [(crate::lines::MAX_LINE, &asks[0]), (1000, &asks[1]), (1000, &asks[4])] {
             let first = open();
             for (source, unit, ..) in &files {
                 read(source, unit, with, learn, Some(&first));
             }
-            let present = files.iter().map(|(source, unit, ..)| key(source, &unit.path)).collect();
+            let present = files.iter().flat_map(|(source, unit, ..)| keys(source, &unit.path)).collect();
             first.save(&present, None).unwrap();
             let index = open();
             known += index.old.len();
