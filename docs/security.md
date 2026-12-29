@@ -61,7 +61,7 @@ The serving side sets these, with flags or in the `[serve]` section of its own c
 | `--allow-caller-rules` | | Let a request bring [rules of its own](#rules-that-come-with-a-request) |
 | | `cache = "FOLDER"` | Remember [where transcripts belong](#a-faster-answer). Off by default |
 | | `index = "FOLDER"` | Remember [which lines a search needs](search-index.md). Off by default |
-| `--max-seconds N` | `max_seconds` | End every request at about this time. The default is 50 |
+| `--max-seconds N` | `max_seconds` | End the search or `show` at about this time. Waiting for the request and for the caller to read the answer has its own limits. The default is 50 |
 | | `totals = true` | Tell the caller [how much was searched and left out](#what-the-caller-learns). Off by default |
 | | `max_results` | Most conversations in one answer. The default is 100 |
 | | `request_kb` | Largest request. The default is 64 KB |
@@ -246,6 +246,8 @@ The same conversation can be stored twice, for example in two project folders or
 
 - This also holds for a copy that the search leaves out because of the request, `--only-source` or `--no-archive`. That a copy is archived does not hide the others.
 - Each copy is judged as if it was the only one. A file without any readable message hides the conversation whose copy it is, for example when it is empty, cut off or a link that leads nowhere. This also holds for a session file that OpenCode left in `storage/` without its messages. Delete that file or bring its messages back to see the conversation again. A copy with one damaged line hides it only when that copy alone would be hidden, for example because the line had its folder.
+- With `--only-under` or `--no-subagents`, upper and lower case and the way an accent is written make no difference in the name of a copy, because some disks change them. So two different conversations of one tool can count as copies of each other. For a custom source, this is so for `Notes.jsonl` and `notes.jsonl` directly below two different roots, and for two files with the same path below them. When one of the two does not pass, the other one is hidden too, without a warning. To see it, give the files different names.
+- This is so only for these two options. For an exclusion list, `--only-login`, `--strict` and `--hide-parents`, a name with another case still belongs to another conversation. When only a renamed copy breaks one of these rules, the original stays visible.
 - The older copies in the next section count too, for example the file that OpenCode or Goose leaves beside its new database.
 - threadgrep knows whose copy an unreadable file is only from its path. When the id is only inside the file, such a copy hides nothing. This is so for `logs.json` of Gemini CLI and Qwen Code, and for Aider. It is also so for a file of Pi with a name of your own and for a custom source with `fields.id`.
 - When the whole folder of a project cannot be read, nobody knows which conversations are in it. Without an exclusion list, it hides nothing. The same goes for a project folder of Claude Code with a list. For the other tools, a list then hides more: see [When something cannot be read](#when-something-cannot-be-read). A folder of Cline or Kimi CLI that belongs to one conversation hides that one and its subagents.
