@@ -217,7 +217,7 @@ fn a_date_does_not_change_the_number_of_refused_conversations() {
     home.claude("ok", &folder, &["a lantern"]);
     let count = |since: i64| {
         let ask = json!({"version": 1, "search": {"queries": ["lantern"], "since": since}}).to_string();
-        let args = ["--set", "sources.t3code.enabled=false", "--only-under", &folder];
+        let args = ["--set", "sources.t3code.enabled=false", "--set", "serve.totals=true", "--only-under", &folder];
         home.serve(&args, ask.as_bytes()).0["search"]["searched"].clone()
     };
     let early = count(1861920000000);

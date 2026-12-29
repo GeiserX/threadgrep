@@ -14,6 +14,7 @@ use std::io::Read as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use unicode_normalization::UnicodeNormalization;
 
 mod aider;
 mod claude;
@@ -153,6 +154,80 @@ pub fn all_not_typed<'a>(links: impl IntoIterator<Item = &'a Link>) -> Arc<HashS
     Arc::new(links.into_iter().flat_map(|l| l.not_typed.iter().copied()).collect())
 }
 
+/// What the path of a file tells of the only conversation in it, whatever is in the file.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Named {
+    /// Its id.
+    Whole(String),
+    /// Its id, with `_` for what does not fit into a file name.
+    Safe(String),
+    /// How this form of the id begins.
+    Start(String),
+    /// The name of a file that ends with the first characters of this form of the id. They can
+    /// have a `-` in them, and other parts of the name have some too.
+    Short(String),
+}
+
+/// How many characters of the id are at the end of such a name.
+const SHORT: usize = 8;
+
+impl Named {
+    /// Some systems change the case or the accents of a name, so these make no difference.
+    fn is(&self, id: &str) -> bool {
+        let id = alike(id);
+        let part = file_part(&id);
+        match self {
+            Named::Whole(own) => alike(own) == id,
+            Named::Safe(own) => [&id, &part].contains(&&alike(own)),
+            Named::Start(start) => part.starts_with(&alike(start)),
+            Named::Short(own) => {
+                let own = alike(own);
+                let short: String = part.chars().take(SHORT).collect();
+                let is_end = |name: &str| name.strip_suffix(&short).is_some_and(|rest| rest.ends_with('-'));
+                // What follows the time is the rest of a name that is longer or shorter than usual.
+                // Without a time, it is what follows the last `-`.
+                let mut rests = after_time(&own);
+                if rests.is_empty() {
+                    rests.extend(own.rsplit_once('-').map(|(_, rest)| rest));
+                }
+                let is_start = rests.iter().any(|rest| !rest.is_empty() && part.starts_with(&file_part(rest)));
+                own == id || own == part || is_start || is_end(&own) || is_end(&file_part(&own))
+            }
+        }
+    }
+
+    /// Those of these conversations, each as `source:id`, that it names.
+    pub fn of(&self, source: &str, names: &HashSet<String>) -> Vec<String> {
+        let is_it = |name: &&String| name.split_once(':').is_some_and(|(s, id)| s == source && self.is(id));
+        names.iter().filter(is_it).cloned().collect()
+    }
+}
+
+/// The same for two names that differ only in case, or in how an accent is written.
+fn alike(name: &str) -> String {
+    name.nfc().flat_map(char::to_lowercase).collect()
+}
+
+/// What can follow the time in the name of a file, such as `session-2030-01-02T10-00-`. Two digits
+/// after it can be the seconds, or the first ones of an id.
+fn after_time(name: &str) -> Vec<&str> {
+    const FORM: &str = "2030-01-02t10-00";
+    let is_like = |(c, form): (char, char)| if form.is_ascii_digit() { c.is_ascii_digit() } else { c == form };
+    let parts = name.strip_prefix("session-").and_then(|name| name.split_at_checked(FORM.len()));
+    let Some((_, rest)) = parts.filter(|(time, _)| time.chars().zip(FORM.chars()).all(is_like)) else {
+        return Vec::new();
+    };
+    let is_number = |two: &&str| two.bytes().all(|b| b.is_ascii_digit());
+    let seconds = rest.strip_prefix('-').and_then(|rest| rest.get(..2).filter(is_number).map(|_| &rest[2..]));
+    let ends = [Some(rest), seconds].into_iter().flatten();
+    ends.filter_map(|end| end.strip_prefix('z').unwrap_or(end).strip_prefix('-')).collect()
+}
+
+/// How some tools make an id fit for a file name.
+fn file_part(id: &str) -> String {
+    id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
+}
+
 /// A mark for comparing one message in two records, which can differ in
 /// spacing and in what follows a long text.
 pub fn mark(text: &str) -> u64 {
@@ -253,8 +328,8 @@ pub trait Adapter: Send + Sync {
         Some(vec![])
     }
 
-    /// Every conversation, as `source:id`, that a unit can be a part of: those in
-    /// it and the one that started them. `None` when the path does not tell all
+    /// Every conversation, as `source:id`, that a unit can be a part of: first the one in
+    /// it, then the one that started it. `None` when the path does not tell all
     /// of them. If such a file cannot be read, the exclusion list hides the
     /// whole source.
     fn owners(&self, _unit: &Unit) -> Option<Vec<String>> {
@@ -345,6 +420,18 @@ pub trait Adapter: Send + Sync {
     /// A file that a filter would drop is then never opened.
     fn id_in_name(&self, _unit: &Unit) -> Option<String> {
         None
+    }
+
+    /// What the path tells of the only conversation in a unit. When nobody can read the file,
+    /// this is all that is known of it. None when only the text of the file tells it.
+    fn named(&self, unit: &Unit) -> Option<Named> {
+        self.id_in_name(unit).map(Named::Whole)
+    }
+
+    /// The conversations whose text is in the folder with this name, when each one has its own. A
+    /// folder can also have the subagents in it.
+    fn in_folder(&self, _folder: &str) -> Vec<Named> {
+        vec![]
     }
 
     /// False when a message can be newer than the last change of its file,
@@ -523,7 +610,7 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
     };
     let (id, name) = (adapter.id(), stem(&unit.path));
     let mut found: Vec<Conversation> = Vec::new();
-    let (mut seen, mut is_damaged) = (false, false);
+    let (mut seen, mut is_read, mut is_damaged) = (false, false, false);
     let mut each = || -> std::io::Result<()> {
         let pack = Pack::open(&packed.file, ctx.guard())?;
         while let Some(entry) = pack.next()? {
@@ -538,6 +625,7 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
                     is_damaged = true;
                     return Ok(());
                 }
+                is_read = true;
                 if ask.only_id || !ask.whole && ctx.may_leave_out() {
                     return Ok(());
                 }
@@ -582,8 +670,8 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
     } else if !seen {
         ctx.warn(id, NO_TRANSCRIPT, Some(&packed.file));
     }
-    // Who checks what may be shown needs the names in it.
-    if !is_damaged || ctx.hears_all() {
+    // Who checks what may be shown needs the names in it. The transcript itself can be whole.
+    if !is_damaged || ctx.hears_all() || is_read && ctx.gives_copies {
         found.into_iter().for_each(sink);
     }
 }
@@ -810,51 +898,33 @@ impl Configured {
 
     /// `None` for something that is not a regular file. A pipe with the name of a
     /// transcript is reported, as one [beside a conversation](files_below) is.
-    fn unit(&self, path: &Path, root: &Path, place: Place, ctx: &Ctx) -> Option<Unit> {
-        let meta = match path.metadata() {
+    /// `file` is what the path tells of it.
+    fn unit(&self, file: Unit, ctx: &Ctx) -> Option<Unit> {
+        let meta = match file.file().metadata() {
             Ok(meta) => meta,
             Err(e) => {
-                self.missed(path, root, place, &format!("a file cannot be read: {}", e.kind()), ctx);
+                self.lost(&file, file.file(), &format!("a file cannot be read: {}", e.kind()), ctx);
                 return None;
             }
         };
+        if !meta.is_file() && !meta.is_dir() {
+            self.lost(&file, file.file(), "a file cannot be read: it is not a regular file", ctx);
+        }
         // Not the time of modification: a copy or a restored file can have an
         // old one, and any program can set it. Nobody can set this one.
         let changed = meta.ctime().saturating_mul(1000);
-        let unit = Unit {
-            path: path.to_owned(),
-            root: root.to_owned(),
-            place,
-            size: meta.len(),
-            changed,
-            pack: None,
-            listed: Default::default(),
-        };
-        if !meta.is_file() && !meta.is_dir() {
-            self.missed(path, root, place, "a file cannot be read: it is not a regular file", ctx);
-        }
-        meta.is_file().then_some(unit)
+        meta.is_file().then(|| Unit { size: meta.len(), changed, ..file })
     }
 
     /// Reports a file that cannot be opened at all. Its name can still tell to
     /// which conversations it belongs.
-    fn missed(&self, path: &Path, root: &Path, place: Place, what: &str, ctx: &Ctx) {
-        let unit = Unit {
-            path: path.to_owned(),
-            root: root.to_owned(),
-            place,
-            size: 0,
-            changed: 0,
-            pack: None,
-            listed: Default::default(),
-        };
-        self.lost(&unit, path, what, ctx);
-    }
-
     fn lost(&self, unit: &Unit, path: &Path, what: &str, ctx: &Ctx) {
+        self.adapter.named(unit).into_iter().for_each(|named| ctx.lose_named(self.adapter.id(), named));
         match self.adapter.owners(unit) {
             Some(names) => {
-                names.into_iter().for_each(|name| ctx.lose(name));
+                let mut names = names.into_iter();
+                names.next().into_iter().for_each(|name| ctx.lose(name));
+                names.for_each(|name| ctx.lose_family(name));
                 ctx.note(self.adapter.id(), what, Some(path), 1);
             }
             None => ctx.warn(self.adapter.id(), what, Some(path)),
@@ -873,20 +943,23 @@ impl Configured {
     /// Reports a folder, or something that can be one, that cannot be read.
     fn missed_folder(&self, below: &str, path: &Path, what: &str, ctx: &Ctx) {
         let id = self.adapter.id();
+        let folder = path.file_name().unwrap_or_default().to_string_lossy();
+        self.adapter.in_folder(&folder).into_iter().for_each(|named| ctx.lose_named(id, named));
         let Some(names) = self.adapter.owners_in(below) else { return ctx.warn(id, what, Some(path)) };
         if names.is_empty() {
             ctx.lose_absent(id);
         }
-        names.into_iter().for_each(|name| ctx.lose(name));
+        names.into_iter().for_each(|name| ctx.lose_family(name));
         ctx.note(id, what, Some(path), 1);
     }
 
     /// Reports a link that leads nowhere. There is no more than after deleting it, so
     /// only the conversation with its name is known to miss something.
-    fn missed_link(&self, below: &str, path: &Path, what: &str, ctx: &Ctx) {
-        let id = self.adapter.id();
+    fn missed_link(&self, below: &str, link: &Unit, what: &str, ctx: &Ctx) {
+        let (id, path) = (self.adapter.id(), link.file());
         ctx.lose(format!("{id}:{}", stem(path)));
-        self.adapter.owners_in(below).into_iter().flatten().for_each(|name| ctx.lose(name));
+        self.adapter.named(link).into_iter().for_each(|named| ctx.lose_named(id, named));
+        self.adapter.owners_in(below).into_iter().flatten().for_each(|name| ctx.lose_family(name));
         ctx.note(id, what, Some(path), 1);
     }
 
@@ -948,6 +1021,15 @@ impl Configured {
             let name = packs.iter().find_map(|p| name_in_pack(p, rel))?;
             Some(path.join(format!("{name}.jsonl")))
         };
+        let as_unit = |path: &Path, inner: Option<PathBuf>| Unit {
+            pack: inner.is_some().then(|| Packed { file: path.to_owned(), open: None }),
+            path: inner.unwrap_or_else(|| path.to_owned()),
+            root: root.to_owned(),
+            place,
+            size: 0,
+            changed: 0,
+            listed: Default::default(),
+        };
         let id = self.adapter.id();
         let looks_beside = self.adapter.looks_beside();
         let top = match root.canonicalize() {
@@ -972,7 +1054,7 @@ impl Configured {
         if top.is_file() {
             // A root may name one file.
             out.listed.extend(looks_beside.then(|| top.clone()));
-            let unit = self.unit(&top, root, place, ctx);
+            let unit = self.unit(as_unit(&top, None), ctx);
             return out.units.extend(unit.filter(|_| seen.insert(top)));
         }
         // A link can lead to a folder that is also reached in another way, and each way can
@@ -1064,21 +1146,15 @@ impl Configured {
                     Ok(_) => {
                         out.listed.extend(looks_beside.then(|| path.clone()));
                         if seen.insert(path.clone()) {
-                            let unit = self.unit(&path, root, place, ctx);
-                            out.units.extend(unit.map(|unit| match in_pack(&path, &rel) {
-                                Some(inner) => {
-                                    Unit { path: inner, pack: Some(Packed { file: path, open: None }), ..unit }
-                                }
-                                None => unit,
-                            }));
+                            out.units.extend(self.unit(as_unit(&path, in_pack(&path, &rel)), ctx));
                         }
                     }
                     Err(e) => {
                         let what = format!("a link or a file cannot be followed: {}", e.kind());
                         if is_nowhere(&e) && path.is_symlink() {
-                            self.missed_link(&rel, &path, &what, ctx);
+                            self.missed_link(&rel, &as_unit(&path, in_pack(&path, &rel)), &what, ctx);
                         } else if is_file {
-                            self.missed(&path, root, place, &what, ctx);
+                            self.lost(&as_unit(&path, in_pack(&path, &rel)), &path, &what, ctx);
                         } else {
                             // It can be a folder with any number of files.
                             self.missed_folder(&rel, &path, &what, ctx);
@@ -1441,7 +1517,7 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
         match lines.next_line() {
             Ok(None) => {
                 if is_empty {
-                    ctx.leave_out("it is empty, as a tool can leave it when nothing was said");
+                    ctx.leave_empty("it is empty, as a tool can leave it when nothing was said");
                 }
                 break;
             }
@@ -1489,6 +1565,64 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
     ctx.warn_many(source, "lines are not valid records and were skipped", path, bad);
     ctx.warn_many(source, "lines are longer than limits.line_mb and were skipped", path, long);
     ctx.warn_many(source, "last lines are unfinished, probably still being written", path, half);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_that_a_tool_changed_still_names_the_conversation() {
+        let names: HashSet<String> = ["g:a.b", "g:a_b", "g:abcdefgh-1", "h:a.b"].map(str::to_owned).into();
+        let of = |named: Named| {
+            let mut out = named.of("g", &names);
+            out.sort();
+            out
+        };
+        assert_eq!(of(Named::Whole("a_b".into())), ["g:a_b"]);
+        assert_eq!(of(Named::Safe("a_b".into())), ["g:a.b", "g:a_b"]);
+        assert_eq!(of(Named::Start("abcdefgh".into())), ["g:abcdefgh-1"]);
+    }
+
+    #[test]
+    fn the_start_of_an_id_at_the_end_of_a_name_is_found() {
+        let is = |id: &str, name: &str| Named::Short(name.into()).is(id);
+        let time = "session-2030-01-02T10-00-";
+        for (id, end) in [
+            ("abcdefgh-1", "abcdefgh"),
+            ("abc-defg-1", "abc-defg"),
+            ("abcdefg-1", "abcdefg-"),
+            ("AbC-defg-1", "aBc-DEFG"),
+            // One letter with its accent, and the letter and the accent as two.
+            ("caf\u{e9}1234-1", "cafe\u{301}1234"),
+            ("caf\u{e9}1234-1", "caf_1234"),
+            // Shorter and longer than usual.
+            ("abcdefgh-1", "abcd"),
+            ("abcdefgh-1", "abcdefgh-1"),
+        ] {
+            assert!(is(id, &format!("{time}{end}")), "{id}, {end}");
+        }
+        for (id, end) in [("abcdefgh-1", "bbcdefgh"), ("defg-1", "abc-defg"), ("abcdefgh-1", "abcdefgh-2"), ("a", "")] {
+            assert!(!is(id, &format!("{time}{end}")), "{id}, {end}");
+        }
+        // The time can have seconds and a `Z`.
+        for time in ["10-00Z", "10-00-00", "10-00-00Z"] {
+            let name = |end: &str| format!("session-2030-01-02T{time}-{end}");
+            for end in ["a-b-cdef", "a-b-cd", "a-b", "a-b-cdef-1"] {
+                assert!(is("a-b-cdef-1", &name(end)), "{time}, {end}");
+            }
+            for end in ["b-cd", "a-b-cdef-2", ""] {
+                assert!(!is("a-b-cdef-1", &name(end)), "{time}, {end}");
+            }
+        }
+        // These digits can be the seconds, or a part of the id.
+        assert!(is("12-ab-cd-1", &format!("{time}12-ab")) && is("ab-cd-ef-1", &format!("{time}12-ab-cd")));
+        assert!(!is("2-ab-cd-1", &format!("{time}12-ab")) && !is("ab-cd-ef-1", &format!("{time}123-ab-cd")));
+        // Without a time, what follows the last hyphen names it, or all of it.
+        assert!(is("abcdefgh-1", "session-abcdefgh"));
+        assert!(is("session-a-b", "session-a-b"));
+        assert!(!is("abcdefgh-1", "session-other"));
+    }
 }
 
 #[cfg(test)]

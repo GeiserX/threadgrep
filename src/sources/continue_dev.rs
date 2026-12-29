@@ -8,7 +8,7 @@
 //! older versions the first three at tags v0.8.20-vscode and v0.9.200-vscode.
 
 use super::cline::{Memo, load, load_own};
-use super::{Adapter, Ask, Listing, Unit, copies, stem};
+use super::{Adapter, Ask, Listing, Named, Unit, copies, stem};
 use crate::context::{Ctx, Env};
 use crate::injected;
 use crate::json::{self, Raw};
@@ -166,6 +166,10 @@ impl Adapter for Continue {
 
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
         stem(&unit.path) == id
+    }
+
+    fn named(&self, unit: &Unit) -> Option<Named> {
+        Some(Named::Whole(stem(&unit.path)))
     }
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {

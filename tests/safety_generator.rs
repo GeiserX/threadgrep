@@ -273,6 +273,11 @@ impl Mode {
         self.exclude || self.strict || self.only_login || self.hide_parents
     }
 
+    /// Every known copy must pass, and one that cannot be read does not.
+    fn judges_copies(self) -> bool {
+        self.only_under || self.no_subagents
+    }
+
     fn strictest() -> Self {
         Self { only_under: true, exclude: true, strict: true, hide_parents: true, no_subagents: true, only_login: true }
     }
@@ -316,6 +321,7 @@ fn reference_judge(nodes: &[NodeSpec], mode: Mode) -> BTreeSet<String> {
         let older_damaged = n.older_copy == OlderCopy::PackDamaged;
         if (mode.exclude && (n.leak != LeakPlace::None || older_word))
             || (mode.is_guarded() && (n.damaged || older_damaged))
+            || (mode.judges_copies() && older_damaged)
         {
             hidden_hard.insert(k);
         }
@@ -323,7 +329,7 @@ fn reference_judge(nodes: &[NodeSpec], mode: Mode) -> BTreeSet<String> {
         let folder_bad =
             |f: FolderKind| (mode.only_under && !f.is_under_open()) || (mode.strict && !f.exists_on_disk());
         let mut rule_bad = folder_bad(n.folder);
-        if n.older_copy == OlderCopy::PackForbiddenFolder && mode.is_guarded() && mode.only_under {
+        if n.older_copy == OlderCopy::PackForbiddenFolder && mode.only_under {
             rule_bad = true;
         }
         if n.t3_thread.is_some() && mode.is_guarded() {
@@ -2598,7 +2604,8 @@ fn run_byte_for_byte_parity(ref_bin: Option<&std::path::Path>) {
                         if let Some(ref_bin) = &ref_bin {
                             let (r_code, r_out) = run_serve_bin(ref_bin, home, &args, req);
                             // An older version does not have this field. Everything else stays the same.
-                            let c_out = without_parent_mark(&c_out);
+                            let has_mark = String::from_utf8_lossy(&r_out).contains("\"parent_mark\":");
+                            let c_out = if has_mark { c_out.clone() } else { without_parent_mark(&c_out) };
                             if (c_code, &c_out) != (r_code, &r_out) {
                                 // Known bug of older versions: when `has_int_id_shape` is true and exclude rules
                                 // are active, their listen_to_many (at >=32 ids) drops INTEGER-stored

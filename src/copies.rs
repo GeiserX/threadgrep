@@ -1,0 +1,310 @@
+//! One conversation can be there several times: in two folders of its tool, or in an archive too.
+//! The copies can differ in their folder and their origin. With a rule about these, a
+//! conversation is shown only when every copy passes, also one that is not searched.
+
+use crate::context::{Ctx, Lost};
+use crate::engine::Job;
+use crate::model::Conversation;
+use crate::policy::Policy;
+use crate::sources::{self, Ask, Configured, Link, Named, Unit};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// What a search without a list learns about all copies.
+pub struct Copies<'a> {
+    pub policy: &'a Policy,
+    pub all: &'a [Configured],
+    pub links: &'a HashMap<String, Link>,
+    found: Mutex<Found>,
+    /// Whether these folders pass. Many conversations have the same, and each look asks the disk.
+    folders: Mutex<HashMap<(bool, Vec<String>), bool>>,
+}
+
+#[derive(Default)]
+struct Found {
+    /// The names with a copy that does not pass, or that cannot be read.
+    barred: HashSet<String>,
+    /// What says that something of a conversation was not read, when no whole name is known.
+    like: Vec<(String, Named)>,
+    /// Units that gave no message, or not every copy in them.
+    silent: Vec<Silent>,
+    /// Units that were read to their end.
+    whole: HashSet<usize>,
+}
+
+struct Silent {
+    /// Its place among the units that are searched.
+    number: usize,
+    has_skipped: bool,
+    is_empty: bool,
+}
+
+/// The name of a copy in this unit that nobody could read. None when only its text tells the name.
+pub fn unread(s: &Configured, unit: &Unit) -> Option<String> {
+    s.adapter.id_in_name(unit).map(|id| format!("{}:{id}", s.adapter.id()))
+}
+
+/// Whether this look at a unit gave nothing of the conversation that it stands for. A pack also has
+/// subagents, and these say nothing about it.
+fn is_silent(s: &Configured, unit: &Unit, given: &HashSet<String>) -> bool {
+    let own = unit.pack.as_ref().and_then(|_| unread(s, unit));
+    own.map_or(given.is_empty(), |own| !given.contains(&own))
+}
+
+/// What this look at a unit lost of the conversations that it did not give. One without any
+/// message is not given: nothing says that its folder and its origin were read.
+pub fn lost_whole(s: &Configured, ctx: &Ctx, given: &HashSet<String>) -> Vec<String> {
+    let own = |name: &String| name.split_once(':').is_some_and(|(source, _)| source == s.adapter.id());
+    ctx.lost().own.into_iter().filter(own).filter(|name| !given.contains(name)).collect()
+}
+
+/// What the path tells of the conversation in this file, when the file gave no message and
+/// nothing says why. `part` is the look that `given` came from. Nobody can judge such a copy.
+pub fn without_message(s: &Configured, unit: &Unit, part: &Ctx, given: &HashSet<String>) -> Option<Named> {
+    if !is_silent(s, unit, given) || part.is_answered() || part.expired() {
+        return None;
+    }
+    let named = s.adapter.named(unit)?;
+    // A copy can have only what the caller has to ask for.
+    let (quiet, mut hidden) = (part.quiet(None), HashSet::new());
+    let ask = Ask { hidden: true, subagents: true, ..Ask::default() };
+    sources::read(&*s.adapter, unit, &ask, &quiet, &mut |c| {
+        if !c.messages.is_empty() {
+            hidden.insert(c.key());
+        }
+    });
+    is_silent(s, unit, &hidden).then_some(named)
+}
+
+impl<'a> Copies<'a> {
+    pub fn new(policy: &'a Policy, all: &'a [Configured], links: &'a HashMap<String, Link>) -> Self {
+        Self { policy, all, links, found: Mutex::default(), folders: Mutex::default() }
+    }
+
+    fn found(&self) -> std::sync::MutexGuard<'_, Found> {
+        self.found.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Something of these was not found while the folders were read.
+    pub fn lose(&self, lost: Lost) {
+        let mut found = self.found();
+        found.barred.extend(lost.own);
+        found.like.extend(lost.like);
+    }
+
+    fn bar(&self, names: impl IntoIterator<Item = String>) {
+        self.found().barred.extend(names);
+    }
+
+    fn bars(&self, c: &Conversation) -> bool {
+        let folders = (c.sure_folders().is_empty(), c.folders.clone());
+        let known = self.folders.lock().unwrap_or_else(|e| e.into_inner()).get(&folders).copied();
+        let is_outside = known.unwrap_or_else(|| {
+            let is_outside = self.policy.check_folders(c).is_err();
+            self.folders.lock().unwrap_or_else(|e| e.into_inner()).insert(folders, is_outside);
+            is_outside
+        });
+        is_outside || self.policy.is_doubtful(c, self.links.get(&c.key()))
+    }
+
+    /// Reads one unit and judges each conversation in it before `sink` gets it.
+    /// `number` is its place among the units that are searched.
+    pub fn read(
+        &self,
+        (source, unit): &Job,
+        ask: &Ask,
+        ctx: &Ctx,
+        number: Option<usize>,
+        sink: &mut dyn FnMut(Conversation),
+    ) {
+        let s = &self.all[*source];
+        // The text of such a unit alone tells whose copies it has, so nothing is left out. A
+        // database also has records that nobody sees, and one of them can be a copy.
+        let is_database = s.adapter.named(unit).is_none();
+        let is_wider = is_database || !ask.subagents && s.adapter.id_in_name(unit).is_none();
+        let wide = Ask { subagents: ask.subagents || is_wider, ..ask.clone() };
+        let mut part = if is_wider { ctx.aside() } else { ctx.one() };
+        part.gives_copies |= is_database;
+        let mut given = HashSet::new();
+        sources::read(&*s.adapter, unit, &wide, &part, &mut |c| {
+            self.judge(&c, &mut given);
+            if !c.gone {
+                sink(c);
+            }
+        });
+        if is_wider && part.has_warnings() {
+            // The caller hears only of damage in what the request asks for.
+            let again = ctx.one();
+            sources::read(&*s.adapter, unit, ask, &again, &mut |_| ());
+            ctx.absorb_fd_flags(&again);
+        }
+        self.bar(lost_whole(s, &part, &given));
+        let (has_skipped, is_empty) = (part.has_skipped(), is_silent(s, unit, &given));
+        match number {
+            Some(number) if is_empty || has_skipped => {
+                self.found().silent.push(Silent { number, has_skipped, is_empty });
+            }
+            None => {
+                let named = without_message(s, unit, &part, &given);
+                self.found().like.extend(named.map(|named| (s.adapter.id().to_owned(), named)));
+            }
+            Some(_) => {}
+        }
+        if !ctx.expired() {
+            self.found().whole.extend(number);
+        }
+        ctx.absorb(&part, None);
+    }
+
+    /// The same for what an earlier search of this request has read and kept. What else the file
+    /// said of a copy is in the names that the earlier search barred. Only a pack is not known to
+    /// its end: this search can be the first one that finds a subagent with a copy in it.
+    pub fn again(
+        &self,
+        (source, unit): &Job,
+        known: Vec<Conversation>,
+        number: usize,
+        sink: &mut dyn FnMut(Conversation),
+    ) {
+        let mut given = HashSet::new();
+        for c in known {
+            self.judge(&c, &mut given);
+            sink(c);
+        }
+        let mut found = self.found();
+        let (has_skipped, is_empty) = (unit.pack.is_some(), is_silent(&self.all[*source], unit, &given));
+        if is_empty || has_skipped {
+            found.silent.push(Silent { number, has_skipped, is_empty });
+        }
+        found.whole.insert(number);
+    }
+
+    fn judge(&self, c: &Conversation, given: &mut HashSet<String>) {
+        if self.bars(c) {
+            self.bar([c.key()]);
+        }
+        if !c.messages.is_empty() {
+            given.insert(c.key());
+        }
+    }
+
+    /// Reads the copies that were not searched, when they can belong to one of these names, and
+    /// gives every name that must not be shown. Nobody hears of damage in them, because it
+    /// would tell that there is something.
+    pub fn finish(
+        self,
+        jobs: &[Job],
+        rest: Vec<Job>,
+        names: &HashSet<String>,
+        threads: usize,
+        ctx: &Ctx,
+    ) -> HashSet<String> {
+        let (silent, whole) = {
+            let mut found = self.found();
+            (std::mem::take(&mut found.silent), std::mem::take(&mut found.whole))
+        };
+        // What there was no time for can be a copy of these.
+        let late = jobs.iter().enumerate().filter(|(i, _)| !whole.contains(i));
+        late.for_each(|(_, job)| self.bar_unread(job, names));
+        let silent = silent.into_iter().map(|silent| (&jobs[silent.number], silent));
+        // Without a name in its path and without a message, nobody knows whose copy it is.
+        let is_named = |(i, unit): &Job| {
+            let adapter = &self.all[*i].adapter;
+            adapter.named(unit).is_some_and(|named| !named.of(adapter.id(), names).is_empty())
+        };
+        // A pack was read up to the end of its transcript. The subagents come after it.
+        let has_subagent = |i: usize| {
+            let start = format!("{}:agent-", self.all[i].adapter.id());
+            names.iter().any(|name| name.starts_with(&start))
+        };
+        let silent = silent.filter(|(job, silent)| match job.1.pack {
+            Some(_) if !silent.is_empty => has_subagent(job.0),
+            _ => silent.has_skipped || is_named(job),
+        });
+        let silent = silent.map(|(job, _)| job);
+        let sources: HashSet<&str> = names.iter().filter_map(|n| n.split_once(':')).map(|(s, _)| s).collect();
+        let can_be = |(i, unit): &&Job| match unread(&self.all[*i], unit) {
+            Some(name) => names.contains(&name) || unit.pack.is_some() && has_subagent(*i),
+            None => sources.contains(self.all[*i].adapter.id()),
+        };
+        let todo: Vec<&Job> = rest.iter().chain(silent).filter(can_be).collect();
+        let mut quiet = ctx.quiet(None);
+        quiet.gives_copies = true;
+        let ask = Ask { subagents: true, ..Ask::default() };
+        let next = AtomicUsize::new(0);
+        let work = || {
+            while let Some(job) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if !quiet.expired() {
+                    self.read(job, &ask, &quiet, None, &mut |_| ());
+                }
+                if quiet.expired() {
+                    // Half a copy does not name all of its folders.
+                    self.bar_unread(job, names);
+                }
+            }
+            // A file that the system refused is no copy without a message: the whole search runs again.
+            quiet.pass_on_fd_flags();
+        };
+        std::thread::scope(|scope| {
+            (1..threads.min(todo.len())).for_each(|_| {
+                // A thread that the system refuses only makes this slower.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+            });
+            work();
+        });
+        ctx.absorb_fd_flags(&quiet);
+        let found = self.found.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut barred = found.barred;
+        barred.extend(found.like.iter().flat_map(|(source, named)| named.of(source, names)));
+        barred
+    }
+
+    /// There was no time for this unit, so each of these names that it can hold is barred.
+    fn bar_unread(&self, (source, unit): &Job, names: &HashSet<String>) {
+        let s = &self.all[*source];
+        match unread(s, unit) {
+            Some(name) => self.bar([name]),
+            None => self.bar(names.iter().filter(|n| n.starts_with(&format!("{}:", s.adapter.id()))).cloned()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Settings;
+    use crate::context::Env;
+
+    /// What there was no time for can be a copy that does not pass.
+    #[test]
+    fn a_copy_that_was_not_read_in_time_hides() {
+        let home = tempfile::tempdir().unwrap();
+        let at = home.path().join(".claude/projects/p/one.jsonl");
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        let line = r#"{"type":"user","sessionId":"one","message":{"role":"user","content":"a lantern"}}"#;
+        std::fs::write(&at, format!("{line}\n")).unwrap();
+        let env = Env { home: home.path().to_owned(), ..Env::default() };
+        let settings = Settings::default();
+        let policy = Policy::new(&settings.serve, &env).unwrap();
+        let all = sources::configured(&settings, &env);
+        let links = HashMap::new();
+        let names: HashSet<String> = ["claude:one", "claude:two"].map(str::to_owned).into();
+        for (is_late, is_searched) in [(false, true), (true, true), (true, false)] {
+            let ctx = Ctx::new(env.clone(), is_late.then(std::time::Instant::now));
+            let quiet = Ctx::new(env.clone(), None);
+            let walk = |s: &Configured| s.units(&quiet, &mut HashSet::new());
+            let jobs: Vec<Job> =
+                all.iter().enumerate().flat_map(|(i, s)| walk(s).into_iter().map(move |u| (i, u))).collect();
+            assert_eq!(jobs.len(), 1);
+            let copies = Copies::new(&policy, &all, &links);
+            let (jobs, rest) = if is_searched { (jobs, vec![]) } else { (vec![], jobs) };
+            if !is_late {
+                copies.read(&jobs[0], &Ask::default(), &ctx, Some(0), &mut |_| ());
+            }
+            let barred = copies.finish(&jobs, rest, &names, 2, &ctx);
+            let want: HashSet<String> = is_late.then(|| "claude:one".to_owned()).into_iter().collect();
+            assert_eq!(barred, want, "{is_late}, {is_searched}");
+        }
+    }
+}

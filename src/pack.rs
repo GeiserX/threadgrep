@@ -264,13 +264,14 @@ impl Read for Pack {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
     const FREE: Guard = Guard { deadline: None, max_unpacked: lines::MAX_UNPACKED };
 
-    fn entry(kind: u8, name: &str, text: &[u8]) -> Vec<u8> {
+    /// One file in a `tar`.
+    pub(crate) fn entry(kind: u8, name: &str, text: &[u8]) -> Vec<u8> {
         let mut out = vec![0u8; BLOCK];
         out[..name.len()].copy_from_slice(name.as_bytes());
         out[124..135].copy_from_slice(format!("{:011o}", text.len()).as_bytes());

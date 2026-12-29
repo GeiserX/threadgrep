@@ -93,7 +93,7 @@ fn a_restricted_caller_learns_nothing_from_dates_warnings_or_queries() {
         "[custom.x]\nkind = \"sqlite\"\nroots = [\"~/x.db\"]\n\
          query = \"select id, role, text from t where a <> 'PRIVATE'\"\n",
     );
-    let args = ["--only-under", s.open.as_str()];
+    let args = ["--only-under", s.open.as_str(), "--set", "serve.totals=true"];
     let of = |since: i64| {
         let r = json!({"version": 1, "search": {"queries": ["harbour"], "subagents": true, "since": since}});
         s.home.serve(&args, r.to_string().as_bytes()).0["search"]["searched"].clone()
@@ -160,7 +160,10 @@ fn only_what_the_rules_allow_comes_back() {
     let all = v.to_string();
     assert!(!all.contains("secret"), "{all}");
     let c = &v["search"]["searched"];
-    assert_eq!((c["unknown_folder"].as_u64(), c["outside_folder"].as_u64()), (Some(2), Some(5)), "{c:#}");
+    assert_eq!((c["unknown_folder"].as_u64(), c["outside_folder"].as_u64()), (Some(0), Some(0)), "{c:#}");
+    let args = [&args[..], &["--set", "serve.totals=true"]].concat();
+    let told = &s.home.serve(&args, &ask(&["harbour", "secret"])).0["search"]["searched"];
+    assert_eq!((told["unknown_folder"].as_u64(), told["outside_folder"].as_u64()), (Some(2), Some(5)), "{told:#}");
     assert_eq!(
         (c["conversations"].as_u64(), c["messages"].as_u64()),
         (Some(1), Some(2)),

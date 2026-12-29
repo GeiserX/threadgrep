@@ -13,7 +13,7 @@
 //! `notifications/llm.py`, `subagents/git_context.py`, `utils/export.py` and
 //! `web/runner/process.py` (what is put into a user's message).
 
-use super::{Adapter, Ask, Unit, copies, is_member, names_in, records, side_file, stem};
+use super::{Adapter, Ask, Named, Unit, copies, file_part, is_member, names_in, records, side_file, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -279,6 +279,14 @@ impl Adapter for Kimi {
 
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
         place(&unit.path).is_some_and(|p| p.id == id)
+    }
+
+    fn named(&self, unit: &Unit) -> Option<Named> {
+        place(&unit.path).map(|p| Named::Whole(p.id))
+    }
+
+    fn in_folder(&self, folder: &str) -> Vec<Named> {
+        vec![Named::Whole(folder.to_owned()), Named::Start(format!("{}_sub_", file_part(folder)))]
     }
 
     fn unreadable(&self, env: &Env) -> Vec<(PathBuf, String)> {

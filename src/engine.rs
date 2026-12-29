@@ -3,6 +3,7 @@
 
 use crate::config::{Archived, Loose, Scoring, Settings, Tools};
 use crate::context::{Ctx, Lost, Warning};
+use crate::copies::Copies;
 use crate::exclude::{Helper, Left};
 use crate::gate::{FreshFamily, Gate};
 use crate::index::Index;
@@ -369,7 +370,11 @@ impl Late {
         }
         let link = self.links.get(name);
         if drives {
-            // Another database can have a thread with the same id, and that one counts by itself.
+            let mut copies = self.own.iter().filter(|((own, _), _)| own == name).map(|(_, c)| c);
+            if policy.judges_copies() && copies.any(|c| policy.bars(c, link)) {
+                return false;
+            }
+            // Another database can have a thread with the same id. Its archive counts by itself.
             let own = self.own.get(&(name.to_owned(), file.to_owned()));
             return own.is_some_and(|c| policy.check(c).is_ok() && policy.admits(c, link));
         }
@@ -395,6 +400,8 @@ struct Part {
     unknown: u64,
     undated: u64,
     marks: Marks,
+    /// What waits until every copy of a conversation is known, by its name.
+    apart: Vec<(String, Part)>,
 }
 
 /// The marks of all conversations whose id is not unique by itself. With each one, a bit for
@@ -430,6 +437,37 @@ pub struct Engine<'a> {
 impl Part {
     fn new(matcher: &Matcher, kept: Arc<AtomicUsize>) -> Self {
         Self { kept, numbers: matcher.numbers(), ..Self::default() }
+    }
+
+    fn add(&mut self, part: Self) {
+        self.talks.extend(part.talks);
+        for (source, (c, m)) in part.counts {
+            let sum = self.counts.entry(source).or_default();
+            *sum = (sum.0 + c, sum.1 + m);
+        }
+        self.numbers.add(part.numbers);
+        self.outside += part.outside;
+        self.unknown += part.unknown;
+        self.undated += part.undated;
+        self.marks.extend(part.marks);
+        self.apart.extend(part.apart);
+    }
+
+    /// Adds what waited, without the conversations that a copy hides. Nothing about them
+    /// counts, because each count changes the scores of the others.
+    fn settle(&mut self, barred: &HashSet<String>, tells: bool) {
+        for (name, part) in std::mem::take(&mut self.apart) {
+            if !barred.contains(&name) {
+                self.add(part);
+                continue;
+            }
+            let texts = part.talks.iter().flat_map(|t| t.matches.iter()).flat_map(|m| &m.snippets);
+            self.kept.fetch_sub(texts.map(|s| s.1.len()).sum(), Ordering::Relaxed);
+            if tells {
+                self.outside += part.outside;
+                self.unknown += part.unknown;
+            }
+        }
     }
 }
 
@@ -573,20 +611,7 @@ impl Engine<'_> {
             jobs.extend(s.units(self.ctx, &mut seen[i]).into_iter().map(|u| (i, u)));
         }
         if self.policy.archive() && archived != Archived::Exclude {
-            let own = self
-                .settings
-                .archives
-                .iter()
-                .filter(|a| a.host.is_none())
-                .map(|a| (&a.path, &a.source, &a.files))
-                .chain(extra.iter().map(|a| (&a.path, &a.source, &a.files)));
-            for (path, source, files) in own {
-                let Some((i, s)) = all.iter().enumerate().find(|(_, s)| s.adapter.id() == source) else { continue };
-                if wanted(s) {
-                    let root = self.ctx.env.expand(path);
-                    jobs.extend(s.archive(&root, files, self.ctx, &mut seen[i]).into_iter().map(|u| (i, u)));
-                }
-            }
+            jobs.extend(self.archived(all, wanted, extra, &mut seen));
         }
         for (i, s) in all.iter().enumerate() {
             let (own, rest): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|(j, _)| *j == i);
@@ -597,6 +622,54 @@ impl Engine<'_> {
         }
         jobs.sort_by_key(|(_, u)| std::cmp::Reverse(u.size));
         (jobs, older)
+    }
+
+    /// Everything in the archives on this computer, whether the policy allows it or not.
+    fn archived(
+        &self,
+        all: &[Configured],
+        wanted: impl Fn(&Configured) -> bool,
+        extra: &[ArchiveRoot],
+        seen: &mut [HashSet<std::path::PathBuf>],
+    ) -> Vec<Job> {
+        let mut jobs = Vec::new();
+        let own = self
+            .settings
+            .archives
+            .iter()
+            .filter(|a| a.host.is_none())
+            .map(|a| (&a.path, &a.source, &a.files))
+            .chain(extra.iter().map(|a| (&a.path, &a.source, &a.files)));
+        for (path, source, files) in own {
+            let Some((i, s)) = all.iter().enumerate().find(|(_, s)| s.adapter.id() == source) else { continue };
+            if wanted(s) {
+                let root = self.ctx.env.expand(path);
+                jobs.extend(s.archive(&root, files, self.ctx, &mut seen[i]).into_iter().map(|u| (i, u)));
+            }
+        }
+        jobs
+    }
+
+    /// What a search reads, and the copies that it leaves out, with the names of those that
+    /// cannot be reached. An archive that is not searched is read without a warning.
+    fn jobs_and_copies(&self, all: &[Configured], request: &SearchRequest) -> (Vec<Job>, Vec<Job>, Lost) {
+        let (part, quiet) = (self.ctx.one(), self.ctx.quiet(None));
+        let walk = Engine { ctx: &part, ..*self };
+        let (jobs, mut rest) = walk.states(all, &request.sources, request.archived, &request.archives);
+        if !self.policy.archive() || request.archived == Archived::Exclude {
+            let wanted =
+                |s: &Configured| request.sources.is_empty() || request.sources.iter().any(|o| o == s.adapter.id());
+            rest.extend(Engine { ctx: &quiet, ..*self }.archived(
+                all,
+                wanted,
+                &[],
+                &mut vec![HashSet::new(); all.len()],
+            ));
+        }
+        self.ctx.absorb(&part, None);
+        let mut lost = part.lost();
+        lost.add(quiet.lost());
+        (jobs, rest, lost)
     }
 
     /// Links are read even when the search or the policy leaves their source
@@ -801,6 +874,10 @@ impl Engine<'_> {
         tests::between_the_searches(1);
         if !matcher.browse {
             self.search_again(request, all, &mut found, &kept)?;
+            // A copy of the first results can be new, or another one, since they were judged.
+            let barred = kept.barred.lock().unwrap_or_else(|e| e.into_inner());
+            let is_open = |f: &Found| !f.also.iter().chain([&f.reference]).any(|name| barred.contains(name));
+            found.answer.conversations.retain(is_open);
         }
         kept.databases().clear();
         if self.policy.needs_late_look() {
@@ -962,7 +1039,12 @@ impl Engine<'_> {
     ) -> Result<Ranked, Failure> {
         let bad = |why: String| Failure::new(Code::BadRequest, why);
         let archived = request.archived;
-        let mut jobs = self.jobs(all, &request.sources, archived, &request.archives);
+        let judges = self.policy.judges_copies();
+        let (mut jobs, rest, lost) = if judges {
+            self.jobs_and_copies(all, request)
+        } else {
+            (self.jobs(all, &request.sources, archived, &request.archives), vec![], Lost::default())
+        };
         let absent: Vec<Warning> = request
             .sources
             .iter()
@@ -1019,17 +1101,48 @@ impl Engine<'_> {
         let holds = may_hold && loose.below > 0 && loose.keep_database_mb > 0 && !matcher.browse;
 
         let kept = std::sync::Arc::new(AtomicUsize::new(0));
+        let copies = judges.then(|| Copies::new(self.policy, all, links));
+        copies.iter().for_each(|copies| copies.lose(lost.clone()));
         let next = AtomicUsize::new(0);
         let parts = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
             for _ in 0..self.threads().min(jobs.len()).max(1) {
                 scope.spawn(|| {
                     let mut part = Part::new(matcher, kept.clone());
-                    while let Some((source, unit)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    loop {
+                        let number = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job @ (source, unit)) = jobs.get(number) else { break };
                         if self.ctx.expired() {
                             break;
                         }
                         let adapter = &all[*source].adapter;
+                        // Such a file has one conversation, whoever asks, and more of its text
+                        // changes nothing else. In other sources it can: it comes from more files,
+                        // or a hidden text stands for a message that is there twice. How much
+                        // can be kept makes no difference to what is asked for.
+                        let keeps = is_first && adapter.is_one_file();
+                        let ask = if keeps { &for_both } else { &ask };
+                        // With a rule about copies, a database is read again for each search, so that
+                        // each one judges all of its conversations.
+                        if let Some(copies) = &copies {
+                            let mut take = |mut c: Conversation| {
+                                let (name, mark) = (c.key(), mark_of(&c, self.policy));
+                                let mut own = Part::new(matcher, kept.clone());
+                                filter.take(*source, unit, &mut c, mark, Left::All, matcher, &mut own);
+                                part.apart.push((name, own));
+                            };
+                            if let Some(known) = read_before.take(*source, unit) {
+                                copies.again(job, known, number, &mut take);
+                                continue;
+                            }
+                            copies.read(job, ask, self.ctx, Some(number), &mut |c| {
+                                if keeps {
+                                    read_before.add(*source, unit, &c, loose.keep_mb);
+                                }
+                                take(c);
+                            });
+                            continue;
+                        }
                         // The reader has all texts of a database in memory in any case. They stay
                         // there until no search needs them any more.
                         if holds && adapter.shows_all_text() {
@@ -1064,12 +1177,6 @@ impl Engine<'_> {
                             known.into_iter().for_each(take);
                             continue;
                         }
-                        // Such a file has one conversation, whoever asks, and more of its text
-                        // changes nothing else. In other sources it can: it comes from more files,
-                        // or a hidden text stands for a message that is there twice. How much
-                        // can be kept makes no difference to what is asked for.
-                        let keeps = is_first && adapter.is_one_file();
-                        let ask = if keeps { &for_both } else { &ask };
                         sources::read(&**adapter, unit, ask, self.ctx, &mut |c| {
                             if keeps {
                                 read_before.add(*source, unit, &c, loose.keep_mb);
@@ -1084,22 +1191,21 @@ impl Engine<'_> {
         });
         let mut whole = Part { counts: read, ..Part::new(matcher, kept.clone()) };
         for part in parts.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            whole.talks.extend(part.talks);
-            for (source, (c, m)) in part.counts {
-                let sum = whole.counts.entry(source).or_default();
-                *sum = (sum.0 + c, sum.1 + m);
-            }
-            whole.numbers.add(part.numbers);
-            whole.outside += part.outside;
-            whole.unknown += part.unknown;
-            whole.undated += part.undated;
-            whole.marks.extend(part.marks);
+            whole.add(part);
+        }
+        if let Some(copies) = copies {
+            let names: HashSet<String> = whole.apart.iter().map(|(name, _)| name.clone()).collect();
+            let barred = copies.finish(&jobs, rest, &names, self.threads(), self.ctx);
+            let mut all = read_before.barred.lock().unwrap_or_else(|e| e.into_inner());
+            all.extend(barred);
+            whole.settle(&all, self.policy.totals);
         }
         let messages: u64 = whole.counts.values().map(|c| c.1).sum();
         // A weak result is a guess either way. With the same size here and in a search with
         // rules, a list that hides nothing does not change which ones there are.
         let size = if matcher.loose.is_some() { USUAL_SIZE } else { messages };
-        let read = |name: &str| self.parent(name, &jobs, &filter);
+        // Nobody has judged the copies of a parent, so with such a rule a subagent stays what it is.
+        let read = |name: &str| if judges { None } else { self.parent(name, &jobs, &filter) };
         let mut parents = HashMap::new();
         let mut lead = |talks: &mut Vec<Talk>, full: &[f64], limit: usize| {
             if extra.to_parent {
@@ -1924,6 +2030,7 @@ impl Engine<'_> {
             .filter(|_| self.policy.is_restricted())
             .map(|s| {
                 let mut gate = Gate::new(self, Some(s))?;
+                gate.leave_other_copies(whole);
                 gate.survey(self.policy.hidden(request.hidden), |_, _, _, _| false, || (), |_, _, _, _| ())?;
                 if gate.has_unknown || gate.has_holes && self.policy.totals {
                     self.ctx.note("search", UNCHECKED, None, 1);
@@ -2366,6 +2473,8 @@ struct Kept {
     links: Links,
     all: Mutex<HashMap<(usize, std::path::PathBuf), Vec<Conversation>>>,
     size: AtomicUsize,
+    /// What a copy hides in any search of this request.
+    barred: Mutex<HashSet<String>>,
     /// The databases whose reader gives the same texts to both searches.
     databases: Mutex<HashMap<(usize, std::path::PathBuf), Database>>,
     size_of_databases: AtomicUsize,
@@ -2386,6 +2495,7 @@ impl Kept {
             links,
             all: Mutex::default(),
             size: AtomicUsize::new(0),
+            barred: Mutex::default(),
             databases: Mutex::default(),
             size_of_databases: AtomicUsize::new(0),
         }
@@ -4634,7 +4744,8 @@ mod tests {
         std::fs::write(file, said.to_string()).unwrap();
     }
 
-    /// Two databases can have a thread with the same id. Each one counts by itself.
+    /// Two databases can have a thread with the same id. Each one is archived by itself, and
+    /// for the other rules both must pass, also when one of them changes during the request.
     #[test]
     fn the_late_look_judges_a_thread_by_its_own_database() {
         const SET: &str = "update orchestration_v2_projection_threads set";
@@ -4647,24 +4758,38 @@ mod tests {
                 s.serve.only_under = vec![home.join("open").display().to_string()]
             }),
         ];
-        for (change, rule) in &cases {
-            for limit in [1, 9] {
+        for (what, rule) in &cases {
+            let change = what;
+            for (limit, is_late) in [(1, false), (9, false), (9, true)] {
                 let home = tempfile::tempdir().unwrap();
                 let home = &home.path().canonicalize().unwrap();
                 std::fs::create_dir(home.join("open")).unwrap();
                 let sql = format!("update projection_projects set workspace_root = '{}'", home.join("open").display());
                 t3(home, "one", &[["root", "a lantern in one"]]).execute_batch(&sql).unwrap();
-                t3(home, "two", &[["root", "a lantern in two"]]).execute_batch(&format!("{sql};{change}")).unwrap();
+                let two = t3(home, "two", &[["root", "a lantern in two"]]);
+                two.execute_batch(&if is_late { sql } else { format!("{sql};{change}") }).unwrap();
+                let change = change.clone();
+                let write = move || {
+                    if is_late {
+                        two.execute_batch(&change).unwrap();
+                    }
+                };
                 let roots = ["one", "two"].map(|r| home.join(r).display().to_string());
                 let set = |s: &mut Settings| {
                     rule(s, home);
                     s.sources.entry("t3code".into()).or_default().roots = roots.to_vec();
                 };
                 let ask = json!({"queries": ["lantern"], "limit": limit});
-                let found = plain(home, set, ask, Box::new(|| ()));
-                assert_eq!(names(&found), ["t3code:root"], "{change}, {limit}");
-                assert_eq!(found.conversations[0].hits[0].text, "a lantern in one");
+                let found = plain(home, set, ask, Box::new(write));
                 assert!(found.searched.warnings.is_empty());
+                if !what.contains("archived_at") {
+                    assert_eq!(names(&found), [""; 0], "{what}, {limit}, {is_late}");
+                    continue;
+                }
+                let names = names(&found);
+                // A thread that was still there at the start gives the other one a longer name.
+                assert!(names.len() == 1 && names[0].starts_with("t3code:root"), "{names:?}, {limit}, {is_late}");
+                assert_eq!(found.conversations[0].hits[0].text, "a lantern in one");
             }
         }
     }
@@ -6295,6 +6420,238 @@ mod tests {
         }
     }
 
+    /// Every copy is judged in both searches: for a weak result, whose text the first search has
+    /// kept, and for a normal one, when its other copy is only there for the second search.
+    #[test]
+    fn a_copy_hides_in_every_search() {
+        type Rule = fn(&mut crate::config::Serve, &Path);
+        let folder: Rule = |s, home| s.only_under = vec![home.join("open").display().to_string()];
+        let agents: Rule = |s, _| s.subagents = false;
+        let said = |id: &str, folder: &Path, text: &str| {
+            let said = json!({"type": "user", "cwd": folder, "timestamp": "2030-01-02T10:00:00.000Z",
+                "sessionId": id, "message": {"role": "user", "content": text}});
+            format!("{said}\n")
+        };
+        let mut wrong = Vec::new();
+        for (rule, is_empty) in [(folder, false), (folder, true), (agents, true)] {
+            for (text, is_weak) in [("an invoice", false), ("a factura", true)] {
+                for (at, archived) in [(".claude/projects/q", "include"), ("attic", "include"), ("attic", "exclude")] {
+                    for when in [None, Some(0), Some(1)] {
+                        let home = tempfile::tempdir().unwrap();
+                        let home = home.path().canonicalize().unwrap();
+                        for folder in ["attic", "open", "shut", ".claude/projects/p"] {
+                            std::fs::create_dir_all(home.join(folder)).unwrap();
+                        }
+                        let ids = [SESSION.to_owned(), SESSION.replace("001", "002")];
+                        for id in &ids {
+                            let file = home.join(".claude/projects/p").join(id).with_extension("jsonl");
+                            std::fs::write(file, said(id, &home.join("open"), text)).unwrap();
+                        }
+                        let copy = home.join(at).join(SESSION).with_extension("jsonl");
+                        let copied = if is_empty { String::new() } else { said(SESSION, &home.join("shut"), text) };
+                        let write = move || {
+                            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+                            std::fs::write(&copy, copied).unwrap();
+                        };
+                        let mut settings: Settings =
+                            toml::from_str("[[archives]]\npath = \"~/attic\"\nsource = \"claude\"\n").unwrap();
+                        rule(&mut settings.serve, &home);
+                        let ask = json!({"version": 1, "search": {"queries": ["invoice"], "archived": archived}});
+                        let write: Box<dyn FnOnce()> = match when {
+                            Some(0) => {
+                                write();
+                                Box::new(|| ())
+                            }
+                            Some(_) => Box::new(write),
+                            None => Box::new(|| ()),
+                        };
+                        WRITE.set(Some((ROUND_1, write)));
+                        let env = crate::context::Env { home, ..Default::default() };
+                        let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+                        let got = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+                        assert!(WRITE.take().is_none(), "the control: there was no second search: {got:?}");
+                        let got = got.search.expect("an answer");
+                        let names = |all: &[Found]| all.iter().map(|f| f.reference.clone()).collect::<Vec<_>>();
+                        let (own, none) =
+                            if is_weak { (&got.weak, &got.conversations) } else { (&got.conversations, &got.weak) };
+                        let mut own = names(own);
+                        own.sort();
+                        let mut want: Vec<String> = ids.iter().map(|id| format!("claude:{id}")).collect();
+                        if when.is_some() {
+                            want.remove(0);
+                        }
+                        if own != want || !none.is_empty() {
+                            wrong.push(format!(
+                                "{text}, empty: {is_empty}, {at}, {archived}, {when:?}: {own:?}, {none:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    }
+
+    /// The first search reads a pack to the end of its transcript and keeps that. When the file of
+    /// a subagent comes before the second one, its copy in the pack still counts.
+    #[test]
+    fn a_copy_in_a_kept_pack_hides_in_the_second_search() {
+        let mut got = Vec::new();
+        // Without the session itself, the pack is searched and kept. Beside it, it is only a copy.
+        for (folder, is_alone) in [("open", true), ("shut", true), ("open", false), ("shut", false)] {
+            let home = tempfile::tempdir().unwrap();
+            let home = home.path().canonicalize().unwrap();
+            let own = home.join(".claude/projects/p").join(SESSION);
+            for folder in [&home.join("attic"), &home.join("open"), &home.join("shut"), &own.join("subagents")] {
+                std::fs::create_dir_all(folder).unwrap();
+            }
+            let said = |folder: &str, text: &str| {
+                let said = json!({"type": "user", "cwd": home.join(folder), "timestamp": "2030-01-02T10:00:00.000Z",
+                    "sessionId": SESSION, "message": {"role": "user", "content": text}});
+                format!("{said}\n")
+            };
+            let session = said("open", "a kettle");
+            if !is_alone {
+                std::fs::write(own.with_extension("jsonl"), &session).unwrap();
+            }
+            let (agent, text) = (own.join("subagents/agent-x.jsonl"), said("open", "a factura"));
+            let write = move || std::fs::write(agent, text).unwrap();
+            let pack = std::fs::File::create(home.join("attic").join(format!("{SESSION}.1.tar.gz"))).unwrap();
+            let mut pack = flate2::write::GzEncoder::new(pack, flate2::Compression::fast());
+            let agent = format!("{SESSION}/subagents/agent-x.jsonl");
+            for (name, text) in [(format!("{SESSION}.jsonl"), session.clone()), (agent, said(folder, "a factura"))] {
+                std::io::Write::write_all(&mut pack, &crate::pack::tests::entry(b'0', &name, text.as_bytes())).unwrap();
+            }
+            std::io::Write::write_all(&mut pack, &[0; 1024]).unwrap();
+            pack.finish().unwrap();
+            let mut settings: Settings = toml::from_str(
+                "[[archives]]\npath = \"~/attic\"\nsource = \"claude\"\nfiles = [\"{name}.*.tar.gz\"]\n",
+            )
+            .unwrap();
+            settings.serve.only_under = vec![home.join("open").display().to_string()];
+            let ask =
+                json!({"version": 1, "search": {"queries": ["invoice"], "subagents": true, "archived": "include"}});
+            WRITE.set(Some((ROUND_1, Box::new(write))));
+            let env = crate::context::Env { home, ..Default::default() };
+            let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+            let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+            assert!(WRITE.take().is_none(), "the control: there was no second search: {answer:?}");
+            let answer = answer.search.expect("an answer");
+            assert!(answer.conversations.is_empty(), "{:?}", answer.conversations);
+            got.push(answer.weak.iter().map(|f| f.reference.clone()).collect::<Vec<_>>());
+        }
+        let shown = vec!["claude:agent-x".to_owned()];
+        assert_eq!(got, [shown.clone(), vec![], shown, vec![]]);
+    }
+
+    /// The same for a thread in two databases of T3 Code. Their text stays in memory for the second
+    /// search only without a rule that looks at every copy.
+    #[test]
+    fn a_thread_in_two_databases_hides_in_every_search() {
+        type Rule = fn(&mut crate::config::Serve, &Path);
+        let folder: Rule = |s, home| s.only_under = vec![home.join("open").display().to_string()];
+        let agents: Rule = |s, _| s.subagents = false;
+        let archive: Rule = |s, _| s.archive = false;
+        let agent = json!({"lineage": {"relationshipToParent": "subagent", "parentThreadId": "lamp"}});
+        let shut = |home: &Path| json!({"worktreePath": home.join("shut")});
+        let mut wrong = Vec::new();
+        // An empty thread has a row that can be read, so it hides only when the row does not pass.
+        let cases = [
+            ("folder", folder, false, true),
+            ("folder", folder, true, true),
+            ("agent", agents, false, true),
+            ("agent", agents, true, true),
+            ("", folder, true, false),
+            ("", agents, true, false),
+            ("archive", archive, false, false),
+        ];
+        for (what, rule, is_empty, hides) in cases {
+            for (text, is_weak) in [("an invoice", false), ("a factura", true)] {
+                // Whether the copy is there and passes, whether it goes wrong from the start, or later.
+                // The last one is wrong at the start and gone before the second search.
+                for (is_there, when) in
+                    [(true, None), (true, Some(0)), (true, Some(1)), (false, Some(1)), (true, Some(2))]
+                {
+                    let home = tempfile::tempdir().unwrap();
+                    let home = home.path().canonicalize().unwrap();
+                    ["open", "shut"].iter().for_each(|folder| std::fs::create_dir_all(home.join(folder)).unwrap());
+                    let own = t3(&home, ".t3", &[["one", text], ["two", text]]);
+                    let mut threads = vec![["lamp", "a lantern"]];
+                    threads.extend(is_there.then_some(["one", text]));
+                    let other = std::rc::Rc::new(t3(&home, "two", &threads));
+                    let again = other.clone();
+                    other.execute("delete from orchestration_v2_projection_provider_threads", []).unwrap();
+                    for db in [&own, &*other] {
+                        let open = home.join("open").display().to_string();
+                        db.execute("update projection_projects set workspace_root = ?1", [open]).unwrap();
+                    }
+                    let payload = match what {
+                        "folder" => shut(&home),
+                        "agent" => agent.clone(),
+                        _ => json!({}),
+                    };
+                    let write = move || {
+                        let archived = (what == "archive").then_some("2030-01-03");
+                        let sql = "insert or replace into orchestration_v2_projection_threads
+                            values('one', 'p', 'cart', ?1, null, ?2)";
+                        other.execute(sql, rusqlite::params![archived, payload.to_string()]).unwrap();
+                        let sql = if is_empty {
+                            "delete from orchestration_v2_projection_messages where thread_id = 'one'"
+                        } else {
+                            "insert or replace into orchestration_v2_projection_messages
+                                select 'one', 'one', role, created_at, payload_json
+                                from orchestration_v2_projection_messages where thread_id = 'lamp'"
+                        };
+                        other.execute(sql, []).unwrap();
+                    };
+                    let mut settings = Settings::default();
+                    rule(&mut settings.serve, &home);
+                    let ask = json!({"version": 1, "search": {"queries": ["invoice"]}});
+                    let write: Box<dyn FnOnce()> = match when {
+                        Some(0) => {
+                            write();
+                            Box::new(|| ())
+                        }
+                        Some(1) => Box::new(write),
+                        Some(_) => {
+                            write();
+                            Box::new(move || {
+                                let sql = "delete from orchestration_v2_projection_threads where thread_id = 'one'";
+                                assert_eq!(again.execute(sql, []).unwrap(), 1);
+                            })
+                        }
+                        None => Box::new(|| ()),
+                    };
+                    WRITE.set(Some((ROUND_1, write)));
+                    let mut env = crate::context::Env { home: home.clone(), ..Default::default() };
+                    env.vars.insert("T3CODE_HOME".into(), home.join("two").display().to_string());
+                    let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+                    let got = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+                    assert!(WRITE.take().is_none(), "the control: there was no second search: {got:?}");
+                    let got = got.search.expect("an answer");
+                    let names = |all: &[Found]| {
+                        let mut all: Vec<_> = all.iter().map(|f| f.reference.clone()).collect();
+                        all.sort();
+                        all.dedup();
+                        all
+                    };
+                    let (own, none) =
+                        if is_weak { (&got.weak, &got.conversations) } else { (&got.conversations, &got.weak) };
+                    let want: &[&str] =
+                        if hides && when.is_some() { &["t3code:two"] } else { &["t3code:one", "t3code:two"] };
+                    if names(own) != want || !none.is_empty() {
+                        wrong.push(format!(
+                            "{what}, empty: {is_empty}, {text}, {is_there}, {when:?}: {:?}, {:?}",
+                            names(own),
+                            names(none)
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    }
+
     /// Between the searches, T3 Code says that nobody typed a message. When hidden text is
     /// forbidden, the second search sees that.
     #[test]
@@ -7048,6 +7405,81 @@ mod tests {
         assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
     }
 
+    /// The same for the other copies of a conversation. One that the system refuses has no message,
+    /// and a copy without a message hides the conversation, so it must be read again.
+    #[test]
+    fn a_refused_copy_is_no_copy_without_a_message() {
+        use crate::handles::{TOO_MANY_OPEN_FILES, drain_waiting, inject_emfile_under, injected_under};
+        type Rule = fn(&mut crate::config::Serve);
+        let rules: [(&str, Rule); 4] = [
+            ("a folder", |s| s.only_under = vec!["/".into()]),
+            ("no subagents", |s| s.subagents = false),
+            ("no archive and a folder", |s| (s.archive, s.only_under) = (false, vec!["/".into()])),
+            ("a list", |s| (s.exclude_file, s.only_under) = ("~/exclude.toml".into(), vec!["/".into()])),
+        ];
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        std::fs::write(home.join("exclude.toml"), "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+        let sessions: Vec<String> = (1..=3).map(|n| SESSION.replace("001", &format!("00{n}"))).collect();
+        let (first, more) = (home.join(".claude/projects/p"), [home.join(".claude/projects/q"), home.join("attic")]);
+        for (n, session) in sessions.iter().enumerate() {
+            claude(home, session, &format!("a lantern {n}"));
+            let name = Path::new(session).with_extension("jsonl");
+            for folder in &more {
+                std::fs::create_dir_all(folder).unwrap();
+                std::fs::copy(first.join(&name), folder.join(&name)).unwrap();
+            }
+        }
+        // This copy has only what a caller must ask for.
+        let result = json!({"type": "user", "cwd": "/w/open", "timestamp": "2030-01-02T10:00:00.000Z",
+            "sessionId": sessions[0], "message": {"role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "t", "content": "wool"}]}});
+        std::fs::write(more[1].join(&sessions[0]).with_extension("jsonl"), format!("{result}\n")).unwrap();
+        let asks = [
+            json!({"version": 1, "search": {"queries": ["lantern"], "limit": 10}}),
+            json!({"version": 1, "search": {"queries": ["lantern"], "limit": 10, "archived": "exclude"}}),
+            json!({"version": 1, "show": {"ref": format!("claude:{}", sessions[0])}}),
+            json!({"version": 1, "show": {"ref": format!("claude:{}", sessions[1])}}),
+        ];
+        let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
+        let mut wrong = Vec::new();
+        let cases = rules.iter().flat_map(|rule| asks.iter().map(move |ask| (rule, ask)));
+        for (((name, set), ask), threads) in cases.flat_map(|case| [1, 4].map(|threads| (case, threads))) {
+            let mut settings: Settings =
+                toml::from_str("[[archives]]\npath = \"~/attic\"\nsource = \"claude\"\n").unwrap();
+            settings.search.threads = threads;
+            settings.serve.hidden = true;
+            set(&mut settings.serve);
+            let answer = |opens: usize, count: usize| {
+                crate::db::clear_last_conn();
+                drain_waiting();
+                inject_emfile_under(home, opens, count);
+                let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+                let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
+                (answer, injected_under(home))
+            };
+            let want = answer(0, 0).0;
+            let is_all = want.search.as_ref().is_none_or(|s| s.conversations.len() == sessions.len());
+            assert!(want.error.is_none() && is_all, "the control: {name}, {ask}: {want:?}");
+            let want = serde_json::to_string(&want).unwrap();
+            for (count, is_transient) in [(1, true), (3, false), (10_000, false)] {
+                for opens in 0.. {
+                    let (got, left) = answer(opens, count);
+                    if left.0 > 0 || left == (0, count) {
+                        assert!(opens > 1, "the control: {name}, {ask}: some files were refused");
+                        break;
+                    }
+                    let is_told = got.error.as_ref().is_some_and(|e| e.message == TOO_MANY_OPEN_FILES);
+                    let got = serde_json::to_string(&got).unwrap();
+                    if got != want && (!is_told || is_transient && *name != "a list") {
+                        wrong.push(format!("{name}, {threads} threads, {ask}: {count} refused after {opens}: {got}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    }
+
     /// The same for a transcript that another thread reads.
     #[test]
     fn a_transcript_that_the_system_refuses_is_read_again_also_without_a_list() {
@@ -7075,15 +7507,15 @@ mod tests {
         let text = |answer| serde_json::to_string::<crate::protocol::Response>(&answer).unwrap();
         assert_eq!(text(answer(&settings)), text(want));
         assert!(!is_waiting(&path), "the control: it was refused");
-        before("state", &path, || inject_emfile(100));
-        before("state", &path, || inject_emfile(100));
+        // Each try reads it twice, because a transcript without a message can be a copy to judge.
+        (0..4).for_each(|_| before("state", &path, || inject_emfile(100)));
         let got = answer(&settings);
         assert!(!is_waiting(&path), "the control: it was refused twice");
         assert_eq!(got.error.map(|e| e.message).as_deref(), Some(TOO_MANY_OPEN_FILES));
         // The second try has only the time that is left of the request.
         settings.serve.max_seconds = 2;
         let start = std::time::Instant::now();
-        before("state", &path, || inject_emfile(100));
+        (0..2).for_each(|_| before("state", &path, || inject_emfile(100)));
         before("state", &path, || std::thread::sleep(Duration::from_millis(2100)));
         let got = answer(&settings);
         assert!(!is_waiting(&path) && start.elapsed() < Duration::from_secs(20), "the control: it was read twice");

@@ -17,7 +17,7 @@
 //! Qwen Code began as a fork and wrote the same files, so `qwen.rs` uses the
 //! readers here too.
 
-use super::{Adapter, Ask, Place, Unit, copies, is_compressed, names_in, records, stem};
+use super::{Adapter, Ask, Named, Place, Unit, copies, file_part, is_compressed, names_in, records, stem};
 use crate::context::{Ctx, Env};
 use crate::exclude::Spot;
 use crate::injected;
@@ -201,6 +201,10 @@ impl Adapter for Gemini {
         may_hold(unit, id)
     }
 
+    fn named(&self, unit: &Unit) -> Option<Named> {
+        named(unit)
+    }
+
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let family =
             Family { id: ID, homes: self.default_roots(&ctx.env), folders: |_, _| vec![], recorded: |_, _, _| false };
@@ -253,9 +257,17 @@ pub(super) fn may_hold(unit: &Unit, id: &str) -> bool {
     name == safe || name == id || name.starts_with("session-") && name.ends_with(&short_ending(&safe))
 }
 
-/// How the tool makes an id fit for a file name.
-fn file_part(id: &str) -> String {
-    id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
+/// What the name of a file tells of the session in it. A list has several.
+pub(super) fn named(unit: &Unit) -> Option<Named> {
+    let name = stem(&unit.path);
+    if name == LOGS {
+        return None;
+    }
+    if name.starts_with("checkpoint") {
+        // The project follows.
+        return Some(Named::Start(format!("{}-", file_part(&name.replace('@', "_")))));
+    }
+    Some(if name.starts_with("session-") { Named::Short(name) } else { Named::Safe(name) })
 }
 
 fn short_ending(safe: &str) -> String {

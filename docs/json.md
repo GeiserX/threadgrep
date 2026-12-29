@@ -108,7 +108,7 @@ raise SystemExit(run.returncode)
 | `hosts` | Every computer that was asked |
 | `ok` | `false` when that computer was not searched. `reason` and `code` say why, and `warnings` may say more |
 | `incomplete` | `true` when a time limit ended the search early. A computer with an exclusion list, `--strict`, `--only-login` or `--hide-parents` answers with an error instead. For such a computer, `true` means that a database could not be read in time, or that another file took its place during the request. `warnings` says then that some data could not be read. A file that is no database, or is damaged from the start, can be only in `warnings`. With other restrictions, only `warnings` says that a database could not be read |
-| `outside_folder`, `unknown_folder` | Conversations that a folder rule of that computer left out |
+| `outside_folder`, `unknown_folder` | Conversations that a folder rule of that computer left out. They are 0 unless it has `serve.totals = true` |
 | `excluded` | Conversations that an exclusion list of that computer hides, wholly or in part, for something that a search could show. The two numbers above are then 0 |
 | `totals_withheld` | `true` when that computer does not tell how much it searched. All numbers are then 0, `sources` is empty, and there is no warning about damage in a single conversation. Otherwise the field is absent |
 | `warnings` | What could not be read there: `source`, `message`, `count` and, when it may be shown, one `example` path |

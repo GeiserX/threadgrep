@@ -7,6 +7,7 @@
 pub mod cli;
 pub mod config;
 pub mod context;
+mod copies;
 pub mod db;
 pub mod engine;
 mod entities;

@@ -40,7 +40,7 @@ A normal ssh key gives its owner a shell. If you want a key that can search and 
    ssh = "desktop-search"
    ```
 
-5. Check that the rule works. Search for a word that occurs only outside the allowed folder. The result must not contain it. With a folder rule alone, the `LEFT OUT` line counts the conversation. With the [other rules](#what-the-caller-learns), no number is shown.
+5. Check that the rule works. Search for a word that occurs only outside the allowed folder. The result must not contain it. With `totals = true` and a folder rule alone, the `LEFT OUT` line counts the conversation. [By default](#what-the-caller-learns), no number is shown.
 
 ## Restrictions
 
@@ -88,14 +88,14 @@ The caller controls the bytes on standard input. threadgrep treats them as data:
 
 ## What the caller learns
 
-A rule about folders or sources alone looks at each conversation by itself. The answer then says how many conversations and messages were searched in each tool, how many conversations are in other folders, and how many have no known folder.
+A rule about folders or sources alone looks only at each conversation and [its copies](#several-copies-of-a-conversation). The answer then says how many conversations and messages were searched in each tool. With `totals = true` in `[serve]`, it also says how many conversations are in other folders, and how many have no known folder.
 
 With `--only-under` or `--no-archive` alone, a caller who already knows the exact id of a hidden conversation can find out that a visible subagent belongs to it. The answer does not give the id of the hidden conversation. The visible subagent can still hold text that it copied from there, see [what belongs together](#what-belongs-together).
 
 `--exclude-file`, `--strict`, `--only-login` and `--hide-parents` also check [what belongs together](#what-belongs-together). With any of them:
 
 - The answer has no totals, no number of excluded conversations and no warning about damage in a single conversation. It says only that these are withheld. One warning stays, see [when something cannot be read](#when-something-cannot-be-read). A number that changes from one day to the next can show that something is hidden. `threadgrep sources` on the serving computer shows its owner what could not be read.
-- With `totals = true` in `[serve]`, the caller gets the numbers again, and the warnings that say nothing about a hidden match.
+- With `totals = true` in `[serve]`, the caller gets the numbers again, and the warnings that say nothing about a hidden match. The caller then knows that something is hidden and how much. The numbers do not depend on the words of the search.
 - A store that holds only hidden conversations gives the same answer as an empty one.
 - `serve` ignores the time limit in a request, and uses its own. If the time passes before everything is checked, it answers with an error and returns nothing. That error can come from hidden conversations that take long to read. If you see it, raise `max_seconds`.
 
@@ -240,6 +240,21 @@ Name the file with `--exclude-file` in the forced command, or with `exclude_file
 - That number does not include a conversation that is hidden only by a text that is never shown, such as tool text or an attachment. The number of conversations that were searched does include it.
 - The order of the answer and its scores are the same as if the hidden conversations did not exist. The only exception is when a conversation becomes hidden between the first check and the repeat check at the end of the request: it is dropped before anything is shown, without recomputing scores or refilling the limit. When none of `--strict`, `--only-login`, `--hide-parents` and an exclusion list is on, but another rule such as `--only-under` is, the next conversation takes its place.
 
+### Several copies of a conversation
+
+The same conversation can be stored twice, for example in two project folders or also in an archive. With `--only-under`, `--no-subagents` or `--only-login`, it is shown only when every copy that threadgrep knows passes the rule.
+
+- This also holds for a copy that the search leaves out because of the request, `--only-source` or `--no-archive`. That a copy is archived does not hide the others.
+- Each copy is judged as if it was the only one. A file without any readable message hides the conversation whose copy it is, for example when it is empty, cut off or a link that leads nowhere. A copy with one damaged line hides it only when that copy alone would be hidden, for example because the line had its folder.
+- The older copies in the next section count too, for example the file that OpenCode or Goose leaves beside its new database.
+- threadgrep knows whose copy an unreadable file is only from its path. When the id is only inside the file, such a copy hides nothing. This is so for `logs.json` of Gemini CLI and Qwen Code, and for Aider. It is also so for a file of Pi with a name of your own and for a custom source with `fields.id`.
+- When the whole folder of a project cannot be read, nobody knows which conversations are in it. Without an exclusion list, it hides nothing. The same goes for a project folder of Claude Code with a list. For the other tools, a list then hides more: see [When something cannot be read](#when-something-cannot-be-read). A folder of Cline or Kimi CLI that belongs to one conversation hides that one and its subagents.
+- A thread of T3 Code without messages does not hide the other copy, because its row can be read. The row must pass the rules, also when the tool deleted the thread and kept the row. A session of Crush or Goose without messages is judged in the same way.
+- A subagent is not a copy of the conversation that started it. When only the subagent cannot be read, that conversation stays.
+- When a copy that the search left out cannot be read, the answer says nothing about it. `threadgrep sources` on the computer with the data names the file.
+- With one of these three options, second copies are read also when the archive is left out. `--no-archive` then saves little time.
+- When the time limit ends a search with only `--only-under` or `--no-subagents`, the answer leaves out each conversation with a copy that was not read yet. The answer says that it is incomplete.
+
 ### Older copies of a conversation
 
 Tools and backups can leave more than one copy of a conversation. The rules read every copy that threadgrep knows. A hidden word in an older copy, or damage in it, hides the conversation, also when the newer copy is clean:
@@ -334,7 +349,7 @@ Where the answer is no, a fork is judged by its own text, title and folder. The 
 - Only an exclusion list, `--strict`, `--only-login` or `--hide-parents` makes `serve` check once more everything that belongs to a conversation. With `--no-archive`, `--no-subagents`, `--no-hidden` or `--only-under` and none of these four, `serve` only asks T3 Code once more at the end. A session file that changes during a search is then judged by what was read first; the next search sees the change. When this one look fails, the answer warns that some data could not be read, and conversations that T3 Code runs can be missing from it. It leaves out each one that had a link from T3 Code at the start, each one with a link that could still be read, and each one that a damaged record can be about. With `--only-under` alone, only a link from the start counts. Ask again to get them. When the time limit passes during this look, `show` ends with an error. One case stays: a link that is new and could not be read, for example because the database was locked or its table of threads went away. That conversation can be shown in this one answer, although its thread is archived or a subagent, or another agent wrote a turn that then looks like a typed one. The next request follows the change. T3 Code can also mark a turn during the request as written by another agent. `search` can then leave out the whole conversation from this one answer, also when another turn matches, and does not say so. The next request has it. A caller who may see hidden text gets such a turn. In that one search, the turn can still have the role `user`. The next one says `system`. With an exclusion list, `--strict`, `--only-login`, `--hide-parents` or `--no-subagents`, the old conversation can be missing from one answer when T3 Code gives its thread a new session during the request. `search` does not say so. The next request judges the conversation again. With `--no-subagents`, the thread itself can be missing from that answer too. After that, the old session stays hidden when its own file says that another program started it.
 - OpenCode and Goose can keep a conversation in a file and in a database. When the database has another name or place than usual, `--no-archive` can miss that the conversation was archived there, and show the older copy from the file. To avoid this, keep the usual name and place of the database, or leave the old files out with `exclude_files`. When `sessions.db` of Goose has the conversation, but no message of it, the same happens, and only `exclude_files` helps.
 - It cannot check a conversation file that was deleted, or that was renamed or moved so that threadgrep does not find it. Another record of the same conversation, such as its thread in T3 Code, then stays visible, also in strict mode.
-- A Codex file can have another id inside than in its name, for example after somebody renamed or copied it. `serve` leaves such a file out when `--only-under`, `--no-archive` or `--no-subagents` is on. With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, it also leaves out everything that names one of the two ids. A copy under another name can hide the original too. `--no-hidden` or `--only-source` alone does not do this, and `--no-hidden` can then show a turn that an agent wrote. A file whose name holds no full id is not covered. To avoid all this, keep the names that Codex gives its files.
+- A Codex file can have another id inside than in its name, for example after somebody renamed or copied it. `serve` leaves such a file out when `--only-under`, `--no-archive` or `--no-subagents` is on. With `--only-under` or `--no-subagents`, it counts as [a copy](#several-copies-of-a-conversation) of both conversations, so the original is left out too. With an exclusion list, `--strict`, `--only-login` or `--hide-parents`, everything that names one of the two ids is left out. `--no-hidden` or `--only-source` alone does not do this, and `--no-hidden` can then show a turn that an agent wrote. A file whose name holds no full id is not covered. To get the original back, give the odd file a name with the id that is inside it, or move it out of the folders that threadgrep reads. To avoid all this, keep the names that Codex gives its files.
 - Someone with two copies of an answer, from before and after a change, can see that something changed. The size of an answer and [the time that it takes](#what-the-caller-learns) can also show this.
 
 ## Rules that come with a request
@@ -394,8 +409,7 @@ A conversation records the folders that it ran in. threadgrep follows symlinks a
 - The caller can see everything that the rules allow, passwords in those conversations included.
 - A caller can keep the computer busy for `max_seconds` per request, and can send many requests.
 - While threadgrep reads a database, the tool that writes to it cannot empty its write-ahead log, so that file can grow. A request to `serve` stops after about `max_seconds`, so a higher value makes this time longer. A long search on your own computer does the same. `timeout_seconds` in `[search]` limits that one, and it has no limit by default.
-- The same conversation can be stored twice, in an allowed folder and in another one. `--only-under` without an exclusion list still shows the allowed copy. With any list, the conversation is hidden.
-- When only one of two copies says that the conversation is a subagent, `--no-subagents` still shows the other copy. An exclusion list changes that only when one of its rules matches.
+- A copy of a conversation in a folder that the config leaves out is not known, so it hides nothing. That is a source with `enabled = false`, or a folder that is in neither `roots` nor `[[archives]]`.
 - The files that hold the conversations belong to the user who runs `serve`. Whoever can change those files can also change the folders that they record.
 - With `--no-hidden`, only the record of T3 Code tells that T3 Code or another agent wrote a turn. Later answers can show the text of the turn from the session file of the tool when the thread was deleted, when T3 Code no longer has that record, or when the database with the record is missing or damaged.
 

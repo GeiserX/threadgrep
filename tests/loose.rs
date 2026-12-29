@@ -779,9 +779,8 @@ fn both_in_crush(home: &Home) -> Vec<String> {
     why.split_once("Write one of: ").unwrap().1.split(", ").map(str::to_owned).collect()
 }
 
-/// When an exclusion list hides one of them, both are hidden. No form of the reference then tells
-/// more than an id that does not exist. A folder rule alone still shows the one that it allows, and
-/// each answer is the same as without the other one.
+/// When one of them or both are hidden, no form of the reference tells more than an id that
+/// does not exist.
 #[test]
 fn a_reference_says_nothing_about_a_hidden_twin() {
     let marks = both_in_crush(&twice_in_crush(["open/a", "open/b"], ["", ""]));
@@ -804,20 +803,9 @@ fn a_reference_says_nothing_about_a_hidden_twin() {
         };
         let nothing = show("crush:s2");
         assert!(nothing.1 != 0 && nothing.0.contains("not_found"), "{nothing:?}");
-        let forms = [&marks[0], &marks[1], "crush:s1", "crush:s1~00000000"];
-        let answers = forms.map(show);
-        if is_word || bad == [1, 1] {
-            for (answer, reference) in answers.iter().zip(forms) {
-                assert_eq!(*answer, nothing, "{args:?} {bad:?} {reference}");
-            }
-            continue;
+        for reference in [&marks[0], &marks[1], "crush:s1", "crush:s1~00000000"] {
+            assert_eq!(show(reference), nothing, "{args:?} {bad:?} {reference}");
         }
-        let [open, shut] = [0, 1].map(|b| bad.iter().position(|x| *x == b).unwrap());
-        assert!(answers[2].1 == 0 && answers[2].0.contains(folders[open]), "{:?}", answers[2]);
-        assert!(!format!("{answers:?}").contains(folders[shut]), "{bad:?}: {answers:?}");
-        let db = rusqlite::Connection::open(home.path(&format!("{}/.crush/crush.db", folders[shut]))).unwrap();
-        db.execute_batch("delete from sessions; delete from messages;").unwrap();
-        assert_eq!(answers, forms.map(show), "{bad:?}: the answer without the hidden one");
     }
 }
 

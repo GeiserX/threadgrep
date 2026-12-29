@@ -3,6 +3,7 @@
 use crate::exclude::{self, Exclusions, Heard, Spare, Spot};
 use crate::index::{Index, Pick, Picks, State};
 use crate::lines::Guard;
+use crate::sources::Named;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -110,11 +111,15 @@ pub struct Lost {
     pub sources: BTreeSet<String>,
     /// Something of these conversations, as `source:id`.
     pub names: BTreeSet<String>,
+    /// Those of `names` that something was lost of themselves, and not only of a subagent.
+    pub own: BTreeSet<String>,
     /// Transcripts of these sources can be in a place that cannot be read. So one
     /// that another tool names and that was not found can be there.
     pub absent: BTreeSet<String>,
     /// Nobody knows which conversations of these sources something hidden belongs to.
     pub kin: BTreeSet<String>,
+    /// The same as `own`, by source, when a file name does not tell the whole id.
+    pub like: BTreeSet<(String, Named)>,
 }
 
 impl Lost {
@@ -122,8 +127,10 @@ impl Lost {
     pub fn add(&mut self, other: Lost) {
         self.sources.extend(other.sources);
         self.names.extend(other.names);
+        self.own.extend(other.own);
         self.absent.extend(other.absent);
         self.kin.extend(other.kin);
+        self.like.extend(other.like);
     }
 }
 
@@ -143,6 +150,9 @@ struct Notes {
     named: HashSet<String>,
     /// Why nothing came out of a file, although nothing is wrong with it.
     left_out: Option<&'static str>,
+    is_empty: bool,
+    /// An older copy was skipped, because this pass has no use for it.
+    has_skipped: bool,
     /// The lines that told something, and the length of the longest line.
     picks: (Vec<Pick>, u64),
     /// The files that were read for the index or the survey, as they were when they were opened.
@@ -183,6 +193,8 @@ pub struct Ctx {
     /// This pass only learns which conversations belong together. What it does not look
     /// at, such as a long tool result, is read again for each candidate.
     pub is_survey: bool,
+    /// Every copy is passed on although no rule looks at more than one record.
+    pub gives_copies: bool,
     /// The database was already heard, all at once.
     pub is_told: bool,
     /// Files that are checked with other conversations of the same family. The rest
@@ -230,6 +242,7 @@ impl Ctx {
             list: None,
             is_ruled: false,
             is_survey: false,
+            gives_copies: false,
             is_told: false,
             checked: Arc::default(),
             cancel: None,
@@ -264,6 +277,7 @@ impl Ctx {
             list: self.list.clone(),
             is_ruled: self.is_ruled,
             is_survey: self.is_survey,
+            gives_copies: self.gives_copies,
             is_told: false,
             checked: self.checked.clone(),
             cancel: self.cancel.clone(),
@@ -321,6 +335,15 @@ impl Ctx {
         Self { report: Arc::default(), index: None, is_noted: picks.is_none(), picks, ..self.one() }
     }
 
+    /// For a reading of more than the caller asked for: with warnings of its own.
+    pub fn aside(&self) -> Self {
+        Self { report: Arc::default(), ..self.one() }
+    }
+
+    pub fn has_warnings(&self) -> bool {
+        !self.report.is_empty()
+    }
+
     /// Nothing at all went wrong.
     pub fn is_clean(&self) -> bool {
         !self.expired() && !self.is_cancelled() && self.lost() == Lost::default() && self.report.is_empty()
@@ -342,6 +365,8 @@ impl Ctx {
         to.followed.extend(from.followed);
         to.opened.extend(from.opened);
         to.left_out = from.left_out.or(to.left_out);
+        to.is_empty |= from.is_empty;
+        to.has_skipped |= from.has_skipped;
         for w in part.warnings() {
             self.report.add(&w.source, w.message, w.example.as_deref().map(Path::new), w.count);
         }
@@ -480,7 +505,23 @@ impl Ctx {
 
     /// A part of this conversation, `source:id`, was not read.
     pub fn lose(&self, name: impl Into<String>) {
+        let (name, mut notes) = (name.into(), self.notes());
+        notes.lost.own.insert(name.clone());
+        notes.lost.names.insert(name);
+    }
+
+    /// Something that belongs to this conversation was not read, for example a subagent. The
+    /// text of the conversation itself is there.
+    pub fn lose_family(&self, name: impl Into<String>) {
         self.notes().lost.names.insert(name.into());
+    }
+
+    /// The same for what the name of its file tells.
+    pub fn lose_named(&self, source: &str, named: Named) {
+        match named {
+            Named::Whole(id) => self.lose(format!("{source}:{id}")),
+            like => _ = self.notes().lost.like.insert((source.to_owned(), like)),
+        }
     }
 
     /// Something was not read, and it can belong to any conversation of a source.
@@ -548,12 +589,15 @@ impl Ctx {
     }
 
     /// True when nothing can depend on a record that nobody sees, so that its reader may leave it
-    /// out: an older copy, a conversation that the tool deleted, or one without a message.
+    /// out: an older copy, a conversation that the tool deleted, or one without a message. The
+    /// folder in it can hide another copy. Ask only when there is one, or for a whole database.
     /// Otherwise the reader passes it on as [`Conversation::gone`].
     ///
     /// [`Conversation::gone`]: crate::model::Conversation::gone
     pub fn may_leave_out(&self) -> bool {
-        !self.is_ruled
+        let may_skip = !self.is_ruled && !self.gives_copies;
+        self.notes().has_skipped |= may_skip;
+        may_skip
     }
 
     /// True when a rule needs the names and words of every record, also of one that nobody asked
@@ -568,6 +612,10 @@ impl Ctx {
         self.is_ruled
     }
 
+    pub fn has_skipped(&self) -> bool {
+        self.notes().has_skipped
+    }
+
     /// Nothing comes out of this file, and `why` says who checks it instead or why
     /// nobody has to. Without a reason, the rules treat it as a file that cannot be read.
     pub fn leave_out(&self, why: &'static str) {
@@ -576,6 +624,18 @@ impl Ctx {
 
     pub fn is_left_out(&self) -> bool {
         self.notes().left_out.is_some()
+    }
+
+    /// The same for a file with the name of a conversation and nothing of it inside.
+    pub fn leave_empty(&self, why: &'static str) {
+        self.leave_out(why);
+        self.notes().is_empty = true;
+    }
+
+    /// Another file answers for this one.
+    pub fn is_answered(&self) -> bool {
+        let notes = self.notes();
+        notes.left_out.is_some() && !notes.is_empty
     }
 
     pub fn named(&self) -> HashSet<String> {

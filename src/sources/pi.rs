@@ -9,7 +9,7 @@
 //! into the wrong folder), `src/core/agent-session.ts` and
 //! `src/cli/file-processor.ts` (what is put into a user's message).
 
-use super::{Adapter, Ask, Unit, folder_in, records, settings, stem};
+use super::{Adapter, Ask, Named, Unit, folder_in, records, settings, stem};
 use crate::context::{Ctx, Env};
 use crate::injected;
 use crate::json::{self, Raw};
@@ -148,6 +148,12 @@ impl Adapter for Pi {
         Some("PI_CODING_AGENT_DIR")
     }
 
+    /// A copy can have another id inside, and then a file that cannot be read has no known id.
+    fn named(&self, unit: &Unit) -> Option<Named> {
+        let name = stem(&unit.path);
+        Some(Named::Whole(id_in(&name).unwrap_or(&name).to_owned()))
+    }
+
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
         // A copy can keep the old name with a new id inside. A pack goes by its name. The
         // first line has the id. When a short look does not find it, nobody knows.
@@ -226,7 +232,7 @@ impl Adapter for Pi {
         if header || !c.messages.is_empty() {
             sink(c);
         } else {
-            ctx.leave_out("it has no session and no message, so it is from another program");
+            ctx.leave_empty("it has no session and no message, so it is from another program");
         }
     }
 }

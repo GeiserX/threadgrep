@@ -161,9 +161,9 @@ fn cline_task(folder: &str, text: &str) -> Files {
     out
 }
 
-fn cline_session(folder: &str) -> Files {
+fn cline_session(folder: &str, text: &str) -> Files {
     let said =
-        json!([{"id": "m1", "role": "user", "ts": 1893578400000i64, "content": [{"type": "text", "text": SAID}]}]);
+        json!([{"id": "m1", "role": "user", "ts": 1893578400000i64, "content": [{"type": "text", "text": text}]}]);
     let at = ".cline/data/sessions/1893578400000/1893578400000";
     let mut out = file(
         format!("{at}.messages.json"),
@@ -175,6 +175,17 @@ fn cline_session(folder: &str) -> Files {
 
 fn packed(name: &str, transcript: &[u8], time: i64) -> Vec<u8> {
     pack(&[(&format!("{name}.jsonl"), std::str::from_utf8(transcript).unwrap(), time)])
+}
+
+/// The same files below another root.
+fn moved(files: Files, from: &str) -> Files {
+    files.into_iter().map(|(path, bytes)| (format!("two{}", path.strip_prefix(from).unwrap()), bytes)).collect()
+}
+
+fn continued(folder: &str, text: &str) -> Files {
+    let said = json!({"message": {"role": "user", "content": text}, "contextItems": []});
+    let session = json!({"sessionId": "s1", "title": "Cart", "workspaceDirectory": folder, "history": [said]});
+    file(".continue/sessions/s1.json", session.to_string())
 }
 
 const ROLLOUT: &str = "rollout-2030-01-02T10-00-00-11111111-aaaa-4bbb-8ccc-000000000001";
@@ -212,11 +223,7 @@ const BESIDE: &[Case] = &[
         what: "continue, the list of the sessions",
         id: "continue:s1",
         config: "",
-        now: |f| {
-            let said = json!({"message": {"role": "user", "content": SAID}, "contextItems": []});
-            let session = json!({"sessionId": "s1", "title": "Cart", "workspaceDirectory": f, "history": [said]});
-            file(".continue/sessions/s1.json", session.to_string())
-        },
+        now: |f| continued(f, SAID),
         older: |f, t| {
             let entry = json!({"sessionId": "s1", "title": t, "dateCreated": "1893578400000", "workspaceDirectory": f});
             file(".continue/sessions/sessions.json", json!([entry]).to_string())
@@ -301,7 +308,7 @@ const CASES: &[Case] = &[
         what: "cline, a task that a session continues",
         id: "cline:1893578400000",
         config: "",
-        now: cline_session,
+        now: |f| cline_session(f, SAID),
         older: cline_task,
     },
     Case {
@@ -361,6 +368,66 @@ fields = { role = \"who\", text = \"text\", folder = \"dir\" }\n[[archives]]\npa
         now: |f| file("notes/s1.jsonl", lines(&[json!({"who": "me", "dir": f, "text": SAID})])),
         older: |f, t| file("old/s1.jsonl", lines(&[json!({"who": "me", "dir": f, "text": t})])),
     },
+    Case {
+        what: "pi, another root",
+        id: "pi:s1",
+        config: "[sources.pi]\nroots = [\"~/two\"]\n",
+        now: |f| file(format!(".pi/agent/sessions/--w--/{PI}.jsonl"), pi(f, SAID)),
+        older: |f, t| file(format!("two/--w--/{PI}.jsonl"), pi(f, t)),
+    },
+    Case {
+        what: "custom, ids in the records of a compressed file",
+        id: "notes:s1",
+        config: "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nroles = { user = [\"me\"], assistant = [] }
+fields = { id = \"id\", role = \"who\", text = \"text\", folder = \"dir\" }\n",
+        now: |f| file("notes/all.jsonl", lines(&[json!({"id": "s1", "who": "me", "dir": f, "text": SAID})])),
+        older: |f, t| {
+            let line = lines(&[json!({"id": "s1", "who": "me", "dir": f, "text": t})]);
+            file("notes/all.jsonl.gz", gzip(&line))
+        },
+    },
+    Case {
+        what: "kimi, another root",
+        id: "kimi:s1",
+        config: "[sources.kimi]\nroots = [\"~/two\"]\n",
+        now: |_| file(".kimi/sessions/h/s1/context.jsonl", kimi(SAID)),
+        older: |_, t| file("two/sessions/h/s1/context.jsonl", kimi(t)),
+    },
+    Case {
+        what: "continue, another root",
+        id: "continue:s1",
+        config: "[sources.continue]\nroots = [\"~/two\"]\n",
+        now: |f| continued(f, SAID),
+        older: |f, t| moved(continued(f, t), ".continue"),
+    },
+    Case {
+        what: "cline, a task in another root",
+        id: "cline:1893578400000",
+        config: "[sources.cline]\nroots = [\"~/two\"]\n",
+        now: |f| cline_task(f, SAID),
+        older: |f, t| moved(cline_task(f, t), ".cline/data"),
+    },
+    Case {
+        what: "cline, a session in another root",
+        id: "cline:1893578400000",
+        config: "[sources.cline]\nroots = [\"~/two\"]\n",
+        now: |f| cline_session(f, SAID),
+        older: |f, t| moved(cline_session(f, t), ".cline/data"),
+    },
+    Case {
+        what: "goose, a file in another root",
+        id: "goose:s1",
+        config: "[sources.goose]\nroots = [\"~/two\"]\n",
+        now: |f| goose_file(f, SAID),
+        older: |f, t| moved(goose_file(f, t), ".local/share/goose"),
+    },
+    Case {
+        what: "opencode, files in another root",
+        id: "opencode:s1",
+        config: "[sources.opencode]\nroots = [\"~/two\"]\n",
+        now: |f| opencode_files(f, SAID, false),
+        older: |f, t| moved(opencode_files(f, t, false), OPENCODE),
+    },
 ];
 
 fn is_shown(home: &Home, case: &Case, args: &[&str]) -> bool {
@@ -384,6 +451,26 @@ fn a_word_that_only_an_older_copy_has_hides_the_conversation() {
 #[test]
 fn a_file_without_a_conversation_hides_the_one_beside_it_only_for_a_word() {
     check(BESIDE);
+}
+
+/// The same with a rule about copies: another file answers for these.
+#[test]
+fn a_file_without_a_conversation_is_no_copy() {
+    for case in BESIDE {
+        let home = Home::new();
+        home.config(case.config);
+        home.write("shop/readme", "");
+        let folder = home.path("shop").canonicalize().unwrap().display().to_string();
+        let files = (case.now)(&folder).into_iter().chain((case.older)(&folder, "for nobody"));
+        files.for_each(|(path, bytes)| _ = home.write(&path, bytes));
+        assert!(is_shown(&home, case, &["--no-subagents"]), "{}, with a list", case.what);
+        let show = json!({"version": 1, "show": {"ref": case.id}});
+        let (v, code) = home.serve(&["--no-subagents"], show.to_string().as_bytes());
+        assert_eq!(code, 0, "{}: {v:#}", case.what);
+        let search = json!({"version": 1, "search": {"queries": ["lantern"]}});
+        let v = home.serve(&["--no-subagents"], search.to_string().as_bytes()).0;
+        assert_eq!(v["search"]["conversations"].as_array().map(Vec::len), Some(1), "{}: {v:#}", case.what);
+    }
 }
 
 /// Pi: a file of another program says nothing about a session.
@@ -437,6 +524,139 @@ fn check(cases: &[Case]) {
         threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
     });
     assert_eq!(all, Vec::<String>::new());
+}
+
+/// What is wrong with a copy.
+const WRONG: [&str; 12] = [
+    "nothing",
+    "another folder",
+    "empty",
+    "damaged",
+    "cut off",
+    "a long line",
+    "no permission",
+    "a dead link",
+    "a link to itself",
+    "a pipe",
+    "a link into a folder without permission",
+    "a folder without permission",
+];
+
+/// Each older copy is judged as if it was the only one. In a folder that is not allowed it
+/// hides, and so does a file that gives no message. That is so for each tool, with a list and
+/// without one. When only the text of a file has the id, nobody knows whose copy it is.
+#[test]
+#[cfg(unix)]
+fn an_older_copy_must_pass_the_rules_too() {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut wrong = vec![];
+        while let Some(case) = CASES.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            // The path of these files has no id.
+            let is_nameless =
+                ["typed messages", "another name", "a compressed file"].iter().any(|s| case.what.ends_with(s));
+            // This one is a part of the conversation, like a line of its file.
+            if case.what == "kimi, an older context" {
+                continue;
+            }
+            for what in WRONG {
+                let is_there = match what {
+                    // Some have no folder of their own.
+                    "another folder" => (case.older)("/a", SAID) != (case.older)("/b", SAID),
+                    // Only these keep each conversation in a folder with its name.
+                    "a folder without permission" => {
+                        ["kimi, another", "cline, "].iter().any(|s| case.what.starts_with(s))
+                    }
+                    _ => true,
+                };
+                if is_there {
+                    wrong.extend(judged(case, what, is_nameless));
+                }
+            }
+        }
+        wrong
+    };
+    let wrong: Vec<String> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4).map(|_| scope.spawn(work)).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[cfg(unix)]
+fn judged(case: &Case, what: &str, is_nameless: bool) -> Vec<String> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let home = Home::new();
+    home.config(case.config);
+    let list = home.write("list.toml", "[[terms]]\nwords = [\"nobody wrote this\"]\n").display().to_string();
+    let [shop, shut] = ["shop", "shut"].map(|name| {
+        home.write(&format!("{name}/readme"), "");
+        home.path(name).canonicalize().unwrap().display().to_string()
+    });
+    (case.now)(&shop).iter().for_each(|(path, bytes)| _ = home.write(path, bytes));
+    let older = (case.older)(if what == "another folder" { &shut } else { &shop }, SAID);
+    older.iter().skip(1).for_each(|(path, bytes)| _ = home.write(path, bytes));
+    let (path, bytes) = &older[0];
+    let at = home.write(path, bytes);
+    match what {
+        "empty" => std::fs::write(&at, "").unwrap(),
+        "damaged" => std::fs::write(&at, "{\"type\n").unwrap(),
+        "cut off" => std::fs::write(&at, &bytes[..bytes.len() / 3]).unwrap(),
+        "a long line" if !path.ends_with(".gz") => {
+            let text = String::from_utf8(bytes.clone()).unwrap();
+            let long: String = text.lines().map(|line| format!("{}{line}\n", " ".repeat(1_100_000))).collect();
+            std::fs::write(&at, long).unwrap();
+        }
+        "a long line" => return vec![],
+        "no permission" => std::fs::set_permissions(&at, PermissionsExt::from_mode(0o000)).unwrap(),
+        "a folder without permission" => {
+            std::fs::set_permissions(at.parent().unwrap(), PermissionsExt::from_mode(0o000)).unwrap();
+        }
+        "a pipe" => {
+            std::fs::remove_file(&at).unwrap();
+            assert!(std::process::Command::new("mkfifo").arg(&at).status().unwrap().success());
+        }
+        "a link into a folder without permission" => {
+            // The link has the name that counts. Nobody can see what it leads to.
+            let there = home.write("locked/file", bytes);
+            std::fs::remove_file(&at).unwrap();
+            symlink(&there, &at).unwrap();
+            std::fs::set_permissions(there.parent().unwrap(), PermissionsExt::from_mode(0o000)).unwrap();
+        }
+        "a dead link" | "a link to itself" => {
+            std::fs::remove_file(&at).unwrap();
+            symlink(if what == "a dead link" { "/nowhere/at/all".as_ref() } else { at.as_path() }, &at).unwrap();
+        }
+        _ => {}
+    }
+    let mut wrong = vec![];
+    for rules in [&["--only-under", &shop][..], &["--no-subagents"]] {
+        // Kimi does not tell its folder here.
+        if case.id.starts_with("kimi") && rules.len() == 2 {
+            continue;
+        }
+        for list in [&[][..], &["--exclude-file", &list]] {
+            let args = [rules, list, &["--set", "limits.line_mb=1"]].concat();
+            let search = json!({"version": 1, "search": {"queries": ["lantern"], "limit": 100}});
+            let v = home.serve(&args, search.to_string().as_bytes()).0;
+            let is_found = v["search"]["conversations"].as_array().is_some_and(|all| !all.is_empty());
+            let show = json!({"version": 1, "show": {"ref": case.id}});
+            let got = (is_found, home.serve(&args, show.to_string().as_bytes()).1 == 0);
+            let is_good = what == "nothing" || what == "another folder" && rules.len() == 1;
+            // With a list, some of these hide all of the tool.
+            let is_limit = is_nameless && what != "another folder" && (list.is_empty() || got == (true, true));
+            if got != (is_good || is_limit, is_good || is_limit) {
+                wrong.push(format!("{}, {what}, {}, a list: {}: {got:?}", case.what, rules[0], !list.is_empty()));
+            }
+        }
+    }
+    if what == "a link into a folder without permission" {
+        std::fs::set_permissions(home.path("locked"), PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    if what == "a folder without permission" {
+        std::fs::set_permissions(at.parent().unwrap(), PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    wrong
 }
 
 /// The row of a session is in the database, with or without its messages. It decides whether

@@ -13,7 +13,7 @@
 //!   `crates/goose-cli/src/session.rs` and `crates/goose/src/message.rs` at
 //!   `v1.0.0`, and `packages/exchange/src/exchange/message.py` at `v0.9.11`
 
-use super::{Adapter, Ask, Unit, records, stem};
+use super::{Adapter, Ask, Named, Unit, records, stem};
 use crate::context::{Ctx, Env};
 use crate::db;
 use crate::injected;
@@ -82,6 +82,10 @@ impl Adapter for Goose {
 
     fn may_hold(&self, unit: &Unit, id: &str) -> bool {
         !is_text(unit) || stem(&unit.path) == id
+    }
+
+    fn named(&self, unit: &Unit) -> Option<Named> {
+        is_text(unit).then(|| Named::Whole(stem(&unit.path)))
     }
 
     fn owners(&self, unit: &Unit) -> Option<Vec<String>> {
