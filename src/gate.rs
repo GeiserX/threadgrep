@@ -1690,12 +1690,13 @@ fn shown_hash(hasher: &RandomState, m: &Message) -> u64 {
     hasher.hash_one((m.role as u8, m.time, m.hidden, m.sidechain, &m.text))
 }
 
-/// The names that differ only in how their accents are stored. They are one name.
+/// The names that differ only in their case or in how their accents are stored. A disk can change
+/// both, so they are one name.
 fn other_forms<'a>(names: impl Iterator<Item = &'a String>) -> Vec<[String; 2]> {
     let mut first: HashMap<String, &String> = HashMap::new();
     let mut out = Vec::new();
-    for name in names.filter(|n| !n.is_ascii()) {
-        let one = *first.entry(name.nfc().collect()).or_insert(name);
+    for name in names {
+        let one = *first.entry(alike(name)).or_insert(name);
         if one != name {
             out.push([one.clone(), name.clone()]);
         }
