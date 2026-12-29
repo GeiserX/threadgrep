@@ -15,7 +15,7 @@ const LINKS: &str = "orchestration_v2_projection_provider_threads";
 const THREADS: &str = "orchestration_v2_projection_threads";
 
 /// Each kind of damage, for the thread `@`. The last ones leave no text to the name of a thread.
-const DAMAGE: [(&str, &str); 9] = [
+const DAMAGE: [(&str, &str); 19] = [
     ("the JSON of the link", "update LINKS set payload_json = '{bad' where thread_id = '@'"),
     (
         "the JSON of the link and its tool",
@@ -31,6 +31,32 @@ const DAMAGE: [(&str, &str); 9] = [
     (
         "an origin that is a number",
         "update THREADS set payload_json = json_set(payload_json, '$.lineage.parentThreadId', 7) where thread_id = '@'",
+    ),
+    // JSON that is whole and has another shape than T3 Code writes.
+    ("a list as the link", "update LINKS set payload_json = '[]' where thread_id = '@'"),
+    ("only null as the link", "update LINKS set payload_json = 'null' where thread_id = '@'"),
+    (
+        "a text as the place of the session",
+        "update LINKS set payload_json = json_set(payload_json, '$.nativeThreadRef', 'x') where thread_id = '@'",
+    ),
+    ("a session without its tool", "update LINKS set driver = null where thread_id = '@'"),
+    ("a list as the thread", "update THREADS set payload_json = '[]' where thread_id = '@'"),
+    ("only null as the thread", "update THREADS set payload_json = 'null' where thread_id = '@'"),
+    (
+        "a list as the lineage",
+        "update THREADS set payload_json = json_set(payload_json, '$.lineage', json('[]')) where thread_id = '@'",
+    ),
+    (
+        "a relationship that is a number",
+        "update THREADS set payload_json = json_set(payload_json, '$.lineage.relationshipToParent', 7) where thread_id = '@'",
+    ),
+    (
+        "a text as the origin of a fork",
+        "update THREADS set payload_json = json_set(payload_json, '$.forkedFrom', 'x') where thread_id = '@'",
+    ),
+    (
+        "a list as the origin of a delegated thread",
+        "update THREADS set payload_json = json_set(payload_json, '$.delegatedFrom', json('[]')) where thread_id = '@'",
     ),
     ("the thread of the link", "update LINKS set thread_id = x'ff' where thread_id = '@'"),
     ("the name of the thread", "update THREADS set thread_id = x'ff' where thread_id = '@'"),
@@ -188,6 +214,21 @@ fn a_damaged_row_never_shows_what_the_whole_row_hides() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The payload has the folder of a thread. Without it, the folder of the project says nothing.
+#[test]
+fn a_damaged_thread_does_not_get_the_folder_of_its_project() {
+    for (what, sql) in DAMAGE {
+        let home = Home::new();
+        let db = store(&home);
+        add(&home, &db, Thread { id: "root", session: SESSION, folder: "shut", ..Thread::default() });
+        damaged(&db, sql, "root");
+        for rule in ["--only-under @open", "--only-under @open --no-archive"] {
+            assert_eq!(search(&home, rule, &[]).0, [""; 0], "{what}, {rule}");
+            assert!(!is_shown(&home, rule, "t3code:root"), "{what}, {rule}");
+        }
+    }
+}
+
 /// The damage says nothing about the sessions that T3 Code cannot mean with it, and nothing at all
 /// to a rule that does not need it.
 #[test]
@@ -270,6 +311,54 @@ fn the_overview_names_a_damaged_row_without_its_content() {
         for rule in ["", "--no-archive", "--exclude-file @none.toml", "--hide-parents"] {
             let said = search(&home, rule, &[]).1;
             assert!(!said.contains("row 2") && !said.contains(table), "{what}, {rule}: {said}");
+        }
+    }
+}
+
+/// The shapes that the schema of T3 Code allows: `OrchestrationV2AppThread` and
+/// `OrchestrationV2ProviderThread` in `packages/contracts/src/orchestrationV2.ts`.
+#[test]
+fn a_row_as_t3_code_writes_it_is_not_damaged() {
+    let lineage = json!({"parentThreadId": null, "relationshipToParent": null, "rootThreadId": "root"});
+    let threads = [
+        json!({"lineage": lineage, "forkedFrom": null}),
+        json!({"lineage": lineage, "forkedFrom": null, "delegatedFrom": null}),
+        json!({"lineage": lineage, "forkedFrom": {"type": "run", "threadId": "other", "runId": "r"}}),
+        json!({"lineage": lineage, "forkedFrom": {"type": "node", "nodeId": "n"}}),
+        json!({"lineage": lineage, "forkedFrom": {"type": "provider_thread", "providerThreadId": "x"}}),
+        json!({"lineage": {"parentThreadId": "other", "relationshipToParent": "fork", "rootThreadId": "other",
+            "sideChat": true}, "forkedFrom": null}),
+        // From a time before these fields.
+        json!({}),
+    ];
+    let reference = json!({"driver": "claudeAgent", "nativeId": SESSION, "strength": "strong"});
+    let no_id = json!({"driver": "claudeAgent", "nativeId": null, "strength": "none"});
+    let links = [
+        json!({"nativeThreadRef": reference, "forkedFrom": null}),
+        json!({"nativeThreadRef": null, "forkedFrom": null}),
+        json!({"nativeThreadRef": no_id, "forkedFrom": {"providerThreadId": "x"}}),
+        json!({}),
+    ];
+    for thread in &threads {
+        for link in &links {
+            let home = Home::new();
+            let db = store(&home);
+            add(&home, &db, Thread { id: "root", session: SESSION, ..Thread::default() });
+            session(&home, SESSION, "a lantern");
+            for (table, payload) in [(THREADS, thread), (LINKS, link)] {
+                db.execute(&format!("update {table} set payload_json = ?1"), [payload.to_string()]).unwrap();
+            }
+            if link["nativeThreadRef"].is_null() {
+                // Without a session, the tool says nothing.
+                db.execute(&format!("update {LINKS} set driver = null"), []).unwrap();
+            }
+            let what = format!("{thread}, {link}");
+            assert_eq!(home.json(&["sources"])["warnings"].to_string(), "[]", "{what}");
+            for rule in ["--no-archive", "--no-subagents", "--exclude-file @none.toml", "--hide-parents"] {
+                let (names, said) = search(&home, rule, &["claude"]);
+                assert_eq!((names, said.as_str()), (vec![format!("claude:{SESSION}")], "[]"), "{what}, {rule}");
+                assert!(is_shown(&home, rule, "t3code:root"), "{what}, {rule}");
+            }
         }
     }
 }
