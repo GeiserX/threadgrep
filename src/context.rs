@@ -170,6 +170,7 @@ pub struct Ctx {
     /// Databases that some look in this request has seen, also when they are gone by now.
     there: Arc<Mutex<BTreeSet<PathBuf>>>,
     fd_retry: Arc<AtomicBool>,
+    unread: Arc<AtomicBool>,
     fd_real: Arc<AtomicBool>,
     fd_exhausted: Arc<AtomicBool>,
     list: Option<Arc<Exclusions>>,
@@ -220,6 +221,7 @@ impl Ctx {
             stopped: Arc::default(),
             there: Arc::default(),
             fd_retry: Arc::default(),
+            unread: Arc::default(),
             fd_real: Arc::default(),
             fd_exhausted: Arc::default(),
             list: None,
@@ -253,6 +255,7 @@ impl Ctx {
             stopped: self.stopped.clone(),
             there: self.there.clone(),
             fd_retry: Arc::default(),
+            unread: Arc::default(),
             fd_real: Arc::default(),
             fd_exhausted: self.fd_exhausted.clone(),
             list: self.list.clone(),
@@ -417,6 +420,15 @@ impl Ctx {
         } else if retry {
             self.mark_fd_retry();
         }
+    }
+
+    /// Some thread could not read a database for this look.
+    pub fn mark_unread(&self) {
+        self.unread.store(true, Ordering::Relaxed);
+    }
+
+    pub fn was_unread(&self) -> bool {
+        self.unread.load(Ordering::Relaxed)
     }
 
     pub fn take_fd_retry(&self) -> bool {

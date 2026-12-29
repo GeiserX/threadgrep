@@ -169,7 +169,8 @@ pub struct Coverage {
     pub conversations: u64,
     pub messages: u64,
     pub sources: Vec<SourceCount>,
-    /// True when the time limit ended the search early.
+    /// True when the time limit ended the search early, or when a serving side with rules that
+    /// need every text could not read a database.
     pub incomplete: bool,
     /// Left out by a folder rule of the serving side.
     pub outside_folder: u64,

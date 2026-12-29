@@ -547,7 +547,7 @@ pub fn host_problems(hosts: &[HostReport]) -> String {
         }
         if let Some(c) = &h.coverage {
             if c.incomplete {
-                let _ = writeln!(out, "INCOMPLETE: {}: the time limit ended the search early", clean_line(&h.host));
+                let _ = writeln!(out, "INCOMPLETE: {}: {}", clean_line(&h.host), why_incomplete(c));
             }
             for w in &c.warnings {
                 let _ = writeln!(out, "{}", warning(&h.host, w));
@@ -555,6 +555,15 @@ pub fn host_problems(hosts: &[HostReport]) -> String {
         }
     }
     out
+}
+
+/// With an exclusion list, a search that has no time left ends with an error.
+fn why_incomplete(c: &Coverage) -> &'static str {
+    if c.warnings.iter().any(|w| w.message == crate::engine::UNCHECKED) {
+        "a database could not be read"
+    } else {
+        "the time limit ended the search early"
+    }
 }
 
 fn coverage(hosts: &[HostReport], paint: &Paint) -> String {
@@ -584,7 +593,7 @@ fn coverage(hosts: &[HostReport], paint: &Paint) -> String {
         }
         let Some(c) = &h.coverage else { continue };
         if c.incomplete {
-            loud(format!("INCOMPLETE: {}: the time limit ended the search early", h.host));
+            loud(format!("INCOMPLETE: {}: {}", h.host, why_incomplete(c)));
         }
         if c.unknown_folder + c.outside_folder > 0 {
             loud(format!(
@@ -735,6 +744,16 @@ mod tests {
             argv: vec!["claude".into(), "--resume".into(), "`x`\u{1b}[2J".into()],
         };
         assert_eq!(command(&resume), "cd '/w/$(touch x) ; reboot' && A='b c' claude --resume '`x`'");
+    }
+
+    #[test]
+    fn what_is_incomplete_has_its_own_reason() {
+        let warning =
+            |message: &str| Warning { source: "search".into(), message: message.into(), count: 1, example: None };
+        let reason =
+            |message: &str| why_incomplete(&Coverage { warnings: vec![warning(message)], ..Coverage::default() });
+        assert_eq!(reason(crate::engine::UNCHECKED), "a database could not be read");
+        assert_eq!(reason("another one"), "the time limit ended the search early");
     }
 
     #[test]

@@ -47,13 +47,37 @@ fn follow<T>(
         tests::the_link_changes();
         let result = work(&path);
         if behind(name) == path {
+            UNREAD.set(UNREAD.get() || result.is_err());
             return result;
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("was not read to the end: the time limit passed".to_owned());
         }
     }
+    UNREAD.set(true);
     Err("changed while it was being checked".to_owned())
+}
+
+thread_local! {
+    /// A database could not be read on this thread.
+    static UNREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread could not read a database since the last call.
+pub fn take_unread() -> bool {
+    UNREAD.replace(false)
+}
+
+pub const IS_LOCKED: &str = "is locked by another program";
+
+/// Reads a little of a database in the same way as a check, and closes it.
+pub fn read_a_little(path: &Path, deadline: Option<Instant>) -> Result<(), String> {
+    in_one_transaction(path, deadline, |_, _, _| Ok(()))
+}
+
+/// The file that this path leads to now.
+pub fn file_key(path: &Path) -> Option<InodeKey> {
+    path.metadata().ok().map(|m| (m.dev(), m.ino()))
 }
 
 /// True when there is no entry with this name, not even a link that leads nowhere, and no
@@ -73,7 +97,7 @@ fn side_file(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-type InodeKey = (u64, u64);
+pub type InodeKey = (u64, u64);
 
 /// A connection that is counted. The order of the fields closes it before the count goes down.
 pub(crate) struct GuardedConn {
@@ -114,16 +138,34 @@ thread_local! {
     static WAIT: Cell<(Option<Instant>, Option<Instant>)> = const { Cell::new((None, None)) };
 }
 
+/// How long a reading waits for a lock, and a request with a gate for all locks together.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+thread_local! {
+    /// What the request of this thread shares, if it has a gate.
+    static REQUEST: RefCell<Option<Arc<RequestCache>>> = const { RefCell::new(None) };
+}
+
+/// From now on, this thread waits for locks as a part of this request.
+pub fn wait_with(ctx: &Ctx) {
+    REQUEST.set(ctx.db_cache.clone());
+}
+
 /// SQLite asks this while another program has locked the database: true to try again. Like
-/// `busy_timeout` with 5 seconds, but it never waits past the time limit of the request.
+/// `busy_timeout` with 5 seconds, but it never waits past the time limit of the request. When a
+/// request with a gate has waited that long, each later reading asks once. So what it finds out
+/// about a lock is from the same time, whatever it had to check.
 fn wait_for_lock(tries: i32) -> bool {
     let now = Instant::now();
     let (deadline, since) = WAIT.get();
     let since = since.filter(|_| tries > 0).unwrap_or(now);
     WAIT.set((deadline, Some(since)));
-    let end = since + Duration::from_secs(5);
-    let left = deadline.map_or(end, |d| d.min(end)).saturating_duration_since(now);
+    let request = REQUEST.with_borrow(Option::clone);
+    let waited = request.as_ref().map_or(now - since, |all| all.waited(None));
+    let left = PATIENCE.saturating_sub(waited);
+    let left = deadline.map_or(left, |d| left.min(d.saturating_duration_since(now)));
     std::thread::sleep(left.min(Duration::from_millis(1 + tries.clamp(0, 49) as u64)));
+    request.inspect(|all| _ = all.waited(Some(now)));
     !left.is_zero()
 }
 
@@ -173,6 +215,8 @@ fn read_file<T>(
     deadline: Option<Instant>,
     mut read: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
 ) -> Result<T, String> {
+    #[cfg(test)]
+    tests::a_reading_fails(path)?;
     let wal = uses_wal(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData => "is not a SQLite database".to_owned(),
         _ => format!("cannot be read: {}", e.kind()),
@@ -217,6 +261,7 @@ pub fn read_each<I: Sync, T: Send>(
 ) -> Result<Vec<T>, String> {
     let next = AtomicUsize::new(0);
     let work = || {
+        wait_with(ctx);
         let mut own: Vec<usize> = Vec::new();
         let res = read(path, ctx.deadline, |db| {
             let mut stmt = db.prepare_cached(query)?;
@@ -257,7 +302,7 @@ fn explain(e: rusqlite::Error) -> String {
         handles::mark_cantopen_thread();
     }
     match e.sqlite_error_code() {
-        Some(DatabaseBusy | DatabaseLocked) => "is locked by another program".into(),
+        Some(DatabaseBusy | DatabaseLocked) => IS_LOCKED.into(),
         Some(DatabaseCorrupt) => "is damaged".into(),
         Some(OperationInterrupted) => "was not read to the end: the time limit passed".into(),
         Some(NotADatabase) => "is not a SQLite database".into(),
@@ -628,9 +673,22 @@ pub struct RequestCache {
     rescan_counts: Mutex<HashMap<ScanKey, usize>>,
     read_ahead_done: Mutex<HashSet<PathBuf>>,
     t3_messages: Mutex<HashMap<BoundsKey, CachedMessages>>,
+    /// How long this request has waited for locks, and until when that is counted.
+    waited: Mutex<(Duration, Option<Instant>)>,
 }
 
 impl RequestCache {
+    /// Counts the time since then. What several threads wait at the same time counts once.
+    fn waited(&self, since: Option<Instant>) -> Duration {
+        let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(since) = since {
+            let now = Instant::now();
+            let from = waited.1.replace(now).map_or(since, |until| until.max(since));
+            waited.0 += now.saturating_duration_since(from);
+        }
+        waited.0
+    }
+
     /// Registers all candidate ids known up front for `source` in this request.
     pub fn register_wanted(&self, source: String, ids: HashSet<String>) {
         self.wanted.lock().unwrap_or_else(|e| e.into_inner()).insert(source, Arc::new(ids));
@@ -1286,7 +1344,10 @@ pub fn listen_to_many(
                     is_over.store(true, Ordering::Relaxed);
                 }
             }
-            Err(why) => ctx.warn(source, format!("the database {why}"), Some(path)),
+            Err(why) => {
+                ctx.mark_unread();
+                ctx.warn(source, format!("the database {why}"), Some(path));
+            }
         }
     }
     if plain.is_empty() || is_over.load(Ordering::Relaxed) || ctx.expired() {
@@ -1329,6 +1390,7 @@ pub fn listen_to_many(
         Ok(Some(plans)) => plans,
         Ok(None) => return false,
         Err(why) => {
+            ctx.mark_unread();
             ctx.warn(source, format!("the database {why}"), Some(path));
             return true;
         }
@@ -1350,6 +1412,7 @@ pub fn listen_to_many(
         std::thread::scope(|scope| {
             for _ in 0..ctx.threads.min(indexed_jobs.len()).max(1) {
                 scope.spawn(|| {
+                    wait_with(ctx);
                     while !is_over.load(Ordering::Relaxed)
                         && let Some((table, column, plan, chunk)) = indexed_jobs.get(next.fetch_add(1, Ordering::Relaxed))
                     {
@@ -1406,6 +1469,7 @@ pub fn listen_to_many(
                             }
                             Err(why) => {
                                 ctx.pass_on_fd_flags();
+                                ctx.mark_unread();
                                 ctx.warn(source, format!("the database {why}"), Some(path));
                             }
                         }
@@ -1518,6 +1582,7 @@ pub fn listen_to_many(
                     Err(why) => {
                         ctx.pass_on_fd_flags();
                         had_error.store(true, Ordering::Relaxed);
+                        ctx.mark_unread();
                         ctx.warn(source, format!("the database {why}"), Some(path));
                     }
                 }
@@ -1527,6 +1592,7 @@ pub fn listen_to_many(
                 std::thread::scope(|scope| {
                     for _ in 0..ctx.threads.min(pieces.len()).max(1) {
                         scope.spawn(|| {
+                            wait_with(ctx);
                             while !is_over.load(Ordering::Relaxed)
                                 && !saw_non_text.load(Ordering::Relaxed)
                                 && let Some(piece) = pieces.get(next.fetch_add(1, Ordering::Relaxed))
@@ -1561,6 +1627,7 @@ pub fn listen_to_many(
         std::thread::scope(|scope| {
             for _ in 0..ctx.threads.min(per_id_jobs.len()).max(1) {
                 scope.spawn(|| {
+                    wait_with(ctx);
                     while !is_over.load(Ordering::Relaxed)
                         && let Some(&(table, columns, id)) = per_id_jobs.get(next.fetch_add(1, Ordering::Relaxed))
                     {
@@ -1586,6 +1653,7 @@ pub fn listen_to_many(
                             }
                             Err(why) => {
                                 ctx.pass_on_fd_flags();
+                                ctx.mark_unread();
                                 ctx.warn(source, format!("the database {why}"), Some(path));
                             }
                         }
@@ -2499,7 +2567,7 @@ pub(crate) fn when_a_link_is_followed(change: Option<Box<dyn FnMut()>>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::context::Env;
     use std::sync::Arc;
@@ -2518,6 +2586,34 @@ mod tests {
     pub(super) fn another_program_writes() {
         if let Some(write) = WRITE.take() {
             write();
+        }
+    }
+
+    /// For each database, how many readings by any thread are left before one that fails.
+    static FAILS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+    /// The reading of this database after `later` others fails once.
+    pub(crate) fn fail_once(path: &Path, later: usize) {
+        FAILS.lock().unwrap().insert(path.to_owned(), later);
+    }
+
+    /// Whether that reading is still to come. It does not fail any more then.
+    pub(crate) fn has_not_failed(path: &Path) -> bool {
+        FAILS.lock().unwrap().remove(path).is_some()
+    }
+
+    pub(super) fn a_reading_fails(path: &Path) -> Result<(), String> {
+        let mut fails = FAILS.lock().unwrap();
+        match fails.get_mut(path) {
+            Some(0) => {
+                fails.remove(path);
+                Err("failed for a test".to_owned())
+            }
+            Some(later) => {
+                *later -= 1;
+                Ok(())
+            }
+            None => Ok(()),
         }
     }
 
@@ -4043,6 +4139,46 @@ mod tests {
             });
             assert_eq!(count(&path), Ok(1));
         });
+    }
+
+    #[test]
+    fn a_request_with_a_gate_waits_for_all_locks_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["a", "b"].map(|name| dir.path().join(name));
+        let lock = |path: &PathBuf| {
+            let db = Connection::open(path).unwrap();
+            db.execute_batch("create table if not exists t(a); begin exclusive").unwrap();
+            db
+        };
+        let mut ctx = Ctx::new(crate::context::Env::default(), None);
+        ctx.db_cache = Some(Arc::default());
+        let (ctx, start) = (&ctx, Instant::now());
+        // Two threads that wait at the same time.
+        let locks = paths.each_ref().map(lock);
+        std::thread::scope(|scope| {
+            for path in &paths {
+                scope.spawn(move || {
+                    wait_with(ctx);
+                    assert_eq!(read_a_little(path, None), Ok(()));
+                });
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            drop(locks);
+        });
+        let waited = ctx.db_cache.as_ref().unwrap().waited(None);
+        assert!(waited > Duration::from_millis(300) && waited <= start.elapsed(), "{waited:?}");
+        // The first one uses up what is left, and the second one does not wait.
+        let _locks = paths.each_ref().map(lock);
+        wait_with(ctx);
+        assert!(read_a_little(&paths[0], None).is_err());
+        let start = Instant::now();
+        assert!(read_a_little(&paths[1], None).is_err());
+        assert!(start.elapsed() < Duration::from_secs(3));
+        // Without a gate, each one waits for itself.
+        wait_with(&Ctx::new(crate::context::Env::default(), None));
+        let start = Instant::now();
+        assert!(read_a_little(&paths[1], None).is_err());
+        assert!(start.elapsed() > Duration::from_secs(4));
     }
 
     /// These tests count the helpers of the whole process.
