@@ -1192,3 +1192,63 @@ fn a_pack_that_breaks_after_the_transcript_is_a_copy() {
         assert_eq!(got, (bad.is_none(), bad.is_none()), "{bad:?}");
     }
 }
+
+/// A compressed file of Cline beside the plain one is a copy too, of a session, a subagent or an old
+/// task. When nobody can read it, it hides only its own conversation.
+#[test]
+fn a_compressed_file_of_cline_is_a_copy() {
+    let said = json!([{"id": "m1", "role": "user", "content": [{"type": "text", "text": "a lantern"}]}]);
+    let session =
+        |id: &str, agent: &str| json!({"version": 1, "sessionId": id, "agent": agent, "messages": said}).to_string();
+    let task = json!([{"ts": 1893578400000i64, "type": "say", "say": "text", "text": "a lantern"}]).to_string();
+    let subagent = json!({"version": 1, "agent": "worker", "messages": said}).to_string();
+    let put = |s: &Store, at: &str, text: &str| {
+        s.put("claude", PLACES[0].1[0], ID, "a lantern", None);
+        let open = s.home.path("open");
+        for id in ["s1", "s2"] {
+            s.home.write(&format!(".cline/data/sessions/{id}/{id}.json"), json!({"cwd": open}).to_string());
+            s.home.write(&format!(".cline/data/sessions/{id}/{id}.messages.json"), session(id, "lead"));
+        }
+        s.home.write(".cline/data/sessions/s1/sub.messages.json", &subagent);
+        s.home.write(".cline/data/tasks/t1/ui_messages.json", &task);
+        s.home.write(
+            ".cline/data/tasks/t1/history_item.json",
+            json!({"id": "t1", "cwdOnTaskInitialization": open}).to_string(),
+        );
+        if !at.is_empty() {
+            s.home.write(&format!(".cline/data/{at}.gz"), common::gzip(text.as_bytes()));
+        }
+    };
+    let all = ["cline:s1", "cline:s2", "cline:s1__sub", "cline:t1"];
+    let (worker, lead) = (session("s1", "worker"), session("s1", "lead"));
+    let mut wrong = vec![];
+    for (at, text, hidden) in [
+        ("", "", ""),
+        ("sessions/s1/s1.messages.json", lead.as_str(), ""),
+        ("sessions/s1/s1.messages.json", worker.as_str(), "--no-subagents cline:s1"),
+        ("sessions/s1/s1.messages.json", "{", "cline:s1"),
+        ("sessions/s1/sub.messages.json", subagent.as_str(), ""),
+        ("sessions/s1/sub.messages.json", "", "cline:s1__sub"),
+        ("tasks/t1/ui_messages.json", task.as_str(), ""),
+        ("tasks/t1/ui_messages.json", "[", "cline:t1"),
+        ("tasks/t1/ui_messages.json", "", "cline:t1"),
+    ] {
+        for rules in ["--only-under @open", "--no-subagents"] {
+            let s = store();
+            put(&s, at, text);
+            for list in [None, Some("zzzz")] {
+                for name in all.map(str::to_owned).into_iter().chain([format!("claude:{ID}")]) {
+                    let is_agent = name == "cline:s1__sub" && rules == "--no-subagents";
+                    // With a list, a session and its subagents are hidden together.
+                    let is_kin = list.is_some() && [&*name, hidden].iter().all(|n| n.starts_with("cline:s1"));
+                    let is_shown = !is_agent && !is_kin && name != hidden && format!("{rules} {name}") != hidden;
+                    let got = s.shown(rules, list, &name, json!({}));
+                    if got != (is_shown, is_shown) {
+                        wrong.push(format!("{at}, {text:.9}, {rules}, {list:?}, {name}: {got:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

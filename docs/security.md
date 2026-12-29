@@ -271,7 +271,7 @@ Tools and backups can leave more than one copy of a conversation. The rules read
 | Cline | `tasks/<id>/` beside the session that continues the task |
 | Kimi CLI | `context_<number>.jsonl` beside `context.jsonl` |
 
-threadgrep does not know a copy in a folder that is not in its config. It does not read the history of Aider when somebody compressed it in the folder of the tool. It also does not unpack a compressed file inside a `.tar.gz`.
+threadgrep does not know a copy in a folder that is not in its config. It does not read the history of Aider when somebody compressed it in the folder of the tool, or a compressed file of Cline in an archive folder. It also does not unpack a compressed file inside a `.tar.gz`.
 
 Some tools can name another folder for conversations in a file: Crush in `projects.json`, Pi and Qwen Code in `settings.json`. threadgrep reads the plain file and its compressed copies, and searches each folder that one of them names. It cannot find a folder that is written as a relative path or with a variable, such as `$HOME/talks`. In `projects.json` of Crush, it does not find one that begins with `~/` either. Add that folder to the config.
 
