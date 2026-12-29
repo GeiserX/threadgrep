@@ -53,7 +53,7 @@ struct Global {
     /// Change any setting for this run, for example --set scoring.typos=false
     #[arg(long = "set", global = true, value_name = "KEY=VALUE")]
     set: Vec<String>,
-    /// Print JSON for search, show or sources
+    /// Print JSON for search, recent, show or sources
     #[arg(long, global = true, conflicts_with = "format")]
     json: bool,
     /// Output format (text, json, or compact)
