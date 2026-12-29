@@ -43,6 +43,7 @@ If you only search on your own computer, or let nobody else use `serve`, these c
 - The same wording given several times is searched once. Many repetitions ended with an error before.
 - With `--only-under` alone, `serve` no longer tells the caller how many conversations are outside the folder or have no known folder. Both numbers are 0. To send them again, set `totals = true` in the `[serve]` section of the computer that answers.
 - With an exclusion list, `serve` checks one long transcript with several threads. Until now, one thread did all of it while the others waited. If such a transcript has a text with too many levels of escapes, it is read a second time. The conversation is hidden if one of its files changes until then, or changed less than 2 seconds before.
+- With an exclusion list, a request to `serve` needs more work than in 0.2.0, because more is checked. In a test with a usual mix of conversations, a search needed 22 % more, and one without a result 54 % more.
 - `threadgrep recent` and `threadgrep resume` are now subcommands; to search for the literal word `recent` or `resume`, use `threadgrep search recent` or `threadgrep search resume`.
 - `--color` before and after the command is an error now, as it is for `--config`. Until now, the first one was ignored. The same goes for the new `--profile` and `--format`.
 - When a search finds no match (and no host withholds totals under `serve`), text output now explains which active filters excluded results and suggests helpful flags such as `--include-hidden` and `--subagents`.
@@ -90,6 +91,7 @@ In these cases, `serve` can still return or tell something that your rules shoul
 - The copy is a Codex file whose name has no full id, such as `rollout-copy.jsonl`, and you use `--only-under`.
 - The copy is a compressed file of Cline in an archive folder. threadgrep does not read it, so it hides nothing.
 - OpenCode or Goose has its database under another name or in another place than usual, or the database of Goose has no message of the conversation. With `--no-archive`, the older file copy of an archived conversation can then be shown.
+- The database of T3 Code is moved or replaced, so that it is not there for a moment. A session that only its thread in T3 Code hides can then be shown. `--strict` refuses the request instead.
 - T3 Code ran the session with a tool that threadgrep does not know there, such as Pi. A hidden thread does not hide the file of that session.
 - A row in the database of T3 Code has a wrong value that looks right, or a later version of T3 Code writes its links to another place. See [When something cannot be read](docs/security.md#when-something-cannot-be-read).
 - The time limit ends a search with `--only-under` or `--no-subagents`. The warning can then name Codex although all of its conversations are hidden.
