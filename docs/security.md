@@ -242,10 +242,10 @@ Name the file with `--exclude-file` in the forced command, or with `exclude_file
 
 ### Several copies of a conversation
 
-The same conversation can be stored twice, for example in two project folders or also in an archive. With `--only-under`, `--no-subagents` or `--only-login`, it is shown only when every copy that threadgrep knows passes the rule.
+The same conversation can be stored twice, for example in two project folders or also in an archive. With `--only-under`, `--no-subagents` or `--only-login`, it is shown only when every copy that threadgrep knows passes the rule. `--no-archive` alone judges each copy by itself, so it leaves out the archived copy and still shows the other one.
 
 - This also holds for a copy that the search leaves out because of the request, `--only-source` or `--no-archive`. That a copy is archived does not hide the others.
-- Each copy is judged as if it was the only one. A file without any readable message hides the conversation whose copy it is, for example when it is empty, cut off or a link that leads nowhere. A copy with one damaged line hides it only when that copy alone would be hidden, for example because the line had its folder.
+- Each copy is judged as if it was the only one. A file without any readable message hides the conversation whose copy it is, for example when it is empty, cut off or a link that leads nowhere. This also holds for a session file that OpenCode left in `storage/` without its messages. Delete that file or bring its messages back to see the conversation again. A copy with one damaged line hides it only when that copy alone would be hidden, for example because the line had its folder.
 - The older copies in the next section count too, for example the file that OpenCode or Goose leaves beside its new database.
 - threadgrep knows whose copy an unreadable file is only from its path. When the id is only inside the file, such a copy hides nothing. This is so for `logs.json` of Gemini CLI and Qwen Code, and for Aider. It is also so for a file of Pi with a name of your own and for a custom source with `fields.id`.
 - When the whole folder of a project cannot be read, nobody knows which conversations are in it. Without an exclusion list, it hides nothing. The same goes for a project folder of Claude Code with a list. For the other tools, a list then hides more: see [When something cannot be read](#when-something-cannot-be-read). A folder of Cline or Kimi CLI that belongs to one conversation hides that one and its subagents.
