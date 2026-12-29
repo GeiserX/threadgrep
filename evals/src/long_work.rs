@@ -1,6 +1,6 @@
 //! Each question has one long working session and five plausible short answers.
 use crate::fixture::{sample, search, write};
-use crate::measure::Miss;
+use crate::measure::{Miss, Place};
 use crate::prng::Prng;
 use crate::topics::Split;
 use serde::Deserialize;
@@ -60,14 +60,7 @@ impl Case {
     }
 }
 
-type ResultRank = (Option<usize>, usize);
-
-pub(crate) fn run(
-    settings: &Settings,
-    split: Split,
-    seed: u64,
-    misses: &mut Vec<Miss>,
-) -> Result<Vec<ResultRank>, String> {
+pub(crate) fn run(settings: &Settings, split: Split, seed: u64, misses: &mut Vec<Miss>) -> Result<Vec<Place>, String> {
     let mut results = Vec::new();
     let mut rng = Prng::new(seed);
     for case in cases()? {
@@ -85,13 +78,13 @@ pub(crate) fn run(
         for (id, messages) in ids.into_iter().zip(threads) {
             write(&dir, &sample(id, "", &messages, settings.scoring.fold_accents))?;
         }
-        let answer = search(&env, settings, &Policy::default(), &case.query)?;
-        let returned = answer.conversations.len();
-        let rank = answer.conversations.iter().position(|c| c.reference == target).map(|i| i + 1);
+        let found: Vec<_> = search(&env, settings, &Policy::default(), &case.query)?.marked().collect();
+        let returned = found.len();
+        let rank = found.iter().position(|c| c.reference == target).map(|i| i + 1);
         if rank != Some(1) {
             misses.push(Miss { class: "long_work", topic: case.subject, query: case.query, rank, returned });
         }
-        results.push((rank, returned));
+        results.push((rank, returned, found.first().is_some_and(|c| c.weak)));
     }
     Ok(results)
 }

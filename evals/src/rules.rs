@@ -32,9 +32,10 @@ pub struct Counts {
 
 impl Counts {
     fn record(&mut self, answer: &SearchAnswer, target: Option<&str>) -> bool {
-        let rank = answer.conversations.iter().position(|c| Some(c.reference.as_str()) == target);
+        let all: Vec<_> = answer.conversations.iter().chain(&answer.weak).collect();
+        let rank = all.iter().position(|c| Some(c.reference.as_str()) == target);
         self.first += usize::from(rank == Some(0));
-        self.nonempty += usize::from(!answer.conversations.is_empty());
+        self.nonempty += usize::from(!all.is_empty());
         let found = rank.is_some_and(|r| r < 5);
         self.top5 += usize::from(found);
         found
@@ -74,7 +75,7 @@ fn compare(
     let guarded = search(&env, settings, &policy, query)?;
     // With totals, the answer also counts what it hides.
     let shown = |answer: &SearchAnswer| {
-        let found = serde_json::to_value(&answer.conversations).unwrap();
+        let found = serde_json::to_value((&answer.conversations, &answer.weak)).unwrap();
         let searched = (!settings.serve.totals).then(|| serde_json::to_value(&answer.searched).unwrap());
         (found, searched)
     };

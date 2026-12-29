@@ -41,6 +41,7 @@ pub(crate) fn search(env: &Env, settings: &Settings, policy: &Policy, query: &st
         hidden: settings.search.hidden,
         scoring: settings.scoring.clone(),
         language: settings.language.clone(),
+        is_own: true,
         ..SearchRequest::default()
     };
     let answer = Engine { settings, policy, ctx: &ctx }.search(&request).map_err(|e| e.message)?;

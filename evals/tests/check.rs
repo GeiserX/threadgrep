@@ -19,7 +19,8 @@ fn the_default_settings_pass() {
 
 #[test]
 fn worse_settings_fail_and_the_class_is_named() {
-    let run = check(&["--set", "scoring.min_share=0.95", "--set", "scoring.typos=false"]);
+    // Without the second search, which would make up for most of it.
+    let run = check(&["--set", "scoring.min_share=0.95", "--set", "scoring.typos=false", "--set", "loose.below=0"]);
     let said = String::from_utf8_lossy(&run.stderr);
     assert_eq!(run.status.code(), Some(1), "{said}");
     assert!(said.contains("typo top1") && said.contains("order top1"), "{said}");

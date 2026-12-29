@@ -7,7 +7,7 @@
 size = 1000
 split = "held-out"
 seed = 1
-# The share of queries without an answer that may return something.
+# The share of queries without an answer that may return a normal result.
 max_false_hits = 0.05
 # Near-miss queries that combine real terms from two unrelated topics.
 max_mixed_false_hits = 0.62
@@ -22,37 +22,37 @@ top1 = 0.95
 top3 = 0.95
 top10 = 0.95
 
-# Lexical search finds almost nothing here, so these four floors are 0 and
-# cannot fail --check yet. They are diagnostic benchmarks, not passing checks.
+# Weak results count here, because they are what the second search is for. They do not
+# count as false hits below, which are the normal results only.
 [classes.vague]
-top1 = 0.0
-top3 = 0.0
-top10 = 0.0
+top1 = 0.00
+top3 = 0.01
+top10 = 0.02
 
 [classes.cross]
-top1 = 0.0
-top3 = 0.0
-top10 = 0.0
+top1 = 0.47
+top3 = 0.70
+top10 = 0.75
 
 [classes.tool_text]
-top1 = 0.0
-top3 = 0.0
-top10 = 0.0
+top1 = 0.95
+top3 = 0.95
+top10 = 0.95
 
 [classes.folder_name]
-top1 = 0.0
-top3 = 0.0
-top10 = 0.0
+top1 = 0.95
+top3 = 0.95
+top10 = 0.95
 
 [classes.typo]
-top1 = 0.68
-top3 = 0.79
-top10 = 0.79
+top1 = 0.75
+top3 = 0.89
+top10 = 0.89
 
 [classes.order]
-top1 = 0.85
-top3 = 0.85
-top10 = 0.85
+top1 = 0.95
+top3 = 0.95
+top10 = 0.95
 
 [classes.sibling]
 top1 = 0.95
@@ -60,24 +60,24 @@ top3 = 0.95
 top10 = 0.95
 
 [classes.reword]
-top1 = 0.85
-top3 = 0.85
-top10 = 0.85
+top1 = 0.89
+top3 = 0.94
+top10 = 0.94
 
 [classes.bilingual]
-top1 = 0.77
-top3 = 0.77
-top10 = 0.77
+top1 = 0.95
+top3 = 0.95
+top10 = 0.95
 
 [classes.rare]
-top1 = 0.57
-top3 = 0.60
-top10 = 0.60
+top1 = 0.74
+top3 = 0.84
+top10 = 0.89
 
 [classes.split]
-top1 = 0.83
-top3 = 0.83
-top10 = 0.83
+top1 = 0.95
+top3 = 0.95
+top10 = 0.95
 
 [classes.context]
 top1 = 0.95
@@ -95,9 +95,9 @@ top3 = 0.95
 top10 = 0.95
 
 [classes.subagent]
-top1 = 0.45
-top3 = 0.45
-top10 = 0.45
+top1 = 0.95
+top3 = 0.95
+top10 = 0.95
 
 [classes.long_work]
 top1 = 0.95

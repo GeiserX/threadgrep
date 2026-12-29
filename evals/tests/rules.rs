@@ -24,7 +24,10 @@ fn pairs_keep_the_target_and_report_each_visibility_level() {
         none_mixed: vec![],
         none_everyday: vec![],
     };
-    let rows = rules::run(&small, &Settings::default(), Split::Tune, 1).unwrap();
+    // The second search finds the target in the other two stores as well.
+    let mut settings = Settings::default();
+    settings.loose.below = 0;
+    let rows = rules::run(&small, &settings, Split::Tune, 1).unwrap();
     assert_eq!(rows.len(), 3);
     for (row, percent) in rows.iter().zip([50, 90, 99]) {
         assert_eq!(row.hidden_percent, percent);
