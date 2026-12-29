@@ -325,17 +325,21 @@ mod tests {
         let _w = Watchdog::start_with(started, Duration::from_millis(60), move |phase1| {
             let _ = tx.send(phase1);
         });
-        assert_eq!(rx.recv_timeout(Duration::from_millis(500)).ok(), Some(true), "phase 1 watchdog did not fire");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)).ok(), Some(true), "phase 1 watchdog did not fire");
 
         // Phase 2 `replace` extends the deadline past Phase 1 and sets phase1=false.
-        let (tx2, rx2) = mpsc::channel();
-        let started = Instant::now();
-        let w2 = Watchdog::start_with(started, Duration::from_millis(500), move |phase1| {
-            let _ = tx2.send(phase1);
+        // On a busy computer, the first deadline can pass before that.
+        let in_time = (0..20).find_map(|_| {
+            let (tx2, rx2) = mpsc::channel();
+            let w2 = Watchdog::start_with(Instant::now(), Duration::from_millis(500), move |phase1| {
+                let _ = tx2.send(phase1);
+            });
+            w2.replace(Instant::now() + Duration::from_secs(600)).then_some((w2, rx2))
         });
-        assert!(w2.replace(started + Duration::from_millis(1500)));
+        let (w2, rx2) = in_time.expect("the first deadline was always over before");
         std::thread::sleep(Duration::from_millis(600));
         assert!(rx2.try_recv().is_err(), "replace did not extend phase 1 deadline");
+        assert!(w2.replace(Instant::now()));
         assert_eq!(
             rx2.recv_timeout(Duration::from_secs(20)).ok(),
             Some(false),

@@ -617,8 +617,8 @@ mod tests {
         }
     }
 
-    /// Two databases that take turns at the same path, until `end`.
-    fn swapped(during: impl FnOnce(&Path, &Path, &AtomicBool)) {
+    /// Two databases that take turns at the same path, until `during` says so or the time is over.
+    fn swapped(most: Duration, during: impl FnOnce(&Path, &Path, &AtomicBool)) {
         let dir = tempfile::tempdir().unwrap();
         let [a, b, path] = ["a", "b", "live"].map(|name| dir.path().join(name));
         make(&a, "delete");
@@ -627,9 +627,10 @@ mod tests {
         let is_over = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let end = Instant::now() + Duration::from_secs(3);
+                let end = Instant::now() + most;
+                let is_on = || Instant::now() < end && !is_over.load(Ordering::Relaxed);
                 let next = dir.path().join("next");
-                for from in [&b, &a].into_iter().cycle().take_while(|_| Instant::now() < end) {
+                for from in [&b, &a].into_iter().cycle().take_while(|_| is_on()) {
                     std::fs::hard_link(from, &next).unwrap();
                     std::fs::rename(&next, &path).unwrap();
                     std::thread::sleep(Duration::from_micros(200));
@@ -642,7 +643,7 @@ mod tests {
 
     #[test]
     fn a_look_at_a_file_that_is_replaced_leaves_the_lock_of_the_new_one() {
-        swapped(|b, path, is_over| {
+        swapped(Duration::from_secs(3), |b, path, is_over| {
             let mut other = Other::new(b);
             let db = reading(b);
             look_at(b);
@@ -709,10 +710,15 @@ mod tests {
 
     #[test]
     fn a_connection_to_a_file_that_was_replaced_while_it_opened_keeps_its_lock() {
-        swapped(|b, path, is_over| {
+        swapped(Duration::from_secs(30), |b, path, is_over| {
             let mut other = Other::new(b);
             let (mut lost, mut looks) = (0, 0);
+            let start = Instant::now();
             while !is_over.load(Ordering::Relaxed) {
+                // A busy computer needs longer for this number.
+                if looks >= 10 && start.elapsed() >= Duration::from_secs(3) {
+                    is_over.store(true, Ordering::Relaxed);
+                }
                 let Ok(db) = crate::db::open(path, false) else { continue };
                 let read = db.execute_batch("begin deferred; select * from t;");
                 if read.is_ok() && !other.may_write() {

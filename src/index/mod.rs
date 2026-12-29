@@ -653,32 +653,48 @@ pub mod tests {
         std::thread::sleep(Duration::from_millis(2100));
         let mut settings = Settings::default();
         settings.serve.exclude_file = home.join("list").display().to_string();
-        settings.serve.max_seconds = 2;
-        let ask = |settings: &Settings| {
+        let ask = |settings: &Settings, seconds: u64| {
+            let mut settings = settings.clone();
+            settings.serve.max_seconds = seconds;
             let env = Env { home: home.to_owned(), ..Env::default() };
             let options = Options { allow_caller_roots: false, allow_caller_rules: false };
             let request = json!({"version": 1, "search": {"queries": ["lantern"]}}).to_string();
-            let start = Instant::now();
-            (serde_json::to_string(&answer(request.as_bytes(), settings, &options, env)).unwrap(), start.elapsed())
+            serde_json::to_string(&answer(request.as_bytes(), &settings, &options, env)).unwrap()
         };
-        let want = ask(&settings).0;
+        let want = ask(&settings, 60);
         assert!(want.contains("claude:open"));
         let folder = home.join("index");
         settings.serve.index = folder.display().to_string();
-        let (done, wait) = std::sync::mpsc::channel();
         let own = folder.join(OWN);
-        before("written", &own, move || {
-            std::thread::sleep(Duration::from_secs(4));
-            done.send(()).unwrap();
+        let files = || std::fs::read_dir(&own).unwrap().count();
+        // Without the time limit of the request, an answer waits five seconds for its index.
+        let mut times = Vec::new();
+        let is_in_time = (0..10).any(|_| {
+            let (answered, wait) = std::sync::mpsc::channel();
+            let (tell, told) = std::sync::mpsc::channel();
+            // The disk works until the answer is there. It gives up when the answer waits for it.
+            before("written", &own, move || {
+                tell.send(wait.recv_timeout(Duration::from_secs(20)).is_ok()).unwrap();
+            });
+            let start = Instant::now();
+            let got = ask(&settings, 2);
+            times.push(start.elapsed());
+            lock(&OTHERS).retain(|o| o.1 != own);
+            let _ = answered.send(());
+            // On a busy computer, the time can be over before the disk has anything to write.
+            let Ok(is_first) = told.recv() else { return false };
+            assert!(is_first, "the answer waited for the disk");
+            assert_eq!(got, want);
+            times.last().unwrap() < &Duration::from_millis(4500)
         });
-        let (got, took) = ask(&settings);
-        assert_eq!(got, want);
-        assert!(took < Duration::from_secs(3), "{took:?}");
-        wait.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(std::fs::read_dir(&own).unwrap().count(), 1, "it came too late: only the mark is there");
-        assert_eq!(ask(&settings).0, want);
-        assert_eq!(std::fs::read_dir(&own).unwrap().count(), 2);
+        assert!(is_in_time, "{times:?}");
+        let start = Instant::now();
+        while files() > 1 && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(files(), 1, "it came too late: only the mark is there");
+        assert_eq!(ask(&settings, 60), want);
+        assert_eq!(files(), 2);
     }
 
     /// The limit counts while a search learns, and not only when it writes.

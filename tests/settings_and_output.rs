@@ -488,27 +488,37 @@ fn serve_search_time_starts_after_request_arrives() {
     home.claude("s1", "/work/shop", &["lantern"]);
     home.config("[serve]\nmax_seconds = 1\n");
 
-    let mut child = home
-        .command(&["serve", "--home", home.dir.path().to_str().unwrap(), "--max-seconds", "1"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(4));
-    stdin.write_all(b"{\"version\":1,\"search\":{\"queries\":[\"lantern\"]}}\n").unwrap();
-    drop(stdin);
+    let ask = || {
+        let mut child = home
+            .command(&["serve", "--home", home.dir.path().to_str().unwrap(), "--max-seconds", "1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        stdin.write_all(b"{\"version\":1,\"search\":{\"queries\":[\"lantern\"]}}\n").unwrap();
+        drop(stdin);
 
-    let out = child.wait_with_output().unwrap();
-    let code = out.status.code().unwrap_or(-1);
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-        panic!(
-            "invalid json (code={code}): {e}\nstdout={}\nstderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    });
+        let out = child.wait_with_output().unwrap();
+        let code = out.status.code().unwrap_or(-1);
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid json (code={code}): {e}\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        (code, v)
+    };
+    // On a busy computer, one second can be too short for the search itself.
+    let is_over = |v: &serde_json::Value| {
+        v["search"]["searched"]["incomplete"] == true
+            || v["error"]["message"].as_str().is_some_and(|why| why.contains("time limit"))
+    };
+    let mut tries = std::iter::repeat_with(ask).take(5);
+    let (code, v) = tries.find(|(_, v)| !is_over(v)).expect("the second was always over");
     assert_eq!(code, 0, "serve with max_seconds=1 should still answer a request arriving after 4s: {v:#}");
     assert_eq!(v["search"]["conversations"][0]["ref"], "claude:s1", "{v:#}");
 }

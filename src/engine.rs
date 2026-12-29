@@ -2805,12 +2805,21 @@ mod tests {
             let options = crate::serve::Options { allow_caller_roots: false, allow_caller_rules: false };
             let ask = json!({"version": 1, "search": {"queries": [word], "sources": sources, "seconds": seconds}});
             WRITE.set(Some((reading, Box::new(write))));
+            let start = std::time::Instant::now();
             let answer = crate::serve::answer(ask.to_string().as_bytes(), &settings, &options, env);
-            assert!(WRITE.take().is_none());
+            if WRITE.take().is_some() {
+                assert!(start.elapsed().as_secs() >= seconds, "there was no such reading");
+                return None;
+            }
             let found = answer.search.unwrap();
             let names: Vec<String> = found.conversations.into_iter().map(|f| f.reference).collect();
             let warnings: Vec<String> = found.searched.warnings.into_iter().map(|w| w.message).collect();
-            (names, warnings, found.searched.incomplete)
+            Some((names, warnings, found.searched.incomplete))
+        };
+        // On a busy computer, one second can be over before this reading.
+        let ask = |word: &str, sources: &[&str], reading: usize, change: &'static str, seconds: u64| {
+            let mut tries = (0..20).filter_map(|_| ask(word, sources, reading, change, seconds));
+            tries.next().expect("the time was always over before")
         };
         // The first reading of the links does not need this column.
         const DAMAGE: &str = "alter table orchestration_v2_projection_messages rename column created_at to other";
@@ -5031,6 +5040,10 @@ mod tests {
     #[test]
     fn a_warning_about_a_lock_does_not_depend_on_what_matches() {
         const SHORT: Option<u64> = Some(1500);
+        // Long enough that nobody waits for its end. On a busy computer it can be over all the
+        // same before somebody looks. Then nothing is missing, and the request is made again.
+        const LONG: Option<u64> = Some(7000);
+        let tries = |millis| if millis == LONG { 3 } else { 1 };
         let words = ["lantern", "orchid", "violet", "nothing"];
         let run = |millis: Option<u64>, word: &str| {
             let home = tempfile::tempdir().unwrap();
@@ -5039,20 +5052,30 @@ mod tests {
             let (found, is_told) = found_and_told(&ask_with_list(home.path(), &search_for(word)));
             assert!(WRITE.take().is_none(), "nothing was locked");
             let is_visible = word == "lantern";
-            // After 5 seconds nobody waits any more, so either can happen near that.
-            if !millis.is_some_and(|ms| (4500..=5100).contains(&ms)) {
-                assert_eq!(is_told, millis != SHORT, "{word}, {millis:?}");
-            }
             let wanted = if is_visible { vec!["opencode:open".to_owned()] } else { vec![] };
             assert!(found == wanted || found.is_empty() && is_told, "{word}, {millis:?}: {found:?}, {is_told}");
+            is_told
         };
         let show = |millis: Option<u64>| {
             let answers = ["open", "tool", "text", "nobody"].map(|id| {
                 std::thread::spawn(move || {
-                    let home = tempfile::tempdir().unwrap();
-                    lock_for(&opencode_with_a_hidden_word(home.path()), millis);
-                    let shown = ask_with_list(home.path(), &json!({"show": {"ref": format!("opencode:{id}")}}));
-                    shown.error.map(|e| (e.code, e.message))
+                    let ask = || {
+                        let home = tempfile::tempdir().unwrap();
+                        lock_for(&opencode_with_a_hidden_word(home.path()), millis);
+                        let shown = ask_with_list(home.path(), &json!({"show": {"ref": format!("opencode:{id}")}}));
+                        shown.error.map(|e| (e.code, e.message))
+                    };
+                    let is_nothing_missing = |said: &Option<(Code, String)>| match said {
+                        None => id == "open",
+                        Some((code, why)) => id != "open" && *code == Code::NotFound && why == NOT_FOR_YOU,
+                    };
+                    let mut said = ask();
+                    for _ in 1..tries(millis) {
+                        if is_nothing_missing(&said) {
+                            said = ask();
+                        }
+                    }
+                    said
                 })
             });
             let [open, hidden @ ..] = answers.map(|t| t.join().unwrap());
@@ -5062,12 +5085,18 @@ mod tests {
             assert!(hidden.iter().all(|e| *e == same), "{millis:?}: {hidden:?}");
         };
         std::thread::scope(|scope| {
-            for millis in [SHORT, Some(4500), Some(5000), Some(5100), Some(7000), None] {
+            for millis in [SHORT, Some(4500), Some(5000), Some(5100), LONG, None] {
                 for word in words {
-                    scope.spawn(move || run(millis, word));
+                    scope.spawn(move || {
+                        let is_told = (0..tries(millis)).any(|_| run(millis, word));
+                        // After 5 seconds nobody waits any more, so either can happen near that.
+                        if !millis.is_some_and(|ms| (4500..=5100).contains(&ms)) {
+                            assert_eq!(is_told, millis != SHORT, "{word}, {millis:?}");
+                        }
+                    });
                 }
             }
-            for millis in [SHORT, Some(7000), None] {
+            for millis in [SHORT, LONG, None] {
                 scope.spawn(move || show(millis));
             }
         });

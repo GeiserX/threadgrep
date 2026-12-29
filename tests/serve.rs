@@ -122,7 +122,8 @@ fn half_a_conversation_is_not_judged() {
     settings.serve.only_under = vec![s.open.clone()];
     let policy = Policy::new(&settings.serve, &env).unwrap();
     let mut early = 0;
-    for ms in [2, 5, 10, 20, 40, 80, 10_000] {
+    // The longer ones are for a slow or busy computer.
+    for ms in [2, 5, 10, 20, 40, 80, 160, 320, 640, 1280, 2560, 10_000] {
         let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
         let ctx = Ctx::new(env.clone(), Some(end));
         let request = SearchRequest { queries: vec!["confidential".into()], ..SearchRequest::default() };

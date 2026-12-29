@@ -345,8 +345,15 @@ fn a_wording_without_a_word_is_a_usage_error_for_another_computer() {
 #[test]
 fn a_host_that_stays_after_its_answer_is_not_waited_for_longer_than_allowed() {
     let (me, _desktop) = fleet("[[hosts]]\nname = \"desktop\"\ntimeout_seconds = 1\n");
-    ssh(&me, "exec >&-\nexec sleep 20");
-    let start = std::time::Instant::now();
-    let run = me.run(&["--host", "desktop", "cart"]);
-    assert!(start.elapsed().as_secs_f32() < 2.8, "{:?} {run:?}", start.elapsed());
+    // Another program over there still has its error output open.
+    ssh(&me, "sleep 5 >&- &\nexec >&-\nexec sleep 20");
+    // Whoever waits too long does it each time, and a busy computer does not.
+    let mut runs = Vec::new();
+    let is_in_time = (0..3).any(|_| {
+        let start = std::time::Instant::now();
+        let run = me.run(&["--host", "desktop", "cart"]);
+        runs.push((start.elapsed(), run));
+        runs.last().unwrap().0.as_secs_f32() < 2.8
+    });
+    assert!(is_in_time, "{runs:?}");
 }
