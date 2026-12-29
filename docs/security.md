@@ -88,6 +88,8 @@ The caller controls the bytes on standard input. threadgrep treats them as data:
 
 A rule about folders or sources alone looks at each conversation by itself. The answer then says how many conversations and messages were searched in each tool, how many conversations are in other folders, and how many have no known folder.
 
+With `--only-under` or `--no-archive` alone, a caller who already knows the exact id of a hidden conversation can find out that a visible subagent belongs to it. The answer does not give the id or any text of the hidden conversation.
+
 `--exclude-file`, `--strict`, `--only-login` and `--hide-parents` also check [what belongs together](#what-belongs-together). With any of them:
 
 - The answer has no totals, no number of excluded conversations and no warning about damage in a single conversation. It says only that these are withheld. One warning stays, see [when something cannot be read](#when-something-cannot-be-read). A number that changes from one day to the next can show that something is hidden. `threadgrep sources` on the serving computer shows its owner what could not be read.
