@@ -147,7 +147,7 @@ Time and memory of the program for one search with three wordings, median of thr
 
 Real stores hold much more tool output for each conversation, so compare the size of the files and not the number of conversations.
 
-This table is without the [second search](configuration.md#the-second-looser-search), as with `loose.below = 0`. What the second search adds, in CPU time on invented stores:
+This table is without the [second search](configuration.md#the-second-looser-search), as with `loose.below = 0`. What the second search adds, in CPU time, is below. These ratios come from invented data and differ on other stores.
 
 - When the first search finds enough, your own search costs almost nothing more. `serve` with an exclusion list can need about a quarter more when it reads more text than `loose.keep_mb` holds.
 - When the second search runs, your own search needs up to about twice as much as the first search alone. `serve` with an exclusion list needs up to about a third more, because both searches share one reading.
