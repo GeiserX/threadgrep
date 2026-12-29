@@ -65,15 +65,15 @@ threadgrep recent --folder shop --since yesterday
 
 ## Continue a conversation
 
-`threadgrep resume` starts the tool that has the conversation, in its folder. Give the reference from a result, the id alone, or the beginning of an id when only one conversation has it. `show` takes the same short forms.
+`threadgrep resume` starts the tool that has the conversation, in its folder. Give the reference from a result, the id alone, or the beginning of an id when only one conversation has it. `show` takes the same short forms. With `--host` and another computer, both need the whole reference, such as `claude:5f0c2f8e-0000-4000-8000-000000000001`.
 
 ```sh
 threadgrep resume claude:5f0c2f8e-0000-4000-8000-000000000001
 threadgrep resume --print 5f0c2f8e    # only print the command
 ```
 
-- With `--host`, it prints the command and does not run it. Run it on that computer.
-- It does not start a conversation from a compressed file. With `--print`, it names the file that you must unpack first.
+- With `--host` and another computer, it prints the command and does not run it. Run it on that computer.
+- It does not start a conversation from a compressed file, except from a `.zst` file of Codex. With `--print`, it names the file that you must unpack first.
 - [Some tools](#supported-tools) have no command for this.
 
 To search for the word `recent` or `resume` itself, write `threadgrep search recent`.
