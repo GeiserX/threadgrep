@@ -1109,3 +1109,68 @@ fn a_pipe_with_the_name_of_a_transcript_hides_its_conversation() {
     let run = home.run(&["lantern"]);
     assert!(run.err.contains("not a regular file") || run.out.contains("not a regular file"), "{run:?}");
 }
+
+/// Codex gives the name of a file and its first record the same id. When they
+/// differ, another file can name either, so nobody knows what belongs to it.
+#[test]
+fn codex_file_with_another_id_inside_is_hidden_with_all_that_names_it() {
+    let id = |n: u32| format!("{n:08}-aaaa-4bbb-8ccc-{n:012}");
+    let (named, fork) = (id(10), id(20));
+    let file = |home: &Home, id: &str, meta: Value, text: &str| {
+        let meta = json!({"type": "session_meta", "payload": meta}).to_string();
+        let said = codex(id, text).lines().last().unwrap().to_owned();
+        home.write(&format!(".codex/sessions/rollout-2030-01-02T10-00-00-{id}.jsonl"), format!("{meta}\n{said}\n"));
+    };
+    // What a caller finds with these rules when the first record has this id.
+    let left = |inside: &str, folder: &str, rules: &[&str]| {
+        let home = Home::new();
+        std::fs::create_dir_all(home.path("open")).unwrap();
+        let open = home.path("open").display().to_string();
+        file(&home, &named, json!({"id": inside, "cwd": home.path(folder)}), "a lantern");
+        file(&home, &fork, json!({"id": fork, "cwd": open, "forked_from_id": inside}), "a lantern too");
+        file(&home, &id(1), json!({"id": id(1), "cwd": open}), "another lantern");
+        if rules == ["--no-archive"] {
+            whole_t3(&home, "human")
+                .execute_batch(&format!(
+                    r#"delete from orchestration_v2_projection_provider_threads;
+                    update orchestration_v2_projection_threads set archived_at = '2030-01-02' where thread_id = 't1';
+                    insert into orchestration_v2_projection_provider_threads values('x','t1','codex','{{"nativeThreadRef":{{"nativeId":"{inside}"}}}}');"#
+                ))
+                .unwrap();
+        }
+        home.write(".codex/session_index.jsonl", json!({"id": inside, "thread_name": "Juniper Bay plan"}).to_string());
+        home.write("list", "titles = [\"Juniper Bay*\"]");
+        home.write("logins", format!("~/.codex me\ncodex:{inside} you\n"));
+        home.write("own", format!("~/.codex me\ncodex:{named} you\n"));
+        let at = |rule: &&str| rule.strip_prefix('@').map_or(rule.to_string(), |f| home.path(f).display().to_string());
+        let args: Vec<String> = rules.iter().map(at).collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut out = refs(&home.serve(&args, &search(&["lantern"])).0);
+        out.retain(|r| r.starts_with("codex:"));
+        out
+    };
+    let other = id(11);
+    let [first, second, third] = [id(1), named.clone(), fork.clone()].map(|i| format!("codex:{i}"));
+    let mut shown = Vec::new();
+    for (what, folder, rules, hidden) in [
+        ("the folder", "shut", &["--only-under", "@open", "--hide-parents"][..], vec![&second, &third]),
+        ("an archived thread", "open", &["--no-archive"], vec![&second]),
+        ("the login", "open", &["--only-login", "me", "--login-of", "@logins"], vec![&second, &third]),
+        ("its own login", "open", &["--only-login", "me", "--login-of", "@own"], vec![&second, &third]),
+        ("the name", "open", &["--exclude-file", "@list"], vec![&second, &third]),
+    ] {
+        for inside in [&named, &other] {
+            let got = left(inside, folder, rules);
+            assert!(got.contains(&first), "{what}: {got:?}");
+            if hidden.iter().any(|r| got.contains(r)) {
+                shown.push((what, inside == &other));
+            }
+        }
+    }
+    assert!(shown.is_empty(), "{shown:?}");
+    // Without a rule nothing is hidden, and neither is a file with one id in both places.
+    let all = [first, second, third];
+    assert_eq!(left(&other, "open", &[]), all);
+    assert_eq!(left(&named, "open", &["--only-under", "@open"]), all);
+    assert_eq!(left(&named.to_uppercase(), "open", &["--only-under", "@open"]), all);
+}

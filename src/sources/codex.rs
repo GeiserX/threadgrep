@@ -149,6 +149,12 @@ fn id_of(unit: &Unit) -> String {
     uuid.filter(|u| u.bytes().filter(|b| *b == b'-').count() == 4).map(str::to_owned).unwrap_or_else(|| stem.clone())
 }
 
+/// Whether the name of the file has the id of another session than its first record.
+fn is_other(named: &str, inside: &str) -> bool {
+    let is_id = named.len() == 36 && named.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit());
+    is_id && !inside.is_empty() && !inside.eq_ignore_ascii_case(named)
+}
+
 impl Adapter for Codex {
     fn id(&self) -> &str {
         ID
@@ -247,6 +253,12 @@ impl Adapter for Codex {
                     let own = !has_meta || json::cow(p.id).is_some_and(|id| id == c.id);
                     if !has_meta {
                         has_meta = true;
+                        // Others can name either id, so nobody knows what belongs to this file.
+                        if let Some(id) = json::cow(p.id).filter(|id| is_other(&c.id, id)) {
+                            c.is_unsure = true;
+                            ctx.lose(c.key());
+                            ctx.lose(format!("{ID}:{id}"));
+                        }
                         c.subagent = json::cow(p.thread_source)
                             .is_some_and(|s| matches!(&*s, "subagent" | "guardian_review" | "memory_consolidation"))
                             // A headless run (`codex exec`) has no person in it.
