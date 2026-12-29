@@ -14,7 +14,7 @@ cargo build --release && cargo run --release -p threadgrep-evals -- --perf
 
 `--size` sets the number of conversations, `--seed` writes another corpus, and `--split` takes `tune`, `held-out` or `all`. Your own config file and environment variables have no effect on the results.
 
-`--check` ends with exit code 1 and names each result that is below the floor. Size, split and seed come from `evals/floor.toml` unless you give a flag. Another seed writes other conversations and can move a class by one to five queries. So each floor is the mean of the seeds 1 to 6, minus 0.05, rounded down, and never above the lowest of the six. The two limits for questions without an answer hold for seed 1 only: with the seeds 3 to 5, `none` has one more false hit than its limit allows.
+`--check` ends with exit code 1 and names each result that is below the floor. Size, split and seed come from `evals/floor.toml` unless you give a flag. Another seed writes other conversations and can move a class by one to five queries. So each floor is the mean of the seeds 1 to 6, minus 0.05, rounded down, and never above the lowest of the six. A floor below 0 is written as 0. The two limits for questions without an answer hold for seed 1 only: with the seeds 3 to 5, `none` has one more false hit than its limit allows.
 
 ## How many answers do hiding rules cost?
 
