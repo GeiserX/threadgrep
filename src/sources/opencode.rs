@@ -709,6 +709,7 @@ fn session_file(unit: &Unit, ask: &Ask, ctx: &Ctx) -> Option<Conversation> {
         ctx.lose(c.key());
     }
     rows.iter().filter_map(|row| row.folder.as_ref()).for_each(|f| c.add_folder(f));
+    c.titles.extend(rows.into_iter().flat_map(|row| row.titles));
     if c.subagent && !ask.subagents && ask.id.is_none() {
         return None;
     }
@@ -789,6 +790,8 @@ fn listing(folder: &Path, ctx: &Ctx, older: &mut dyn FnMut(&str)) -> Vec<PathBuf
 struct Row {
     folder: Option<String>,
     parent: Option<String>,
+    /// Those of the old row and of the new one.
+    titles: Vec<String>,
     is_archived: bool,
     /// Otherwise only the files have them.
     has_messages: bool,
@@ -812,7 +815,14 @@ fn in_databases(data: &Path, id: &str, listed: &HashSet<PathBuf>, ctx: &Ctx) -> 
             // The old row stays beside the new one and does not know what happened since.
             let tables = [is_known(db, "session_v2", SESSION)?, is_known(db, "session", SESSION)?];
             let is_known = tables.contains(&Some(true)) && !tables.contains(&Some(false));
-            Ok((is_known, row(db, id, &part)?, part))
+            let mut row = row(db, id, &part)?;
+            for table in ["session_v2", "session"].into_iter().zip(tables).filter(|(_, t)| *t == Some(true)) {
+                let mut stmt = db.prepare(&format!("select title from {} where id = ?1", table.0))?;
+                let titles =
+                    stmt.query_map([id], |r| Ok(r.get::<_, String>(0).ok()))?.collect::<Result<Vec<_>, _>>()?;
+                row.iter_mut().for_each(|row| row.titles.extend(titles.iter().flatten().cloned()));
+            }
+            Ok((is_known, row, part))
         });
         // Tables that nobody knows can say anything.
         is_unsure |= !matches!(read, Ok((true, ..)));
@@ -873,7 +883,7 @@ fn row(db: &Connection, id: &str, ctx: &Ctx) -> rusqlite::Result<Option<Row>> {
         let sql = format!("select directory, time_archived is not null, parent_id from {table} where id = ?1");
         let read = |r: &rusqlite::Row| {
             let parent = db::origin(r, 2, &format!("{ID}:{id}"), ctx);
-            Ok(Row { folder: r.get(0).ok(), parent, is_archived: r.get(1)?, has_messages: false })
+            Ok(Row { folder: r.get(0).ok(), parent, titles: vec![], is_archived: r.get(1)?, has_messages: false })
         };
         if !db::has_columns(db, &[(table, SESSION)])? {
             continue;

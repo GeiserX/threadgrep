@@ -41,9 +41,12 @@ const NATIVE_ID: &str = "case when not json_valid(n.payload_json) then null \
      when json_type(n.payload_json,'$.nativeThreadRef.nativeId') = 'text' \
      then json_extract(n.payload_json,'$.nativeThreadRef.nativeId') end";
 
+/// True for a thread whose payload can be read. T3 Code always writes an object.
+const IS_READABLE: &str = "case when json_valid(t.payload_json) then json_type(t.payload_json) = 'object' else 0 end";
+
 /// True for a link that names both ends and whose thread can be read.
 const IS_WHOLE: &str = "typeof(n.thread_id) = 'text' and typeof(n.driver) = 'text' and typeof(native) = 'text' \
-     and (t.thread_id is null or json_valid(t.payload_json))";
+     and (t.thread_id is null or case when json_valid(t.payload_json) then json_type(t.payload_json) = 'object' else 0 end)";
 
 /// The name that T3 Code uses for each tool it drives, and ours.
 const DRIVERS: [(&str, &str); 4] =
@@ -476,6 +479,11 @@ struct Damaged {
     is_skipped: bool,
 }
 
+/// True in SQL for a value in the JSON of a row that is there and is neither of this type nor null.
+fn odd_type(row: &str, path: &str, kind: &str) -> String {
+    format!("coalesce(json_type({row}.payload_json,'$.{path}'),'null') not in ('{kind}','null')")
+}
+
 /// Finds the rows of threads, and of their links to other tools, that cannot be read, and loses
 /// all that they can be about. Every reading of these tables asks here, so a rule sees the same
 /// damage each time. What another program is still writing is not in the database yet.
@@ -486,14 +494,21 @@ fn damage(db: &rusqlite::Connection, ids: Option<&[&str]>, ctx: &Ctx) -> rusqlit
     let ids: Vec<Option<&str>> = ids.map_or_else(|| vec![None], |ids| ids.iter().copied().map(Some).collect());
     let (mut out, mut threads) = (Vec::new(), Vec::new());
     if db::has_columns(db, &[(THREADS, &["thread_id", "payload_json"])])? {
-        let is_odd = |path| format!("json_type(t.payload_json,'$.{path}') not in ('text','null')");
-        let odd = ["lineage.parentThreadId", "lineage.rootThreadId", "forkedFrom.threadId", "delegatedFrom.threadId"];
+        let not_text = [
+            "lineage.parentThreadId",
+            "lineage.rootThreadId",
+            "lineage.relationshipToParent",
+            "forkedFrom.threadId",
+            "delegatedFrom.threadId",
+        ]
+        .map(|path| odd_type("t", path, "text"));
+        let not_object = ["lineage", "forkedFrom", "delegatedFrom"].map(|path| odd_type("t", path, "object"));
         let query = format!(
-            "select {}, t.thread_id, json_valid(t.payload_json) is 1 from {THREADS} t where {} \
-               and case when json_valid(t.payload_json) then typeof(t.thread_id) <> 'text' or {} else 1 end",
+            "select {}, t.thread_id, {IS_READABLE} from {THREADS} t where {} \
+               and case when {IS_READABLE} then typeof(t.thread_id) <> 'text' or {} else 1 end",
             row_of(THREADS)?,
             own("t.thread_id"),
-            odd.map(is_odd).join(" or ")
+            [&not_text[..], &not_object].concat().join(" or ")
         );
         let mut stmt = db.prepare_cached(&query)?;
         for id in &ids {
@@ -520,9 +535,13 @@ fn damage(db: &rusqlite::Connection, ids: Option<&[&str]>, ctx: &Ctx) -> rusqlit
         }
         return Ok(out);
     }
-    // A null is only a value that is not there yet.
-    let is_odd = "case when json_valid(n.payload_json) then typeof(n.thread_id) <> 'text' or typeof(n.driver) not in ('text','null') \
-           or coalesce(json_type(n.payload_json,'$.nativeThreadRef.nativeId'),'null') not in ('text','null') else 1 end";
+    // A null is only a value that is not there yet. T3 Code always writes the driver.
+    let is_odd = format!(
+        "case when json_valid(n.payload_json) then coalesce(typeof(n.thread_id) <> 'text' or json_type(n.payload_json) <> 'object' \
+           or typeof(n.driver) not in ('text','null') or typeof(n.driver) = 'null' and {NATIVE_ID} is not null or {} or {}, 0) else 1 end",
+        odd_type("n", "nativeThreadRef", "object"),
+        odd_type("n", "nativeThreadRef.nativeId", "text"),
+    );
     let row = row_of(NATIVE)?;
     let query = |which: &str| {
         format!(
@@ -737,7 +756,7 @@ fn threads_on(db: &rusqlite::Connection, ask: &Ask, ctx: &Ctx) -> rusqlite::Resu
                 json_extract(t.payload_json,'$.forkedFrom.threadId'), \
                 json_extract(t.payload_json,'$.delegatedFrom.threadId'), \
                 t.deleted_at is not null, json_extract(t.payload_json,'$.providerInstanceId'), {project} \
-         from {THREADS} t where (?3 or t.deleted_at is null) and json_valid(t.payload_json) \
+         from {THREADS} t where (?3 or t.deleted_at is null) and {IS_READABLE} \
            and typeof(t.thread_id) = 'text' and (?1 or not {SUBAGENT}) and (not ?4 or {SUBAGENT}) and {own} order by t.rowid",
         folder(db)?
     );

@@ -1378,6 +1378,40 @@ fn a_copy_with_another_case_in_its_name_must_pass_the_rules() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The rules that look at what belongs together find a copy by such a name too.
+#[test]
+fn a_copy_with_another_case_in_its_name_counts_for_what_belongs_together() {
+    let mut wrong = vec![];
+    for (bad, rules, list) in [
+        (Bad::Folder, "", LISTS[2]),
+        (Bad::Folder, "--only-under @open", LISTS[2]),
+        (Bad::Folder, "--only-under @open --hide-parents", None),
+        (Bad::Folder, "--only-under @open --strict", None),
+        (Bad::Folder, "--strict", None),
+        (Bad::Folder, "--hide-parents", LISTS[2]),
+        (Bad::Login, Bad::Login.rules(), None),
+        (Bad::Login, Bad::Login.rules(), LISTS[1]),
+    ] {
+        for (tool, places) in [PLACES[1], PLACES[5]] {
+            for bad in [None, Some(bad)] {
+                let s = store();
+                s.home.config(
+                    "[[archives]]\npath = \"~/archive\"\nsource = \"claude\"\n[sources.t3code]\nenabled = false\n",
+                );
+                // In strict mode, a folder that is not there hides.
+                std::fs::remove_dir(s.home.path("shut")).unwrap();
+                s.put(tool, places[0], ID, "a lantern", None);
+                s.put(tool, places[1], &ID.to_uppercase(), "a lantern", bad);
+                let got = s.shown(rules, list, &format!("{tool}:{ID}"), json!({}));
+                if got != (bad.is_none(), bad.is_none()) {
+                    wrong.push(format!("{tool}, {bad:?}, {rules}, list {list:?}: {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The id of such a file is its path below the root. In two folders of one root it is never the same.
 #[test]
 fn files_of_a_custom_source_are_copies_when_their_paths_below_the_root_are_alike() {
