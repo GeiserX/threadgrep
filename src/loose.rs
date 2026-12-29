@@ -567,10 +567,14 @@ impl Matcher {
         let is_in = |s: &Spelling| s.terms.iter().any(|t| w.terms.contains(t) || w.names.contains(t));
         let is_own = |l: &Link| is_in(&self.spellings[l.spelling as usize]);
         let mut seen: HashSet<&str> = HashSet::new();
+        // `word` is a piece of the text. A whole word can have thousands of them.
+        let at = |piece: &str| piece.as_ptr() as usize - low.text.as_ptr() as usize;
+        let mut done = 0;
         self.each(&low.text, is_late, |word, links| {
-            if seen.len() < MAX_PLACES && links.iter().any(is_own) {
-                // `word` is a piece of the text.
-                seen.insert(text::whole_word(&low.text, word.as_ptr() as usize - low.text.as_ptr() as usize));
+            if at(word) >= done && seen.len() < MAX_PLACES && links.iter().any(is_own) {
+                let whole = text::whole_word(&low.text, at(word));
+                done = at(whole) + whole.len();
+                seen.insert(whole);
             }
         });
         let mut words: Vec<&str> = seen.into_iter().collect();
@@ -1039,6 +1043,19 @@ mod tests {
         let worth = m.weigh(100, &counts);
         let (slip, other) = (worth[0].by_kind[Kind::LongSlip as usize], worth[1].by_kind[Kind::Synonym as usize]);
         assert!(slip > 0.0 && other > 0.0 && slip > 1.5 * other, "{slip} {other}");
+    }
+
+    /// The whole name around a part is looked up once, not once for each of its parts.
+    #[test]
+    fn a_name_with_many_parts_takes_no_longer_than_its_text() {
+        let own = Loose::default();
+        let m = Matcher::new(&["factura".into()], &Language::default(), &Scoring::default(), &own);
+        let name = vec!["factura"; 1 << 16].join("_");
+        let text = format!("{name} una factura {name}s");
+        let start = std::time::Instant::now();
+        let places = m.places(&text, &Low::new(&text, true), 0, &|| false);
+        assert_eq!(places.words.len(), 3);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 
     #[test]
