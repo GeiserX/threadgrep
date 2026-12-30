@@ -1041,6 +1041,10 @@ impl Engine<'_> {
                 first.searched.weak.warnings.push(warning);
             }
         }
+        // An answer with nothing in it says so on its own: naming every word of a miss there says no more.
+        if first.conversations.is_empty() {
+            first.searched.warnings.retain(|w| !w.message.starts_with(NO_SUCH_WORD));
+        }
         Ok(())
     }
 
@@ -1294,14 +1298,13 @@ impl Engine<'_> {
         let mut warnings = self.warnings();
         warnings.extend(missing);
         // A word of the request that no conversation has, named, so that a misspelling and an empty folder do not
-        // look the same. Only when something else was found: an answer with nothing in it already says so.
-        let has_results = !found.is_empty();
+        // look the same. It is dropped below when the answer shows nothing at all.
         // Only the first search counts every term: the second one counts what the first did not find.
         for (term, finder) in matcher.finders.iter().enumerate().filter(|_| matcher.loose.is_none()) {
             let word = finder.word();
             let exact = whole.numbers.exact.get(term).copied().unwrap_or(0);
             let near = whole.numbers.near.get(term).copied().unwrap_or(0);
-            if !word.is_empty() && exact == 0 && near == 0 && has_results {
+            if !word.is_empty() && exact == 0 && near == 0 {
                 warnings.push(Warning {
                     source: "search".into(),
                     message: format!("{NO_SUCH_WORD} \"{word}\""),

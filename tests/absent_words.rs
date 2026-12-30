@@ -12,7 +12,7 @@ fn site() -> Home {
 #[test]
 fn a_word_that_no_conversation_has_is_named() {
     let home = site();
-    let run = home.run(&["search", "lantern zeppelin", "--color", "never"]);
+    let run = home.run(&["search", "lantern", "zeppelin", "--color", "never"]);
     assert!(run.out.contains("no conversation in this search has \"zeppelin\""), "{run:?}");
     assert!(!run.out.contains("no conversation in this search has \"lantern\""), "{run:?}");
 }
