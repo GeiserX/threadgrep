@@ -4,6 +4,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- A search says which word of the request appears in no conversation it searched, when it found something for the other words. A misspelling and an empty folder no longer look the same. It is one of the warnings of the answer, on the same channel as the rest.
+- A search that leaves subagent conversations out says so, with how many, instead of dropping them without a word. They are read only when the request asks for subagents (`--subagents`, `search.subagents`).
+
 ## [0.3.0] - 2026-12-29
 
 ### Update if you use `serve` with restrictions
