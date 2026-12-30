@@ -549,9 +549,8 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
     out
 }
 
-/// Returns plain-text failure and incomplete-search lines for hosts, to write
-/// to stderr when stdout omits the coverage footer (e.g. template or columns).
-pub fn host_problems(hosts: &[HostReport]) -> String {
+/// Reports failures on stderr. Include hints only when stdout has no place for them.
+pub fn host_problems(hosts: &[HostReport], include_hints: bool) -> String {
     let mut out = String::new();
     for h in hosts {
         if let Some(reason) = &h.reason {
@@ -564,7 +563,8 @@ pub fn host_problems(hosts: &[HostReport]) -> String {
             if c.incomplete {
                 let _ = writeln!(out, "INCOMPLETE: {}: {}", clean_line(&h.host), why_incomplete(c));
             }
-            for w in c.warnings.iter().chain(&c.hints) {
+            let hints = if include_hints { c.hints.as_slice() } else { &[] };
+            for w in c.warnings.iter().chain(hints) {
                 let _ = writeln!(out, "{}", warning(&h.host, w));
             }
             for line in weak_problems(&h.host, c) {

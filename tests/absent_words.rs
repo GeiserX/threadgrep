@@ -16,6 +16,10 @@ fn a_word_that_no_conversation_has_is_named() {
     assert_eq!(run.code, 0, "{run:?}");
     assert!(run.out.contains("the first search found no match for \"zeppelin\""), "{run:?}");
     assert!(!run.out.contains("no match for \"lantern\""), "{run:?}");
+    assert!(!run.err.contains("zeppelin"), "{run:?}");
+    let json = home.run(&["--json", "lantern", "zeppelin"]);
+    assert_eq!(json.code, 0, "{json:?}");
+    assert!(!json.err.contains("zeppelin"), "{json:?}");
     let columns = home.run(&["--set", "output.columns=ref", "lantern", "zeppelin"]);
     assert_eq!(columns.code, 0, "{columns:?}");
     assert!(!columns.out.contains("WARNING"), "{columns:?}");

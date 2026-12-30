@@ -1073,14 +1073,12 @@ fn search(a: &SearchArgs, loaded: &Loaded, env: &Env, config: Option<&str>) -> R
     });
     let results =
         Results { version: JSON_VERSION, queries: a.queries.clone(), sorted, conversations: found, hosts: reports };
-    let problems = output::host_problems(&results.hosts);
+    let no_footer = settings.output.format != Format::Json && !output::has_coverage_footer(settings);
+    let problems = output::host_problems(&results.hosts, no_footer);
     if !problems.is_empty() {
         eprint!("{problems}");
     }
-    if settings.output.format != Format::Json
-        && !output::has_coverage_footer(settings)
-        && let Some(note) = output::pool_note(&results)
-    {
+    if no_footer && let Some(note) = output::pool_note(&results) {
         eprint!("{note}");
     }
     Ok((code, output::results(&results, settings, config)))
@@ -1132,7 +1130,7 @@ fn recent(loaded: &Loaded, env: &Env, config: Option<&str>) -> Result<(u8, Strin
     };
     let results =
         Results { version: JSON_VERSION, queries: vec![], sorted: None, conversations: found, hosts: vec![report] };
-    let problems = output::host_problems(&results.hosts);
+    let problems = output::host_problems(&results.hosts, false);
     if !problems.is_empty() {
         eprint!("{problems}");
     }
