@@ -203,6 +203,9 @@ pub struct Coverage {
     #[serde(default)]
     pub excluded: u64,
     pub warnings: Vec<Warning>,
+    /// What the first search skipped or missed on a host without restrictions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<Warning>,
     /// What went wrong only in the second, looser search. Nothing of it touches the normal
     /// results, so who does not want weak ones need not know it.
     #[serde(default, skip_serializing_if = "WeakCoverage::is_whole")]

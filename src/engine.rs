@@ -1285,14 +1285,23 @@ impl Engine<'_> {
         let messages = whole.counts.values().map(|c| c.1).sum();
         let mut warnings = self.warnings();
         warnings.extend(missing);
+        let mut hints = Vec::new();
         // The file count comes from before the access checks. A restricted caller must
         // learn nothing about those files, even when it asks to include subagents.
         if !self.policy.is_restricted() && !matcher.browse && matcher.loose.is_none() {
+            if skipped > 0 {
+                hints.push(Warning {
+                    source: "subagents".into(),
+                    message: "the first search skipped a linked subagent file. Use --subagents to include it".into(),
+                    count: skipped as u64,
+                    example: None,
+                });
+            }
             if !found.is_empty() && !self.ctx.was_stopped() && warnings.is_empty() {
                 // The near count includes exact hits and other forms of the word.
                 for (finder, hits) in matcher.finders.iter().zip(&whole.numbers.near) {
                     if *hits == 0 {
-                        warnings.push(Warning {
+                        hints.push(Warning {
                             source: "search".into(),
                             message: format!("the first search found no match for \"{}\"", finder.word()),
                             count: 1,
@@ -1300,14 +1309,6 @@ impl Engine<'_> {
                         });
                     }
                 }
-            }
-            if skipped > 0 {
-                warnings.push(Warning {
-                    source: "subagents".into(),
-                    message: "the first search skipped a linked subagent file. Use --subagents to include it".into(),
-                    count: skipped as u64,
-                    example: None,
-                });
             }
         }
         let answer = SearchAnswer {
@@ -1331,6 +1332,7 @@ impl Engine<'_> {
                 unknown_folder: whole.unknown,
                 excluded: 0,
                 warnings,
+                hints,
                 weak: WeakCoverage::default(),
             },
         };

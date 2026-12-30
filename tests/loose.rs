@@ -1076,14 +1076,9 @@ fn an_answer_without_room_for_weak_results_says_so() {
         assert_eq!(found(&v).len() == 1, is_full, "{:?}", found(&v));
         let coverage = &v["hosts"][0]["coverage"];
         // The normal results are all there.
-        assert_eq!(coverage["incomplete"], false);
-        let warnings = coverage["warnings"].as_array().unwrap();
-        assert_eq!(warnings.len(), if is_full { many.len() } else { 0 }, "{coverage}");
-        for (warning, query) in warnings.iter().zip(&many) {
-            let term = query.strip_prefix("invoice ").unwrap();
-            assert_eq!(warning["source"], "search");
-            assert_eq!(warning["message"], format!("the first search found no match for \"{term}\""));
-        }
+        assert_eq!((&coverage["incomplete"], &coverage["warnings"]), (&json!(false), &json!([])));
+        let expected = if is_full { queries.len() } else { 0 };
+        assert_eq!(coverage["hints"].as_array().map_or(0, Vec::len), expected, "{coverage}");
         assert_eq!(coverage["weak"]["incomplete"] == json!(true), is_full, "{coverage}");
         assert_eq!(coverage["weak"].to_string().contains("weak results are missing"), is_full, "{coverage}");
         let out = home.run(&[&wide[..], &queries].concat()).out;
@@ -1094,6 +1089,7 @@ fn an_answer_without_room_for_weak_results_says_so() {
         for (args, is_told) in [(&[][..], is_full), (&OFF[..], false)] {
             let args = [&["--host", "far"], args, &wide[..], &queries].concat();
             let (v, out) = (me.json(&args), me.run(&args).out);
+            assert_eq!(v["hosts"][0]["coverage"]["hints"].as_array().map_or(0, Vec::len), expected, "{v}");
             assert_eq!(v["hosts"][0]["coverage"].get("weak").is_some(), is_told, "{args:?}: {v:#}");
             assert_eq!(out.contains("weak results") || out.contains("INCOMPLETE"), is_told, "{args:?}: {out}");
         }

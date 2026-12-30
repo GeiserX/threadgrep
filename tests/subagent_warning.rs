@@ -19,10 +19,10 @@ fn a_search_without_subagents_says_it_left_them_out() {
     // Two files can belong to the same conversation.
     home.write(".claude/projects/q/s1.jsonl", common::claude("/w/shop", &["another copy"]));
     let v = home.json(&["marvera threshold"]);
-    let warnings = v["hosts"][0]["coverage"]["warnings"].as_array().unwrap();
-    assert_eq!(warnings.len(), 1, "{v}");
-    assert_eq!(warnings[0]["source"], "subagents");
-    assert_eq!(warnings[0]["count"], 2);
+    let hints = v["hosts"][0]["coverage"]["hints"].as_array().unwrap();
+    assert_eq!(hints.len(), 1, "{v}");
+    assert_eq!(hints[0]["source"], "subagents");
+    assert_eq!(hints[0]["count"], 2);
     assert!(v["hosts"][0]["coverage"]["weak"].get("warnings").is_none(), "{v}");
 }
 
@@ -33,7 +33,7 @@ fn a_search_that_asks_for_subagents_does_not_say_it() {
     assert_eq!(run.code, 0, "{run:?}");
     assert!(!run.out.contains("subagents:"), "{run:?}");
     let v = home.json(&["recent"]);
-    assert_eq!(v["hosts"][0]["coverage"]["warnings"], json!([]), "{v}");
+    assert!(v["hosts"][0]["coverage"].get("hints").is_none(), "{v}");
 }
 
 #[test]
@@ -45,10 +45,35 @@ fn a_restricted_answer_does_not_reveal_hidden_files() {
         let (v, code) = home.serve(&["--no-subagents"], request.to_string().as_bytes());
         assert_eq!(code, 0, "{v}");
         assert_eq!(v["search"]["conversations"].as_array().unwrap().len(), 1, "{v}");
-        v["search"]["searched"]["warnings"].clone()
+        let coverage = &v["search"]["searched"];
+        assert!(coverage.get("hints").is_none(), "{v}");
+        coverage["warnings"].clone()
     };
     let with_file = [ask(false), ask(true)];
     std::fs::remove_file(home.path(".claude/projects/p/s1.jsonl")).unwrap();
     assert_eq!(with_file, [ask(false), ask(true)]);
     assert_eq!(with_file, [json!([]), json!([])]);
+}
+
+#[test]
+fn folder_and_exclusion_rules_also_suppress_hints() {
+    let home = site();
+    let open = home.dir.path().canonicalize().unwrap();
+    home.claude("visible", open.to_str().unwrap(), &["a lantern"]);
+    let rules = "folders = [\"/w/shop\"]\n";
+    let file = home.write("list.toml", rules);
+    for args in [
+        ["--only-under", open.to_str().unwrap()].as_slice(),
+        &["--exclude-file", file.to_str().unwrap()],
+        &["--allow-caller-rules"],
+    ] {
+        let mut request = json!({"version": 1, "search": {"queries": ["lantern", "zeppelin"]}});
+        if args[0] == "--allow-caller-rules" {
+            request["rules"] = rules.into();
+        }
+        let (v, code) = home.serve(args, request.to_string().as_bytes());
+        assert_eq!(code, 0, "{args:?}: {v}");
+        assert_eq!(v["search"]["conversations"].as_array().unwrap().len(), 1, "{args:?}: {v}");
+        assert!(v["search"]["searched"].get("hints").is_none(), "{args:?}: {v}");
+    }
 }

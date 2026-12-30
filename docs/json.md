@@ -111,13 +111,14 @@ raise SystemExit(run.returncode)
 | `outside_folder`, `unknown_folder` | Conversations that a folder rule of that computer left out. They are 0 unless it has `serve.totals = true` |
 | `excluded` | Conversations that an exclusion list of that computer hides, wholly or in part, for something that a search could show. The two numbers above are then 0 |
 | `totals_withheld` | `true` when that computer does not tell how much it searched. All numbers are then 0, `sources` is empty, and there is no warning about damage in a single conversation. Otherwise the field is absent |
-| `warnings` | Read errors and search warnings. Each has a `source`, a `message` and a `count`. Some include one `example` path |
+| `warnings` | What could not be read there: `source`, `message`, `count` and, when it may be shown, one `example` path |
+| `hints` | Optional list of search hints. Each has a `source`, a `message` and a `count`. Older versions omit it |
 | `weak` in `coverage` | `incomplete` and `warnings` of only the second search, when it did not finish or could not read something. Weak results can then be missing, and the others are all there. Otherwise the field is absent |
 
-A host without access restrictions can report two warnings about the first search. They also appear in text output.
+A host without access restrictions can send two kinds of hints about the first search. They appear as warnings in text output. Over ssh, the client keeps up to 50 hints per host and 500 characters per message.
 
-- If the first search returns results and finishes without other errors, `search` names each normalized term it missed. A spelling variant that matched counts as a hit.
-- For `subagents`, `count` is the number of files that the first search skipped because another tool marked them as subagent files. Several files can belong to one conversation. Use `--subagents` to include them in the first search.
+- If the first search returns results and finishes without warnings, `search` can name normalized terms it missed. A large search can drop wordings that gave no results before it checks for missing terms. A spelling variant that matched counts as a hit.
+- For `subagents`, `count` is the number of files that the first search skipped because another tool marked them as subagent files. Several files can belong to one conversation. Use `--subagents` to include them in the first search. Other filters still apply.
 
 The [second search](configuration.md#the-second-looser-search) can still find weak matches for those terms or in those files.
 

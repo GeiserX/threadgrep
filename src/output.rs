@@ -564,7 +564,7 @@ pub fn host_problems(hosts: &[HostReport]) -> String {
             if c.incomplete {
                 let _ = writeln!(out, "INCOMPLETE: {}: {}", clean_line(&h.host), why_incomplete(c));
             }
-            for w in &c.warnings {
+            for w in c.warnings.iter().chain(&c.hints) {
                 let _ = writeln!(out, "{}", warning(&h.host, w));
             }
             for line in weak_problems(&h.host, c) {
@@ -622,7 +622,7 @@ fn coverage(hosts: &[HostReport], paint: &Paint) -> String {
         if c.excluded > 0 {
             loud(format!("LEFT OUT: {}: its rules exclude {} conversations, wholly or in part", h.host, c.excluded));
         }
-        for w in &c.warnings {
+        for w in c.warnings.iter().chain(&c.hints) {
             loud(warning(&h.host, w));
         }
         weak_problems(&h.host, c).into_iter().for_each(&mut loud);
