@@ -111,8 +111,15 @@ raise SystemExit(run.returncode)
 | `outside_folder`, `unknown_folder` | Conversations that a folder rule of that computer left out. They are 0 unless it has `serve.totals = true` |
 | `excluded` | Conversations that an exclusion list of that computer hides, wholly or in part, for something that a search could show. The two numbers above are then 0 |
 | `totals_withheld` | `true` when that computer does not tell how much it searched. All numbers are then 0, `sources` is empty, and there is no warning about damage in a single conversation. Otherwise the field is absent |
-| `warnings` | What could not be read there: `source`, `message`, `count` and, when it may be shown, one `example` path |
+| `warnings` | Read errors and search warnings. Each has a `source`, a `message` and a `count`. Some include one `example` path |
 | `weak` in `coverage` | `incomplete` and `warnings` of only the second search, when it did not finish or could not read something. Weak results can then be missing, and the others are all there. Otherwise the field is absent |
+
+A host without access restrictions can report two warnings about the first search. They also appear in text output.
+
+- If the first search returns results and finishes without other errors, `search` names each normalized term it missed. A spelling variant that matched counts as a hit.
+- For `subagents`, `count` is the number of files that the first search skipped because another tool marked them as subagent files. Several files can belong to one conversation. Use `--subagents` to include them in the first search.
+
+The [second search](configuration.md#the-second-looser-search) can still find weak matches for those terms or in those files.
 
 For each successful host, check `coverage.incomplete` and `coverage.warnings`. With `coverage.totals_withheld: true`, the computer does not say what it left out. For a failed host, check `reason` and any `warnings` on the host itself.
 

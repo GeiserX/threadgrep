@@ -32,12 +32,6 @@ const USUAL_SIZE: u64 = 20_000;
 const KEEPING: Duration = Duration::from_secs(5);
 /// For a computer without conversations and for one whose rules hide all of them: the same words.
 const NONE_LEFT: &str = "no conversation to show: there is none here, or the options leave all of them out";
-
-/// Said when the request did not ask for subagents: their files are not read, and the answer names them.
-const SUBAGENTS_LEFT_OUT: &str = "left out: their conversations are read only with --subagents";
-
-/// Said of a word of the request that no conversation of this search has.
-const NO_SUCH_WORD: &str = "no conversation in this search has";
 const TOO_MANY: &str = "too many messages match. Use rarer words, fewer wordings or a date";
 const LATE: &str = "the time limit passed before it was checked what may be shown, so nothing is returned";
 const UNDATED: &str = "messages have no date, so the date filter left them out";
@@ -1041,10 +1035,6 @@ impl Engine<'_> {
                 first.searched.weak.warnings.push(warning);
             }
         }
-        // An answer with nothing in it says so on its own: naming every word of a miss there says no more.
-        if first.conversations.is_empty() {
-            first.searched.warnings.retain(|w| !w.message.starts_with(NO_SUCH_WORD));
-        }
         Ok(())
     }
 
@@ -1092,20 +1082,18 @@ impl Engine<'_> {
         // What was read before is judged by the same look at the other tools.
         let early = &read_before.links;
         let links = &early.all;
-        let mut left_out_subagents = 0usize;
+        let before = jobs.len();
         if !request.subagents {
             // One tool can start hundreds of subagents in another. Their files
-            // would be read only to be dropped, and the answer says how many.
-            let left_out: Vec<_> = jobs
-                .extract_if(.., |(i, u)| {
-                    let s = &all[*i].adapter;
-                    let link = s.id_in_name(u).and_then(|id| links.get(&format!("{}:{id}", s.id())));
-                    link.is_some_and(|l| l.subagent)
-                })
-                .collect();
-            left_out_subagents = left_out.len();
-            rest.extend(left_out.into_iter().filter(|_| judges));
+            // would be read only to be dropped.
+            let left_out = jobs.extract_if(.., |(i, u)| {
+                let s = &all[*i].adapter;
+                let link = s.id_in_name(u).and_then(|id| links.get(&format!("{}:{id}", s.id())));
+                link.is_some_and(|l| l.subagent)
+            });
+            rest.extend(left_out.filter(|_| judges));
         }
+        let skipped = before - jobs.len();
         let hidden = self.policy.hidden(request.hidden);
         let filter = Filter { lost: Some(&early.lost), ..self.filter(request, links, all, false, extra) };
         // What the second search can need from the same files. The filter leaves it out here.
@@ -1297,29 +1285,30 @@ impl Engine<'_> {
         let messages = whole.counts.values().map(|c| c.1).sum();
         let mut warnings = self.warnings();
         warnings.extend(missing);
-        // A word of the request that no conversation has, named, so that a misspelling and an empty folder do not
-        // look the same. It is dropped below when the answer shows nothing at all.
-        // Only the first search counts every term: the second one counts what the first did not find.
-        for (term, finder) in matcher.finders.iter().enumerate().filter(|_| matcher.loose.is_none()) {
-            let word = finder.word();
-            let exact = whole.numbers.exact.get(term).copied().unwrap_or(0);
-            let near = whole.numbers.near.get(term).copied().unwrap_or(0);
-            if !word.is_empty() && exact == 0 && near == 0 {
+        // The file count comes from before the access checks. A restricted caller must
+        // learn nothing about those files, even when it asks to include subagents.
+        if !self.policy.is_restricted() && !matcher.browse && matcher.loose.is_none() {
+            if !found.is_empty() && !self.ctx.was_stopped() && warnings.is_empty() {
+                // The near count includes exact hits and other forms of the word.
+                for (finder, hits) in matcher.finders.iter().zip(&whole.numbers.near) {
+                    if *hits == 0 {
+                        warnings.push(Warning {
+                            source: "search".into(),
+                            message: format!("the first search found no match for \"{}\"", finder.word()),
+                            count: 1,
+                            example: None,
+                        });
+                    }
+                }
+            }
+            if skipped > 0 {
                 warnings.push(Warning {
-                    source: "search".into(),
-                    message: format!("{NO_SUCH_WORD} \"{word}\""),
-                    count: 1,
+                    source: "subagents".into(),
+                    message: "the first search skipped a linked subagent file. Use --subagents to include it".into(),
+                    count: skipped as u64,
                     example: None,
                 });
             }
-        }
-        if left_out_subagents > 0 {
-            warnings.push(Warning {
-                source: "subagents".into(),
-                message: SUBAGENTS_LEFT_OUT.into(),
-                count: left_out_subagents as u64,
-                example: None,
-            });
         }
         let answer = SearchAnswer {
             conversations: found,

@@ -284,8 +284,8 @@ pub struct Finder {
 }
 
 impl Finder {
-    /// The term it looks for, as it was written in the request.
-    pub fn word(&self) -> &str {
+    /// The normalized search term.
+    pub(crate) fn word(&self) -> &str {
         &self.term
     }
 

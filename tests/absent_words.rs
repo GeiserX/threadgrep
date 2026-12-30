@@ -1,7 +1,7 @@
-//! A search that answers "no match" for one word of the request has to say which word: a
-//! misspelling and an empty folder look the same otherwise. All names are invented.
+//! The first search can match only part of a request.
 mod common;
 use common::Home;
+use serde_json::json;
 
 fn site() -> Home {
     let home = Home::new();
@@ -13,13 +13,35 @@ fn site() -> Home {
 fn a_word_that_no_conversation_has_is_named() {
     let home = site();
     let run = home.run(&["search", "lantern", "zeppelin", "--color", "never"]);
-    assert!(run.out.contains("no conversation in this search has \"zeppelin\""), "{run:?}");
-    assert!(!run.out.contains("no conversation in this search has \"lantern\""), "{run:?}");
+    assert_eq!(run.code, 0, "{run:?}");
+    assert!(run.out.contains("the first search found no match for \"zeppelin\""), "{run:?}");
+    assert!(!run.out.contains("no match for \"lantern\""), "{run:?}");
+    let v = home.json(&["--limit", "1", "lantern", "Zeppelin", "zeppelin"]);
+    assert_eq!(
+        v["hosts"][0]["coverage"]["warnings"],
+        json!([{
+            "source": "search", "message": "the first search found no match for \"zeppelin\"", "count": 1
+        }])
+    );
 }
 
 #[test]
-fn a_word_every_conversation_has_is_not_named() {
+fn no_word_warning_when_everything_matches_or_nothing_does() {
     let home = site();
-    let run = home.run(&["search", "lantern", "--color", "never"]);
-    assert!(!run.out.contains("no conversation in this search has"), "{run:?}");
+    for word in ["lantern", "zeppelin"] {
+        let v = home.json(&["--set", "loose.below=0", word]);
+        assert_eq!(v["conversations"].as_array().unwrap().len(), usize::from(word == "lantern"));
+        assert_eq!(v["hosts"][0]["coverage"]["warnings"], json!([]), "{v}");
+    }
+}
+
+#[test]
+fn an_unreadable_source_does_not_look_like_an_absent_word() {
+    let home = site();
+    home.write(".claude/projects/p/broken.jsonl", "not json\n");
+    let v = home.json(&["lantern", "zeppelin"]);
+    assert!(!v["conversations"].as_array().unwrap().is_empty());
+    let warnings = v["hosts"][0]["coverage"]["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w["source"] == "claude"), "{v}");
+    assert!(warnings.iter().all(|w| w["source"] != "search"), "{v}");
 }
