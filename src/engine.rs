@@ -1256,7 +1256,15 @@ impl Engine<'_> {
             let request = SearchRequest { queries: queries.collect(), ..request.clone() };
             let own = Matcher::new(&request).map_err(bad)?;
             let own = if matcher.loose.is_some() { own.loosened(&request, loose) } else { own };
-            return self.search_with(&request, &own, all, extra, read_before);
+            // The words that only the others have are still missing.
+            let absent = self.absent(matcher, &whole.numbers);
+            let mut found = self.search_with(&request, &own, all, extra, read_before)?;
+            let searched = &mut found.answer.searched;
+            if !searched.incomplete && searched.warnings.is_empty() {
+                searched.hints.retain(|h| h.source != "search");
+                searched.hints.splice(..0, absent);
+            }
+            return Ok(found);
         }
         self.ctx.note("search", UNDATED, None, whole.undated);
         if is_full {
@@ -1288,32 +1296,20 @@ impl Engine<'_> {
         let mut warnings = self.warnings();
         warnings.extend(missing);
         let mut hints = Vec::new();
+        if !self.ctx.was_stopped() && warnings.is_empty() {
+            hints.extend(self.absent(matcher, &whole.numbers));
+        }
         // The file count comes from before the access checks. A restricted caller must
-        // learn nothing about those files, even when it asks to include subagents.
-        if !self.policy.is_restricted() && !matcher.browse && matcher.loose.is_none() {
-            let numbers = matcher.finders.iter().zip(&whole.numbers.near);
-            // The near count includes exact hits and other forms of the word.
-            let absent: Vec<_> = numbers.filter(|(_, n)| **n == 0).map(|(f, _)| format!("\"{}\"", f.word())).collect();
-            // When every word is missing, the answer is empty and says enough.
-            let is_part = !absent.is_empty() && absent.len() < matcher.finders.len();
-            if is_part && !self.ctx.was_stopped() && warnings.is_empty() {
-                hints.push(Warning {
-                    source: "search".into(),
-                    message: format!("no direct match for {}", absent.join(", ")),
-                    count: absent.len() as u64,
-                    example: None,
-                });
-            }
-            // With enough results, it would only repeat itself in every search.
-            if skipped > 0 && found.len() < FEW.min(request.limit) {
-                let files = if skipped == 1 { "file" } else { "files" };
-                hints.push(Warning {
-                    source: "subagents".into(),
-                    message: format!("skipped {skipped} linked subagent {files}. Use --subagents to search them too"),
-                    count: skipped as u64,
-                    example: None,
-                });
-            }
+        // learn nothing about those files, even when it asks to include subagents. With
+        // enough results, it would only repeat itself in every search.
+        if self.may_hint(matcher) && skipped > 0 && found.len() < FEW.min(request.limit) {
+            let files = if skipped == 1 { "file" } else { "files" };
+            hints.push(Warning {
+                source: "subagents".into(),
+                message: format!("skipped {skipped} linked subagent {files}. Use --subagents to search them too"),
+                count: skipped as u64,
+                example: None,
+            });
         }
         let answer = SearchAnswer {
             conversations: found,
@@ -1341,6 +1337,27 @@ impl Engine<'_> {
             },
         };
         Ok(Ranked { answer, rest, marks: whole.marks, weak_marks: Marks::default() })
+    }
+
+    /// Hints are for the first search. A caller with restrictions gets none, because they can come
+    /// from what it may not see.
+    fn may_hint(&self, matcher: &Matcher) -> bool {
+        !self.policy.is_restricted() && !matcher.browse && matcher.loose.is_none()
+    }
+
+    /// Names the words that no message has, when others of the request were found. When all of
+    /// them are missing, the answer is empty and says enough.
+    fn absent(&self, matcher: &Matcher, numbers: &Numbers) -> Option<Warning> {
+        // The near count includes exact hits and other forms of the word.
+        let words = matcher.finders.iter().zip(&numbers.near).filter(|(_, hits)| **hits == 0);
+        let words: Vec<_> = words.map(|(finder, _)| format!("\"{}\"", finder.word())).collect();
+        let is_part = !words.is_empty() && words.len() < matcher.finders.len();
+        (is_part && self.may_hint(matcher)).then(|| Warning {
+            source: "search".into(),
+            message: format!("no direct match for {}", words.join(", ")),
+            count: words.len() as u64,
+            example: None,
+        })
     }
 
     /// The head of a conversation that started a subagent, when it passes every filter itself.

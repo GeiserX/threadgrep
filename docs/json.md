@@ -117,10 +117,10 @@ raise SystemExit(run.returncode)
 
 A computer without restrictions can send two hints. Text output shows them as `NOTE` lines.
 
-- `search` names the words that no message has, when it has others of the request. `count` is the number of words. Another form of a word or a small slip counts as a match. The hint is left out when something could not be read.
+- `search` names the words that no searched message has, when others of the request were found. Filters such as `--role` and `--since` limit what is searched. `count` is the number of words. Another form of a word or a small slip counts as a match. The hint is left out when something could not be read.
 - `subagents` appears when there are fewer than three normal results. `count` is the number of files that were left out because another tool started them as subagents. `--subagents` searches them too.
 
-Both are about the normal results. The [second search](configuration.md#the-second-looser-search) can still find other words for the same thing, and on your own computer it also looks into those files.
+Both are about the normal results. The [second search](configuration.md#the-second-looser-search) can still find other words for the same thing. On your own computer it also looks into those files, unless `loose.subagents` is off.
 
 For each successful host, check `coverage.incomplete` and `coverage.warnings`. With `coverage.totals_withheld: true`, the computer does not say what it left out. For a failed host, check `reason` and any `warnings` on the host itself.
 
