@@ -65,3 +65,25 @@ fn an_unreadable_source_does_not_look_like_an_absent_word() {
     assert!(warnings.iter().any(|w| w["source"] == "claude"), "{v}");
     assert_eq!(hints(&v), json!([]), "{v}");
 }
+
+/// When the excerpts take too much space, the search drops the wordings that find nothing alone
+/// and runs again. The words of those are still missing.
+#[test]
+fn a_word_of_a_dropped_wording_is_still_named() {
+    let home = Home::new();
+    // Signs of 4 bytes, so that few messages fill the space.
+    let text = format!("lantern {}", "🍍🍍🍍🍍🍍🍍🍍 ".repeat(249));
+    let said = common::claude("/w/shop", &vec![text.as_str(); 50]);
+    for i in 0..60 {
+        home.write(&format!(".claude/projects/p/c{i}.jsonl"), &said);
+    }
+    let absent: Vec<String> = (0..15).map(|i| "quokka".repeat(1 + i)).collect();
+    let dropped = absent.iter().map(|word| format!("lantern {word}"));
+    let wordings: Vec<String> = std::iter::once("lantern".into()).chain(dropped).collect();
+    let mut args = vec!["--set", "loose.below=0", "--set", "search.hits=50", "--set", "output.snippet_chars=2000"];
+    args.extend(["--limit", "1"]);
+    args.extend(wordings.iter().map(String::as_str));
+    let v = home.json(&args);
+    assert_eq!(v["conversations"].as_array().unwrap().len(), 1);
+    assert_eq!(hints(&v)[0]["count"], absent.len(), "{}", hints(&v));
+}

@@ -1339,10 +1339,9 @@ impl Engine<'_> {
         Ok(Ranked { answer, rest, marks: whole.marks, weak_marks: Marks::default() })
     }
 
-    /// Hints are for the first search. A caller with restrictions gets none, because they can come
-    /// from what it may not see.
+    /// A caller with restrictions gets no hints, because they can come from what it may not see.
     fn may_hint(&self, matcher: &Matcher) -> bool {
-        !self.policy.is_restricted() && !matcher.browse && matcher.loose.is_none()
+        !self.policy.is_restricted() && !matcher.browse
     }
 
     /// Names the words that no message has, when others of the request were found. When all of
