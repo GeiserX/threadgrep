@@ -76,7 +76,9 @@ fn a_link_does_not_name_a_thread_that_is_not_allowed() {
         assert!(control.to_string().contains("t3code:t1"), "{control:#}");
         let args = ["--only-under", open.as_str()];
         let (v, _) = home.serve(if archived { &["--no-archive"] } else { &args }, &ask(&["harbour"]));
-        assert!(!v.to_string().contains("t1") && !v.to_string().contains("Cart bug"), "{v:#}");
+        // The random name of the folder can have a "t1" too.
+        let said = v.to_string().replace(&open, "");
+        assert!(!said.contains("t1") && !said.contains("Cart bug"), "{v:#}");
         assert_eq!(refs(&v).len(), usize::from(!archived), "an archived thread archives its session");
     }
 }
