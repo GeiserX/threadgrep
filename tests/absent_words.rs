@@ -86,4 +86,7 @@ fn a_word_of_a_dropped_wording_is_still_named() {
     let v = home.json(&args);
     assert_eq!(v["conversations"].as_array().unwrap().len(), 1);
     assert_eq!(hints(&v)[0]["count"], absent.len(), "{}", hints(&v));
+    // Nobody reads a longer list.
+    let message = hints(&v)[0]["message"].as_str().unwrap().to_owned();
+    assert!(message.ends_with(&format!("\"{}\" and 5 more", absent[9])), "{message}");
 }

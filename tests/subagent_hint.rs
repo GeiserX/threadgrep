@@ -92,3 +92,25 @@ fn folder_and_exclusion_rules_also_suppress_hints() {
         assert!(v["search"]["searched"].get("hints").is_none(), "{args:?}: {v}");
     }
 }
+
+/// Each kind of rule alone. The search without rules shows that there is something to say.
+#[test]
+fn every_kind_of_restriction_suppresses_hints() {
+    let home = site();
+    let open = home.dir.path().canonicalize().unwrap().display().to_string();
+    home.claude("visible", &open, &["a lantern"]);
+    let ask = json!({"version": 1, "search": {"queries": ["lantern", "zeppelin"]}}).to_string();
+    for (args, expected) in [
+        (&[][..], 2),
+        (&["--only-source", "claude"], 0),
+        (&["--no-archive"], 0),
+        (&["--no-hidden"], 0),
+        (&["--no-subagents"], 0),
+        (&["--only-under", &open], 0),
+    ] {
+        let (v, code) = home.serve(args, ask.as_bytes());
+        assert_eq!((code, v["search"]["conversations"].as_array().unwrap().len()), (0, 1), "{args:?}: {v}");
+        let hints = v["search"]["searched"]["hints"].as_array().map_or(0, Vec::len);
+        assert_eq!(hints, expected, "{args:?}: {v}");
+    }
+}

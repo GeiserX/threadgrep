@@ -117,8 +117,8 @@ raise SystemExit(run.returncode)
 
 A computer without restrictions can send two hints. Text output shows them as `NOTE` lines.
 
-- `search` names the words that no searched message has, when others of the request were found. Filters such as `--role` and `--since` limit what is searched. `count` is the number of words. Another form of a word or a small slip counts as a match. The hint is left out when something could not be read.
-- `subagents` appears when there are fewer than three normal results. `count` is the number of files that were left out because another tool started them as subagents. `--subagents` searches them too.
+- `search` names the words that no searched message has, when others of the request were found. Filters such as `--role` and `--since` limit what is searched. The message has up to ten of them, and `count` is the number of all. Another form of a word or a small slip counts as a match. A short word inside a longer one does not. The hint is left out when something could not be read.
+- `subagents` appears when there are fewer than three normal results, and fewer than `--limit`. `count` is the number of files that were left out because another tool started them as subagents. It is taken before the filters, also `search.exclude_folders`, so `--subagents` can find less than that.
 
 Both are about the normal results. The [second search](configuration.md#the-second-looser-search) can still find other words for the same thing. On your own computer it also looks into those files, unless `loose.subagents` is off.
 

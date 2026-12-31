@@ -34,6 +34,8 @@ const KEEPING: Duration = Duration::from_secs(5);
 const NONE_LEFT: &str = "no conversation to show: there is none here, or the options leave all of them out";
 /// With fewer results than this, a search says that it skipped subagent files.
 const FEW: usize = 3;
+/// How many missing words a search names. It counts the others.
+const MOST_NAMED: usize = 10;
 const TOO_MANY: &str = "too many messages match. Use rarer words, fewer wordings or a date";
 const LATE: &str = "the time limit passed before it was checked what may be shown, so nothing is returned";
 const UNDATED: &str = "messages have no date, so the date filter left them out";
@@ -1351,9 +1353,11 @@ impl Engine<'_> {
         let words = matcher.finders.iter().zip(&numbers.near).filter(|(_, hits)| **hits == 0);
         let words: Vec<_> = words.map(|(finder, _)| format!("\"{}\"", finder.word())).collect();
         let is_part = !words.is_empty() && words.len() < matcher.finders.len();
+        let more = words.len().saturating_sub(MOST_NAMED);
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
         (is_part && self.may_hint(matcher)).then(|| Warning {
             source: "search".into(),
-            message: format!("no direct match for {}", words.join(", ")),
+            message: format!("no direct match for {}{more}", words[..words.len().min(MOST_NAMED)].join(", ")),
             count: words.len() as u64,
             example: None,
         })
@@ -8702,5 +8706,24 @@ mod tests {
             assert_eq!(answers[0], answers[1], "{queries:?}");
         }
         assert!(full > 0 && weak > 0, "the control: {full}, {weak}");
+    }
+
+    #[test]
+    fn a_search_that_was_stopped_names_no_missing_word() {
+        let home = tempfile::tempdir().unwrap();
+        claude(home.path(), SESSION, "a lantern");
+        let env = crate::context::Env { home: home.path().into(), ..Default::default() };
+        let (settings, policy) = (Settings::default(), Policy::default());
+        let queries = vec!["lantern".into(), "zeppelin".into()];
+        let request = SearchRequest { queries, ..SearchRequest::default() };
+        for is_late in [false, true] {
+            let ctx = Ctx::new(env.clone(), None);
+            let mut end = ctx.one();
+            end.deadline = is_late.then(Instant::now);
+            WRITE.set(Some((COPIES, Box::new(move || assert_eq!(end.expired(), is_late)))));
+            let answer = Engine { settings: &settings, policy: &policy, ctx: &ctx }.search(&request).unwrap();
+            assert_eq!((answer.conversations.len(), answer.searched.incomplete), (1, is_late));
+            assert_eq!(answer.searched.hints.len(), usize::from(!is_late), "{:?}", answer.searched);
+        }
     }
 }
