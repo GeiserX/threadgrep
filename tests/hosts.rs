@@ -200,6 +200,7 @@ fn a_host_gets_no_more_room_than_was_asked_for() {
         "conversations": 40, "messages": 40, "sources": [], "incomplete": true, "outside_folder": 2,
         "unknown_folder": 1, "excluded": 4,
         "warnings": vec![serde_json::json!({"source": "x", "message": "m".repeat(9000), "count": 1}); 90],
+        "hints": vec![serde_json::json!({"source": "x", "message": "h".repeat(9000), "count": 1}); 90],
     }}});
     ssh(&me, &format!("cat '{}'", me.path("answer").display()));
     // The same for weak results, where the list is shorter than the limit of the answer.
@@ -212,7 +213,7 @@ fn a_host_gets_no_more_room_than_was_asked_for() {
     assert!(all.len() == 7 && all[1..].iter().all(|c| c["weak"] == true && c["host"] == "desktop"), "{all:?}");
     let far = &all[6];
     assert!(far["score"].as_f64().unwrap() <= 100.0);
-    assert!(far["hits"].as_array().unwrap().len() == 3 && v.to_string().len() < 50_000);
+    assert!(far["hits"].as_array().unwrap().len() == 3 && v.to_string().len() < 80_000);
     assert_eq!(far["resume"]["env"], serde_json::json!({"CLAUDE_CONFIG_DIR": "/w/claude"}));
     me.write("answer", format!("{answer}\n"));
     let v = me.json(&["cart"]);
@@ -222,7 +223,10 @@ fn a_host_gets_no_more_room_than_was_asked_for() {
     assert!(far["score"].as_f64().unwrap() <= 100.0);
     assert_eq!(far["hits"].as_array().unwrap().len(), 3);
     assert_eq!(far["resume"]["env"], serde_json::json!({"CLAUDE_CONFIG_DIR": "/w/claude"}));
-    assert!(v.to_string().len() < 100_000, "{}", v.to_string().len());
+    let from = v["hosts"].as_array().unwrap().iter().find(|h| h["host"] == "desktop").unwrap();
+    let hints = from["coverage"]["hints"].as_array().unwrap();
+    assert_eq!((hints.len(), hints[0]["message"].as_str().unwrap().len()), (50, 500));
+    assert!(v.to_string().len() < 130_000, "{}", v.to_string().len());
     let out = me.run(&["cart"]).out;
     for want in ["INCOMPLETE: desktop", "LEFT OUT: desktop: its folder rule excludes 2", "its rules exclude 4"] {
         assert!(out.contains(want), "no {want:?} in {out}");

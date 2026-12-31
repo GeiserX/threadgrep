@@ -1077,6 +1077,13 @@ fn an_answer_without_room_for_weak_results_says_so() {
         let coverage = &v["hosts"][0]["coverage"];
         // The normal results are all there.
         assert_eq!((&coverage["incomplete"], &coverage["warnings"]), (&json!(false), &json!([])));
+        // The words that nobody wrote are one hint together.
+        let expected = usize::from(is_full);
+        // Also those of the wordings that were dropped to save space.
+        if is_full {
+            assert_eq!(coverage["hints"][0]["count"], queries.len(), "{coverage}");
+        }
+        assert_eq!(coverage["hints"].as_array().map_or(0, Vec::len), expected, "{coverage}");
         assert_eq!(coverage["weak"]["incomplete"] == json!(true), is_full, "{coverage}");
         assert_eq!(coverage["weak"].to_string().contains("weak results are missing"), is_full, "{coverage}");
         let out = home.run(&[&wide[..], &queries].concat()).out;
@@ -1087,6 +1094,7 @@ fn an_answer_without_room_for_weak_results_says_so() {
         for (args, is_told) in [(&[][..], is_full), (&OFF[..], false)] {
             let args = [&["--host", "far"], args, &wide[..], &queries].concat();
             let (v, out) = (me.json(&args), me.run(&args).out);
+            assert_eq!(v["hosts"][0]["coverage"]["hints"].as_array().map_or(0, Vec::len), expected, "{v}");
             assert_eq!(v["hosts"][0]["coverage"].get("weak").is_some(), is_told, "{args:?}: {v:#}");
             assert_eq!(out.contains("weak results") || out.contains("INCOMPLETE"), is_told, "{args:?}: {out}");
         }

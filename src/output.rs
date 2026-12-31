@@ -627,6 +627,11 @@ fn coverage(hosts: &[HostReport], paint: &Paint) -> String {
         }
         weak_problems(&h.host, c).into_iter().for_each(&mut loud);
     }
+    for h in hosts {
+        for hint in h.coverage.iter().flat_map(|c| &c.hints) {
+            let _ = writeln!(out, "{}", paint.dim(&format!("NOTE: {}: {}", h.host, clean_line(&hint.message))));
+        }
+    }
     out
 }
 

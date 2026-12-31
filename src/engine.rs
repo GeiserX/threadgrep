@@ -32,6 +32,10 @@ const USUAL_SIZE: u64 = 20_000;
 const KEEPING: Duration = Duration::from_secs(5);
 /// For a computer without conversations and for one whose rules hide all of them: the same words.
 const NONE_LEFT: &str = "no conversation to show: there is none here, or the options leave all of them out";
+/// With fewer results than this, a search says that it skipped subagent files.
+const FEW: usize = 3;
+/// How many missing words a search names. It counts the others.
+const MOST_NAMED: usize = 10;
 const TOO_MANY: &str = "too many messages match. Use rarer words, fewer wordings or a date";
 const LATE: &str = "the time limit passed before it was checked what may be shown, so nothing is returned";
 const UNDATED: &str = "messages have no date, so the date filter left them out";
@@ -1082,6 +1086,7 @@ impl Engine<'_> {
         // What was read before is judged by the same look at the other tools.
         let early = &read_before.links;
         let links = &early.all;
+        let before = jobs.len();
         if !request.subagents {
             // One tool can start hundreds of subagents in another. Their files
             // would be read only to be dropped.
@@ -1092,6 +1097,7 @@ impl Engine<'_> {
             });
             rest.extend(left_out.filter(|_| judges));
         }
+        let skipped = before - jobs.len();
         let hidden = self.policy.hidden(request.hidden);
         let filter = Filter { lost: Some(&early.lost), ..self.filter(request, links, all, false, extra) };
         // What the second search can need from the same files. The filter leaves it out here.
@@ -1252,7 +1258,15 @@ impl Engine<'_> {
             let request = SearchRequest { queries: queries.collect(), ..request.clone() };
             let own = Matcher::new(&request).map_err(bad)?;
             let own = if matcher.loose.is_some() { own.loosened(&request, loose) } else { own };
-            return self.search_with(&request, &own, all, extra, read_before);
+            // The words that only the others have are still missing.
+            let absent = self.absent(matcher, &whole.numbers);
+            let mut found = self.search_with(&request, &own, all, extra, read_before)?;
+            let searched = &mut found.answer.searched;
+            if !searched.incomplete && searched.warnings.is_empty() {
+                searched.hints.retain(|h| h.source != "search");
+                searched.hints.splice(..0, absent);
+            }
+            return Ok(found);
         }
         self.ctx.note("search", UNDATED, None, whole.undated);
         if is_full {
@@ -1283,6 +1297,22 @@ impl Engine<'_> {
         let messages = whole.counts.values().map(|c| c.1).sum();
         let mut warnings = self.warnings();
         warnings.extend(missing);
+        let mut hints = Vec::new();
+        if !self.ctx.was_stopped() && warnings.is_empty() {
+            hints.extend(self.absent(matcher, &whole.numbers));
+        }
+        // The file count comes from before the access checks. A restricted caller must
+        // learn nothing about those files, even when it asks to include subagents. With
+        // enough results, it would only repeat itself in every search.
+        if self.may_hint(matcher) && skipped > 0 && found.len() < FEW.min(request.limit) {
+            let files = if skipped == 1 { "file" } else { "files" };
+            hints.push(Warning {
+                source: "subagents".into(),
+                message: format!("skipped {skipped} linked subagent {files}. Use --subagents to search them too"),
+                count: skipped as u64,
+                example: None,
+            });
+        }
         let answer = SearchAnswer {
             conversations: found,
             weak: vec![],
@@ -1304,10 +1334,33 @@ impl Engine<'_> {
                 unknown_folder: whole.unknown,
                 excluded: 0,
                 warnings,
+                hints,
                 weak: WeakCoverage::default(),
             },
         };
         Ok(Ranked { answer, rest, marks: whole.marks, weak_marks: Marks::default() })
+    }
+
+    /// A caller with restrictions gets no hints, because they can come from what it may not see.
+    fn may_hint(&self, matcher: &Matcher) -> bool {
+        !self.policy.is_restricted() && !matcher.browse
+    }
+
+    /// Names the words that no message has, when others of the request were found. When all of
+    /// them are missing, the answer is empty and says enough.
+    fn absent(&self, matcher: &Matcher, numbers: &Numbers) -> Option<Warning> {
+        // The near count includes exact hits and other forms of the word.
+        let words = matcher.finders.iter().zip(&numbers.near).filter(|(_, hits)| **hits == 0);
+        let words: Vec<_> = words.map(|(finder, _)| format!("\"{}\"", finder.word())).collect();
+        let is_part = !words.is_empty() && words.len() < matcher.finders.len();
+        let more = words.len().saturating_sub(MOST_NAMED);
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        (is_part && self.may_hint(matcher)).then(|| Warning {
+            source: "search".into(),
+            message: format!("no direct match for {}{more}", words[..words.len().min(MOST_NAMED)].join(", ")),
+            count: words.len() as u64,
+            example: None,
+        })
     }
 
     /// The head of a conversation that started a subagent, when it passes every filter itself.
@@ -8653,5 +8706,24 @@ mod tests {
             assert_eq!(answers[0], answers[1], "{queries:?}");
         }
         assert!(full > 0 && weak > 0, "the control: {full}, {weak}");
+    }
+
+    #[test]
+    fn a_search_that_was_stopped_names_no_missing_word() {
+        let home = tempfile::tempdir().unwrap();
+        claude(home.path(), SESSION, "a lantern");
+        let env = crate::context::Env { home: home.path().into(), ..Default::default() };
+        let (settings, policy) = (Settings::default(), Policy::default());
+        let queries = vec!["lantern".into(), "zeppelin".into()];
+        let request = SearchRequest { queries, ..SearchRequest::default() };
+        for is_late in [false, true] {
+            let ctx = Ctx::new(env.clone(), None);
+            let mut end = ctx.one();
+            end.deadline = is_late.then(Instant::now);
+            WRITE.set(Some((COPIES, Box::new(move || assert_eq!(end.expired(), is_late)))));
+            let answer = Engine { settings: &settings, policy: &policy, ctx: &ctx }.search(&request).unwrap();
+            assert_eq!((answer.conversations.len(), answer.searched.incomplete), (1, is_late));
+            assert_eq!(answer.searched.hints.len(), usize::from(!is_late), "{:?}", answer.searched);
+        }
     }
 }

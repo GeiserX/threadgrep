@@ -130,6 +130,7 @@ fn cut(mut response: Response, request: &Request) -> Response {
         }
         answer.searched.sources.truncate(100);
         limit(&mut answer.searched.warnings);
+        limit(&mut answer.searched.hints);
         limit(&mut answer.searched.weak.warnings);
     }
     if let (Some(answer), Some(asked)) = (&mut response.show, &request.show) {

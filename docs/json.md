@@ -112,7 +112,15 @@ raise SystemExit(run.returncode)
 | `excluded` | Conversations that an exclusion list of that computer hides, wholly or in part, for something that a search could show. The two numbers above are then 0 |
 | `totals_withheld` | `true` when that computer does not tell how much it searched. All numbers are then 0, `sources` is empty, and there is no warning about damage in a single conversation. Otherwise the field is absent |
 | `warnings` | What could not be read there: `source`, `message`, `count` and, when it may be shown, one `example` path |
+| `hints` | What can help to search again: `source`, `message` and `count`. Absent when there is nothing to say, and in older versions |
 | `weak` in `coverage` | `incomplete` and `warnings` of only the second search, when it did not finish or could not read something. Weak results can then be missing, and the others are all there. Otherwise the field is absent |
+
+A computer without restrictions can send two hints. Text output shows them as `NOTE` lines.
+
+- `search` names the words that no searched message has, when others of the request were found. Filters such as `--role` and `--since` limit what is searched. The message has up to ten of them, and `count` is the number of all. Another form of a word or a small slip counts as a match. A short word inside a longer one does not. The hint is left out when something could not be read.
+- `subagents` appears when there are fewer than three normal results, and fewer than `--limit`. `count` is the number of files that were left out because another tool started them as subagents. It is taken before the filters, also `search.exclude_folders`, so `--subagents` can find less than that.
+
+Both are about the normal results. The [second search](configuration.md#the-second-looser-search) can still find other words for the same thing. On your own computer it also looks into those files, unless `loose.subagents` is off.
 
 For each successful host, check `coverage.incomplete` and `coverage.warnings`. With `coverage.totals_withheld: true`, the computer does not say what it left out. For a failed host, check `reason` and any `warnings` on the host itself.
 

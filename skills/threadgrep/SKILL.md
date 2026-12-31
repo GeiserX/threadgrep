@@ -27,6 +27,7 @@ Read `hosts` in the result before you say that something does not exist:
 
 - `ok: false` means that this computer was not searched. Tell the user its name and the `reason`.
 - On a successful host, check `coverage.incomplete` for a timeout and `coverage.warnings` for skipped data.
+- `coverage.hints` can name words that no searched message has, and count linked subagent files that were left out. With filters such as `--role`, other messages can still have the word. Weak results can still match other words for the same thing.
 - Check `coverage.weak` in the same way when it is there. Its `incomplete` and `warnings` are about the second, looser search only: weak results can be missing, and the normal ones are all there. Say so.
 - With `coverage.totals_withheld: true`, the host does not say what it left out.
 
