@@ -32,6 +32,8 @@ const USUAL_SIZE: u64 = 20_000;
 const KEEPING: Duration = Duration::from_secs(5);
 /// For a computer without conversations and for one whose rules hide all of them: the same words.
 const NONE_LEFT: &str = "no conversation to show: there is none here, or the options leave all of them out";
+/// With fewer results than this, a search says that it skipped subagent files.
+const FEW: usize = 3;
 const TOO_MANY: &str = "too many messages match. Use rarer words, fewer wordings or a date";
 const LATE: &str = "the time limit passed before it was checked what may be shown, so nothing is returned";
 const UNDATED: &str = "messages have no date, so the date filter left them out";
@@ -1289,26 +1291,28 @@ impl Engine<'_> {
         // The file count comes from before the access checks. A restricted caller must
         // learn nothing about those files, even when it asks to include subagents.
         if !self.policy.is_restricted() && !matcher.browse && matcher.loose.is_none() {
-            if skipped > 0 {
+            let numbers = matcher.finders.iter().zip(&whole.numbers.near);
+            // The near count includes exact hits and other forms of the word.
+            let absent: Vec<_> = numbers.filter(|(_, n)| **n == 0).map(|(f, _)| format!("\"{}\"", f.word())).collect();
+            // When every word is missing, the answer is empty and says enough.
+            let is_part = !absent.is_empty() && absent.len() < matcher.finders.len();
+            if is_part && !self.ctx.was_stopped() && warnings.is_empty() {
                 hints.push(Warning {
-                    source: "subagents".into(),
-                    message: "the first search skipped a linked subagent file. Use --subagents to include it".into(),
-                    count: skipped as u64,
+                    source: "search".into(),
+                    message: format!("no direct match for {}", absent.join(", ")),
+                    count: absent.len() as u64,
                     example: None,
                 });
             }
-            if !found.is_empty() && !self.ctx.was_stopped() && warnings.is_empty() {
-                // The near count includes exact hits and other forms of the word.
-                for (finder, hits) in matcher.finders.iter().zip(&whole.numbers.near) {
-                    if *hits == 0 {
-                        hints.push(Warning {
-                            source: "search".into(),
-                            message: format!("the first search found no match for \"{}\"", finder.word()),
-                            count: 1,
-                            example: None,
-                        });
-                    }
-                }
+            // With enough results, it would only repeat itself in every search.
+            if skipped > 0 && found.len() < FEW.min(request.limit) {
+                let files = if skipped == 1 { "file" } else { "files" };
+                hints.push(Warning {
+                    source: "subagents".into(),
+                    message: format!("skipped {skipped} linked subagent {files}. Use --subagents to search them too"),
+                    count: skipped as u64,
+                    example: None,
+                });
             }
         }
         let answer = SearchAnswer {

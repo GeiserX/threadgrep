@@ -112,15 +112,15 @@ raise SystemExit(run.returncode)
 | `excluded` | Conversations that an exclusion list of that computer hides, wholly or in part, for something that a search could show. The two numbers above are then 0 |
 | `totals_withheld` | `true` when that computer does not tell how much it searched. All numbers are then 0, `sources` is empty, and there is no warning about damage in a single conversation. Otherwise the field is absent |
 | `warnings` | What could not be read there: `source`, `message`, `count` and, when it may be shown, one `example` path |
-| `hints` | Optional list of search hints. Each has a `source`, a `message` and a `count`. Older versions omit it |
+| `hints` | What can help to search again: `source`, `message` and `count`. Absent when there is nothing to say, and in older versions |
 | `weak` in `coverage` | `incomplete` and `warnings` of only the second search, when it did not finish or could not read something. Weak results can then be missing, and the others are all there. Otherwise the field is absent |
 
-A host without access restrictions can send two kinds of hints about the first search. They appear as warnings in text output. Over ssh, the client keeps up to 50 hints per host and 500 characters per message.
+A computer without restrictions can send two hints. Text output shows them as `NOTE` lines.
 
-- If the first search returns results and finishes without warnings, `search` can name normalized terms it missed. A large search can drop wordings that gave no results before it checks for missing terms. A spelling variant that matched counts as a hit.
-- For `subagents`, `count` is the number of files that the first search skipped because another tool marked them as subagent files. Several files can belong to one conversation. Use `--subagents` to include them in the first search. Other filters still apply.
+- `search` names the words that no message has, when it has others of the request. `count` is the number of words. Another form of a word or a small slip counts as a match. The hint is left out when something could not be read.
+- `subagents` appears when there are fewer than three normal results. `count` is the number of files that were left out because another tool started them as subagents. `--subagents` searches them too.
 
-The [second search](configuration.md#the-second-looser-search) can still find weak matches for those terms or in those files.
+Both are about the normal results. The [second search](configuration.md#the-second-looser-search) can still find other words for the same thing, and on your own computer it also looks into those files.
 
 For each successful host, check `coverage.incomplete` and `coverage.warnings`. With `coverage.totals_withheld: true`, the computer does not say what it left out. For a failed host, check `reason` and any `warnings` on the host itself.
 

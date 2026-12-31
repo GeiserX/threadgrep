@@ -549,8 +549,9 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
     out
 }
 
-/// Reports failures on stderr. Include hints only when stdout has no place for them.
-pub fn host_problems(hosts: &[HostReport], include_hints: bool) -> String {
+/// Returns plain-text failure and incomplete-search lines for hosts, to write
+/// to stderr when stdout omits the coverage footer (e.g. template or columns).
+pub fn host_problems(hosts: &[HostReport]) -> String {
     let mut out = String::new();
     for h in hosts {
         if let Some(reason) = &h.reason {
@@ -563,8 +564,7 @@ pub fn host_problems(hosts: &[HostReport], include_hints: bool) -> String {
             if c.incomplete {
                 let _ = writeln!(out, "INCOMPLETE: {}: {}", clean_line(&h.host), why_incomplete(c));
             }
-            let hints = if include_hints { c.hints.as_slice() } else { &[] };
-            for w in c.warnings.iter().chain(hints) {
+            for w in &c.warnings {
                 let _ = writeln!(out, "{}", warning(&h.host, w));
             }
             for line in weak_problems(&h.host, c) {
@@ -622,10 +622,15 @@ fn coverage(hosts: &[HostReport], paint: &Paint) -> String {
         if c.excluded > 0 {
             loud(format!("LEFT OUT: {}: its rules exclude {} conversations, wholly or in part", h.host, c.excluded));
         }
-        for w in c.warnings.iter().chain(&c.hints) {
+        for w in &c.warnings {
             loud(warning(&h.host, w));
         }
         weak_problems(&h.host, c).into_iter().for_each(&mut loud);
+    }
+    for h in hosts {
+        for hint in h.coverage.iter().flat_map(|c| &c.hints) {
+            let _ = writeln!(out, "{}", paint.dim(&format!("NOTE: {}: {}", h.host, clean_line(&hint.message))));
+        }
     }
     out
 }

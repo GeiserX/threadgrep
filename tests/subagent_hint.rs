@@ -14,8 +14,7 @@ fn site() -> Home {
 fn a_search_without_subagents_says_it_left_them_out() {
     let home = site();
     let run = home.run(&["search", "marvera threshold", "--color", "never"]);
-    assert!(run.out.contains("the first search skipped a linked subagent file"), "{run:?}");
-    assert!(run.out.contains("--subagents"), "{run:?}");
+    assert!(run.out.contains("NOTE: this computer: skipped 1 linked subagent file. Use --subagents"), "{run:?}");
     // Two files can belong to the same conversation.
     home.write(".claude/projects/q/s1.jsonl", common::claude("/w/shop", &["another copy"]));
     let v = home.json(&["marvera threshold"]);
@@ -23,7 +22,23 @@ fn a_search_without_subagents_says_it_left_them_out() {
     assert_eq!(hints.len(), 1, "{v}");
     assert_eq!(hints[0]["source"], "subagents");
     assert_eq!(hints[0]["count"], 2);
+    assert_eq!(hints[0]["message"], "skipped 2 linked subagent files. Use --subagents to search them too");
     assert!(v["hosts"][0]["coverage"]["weak"].get("warnings").is_none(), "{v}");
+}
+
+/// It would stand below every search of somebody who uses subagents a lot.
+#[test]
+fn a_search_with_enough_results_does_not_say_it() {
+    let home = site();
+    let told = |args: &[&str]| {
+        let v = home.json(&[args, &["lantern"]].concat());
+        (v["conversations"].as_array().unwrap().len(), v["hosts"][0]["coverage"].get("hints").is_some())
+    };
+    for i in 1..=3 {
+        home.claude(&format!("c{i}"), "/w/shop", &[&format!("lantern number {i}")]);
+        assert_eq!(told(&[]), (i, i < 3));
+    }
+    assert_eq!(told(&["--limit", "2"]), (2, false));
 }
 
 #[test]
@@ -31,7 +46,7 @@ fn a_search_that_asks_for_subagents_does_not_say_it() {
     let home = site();
     let run = home.run(&["search", "marvera threshold", "--subagents", "--color", "never"]);
     assert_eq!(run.code, 0, "{run:?}");
-    assert!(!run.out.contains("subagents:"), "{run:?}");
+    assert!(!run.out.contains("linked subagent"), "{run:?}");
     let v = home.json(&["recent"]);
     assert!(v["hosts"][0]["coverage"].get("hints").is_none(), "{v}");
 }

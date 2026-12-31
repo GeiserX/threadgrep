@@ -4,11 +4,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Added
-
-- When the first search finds some words, it names the words it missed. It also reports how many linked subagent files it skipped. These warnings appear only on computers without access restrictions.
-
-## [0.3.0] - 2026-12-29
+## [0.3.0] - 2026-12-31
 
 ### Update if you use `serve` with restrictions
 
@@ -32,6 +28,7 @@ If you only search on your own computer, or let nobody else use `serve`, these c
 - A second, looser search when the first one finds little. It accepts other words for the same thing in English and Spanish, other forms of a word, more misspellings, parts of long words and of names such as `refreshLeader`, the name of the project folder, file names and commands in tool calls, and what subagents said. It adds up to 5 results after the normal ones and marks them: `(weak match)` in the text, `"weak": true` in JSON. An exact name, such as a file or an error code, stands first among them. It does not change the normal results. [`[loose]`](https://github.com/GeiserX/threadgrep/blob/v0.3.0/docs/configuration.md#the-second-looser-search) has the settings, `loose.min_score` leaves out the weakest, and `loose.below = 0` switches it off.
 - `threadgrep serve` returns weak results in a list of their own, `search.weak`. An older version ignores it and shows what it showed before. The rules of `serve` hold in both searches, which share one reading and one check of each conversation.
 - `coverage.weak` in JSON says what only the second search could not finish or read. The normal results are whole then.
+- A search names the words that no conversation has, when it found others of the request. With few results, it also says how many linked subagent files it left out. JSON has both in `coverage.hints`. A computer with restrictions says neither. Thanks to [@HALCONDEORO](https://github.com/HALCONDEORO) ([#45](https://github.com/GeiserX/threadgrep/pull/45)).
 - `parent_mark` in JSON tells two subagents apart that have the same name, the same first words and the same time.
 - A hit from a subagent of the conversation has `"subagent": true` in JSON.
 - Named profiles (`fast`, `balanced`, `thorough`, plus custom `[profiles.<name>]` with `extends`, `--profile` and `THREADGREP_PROFILE`). `threadgrep serve` never uses profiles, and any `[serve]` key inside a profile is refused.

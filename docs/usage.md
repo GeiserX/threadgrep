@@ -22,8 +22,7 @@ threadgrep --folder shop --source claude --since 2030-01-02 --until 2030-01-02 "
 - Your own messages, exact phrases and rare words count more. They do not always come first.
 - A conversation that two tools recorded is shown once.
 - `SEARCHED` and `NOT SEARCHED` below the results name every computer. Files that could not be read are counted for each reason, with one example.
-
-On a computer without access restrictions, warnings can explain a partial match. For example, if `threadgrep lantern zeppelin` finds only `lantern`, check the spelling of `zeppelin`. The first search also reports how many linked subagent files it skipped. Use `--subagents` to include them. The [looser search](configuration.md#the-second-looser-search) may already have used them for weak matches.
+- `NOTE` names words that no message has. For example, `threadgrep lantern zeppelin` can find `lantern` and say `no direct match for "zeppelin"`. With few results, it also says how many linked subagent files were left out. A computer with [restrictions](security.md#restrictions) says neither.
 
 ## Options
 

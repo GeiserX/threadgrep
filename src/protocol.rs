@@ -203,7 +203,7 @@ pub struct Coverage {
     #[serde(default)]
     pub excluded: u64,
     pub warnings: Vec<Warning>,
-    /// What the first search skipped or missed on a host without restrictions.
+    /// What can help to search again. A host with restrictions sends none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hints: Vec<Warning>,
     /// What went wrong only in the second, looser search. Nothing of it touches the normal

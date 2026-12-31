@@ -1077,7 +1077,8 @@ fn an_answer_without_room_for_weak_results_says_so() {
         let coverage = &v["hosts"][0]["coverage"];
         // The normal results are all there.
         assert_eq!((&coverage["incomplete"], &coverage["warnings"]), (&json!(false), &json!([])));
-        let expected = if is_full { queries.len() } else { 0 };
+        // The words that nobody wrote are one hint together.
+        let expected = usize::from(is_full);
         assert_eq!(coverage["hints"].as_array().map_or(0, Vec::len), expected, "{coverage}");
         assert_eq!(coverage["weak"]["incomplete"] == json!(true), is_full, "{coverage}");
         assert_eq!(coverage["weak"].to_string().contains("weak results are missing"), is_full, "{coverage}");
