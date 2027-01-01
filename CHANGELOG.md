@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- A conversation that a search leaves out by name or by folder is now left out as a whole. Before, `exclude_conversations` with the name of a Claude Code or Codex session still found its thread in T3 Code, and both settings could find what a subagent of a subagent did. `exclude_folders` also counts for the worktrees that T3 Code made for a project in such a folder, and for other copies of a conversation.
 - A compressed file in a format from before zstd 0.8 is no longer unpacked. That needed old C code that is not made for files from elsewhere.
 
 ## [0.3.0] - 2026-12-31

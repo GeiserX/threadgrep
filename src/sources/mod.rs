@@ -135,6 +135,8 @@ pub struct Link {
     /// The conversation of this tool, as `source:id`.
     /// Empty when the policy hides that conversation.
     pub outer: String,
+    /// The one that started the conversation of this tool, as `source:id`, or empty.
+    pub parent: String,
     pub title: Option<String>,
     pub folder: Option<String>,
     pub archived: bool,

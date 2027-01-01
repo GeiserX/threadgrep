@@ -1,0 +1,123 @@
+//! What somebody leaves out of a search stays out, whatever tool or file it also comes from.
+//! All names are invented.
+
+mod common;
+use common::{Home, claude, whole_t3};
+use serde_json::{Value, json};
+
+const A: &str = "0190a000-0000-7000-8000-000000000001";
+const B: &str = "0190a000-0000-7000-8000-000000000002";
+const C: &str = "0190a000-0000-7000-8000-000000000003";
+const D: &str = "0190a000-0000-7000-8000-000000000004";
+
+fn refs(v: &Value) -> Vec<&str> {
+    v["conversations"].as_array().unwrap().iter().map(|c| c["ref"].as_str().unwrap()).collect()
+}
+
+/// What a search, a list of the newest ones and a search on a computer with rules find.
+fn found(home: &Home, leave_out: &str, query: &str) -> Vec<String> {
+    let of = |args: &[&str]| {
+        let v = home.json(&[&["--set", leave_out], args].concat());
+        refs(&v).iter().map(|r| format!("{}: {r}", args[0])).collect::<Vec<_>>()
+    };
+    let (name, list) = leave_out.strip_prefix("search.").unwrap().split_once('=').unwrap();
+    let list: Value = serde_json::from_str(list).unwrap();
+    home.write("rules.toml", "[[terms]]\nwords = [\"Juniper Bay\"]\n");
+    let rules = home.path("rules.toml").display().to_string();
+    let mut asked = json!({"version": 1, "search": {"queries": [query], "subagents": true}});
+    asked["search"][name] = list;
+    let (answer, _) = home.serve(&["--exclude-file", &rules], asked.to_string().as_bytes());
+    let served = refs(&answer["search"]).iter().map(|r| format!("serve: {r}")).collect();
+    [
+        of(&[query]),
+        of(&[query, "--subagents"]),
+        of(&["recent", "--subagents"]),
+        of(&[query, "--source", "claude", "--source", "codex"]),
+        served,
+    ]
+    .concat()
+}
+
+const NOTHING: &str = "search.exclude_conversations=[]";
+
+fn codex(home: &Home, id: &str, parent: Option<&str>, said: &str) {
+    let mut meta = json!({"id": id, "cwd": "/w/shop"});
+    if let Some(parent) = parent {
+        meta["source"] = json!({"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 1}}});
+    }
+    let said = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": said}]});
+    let time = "2030-01-02T10:00:00.000Z";
+    let lines = [("session_meta", meta), ("response_item", said)]
+        .map(|(kind, payload)| json!({"timestamp": time, "type": kind, "payload": payload}).to_string() + "\n");
+    home.write(&format!(".codex/sessions/2030/01/02/rollout-2030-01-02T10-00-00-{id}.jsonl"), lines.concat());
+}
+
+/// T3 Code ran the session, and a search shows both as one.
+#[test]
+fn each_name_of_a_conversation_leaves_out_all_of_it() {
+    let home = Home::new();
+    whole_t3(&home, "human");
+    home.claude("s1", "/work/shop", &["Why is the cart empty after login?"]);
+    assert!(!found(&home, NOTHING, "cart").is_empty(), "the control");
+    for name in ["t3code:t1", "claude:s1"] {
+        let leave_out = format!("search.exclude_conversations=[\"{name}\"]");
+        assert_eq!(found(&home, &leave_out, "cart"), [""; 0], "{name}");
+    }
+}
+
+#[test]
+fn what_a_subagent_started_is_left_out_with_the_conversation() {
+    let home = Home::new();
+    codex(&home, A, None, "plan the trip");
+    codex(&home, B, Some(A), "ask somebody");
+    codex(&home, C, Some(B), "ask once more");
+    codex(&home, D, Some(C), "find the lantern");
+    assert!(!found(&home, NOTHING, "lantern").is_empty(), "the control");
+    let leave_out = format!("search.exclude_conversations=[\"codex:{A}\"]");
+    assert_eq!(found(&home, &leave_out, "lantern"), [""; 0]);
+}
+
+/// The session of a subagent in T3 Code does not know who started it. Its thread does.
+#[test]
+fn the_session_of_a_subagent_is_left_out_with_the_conversation() {
+    let home = Home::new();
+    let db = whole_t3(&home, "human");
+    db.execute_batch(
+        r#"insert into orchestration_v2_projection_threads values('t3','p1','Sub',null,null,
+            '{"lineage":{"relationshipToParent":"subagent","parentThreadId":"t1"}}');
+        insert into orchestration_v2_projection_provider_threads values('y','t3','claudeAgent',
+            '{"nativeThreadRef":{"nativeId":"s2"}}');"#,
+    )
+    .unwrap();
+    home.claude("s2", "/work/shop", &["find the lantern"]);
+    assert!(!found(&home, NOTHING, "lantern").is_empty(), "the control");
+    assert_eq!(found(&home, "search.exclude_conversations=[\"t3code:t1\"]", "lantern"), [""; 0]);
+}
+
+/// T3 Code runs a thread in a git worktree, outside the folder of its project.
+#[test]
+fn a_worktree_is_left_out_with_its_project() {
+    let home = Home::new();
+    let db = whole_t3(&home, "human");
+    db.execute_batch(
+        "update orchestration_v2_projection_threads set payload_json = json_set(payload_json, '$.worktreePath', '/trees/x')",
+    )
+    .unwrap();
+    home.claude("s1", "/trees/x", &["Why is the cart empty after login?"]);
+    for (folder, is_found) in [("/work/other", true), ("/work/shop", false), ("shop", false), ("/trees/x", false)] {
+        let leave_out = format!("search.exclude_folders=[\"{folder}\"]");
+        assert_eq!(!found(&home, &leave_out, "cart").is_empty(), is_found, "{folder}");
+    }
+}
+
+#[test]
+fn another_record_of_a_conversation_in_a_folder_is_left_out_too() {
+    let home = Home::new();
+    home.config("[[archives]]\npath = \"~/attic\"\nsource = \"claude\"\n");
+    let said = ["a lantern", "an answer"];
+    home.write(&format!("attic/{A}.jsonl"), claude("/w/shop", &said));
+    let now = claude("/w/shop", &said) + &claude("/w/secret", &["it moved"]);
+    home.write(&format!(".claude/projects/p/{A}.jsonl"), now);
+    assert!(!found(&home, NOTHING, "lantern").is_empty(), "the control");
+    assert_eq!(found(&home, "search.exclude_folders=[\"/w/secret\"]", "lantern"), [""; 0]);
+}

@@ -1217,6 +1217,7 @@ impl Engine<'_> {
             all.extend(barred);
             whole.settle(&all, self.policy.totals);
         }
+        filter.drop_left_out(&mut whole.talks);
         let messages: u64 = whole.counts.values().map(|c| c.1).sum();
         // A weak result is a guess either way. With the same size here and in a search with
         // rules, a list that hides nothing does not change which ones there are.
@@ -1395,8 +1396,55 @@ impl Engine<'_> {
         is_first: bool,
         extra: Extra,
     ) -> Filter<'b> {
+        let exclude = self.excluded(request, sources);
+        self.filter_without(exclude, request, links, sources, is_first, extra)
+    }
+
+    /// The folders to leave out, with the worktrees that T3 Code made for a project in one of them.
+    fn excluded(&self, request: &SearchRequest, sources: &[Configured]) -> Vec<String> {
+        let mut out = [&self.settings.search.exclude_folders[..], &request.exclude_folders].concat();
+        if out.is_empty() {
+            return out;
+        }
+        let quiet = self.ctx.quiet(None);
+        for s in sources.iter().filter(|s| s.enabled && s.adapter.drives_others()) {
+            for unit in s.units(&quiet, &mut HashSet::new()) {
+                let all = s.adapter.worktrees(&unit, &quiet).into_iter();
+                let of_project = |root: &str| out.iter().any(|f| is_under(&self.ctx.env, root, f));
+                let more: Vec<String> =
+                    all.filter(|(_, root)| root.as_deref().is_some_and(of_project)).map(|w| w.0).collect();
+                out.extend(more);
+            }
+        }
+        self.ctx.absorb_fd_flags(&quiet);
+        out
+    }
+
+    fn filter_without<'b>(
+        &'b self,
+        exclude: Vec<String>,
+        request: &'b SearchRequest,
+        links: &'b HashMap<String, Link>,
+        sources: &'b [Configured],
+        is_first: bool,
+        extra: Extra,
+    ) -> Filter<'b> {
         let search = &self.settings.search;
-        let all = |own: &'b [String], more: &'b [String]| own.iter().chain(more).map(String::as_str).collect();
+        let mut skip: HashSet<&str> =
+            search.exclude_conversations.iter().chain(&request.exclude_conversations).map(String::as_str).collect();
+        // The record of the tool that ran a conversation is the same conversation. A subagent
+        // can have started another one.
+        loop {
+            let is_new = |l: &&Link| {
+                let is_part = [&l.inner, &l.outer, &l.parent].iter().any(|name| skip.contains(name.as_str()));
+                is_part && !l.outer.is_empty() && !skip.contains(l.outer.as_str())
+            };
+            let more: Vec<&str> = links.values().filter(is_new).map(|l| l.outer.as_str()).collect();
+            if more.is_empty() {
+                break;
+            }
+            skip.extend(more);
+        }
         Filter {
             request,
             policy: self.policy,
@@ -1405,8 +1453,9 @@ impl Engine<'_> {
             links,
             lost: None,
             sources,
-            exclude: all(&search.exclude_folders, &request.exclude_folders),
-            skip: all(&search.exclude_conversations, &request.exclude_conversations),
+            exclude,
+            skip,
+            left_out: Mutex::default(),
             is_first,
             extra,
             ctx: self.ctx,
@@ -1434,6 +1483,7 @@ impl Engine<'_> {
             first.hidden,
             // The filter leaves the others out, whatever is in them.
             |job, c, earliest, latest| {
+                first.leaves_out(c, mark_of(c, self.policy));
                 let is_agent = c.subagent || links.get(&c.key()).is_some_and(|l| l.subagent);
                 // Something else that is found can have the same id, and then needs its mark.
                 let is_apart = is_unique(&c.key()) || c.id.starts_with("agent-");
@@ -1475,9 +1525,12 @@ impl Engine<'_> {
             }
             waiting.extend(both.later);
         }
+        candidates.iter_mut().for_each(|talks| first.drop_left_out(talks));
         let mut families: HashSet<usize> = HashSet::new();
         let mut looser_marks = Marks::default();
-        let second = self.filter(request, &links, &all, false, Extra::default());
+        let left_out = first.left_out.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let second =
+            Filter { left_out: left_out.into(), ..self.filter(request, &links, &all, false, Extra::default()) };
         let mut known = Known { later, ..Known::default() };
         let (mut answer, mut weak) = (SearchAnswer::default(), WeakCoverage::default());
         #[cfg(test)]
@@ -1498,7 +1551,8 @@ impl Engine<'_> {
                 let mut own = std::mem::take(&mut candidates[at]);
                 if at > 0 {
                     let (waiting, unwanted) = (std::mem::take(&mut waiting), std::mem::take(&mut unwanted));
-                    let (talks, marks) = self.look_again(&gate, &first, matchers[at], waiting, unwanted);
+                    let (mut talks, marks) = self.look_again(&gate, &first, matchers[at], waiting, unwanted);
+                    first.drop_left_out(&mut talks);
                     own.extend(talks);
                     looser_marks.extend(marks);
                 }
@@ -1821,7 +1875,9 @@ impl Engine<'_> {
         let refresh = |(family, wanted): &(usize, Vec<bool>), place: &Helper| -> Option<Vec<Vec<Talk>>> {
             let (convs, raw_links) = read_again(gate, *family, place)?;
             let fresh_links = self.allowed(raw_links);
-            let fresh_filter = self.filter(request, &fresh_links, second.sources, false, Extra::default());
+            let exclude = second.exclude.clone();
+            let fresh_filter =
+                self.filter_without(exclude, request, &fresh_links, second.sources, false, Extra::default());
             let mut parts = Both::new(matchers).parts;
             for ((source, unit), mut c, left) in convs {
                 let mark = mark_of(&c, self.policy);
@@ -2754,6 +2810,34 @@ fn has_term(matcher: &Matcher, low: &Low, ctx: &Ctx) -> bool {
     terms.exact != Mask::default() || terms.near != Mask::default()
 }
 
+/// What belongs to something that the request leaves out can come from another file.
+#[derive(Clone, Default)]
+struct LeftOut {
+    names: HashSet<String>,
+    /// The names of the others, and who started them.
+    started: Vec<(Vec<String>, String)>,
+}
+
+impl LeftOut {
+    fn has<'a>(&self, names: impl IntoIterator<Item = &'a String>) -> bool {
+        names.into_iter().any(|name| self.names.contains(name))
+    }
+
+    /// Adds what the subagents of something that is left out started, after everything was read.
+    fn settle(&mut self) {
+        let mut before = usize::MAX;
+        while !self.names.is_empty() && self.started.len() < before {
+            before = self.started.len();
+            let (more, rest) = std::mem::take(&mut self.started)
+                .into_iter()
+                .partition(|(names, parent)| self.has(names.iter().chain([parent])));
+            self.started = rest;
+            let more: Vec<(Vec<String>, String)> = more;
+            self.names.extend(more.into_iter().flat_map(|(names, _)| names));
+        }
+    }
+}
+
 struct Filter<'a> {
     request: &'a SearchRequest,
     policy: &'a Policy,
@@ -2763,8 +2847,9 @@ struct Filter<'a> {
     /// What the damaged records of other tools can be about.
     lost: Option<&'a Lost>,
     sources: &'a [Configured],
-    exclude: Vec<&'a str>,
-    skip: Vec<&'a str>,
+    exclude: Vec<String>,
+    skip: HashSet<&'a str>,
+    left_out: Mutex<LeftOut>,
     /// With an exclusion list, everything is matched twice. The first time only
     /// ranks: its text is not checked yet, so none of it is kept.
     is_first: bool,
@@ -2923,25 +3008,42 @@ impl Filter<'_> {
             part.marks.add(c.key(), mark, if is_by_word { 0 } else { u32::MAX });
         }
         let subagent = c.subagent || link.is_some_and(|l| l.subagent);
-        let names: Vec<&str> = c
-            .aliases
-            .iter()
-            .map(String::as_str)
-            .chain(c.parent.as_deref())
-            .chain(link.map(|l| l.outer.as_str()).filter(|o| !o.is_empty()))
-            .collect();
-        let skipped = |name: &str| self.skip.contains(&name);
+        let is_left_out = self.leaves_out(c, mark);
         let is_out = (subagent && !self.request.subagents)
             || self.archived == (if c.archived { Archived::Exclude } else { Archived::Only })
-            || skipped(&c.key())
-            || mark.all().any(|mark| skipped(&marked(&c.key(), mark)))
-            || skipped(&c.id)
-            || names.iter().any(|n| skipped(n))
+            || is_left_out
             || !self.folder(c);
         if !is_out {
             hide_not_typed(c, link);
         }
         !is_out
+    }
+
+    /// Whether the request leaves it out by name or by folder. Its names are remembered then.
+    fn leaves_out(&self, c: &Conversation, mark: Mark) -> bool {
+        if self.skip.is_empty() && self.exclude.is_empty() {
+            return false;
+        }
+        let outer = self.links.get(&c.key()).map(|l| &l.outer).filter(|o| !o.is_empty());
+        let skipped = |name: &str| self.skip.contains(name);
+        let mut left_out = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
+        let is_skipped = skipped(&c.key())
+            || mark.all().any(|mark| skipped(&marked(&c.key(), mark)))
+            || skipped(&c.id)
+            || c.aliases.iter().chain(&c.parent).chain(outer).any(|name| skipped(name))
+            || left_out.has(c.aliases.iter().chain(&c.parent).chain(outer).chain([&c.key()]));
+        let is_out = is_skipped || self.exclude.iter().any(|f| self.ran_in(c, f));
+        let mut names: Vec<String> = c.aliases.iter().chain(outer).cloned().collect();
+        // Two conversations can have one name when it is not unique.
+        if is_unique(&c.key()) || !c.id.starts_with("agent-") && (is_skipped || !is_out) {
+            names.push(c.key());
+        }
+        if is_out {
+            left_out.names.extend(names);
+        } else if let Some(parent) = &c.parent {
+            left_out.started.push((names, parent.clone()));
+        }
+        is_out
     }
 
     fn head(&self, source: usize, unit: &Unit, c: &Conversation, mark: Mark, left: Left) -> Head {
@@ -3150,22 +3252,31 @@ impl Filter<'_> {
     }
 
     fn folder(&self, c: &Conversation) -> bool {
-        let under = |wanted: &str| {
-            let full = self.ctx.env.expand(wanted);
-            c.folders.iter().any(|f| {
-                if full.is_absolute() {
-                    Path::new(f).starts_with(&full)
-                } else {
-                    // A bare name matches a folder with that name on the way.
-                    let parts: Vec<&str> = f.split('/').filter(|p| !p.is_empty()).collect();
-                    let want: Vec<&str> = wanted.split('/').filter(|p| !p.is_empty()).collect();
-                    !want.is_empty() && parts.windows(want.len()).any(|w| w == want)
-                }
-            })
-        };
-        (self.request.folders.is_empty() || self.request.folders.iter().any(|f| under(f)))
-            && !self.exclude.iter().any(|f| under(f))
+        self.request.folders.is_empty() || self.request.folders.iter().any(|f| self.ran_in(c, f))
     }
+
+    fn ran_in(&self, c: &Conversation, wanted: &str) -> bool {
+        c.folders.iter().any(|f| is_under(&self.ctx.env, f, wanted))
+    }
+
+    /// Removes what belongs to something that the request leaves out: another record of it, and
+    /// what its subagents started.
+    fn drop_left_out(&self, talks: &mut Vec<Talk>) {
+        let mut left_out = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
+        left_out.settle();
+        talks.retain(|t| !left_out.has(t.head.keys.iter().chain(&t.head.parent)));
+    }
+}
+
+fn is_under(env: &crate::context::Env, folder: &str, wanted: &str) -> bool {
+    let full = env.expand(wanted);
+    if full.is_absolute() {
+        return Path::new(folder).starts_with(&full);
+    }
+    // A bare name matches a folder with that name on the way.
+    let parts: Vec<&str> = folder.split('/').filter(|p| !p.is_empty()).collect();
+    let want: Vec<&str> = wanted.split('/').filter(|p| !p.is_empty()).collect();
+    !want.is_empty() && parts.windows(want.len()).any(|w| w == want)
 }
 
 /// Another agent wrote these in the user's name.
