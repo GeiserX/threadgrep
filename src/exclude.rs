@@ -9,7 +9,7 @@ use crate::entities;
 use crate::model::{Conversation, Message, Role};
 use crate::needles::needles;
 use crate::policy::resolve;
-use crate::squeeze::{entity_end, is_accent, may_have, squeeze, with_marks};
+use crate::squeeze::{entity_end, is_accent, is_blank, is_terminal_escape, may_have, squeeze, with_marks};
 use crate::{glob, json, text};
 use memchr::memmem::Finder;
 use regex::{Regex, RegexBuilder};
@@ -446,6 +446,11 @@ fn is_ambiguous(text: &str) -> bool {
 /// The other value for `each` is true when the letters and digits are those of the
 /// text just before.
 fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
+    // An answer has no escape sequences of a terminal, so what is left without them counts too.
+    let mut each = |text: &str, is_same: bool| {
+        let has_codes = text.contains(is_terminal_escape);
+        (!has_codes || each(&text::clean(text), false)) && each(text, is_same && !has_codes)
+    };
     let mut open = vec![(Cow::Borrowed(text), false)];
     let mut seen: Vec<Cow<str>> = Vec::new();
     while let Some((at, is_same)) = open.pop() {
@@ -491,7 +496,8 @@ fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
 
 /// Characters without a width, which can be inside a word.
 fn is_invisible(c: char) -> bool {
-    matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// A text without ids and encoded data, in which a short word can appear by
@@ -593,7 +599,11 @@ impl Term {
                 false => squeeze(c.encode_utf8(&mut [0; 4])).len(),
             };
             // A mark that counts as a letter was left out, but it ends no word.
-            if len == before && !is_accent(c) && !c.is_alphanumeric() && gaps.last() != Some(&before) {
+            if len == before
+                && !is_accent(c)
+                && (!c.is_alphanumeric() || is_blank(c) && c != '\u{640}')
+                && gaps.last() != Some(&before)
+            {
                 gaps.push(before);
             }
         }
@@ -687,7 +697,7 @@ fn unescaped_forms(path: &str) -> Option<Vec<String>> {
         out.push(comparable(Path::new(text), squeeze));
         true
     })
-    .then(|| out.split_off(1))
+    .then_some(out)
 }
 
 fn is_absent(e: &std::io::Error) -> bool {
@@ -1140,7 +1150,10 @@ impl Exclusions {
                 let plain = composed.as_ref().map(|c| text::normalize(c, true).replace(is_invisible, ""));
                 let apart: Option<String> = composed.as_ref().map(|c| c.nfd().collect());
                 let forms = [Some(text), composed.as_deref(), apart.as_deref(), plain.as_deref()];
-                for text in forms.into_iter().flatten() {
+                // A pattern can also name one of these.
+                let bare = forms[1..3].iter().flatten().filter(|t| t.contains(is_invisible));
+                let bare: Vec<String> = bare.map(|t| t.replace(is_invisible, "")).collect();
+                for text in forms.into_iter().flatten().chain(bare.iter().map(String::as_str)) {
                     let has = self.patterns.find(text);
                     found.extend(rules.iter().filter(|i| self.rules[**i].patterns.clone().any(&has)));
                 }
@@ -1707,6 +1720,71 @@ mod tests {
             let mut plain = false;
             plain |= list.find(&record, &[0]).is_none_or(|f| !f.is_empty());
             proptest::prop_assert!(!plain || may_have(&record, false, |s| words.iter().any(|w| w.find(s.as_bytes()).is_some())), "{record}");
+        }
+    }
+
+    /// What a caller reads has no colours, whatever the tool stored.
+    #[test]
+    fn a_name_is_found_in_coloured_text() {
+        let word = "[[terms]]\nwords = ['Juniper Bay']";
+        let whole = "[[terms]]\nwords = ['Bay']\nwhole_words = true";
+        let pattern = "[[terms]]\npatterns = ['\\bJuniper Bay\\b']";
+        for text in [
+            "\u{1b}[1mJuniper \u{1b}[22mBay",
+            "Jun\u{1b}[01;31m\u{1b}[Kiper Bay",
+            "\u{9b}31mJuniper\u{9b}0m Bay",
+            "\u{1b}]8;;http://x/\u{7}Juniper\u{1b}]8;;\u{7} \u{1b}[7mBay\u{1b}[0m",
+            r"Juniper \u001b[1mBay\u001b[0m",
+        ] {
+            for rules in [word, whole, pattern] {
+                assert_eq!(left(rules, &talk("/w", &["hello", text])), Left::Nothing, "{rules} {text:?}");
+                let tool = serde_json::json!({"type": "tool_result", "content": text}).to_string();
+                assert!(!list(rules).listen(&tool, Spot::Line(1), &Heard::default()).is_empty(), "{rules} {text:?}");
+            }
+            let mut c = talk("/w", &["hello"]);
+            c.title = Some(text.into());
+            assert_eq!(left("titles = ['juniper bay']", &c), Left::Nothing, "{text:?}");
+            assert_eq!(left("folders = ['juniper bay']", &talk(&format!("/w/{text}"), &["hello"])), Left::Nothing);
+        }
+        // The raw text counts too, because the body of a sequence is stored as well.
+        assert_eq!(left(word, &talk("/w", &["\u{1b}]0;Juniper Bay\u{7}hello"])), Left::Nothing);
+        assert_eq!(left(word, &talk("/w", &["\u{1b}[1mJuniper\u{1b}[0m Hill"])), Left::All);
+    }
+
+    #[test]
+    fn capitals_and_ligatures_are_the_same_letters() {
+        for (word, text) in [
+            ("Οδυσσεύς", "ΟΔΥΣΣΕΎΣ"),
+            ("ΟΔΥΣΣΕΥΣ", "Οδυσσεύς"),
+            ("Weißdorn", "WEISSDORN"),
+            ("Weissdorn", "Weißdorn"),
+            ("Işıklar", "IŞIKLAR"),
+            ("Coeurdor", "Cœurdor"),
+            ("Juniper Bay", "🅙🅤🅝🅘🅟🅔🅡 🅱🅰🆈"),
+            ("Juniper Bay", "Juniper\u{3164}Bay"),
+        ] {
+            let rules = format!("[[terms]]\nwords = ['{word}']");
+            assert_eq!(left(&rules, &talk("/w", &["hello", text])), Left::Nothing, "{word} {text}");
+            let title = format!("titles = ['{word}']");
+            assert_eq!(left(&title, &talk("/w", &[text])), Left::Nothing, "{word} {text}");
+            let folder = format!("folders = ['{word}']");
+            assert_eq!(left(&folder, &talk(&format!("/w/{text}"), &["hello"])), Left::Nothing, "{word} {text}");
+        }
+        let whole = "[[terms]]\nwords = ['Bay']\nwhole_words = true";
+        assert_eq!(left(whole, &talk("/w", &["Juniper\u{3164}Bay"])), Left::Nothing);
+    }
+
+    #[test]
+    fn a_pattern_ignores_signs_without_a_width() {
+        for (pattern, text) in [
+            ("Juniper Bay", "\u{2068}Juniper\u{2069} Bay"),
+            ("Juniper Bay", "\u{202a}Juniper\u{202c} Bay"),
+            ("Juniper Bay", "Juniper\u{fe0f} Bay"),
+            ("Júniper", "Jú\u{ad}niper"),
+            ("Júniper", "Ju\u{301}\u{200b}niper"),
+        ] {
+            let rules = format!("[[terms]]\npatterns = ['{pattern}']");
+            assert_eq!(left(&rules, &talk("/w", &["hello", text])), Left::Nothing, "{pattern} {text:?}");
         }
     }
 

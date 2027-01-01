@@ -19,14 +19,45 @@ fn of_char(c: char, out: &mut Vec<u8>) {
         }
         return;
     }
-    let mut add = |c: char| out.extend(c.encode_utf8(&mut [0; 4]).as_bytes());
+    let c = match c {
+        // White letters on a black circle or square, for which Unicode names no plain one.
+        '\u{1f150}'..='\u{1f169}' => char::from(b'a' + (c as u32 - 0x1f150) as u8),
+        '\u{1f170}'..='\u{1f189}' => char::from(b'a' + (c as u32 - 0x1f170) as u8),
+        c => c,
+    };
+    let mut add = |text: &str| out.extend(text.as_bytes());
     for part in std::iter::once(c).nfkd().flat_map(char::to_lowercase) {
-        // Accents, the marks that turn one Japanese letter into another, and all other
-        // marks that can be stored in any order on one letter, such as Hebrew points.
-        if part.is_alphanumeric() && !is_accent(part) && canonical_combining_class(part) == 0 {
-            add(part);
+        match part {
+            // Capitals do not tell these from the letters on the right.
+            'ς' => add("σ"),
+            'ı' => add("i"),
+            'ß' => add("ss"),
+            'œ' => add("oe"),
+            'æ' => add("ae"),
+            // Accents, the marks that turn one Japanese letter into another, and all other
+            // marks that can be stored in any order on one letter, such as Hebrew points.
+            _ if part.is_alphanumeric()
+                && !is_accent(part)
+                && !is_blank(part)
+                && canonical_combining_class(part) == 0 =>
+            {
+                add(part.encode_utf8(&mut [0; 4]))
+            }
+            _ => {}
         }
     }
+}
+
+/// Letters without a shape of their own: the fillers of Hangul, and the Arabic stroke that
+/// makes a word longer.
+pub fn is_blank(c: char) -> bool {
+    matches!(c, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}' | '\u{640}')
+}
+
+/// True for a character that begins an escape sequence of a terminal. [`crate::text::clean`]
+/// removes the whole sequence, and its letters and digits with it.
+pub fn is_terminal_escape(c: char) -> bool {
+    matches!(c, '\u{1b}' | '\u{9b}' | '\u{9d}')
 }
 
 /// The same as `squeeze`, but only accents such as the one in `é` are left out. All
@@ -74,7 +105,7 @@ const ASCII: [u8; 256] = {
         let b = i as u8;
         if b.is_ascii_alphanumeric() {
             table[i] = b.to_ascii_lowercase();
-        } else if b >= 0x80 || matches!(b, b'\\' | b'&' | b'%') {
+        } else if b >= 0x80 || matches!(b, b'\\' | b'&' | b'%' | 0x1b) {
             table[i] = LOOK;
         }
         i += 1;
@@ -201,7 +232,11 @@ fn record(
             b'%' => {
                 if let Some(code) = hex(at + 1, 2) {
                     let c = code as u8;
-                    if code < 0x80 && !c.is_ascii_alphanumeric() && !matches!(c, b'\\' | b'&' | b'%' | b'#' | b';') {
+                    if code < 0x80
+                        && c != 0x1b
+                        && !c.is_ascii_alphanumeric()
+                        && !matches!(c, b'\\' | b'&' | b'%' | b'#' | b';')
+                    {
                         if saw_entity {
                             return Err(());
                         }
@@ -237,7 +272,7 @@ fn record(
                             // Half of a character, or one that can be a part of
                             // the next escape.
                             Some(None | Some('\\' | '&' | '%' | '#' | ';')) => return Err(()),
-                            Some(Some(c)) if c.is_ascii_alphanumeric() => return Err(()),
+                            Some(Some(c)) if c.is_ascii_alphanumeric() || is_terminal_escape(c) => return Err(()),
                             Some(Some(c)) => (len + 1, c),
                             None => continue,
                         }
@@ -264,6 +299,9 @@ fn record(
             }
             _ => {
                 let Some(c) = text[at..].chars().next() else { return Ok((doubled, saw_entity || saw_percent)) };
+                if is_terminal_escape(c) {
+                    return Err(());
+                }
                 push(c, out);
                 at += c.len_utf8();
             }
@@ -315,7 +353,13 @@ mod tests {
             ("Júniper-Bay 7", "juniperbay7"),
             ("Ｊｕｎｉｐｅｒ", "juniper"),
             ("ﬁn Ⓑay", "finbay"),
-            ("İstanbul ẞ", "istanbulß"),
+            ("İstanbul ẞ", "istanbulss"),
+            ("ΟΔΥΣΣΕΎΣ", "οδυσσευσ"),
+            ("Οδυσσεύς", "οδυσσευσ"),
+            ("IŞIKLAR ışıklar", "isiklarisiklar"),
+            ("Cœur Æther", "coeuraether"),
+            ("🅑🅐🅨 🅱🅰🆈", "baybay"),
+            ("a\u{3164}b\u{640}c", "abc"),
             ("か\u{3099} が", "かか"),
             ("и\u{306} й", "ии"),
             ("\u{1112}\u{1161}\u{11ab} 한", "\u{1112}\u{1161}\u{11ab}\u{1112}\u{1161}\u{11ab}"),
