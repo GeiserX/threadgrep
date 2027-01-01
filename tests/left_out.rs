@@ -172,6 +172,19 @@ fn an_entry_that_can_match_nothing_is_an_error() {
         assert_eq!(run.code != 2, is_valid, "{key} {entry:?}: {run:?}");
         assert_eq!(run.err.contains(key), !is_valid, "{key} {entry:?}: {run:?}");
     }
+    for (key, entry, hint) in [
+        ("exclude_conversations", "", "source:id"),
+        ("exclude_conversations", "claude:s1 ", "Remove"),
+        ("exclude_conversations", "claude:s1@3", "Omit"),
+        ("exclude_conversations", "notes:part@3", "part of the id"),
+        ("exclude_folders", " shop", "Remove"),
+        ("exclude_folders", "./shop", "whole path"),
+        ("exclude_folders", "~somebody/shop", "whole path"),
+        ("exclude_folders", "", "[]"),
+    ] {
+        let run = run(key, entry);
+        assert!(run.code == 2 && run.err.contains(hint), "{run:?}");
+    }
     // A variable that is not set.
     home.config("[search]\nexclude_folders = [\"/w/shop\"]\n");
     assert_eq!(home.run(&["lantern", "--exclude-folder", ""]).code, 2);

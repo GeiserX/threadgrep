@@ -130,7 +130,11 @@ exclude_folders = ["scratch"]
 exclude_conversations = ["claude:s1"]
 ```
 
-Copy `source:id` from a result. Omit the `@message` part: an entry with it is an error, as is one that is empty, has a space around it, or is a folder with `.` or `..` in it. The `--exclude-folder` flag replaces the whole `exclude_folders` list for that run. Repeat `--exclude-folder` for each folder you want to skip.
+Copy `source:id` from a result. When two conversations share an id, keep the `~` and eight characters to omit just one. A subagent that names only the shared id stays out either way.
+
+Omit the `@message` part. This setting rejects an id that ends in `@` and a number, even if they belong to the id itself. To omit the entire folder, use `exclude_folders`.
+
+Remove empty entries and spaces around entries. For a folder with `.` or `..` as a path component, write the full path without those parts. Use `~/` for your home folder and a full path for another account. The `--exclude-folder` flag replaces the whole `exclude_folders` list for that run. Repeat `--exclude-folder` for each folder you want to skip.
 
 Both leave out the whole conversation: its record in another tool, its copies, and what its subagents said or started. `exclude_folders` also counts for a worktree that T3 Code made for a project in such a folder, and, when the entry is a full path, for the same folder written through a link. A subagent or a copy that this search did not read, for example because of `--since`, is not followed.
 

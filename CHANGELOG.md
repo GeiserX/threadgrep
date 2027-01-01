@@ -28,7 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A config file, a settings file of Claude Code, the installation id of T3 Code and the list of projects of Crush are read up to 4 MB, and a name in a packed conversation up to 4096 bytes. Before, a link to a file without an end or a small compressed list could use up the memory. A pipe in the place of one of the files of a tool, or beside a database, no longer holds up a search.
 - An exclusion list needs much less memory for a long text that begins with many levels of escapes: 113 MB in place of 1204 MB for a text of 12 MB in a test. The same goes for an answer of another computer with many small values: 29 MB in place of 1001 MB for 10 MB.
 - `exclude_folders` and `--exclude-folder` also leave out a folder that a conversation recorded through a link, or the other way around. Before, such a conversation was found.
-- An entry of `exclude_conversations` or `exclude_folders` that can match nothing is an error, such as an empty one or `claude:s1@3`. Before, the search ran without it and said nothing.
+- Check existing [search filters](docs/configuration.md#leave-conversations-out-of-searches) with `threadgrep config check`. Empty entries and spaces around an entry now cause an error. Use full paths in place of `~user`, `.` or `..` path components. The setting `exclude_conversations` rejects message references such as `claude:s1@3`. This also affects literal ids that end in `@` and a number.
 - `serve` removes the files that stopped requests left in the folder of `serve.cache`. In this folder, old files named `facts.` and a number are from earlier versions, and you can delete them.
 
 ### Changed
