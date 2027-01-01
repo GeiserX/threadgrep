@@ -676,6 +676,14 @@ impl Term {
                 true => usize::from(c.is_ascii_alphanumeric()),
                 false => squeeze(c.encode_utf8(&mut [0; 4])).len(),
             };
+            // A sign that stands for letters, as in `Name™`, and Japanese or Chinese, which has
+            // no spaces, are no part of the word beside them.
+            if len > before && is_apart(c) {
+                if gaps.last() != Some(&before) {
+                    gaps.push(before);
+                }
+                gaps.push(len);
+            }
             // A mark that counts as a letter was left out, but it ends no word.
             if len == before
                 && !is_accent(c)
@@ -691,6 +699,13 @@ impl Term {
         let starts = gaps.iter().filter(|at| low.as_bytes()[**at..].starts_with(self.find.needle()));
         starts.into_iter().any(|at| gaps.binary_search(&(at + size)).is_ok())
     }
+}
+
+/// Whether a character with letters or digits in it is a word by itself.
+fn is_apart(c: char) -> bool {
+    !c.is_alphanumeric()
+        || matches!(c, '²' | '³' | '¹' | '\u{2070}'..='\u{2089}')
+        || matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
 }
 
 /// The forms in which a folder is compared.
@@ -1917,6 +1932,17 @@ mod tests {
         }
         for text in ["objbytes", "ajb", "juniper bayou", "a jbx"] {
             assert_eq!(left(rules, &talk("/w", &[text])), Left::All, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_whole_word_ends_before_a_sign_and_in_text_without_spaces() {
+        let rules = "[[terms]]\nwords = [\"JB\", \"Juniper\"]\nwhole_words = true";
+        for said in ["JB™ shoes", "the JB² note", "Juniper℠", "私はJBの靴", "新しいJuniper靴"] {
+            assert_eq!(left(rules, &talk("/w", &[said])), Left::Nothing, "{said}");
+        }
+        for said in ["objb™", "JBs™", "私はJBsの靴", "JBé", "Junipero™"] {
+            assert_eq!(left(rules, &talk("/w", &[said])), Left::All, "{said}");
         }
     }
 
