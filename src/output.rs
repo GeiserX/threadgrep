@@ -236,7 +236,9 @@ pub fn reference(name: &str) -> String {
 pub fn command(resume: &Resume) -> String {
     let mut out = String::new();
     if let Some(folder) = &resume.folder {
-        let _ = write!(out, "cd {} && ", argument(folder));
+        // `cd -` is the folder before, also after `--`. In zsh, `cd +1` is an older one.
+        let here = if folder.starts_with(['-', '+']) { "./" } else { "" };
+        let _ = write!(out, "cd {} && ", argument(&format!("{here}{folder}")));
     }
     for (name, value) in &resume.env {
         // A name from another computer is not trusted to be only a name.
@@ -775,6 +777,18 @@ mod tests {
             argv: vec!["claude".into(), "--resume".into(), "`x`\u{1b}[2J".into()],
         };
         assert_eq!(command(&resume), "cd '/w/$(touch x)\u{fffd}; reboot' && A='b c' claude --resume '`x`\u{fffd}[2J'");
+    }
+
+    #[test]
+    fn a_folder_is_never_an_option_of_cd() {
+        let to = |folder: &str| {
+            command(&Resume { folder: Some(folder.into()), argv: vec!["x".into()], ..Resume::default() })
+        };
+        assert_eq!(to("-"), "cd ./- && x");
+        assert_eq!(to("-P"), "cd ./-P && x");
+        assert_eq!(to("+1"), "cd ./+1 && x");
+        assert_eq!(to("- a"), "cd './- a' && x");
+        assert_eq!(to("/w/-P"), "cd /w/-P && x");
     }
 
     #[test]

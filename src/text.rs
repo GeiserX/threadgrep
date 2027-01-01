@@ -642,7 +642,9 @@ pub fn shorten(text: &str, max: usize) -> String {
 /// Quotes a word for a POSIX shell when it needs quoting.
 pub fn shell_quote(word: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=@%+,".contains(c);
-    if !word.is_empty() && word.chars().all(plain) {
+    // zsh reads a `=` at the start, and after a `:` in a variable, as the path of a program.
+    let is_path = word.starts_with('=') || word.contains(":=");
+    if !word.is_empty() && !is_path && word.chars().all(plain) {
         return word.to_owned();
     }
     format!("'{}'", word.replace('\'', "'\\''"))
@@ -869,6 +871,10 @@ mod tests {
         assert_eq!(shell_quote("a-b_c.1"), "a-b_c.1");
         assert_eq!(shell_quote("it's $(x)"), "'it'\\''s $(x)'");
         assert_eq!(shell_quote(""), "''");
+        // zsh puts the path of a program in the place of such a word.
+        assert_eq!(shell_quote("=ls"), "'=ls'");
+        assert_eq!(shell_quote("/w:=ls"), "'/w:=ls'");
+        assert_eq!(shell_quote("--id=ls"), "--id=ls");
     }
 
     #[test]

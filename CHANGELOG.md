@@ -21,6 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - An exclusion list also counts for earlier titles and texts in the log of changes of OpenCode, and for the thread of a Goose session with its other sessions.
 - A conversation whose id begins with `-` has no command to continue it. The id could be read as an option of the tool, such as one that skips questions. In a `resume` template of your own, this holds for every word that begins with a placeholder.
 - A character that threadgrep takes out of a command to continue a conversation, or out of its name on another computer, becomes U+FFFD (`�`). Until now it was gone without a sign, so the command could open another conversation or go to another folder.
+- A printed command quotes a word that begins with `=`, which zsh replaces by the path of a program. A folder that begins with `-` gets `./` in front, so that `cd` does not take it for an option.
 
 ## [0.3.0] - 2026-12-31
 
