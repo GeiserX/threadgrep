@@ -363,6 +363,35 @@ pub struct Slips {
     lengths: std::ops::RangeInclusive<usize>,
 }
 
+/// One bit for each of these bytes that belongs to a word: a letter, a digit, or a part of a
+/// character that is not ASCII. The first byte is the lowest bit.
+fn word_bits(bytes: &[u8; 64]) -> u64 {
+    const ONES: u64 = u64::MAX / 255;
+    const HIGH: u64 = ONES << 7;
+    let mut bits = 0;
+    for (i, eight) in bytes.as_chunks::<8>().0.iter().enumerate() {
+        let all = u64::from_le_bytes(*eight);
+        // Eight bytes at once. Without its high bit, no byte carries over into the next one.
+        let low = all & !HIGH;
+        let between = |x: u64, a: u8, z: u8| (x + ONES * u64::from(0x80 - a)) & !(x + ONES * u64::from(0x7f - z));
+        let is_word = (all | between(low, b'0', b'9') | between(low | (ONES * 0x20), b'a', b'z')) & HIGH;
+        bits |= ((is_word >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * i);
+    }
+    bits
+}
+
+/// False when the word is certainly more than one slip from the term. One slip changes one
+/// letter or two neighbours, so the start or the end of the term is still there.
+fn may_be_slip(word: &[u8], term: &[u8]) -> bool {
+    if term.len() < 5 {
+        return true;
+    }
+    // Each pair alone, because to compare slices is a call.
+    let ([a, b, ..], [.., y, z]) = (word, word) else { return true };
+    let ([c, d, ..], [.., w, x]) = (term, term) else { return true };
+    (a == c) & (b == d) | (y == w) & (z == x)
+}
+
 impl Slips {
     pub fn new(terms: &[String], scoring: &Scoring) -> Self {
         let terms: Vec<(usize, Vec<u8>)> = terms
@@ -385,22 +414,31 @@ impl Slips {
             return;
         }
         let bytes = low.as_bytes();
-        let mut start = None;
-        for i in 0..=bytes.len() {
-            let inside = bytes.get(i).is_some_and(|b| b.is_ascii_alphanumeric() || !b.is_ascii());
-            match (inside, start) {
-                (true, None) => start = Some(i),
-                (false, Some(from)) => {
-                    start = None;
-                    if self.lengths.contains(&(i - from)) {
-                        for (term, wanted) in &self.terms {
-                            if one_slip(&bytes[from..i], wanted) {
-                                found(*term, from);
-                            }
-                        }
+        let mut look = |from: usize, to: usize| {
+            if self.lengths.contains(&(to - from)) {
+                let word = &bytes[from..to];
+                for (term, wanted) in &self.terms {
+                    if may_be_slip(word, wanted) && one_slip(word, wanted) {
+                        found(*term, from);
                     }
                 }
-                _ => {}
+            }
+        };
+        let mut start = None;
+        let (whole, rest) = bytes.as_chunks::<64>();
+        let mut last = [0; 64];
+        last[..rest.len()].copy_from_slice(rest);
+        for (i, part) in whole.iter().chain([&last]).enumerate() {
+            let bits = word_bits(part);
+            // Each place where a word begins or ends.
+            let mut borders = bits ^ (bits << 1 | u64::from(start.is_some()));
+            while borders != 0 {
+                let at = i * 64 + borders.trailing_zeros() as usize;
+                borders &= borders - 1;
+                match start.take() {
+                    Some(from) => look(from, at),
+                    None => start = Some(at),
+                }
             }
         }
     }
@@ -457,24 +495,31 @@ impl Seek<'_> {
     }
 }
 
+/// The normal form of a text, and for each byte in it the character of the text that it comes
+/// from, because the length can change.
+fn with_places(text: &str, fold: bool) -> (String, Vec<usize>) {
+    let (mut low, mut origins) = (String::with_capacity(text.len()), Vec::with_capacity(text.len()));
+    for (i, c) in text.chars().enumerate() {
+        normal_char(c, fold, &mut |n| {
+            low.push(n);
+            origins.resize(low.len(), i);
+        });
+    }
+    (low, origins)
+}
+
 /// The part of a message where most of the terms are close together, on one
 /// line and without control characters.
 pub fn snippet(text: &str, sought: &[Seek], slips: Option<&Slips>, fold: bool, shown: usize) -> String {
     let piece = best_piece(text, sought, slips, fold);
     let cut = piece.as_ptr() != text.as_ptr();
     let flat = compose(&clean_line(piece)).into_owned();
-    // Normalizing can change the length, so every byte remembers its character.
-    let mut low = String::with_capacity(flat.len());
-    let mut origin = Vec::with_capacity(flat.len());
-    for (i, c) in flat.chars().enumerate() {
-        normal_char(c, fold, &mut |n| {
-            low.push(n);
-            origin.resize(low.len(), i);
-        });
-    }
+    // In ASCII, each byte is one character.
+    let (low, origins) = if flat.is_ascii() { (flat.to_ascii_lowercase(), vec![]) } else { with_places(&flat, fold) };
+    let origin = |byte: usize| origins.get(byte).copied().unwrap_or(byte);
     let place = |one: &Seek| match one.in_flat(&flat) {
         Some(byte) => Some(flat[..byte].chars().count()),
-        None => one.in_low(&low).map(|byte| origin[byte]),
+        None => one.in_low(&low).map(origin),
     };
     let mut at: Vec<usize> = sought.iter().filter_map(place).collect();
     // An exact name says more than its parts and all other words.
@@ -484,7 +529,7 @@ pub fn snippet(text: &str, sought: &[Seek], slips: Option<&Slips>, fold: bool, s
     if at.is_empty()
         && let Some(slips) = slips
     {
-        slips.scan(&low, |_, byte| at.push(origin[byte]));
+        slips.scan(&low, |_, byte| at.push(origin(byte)));
     }
     let near = |all: &[usize], i: usize| all.iter().filter(|&&j| i <= j && j < i + WINDOW).count();
     // A name that just fits needs the place of some words before it.
@@ -580,6 +625,14 @@ pub fn is_steering(c: char) -> bool {
 /// Removes everything that could drive a terminal: escape sequences, control
 /// characters other than line break and tab, and marks that reorder text.
 pub fn clean(text: &str) -> String {
+    // Without a branch for each byte, because most text has nothing to remove.
+    if text.bytes().fold(true, |all, b| all & (matches!(b, b' '..=b'~') | (b == b'\n') | (b == b'\t'))) {
+        return text.to_owned();
+    }
+    clean_each(text)
+}
+
+fn clean_each(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -625,7 +678,15 @@ pub fn clean(text: &str) -> String {
 
 /// [`clean`], on one line.
 pub fn clean_line(text: &str) -> String {
-    clean(text).split_whitespace().collect::<Vec<_>>().join(" ")
+    let text = clean(text);
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// The first `max` characters of a text on one line.
@@ -891,7 +952,99 @@ mod tests {
         }
     }
 
+    /// What [`Slips::scan`] finds when it looks at each byte and compares each word.
+    fn scanned_plainly(slips: &Slips, low: &str) -> Vec<(usize, usize)> {
+        let (bytes, mut out, mut start) = (low.as_bytes(), vec![], None);
+        for i in 0..=bytes.len() {
+            let inside = bytes.get(i).is_some_and(|b| b.is_ascii_alphanumeric() || !b.is_ascii());
+            if inside {
+                start = start.or(Some(i));
+            } else if let Some(from) = start.take() {
+                let is_near = |t: &&(usize, Vec<u8>)| {
+                    slips.lengths.contains(&(i - from)) && super::one_slip(&bytes[from..i], &t.1)
+                };
+                out.extend(slips.terms.iter().filter(is_near).map(|t| (t.0, from)));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_byte_is_known_as_a_part_of_a_word_or_not() {
+        for b in 0..=u8::MAX {
+            for at in 0..64 {
+                // A neighbour with all bits must not change what is said about this one.
+                for other in [0, b'a', 0xff] {
+                    let mut all = [other; 64];
+                    all[at] = b;
+                    let is_word = |b: u8| b.is_ascii_alphanumeric() || !b.is_ascii();
+                    let want = (0..64).fold(0, |bits, i| bits | u64::from(is_word(all[i])) << i);
+                    assert_eq!(word_bits(&all), want, "{b} at {at} beside {other}");
+                }
+            }
+        }
+    }
+
+    /// Every word that is one slip away from a term, for terms of each length.
+    #[test]
+    fn the_quick_look_lets_every_slip_through() {
+        let mut seen = 0;
+        for len in 4..=9 {
+            let term = &b"abcdefghi"[..len];
+            let mut words = vec![];
+            for at in 0..=len {
+                for new in *b"aiz" {
+                    words.push([&term[..at], &[new], &term[at..]].concat());
+                    if at < len {
+                        words.push([&term[..at], &[new], &term[at + 1..]].concat());
+                    }
+                }
+                if at < len {
+                    words.push([&term[..at], &term[at + 1..]].concat());
+                }
+                if at + 1 < len {
+                    let mut word = term.to_vec();
+                    word.swap(at, at + 1);
+                    words.push(word);
+                }
+            }
+            for word in words.iter().filter(|w| super::one_slip(w, term)) {
+                seen += 1;
+                assert!(may_be_slip(word, term), "{word:?} {term:?}");
+            }
+        }
+        assert!(seen > 200 && !may_be_slip(b"xxcdexx", b"abcdefg"), "the control: {seen}");
+    }
+
     proptest! {
+        #[test]
+        fn a_scan_in_blocks_finds_the_same(
+            before in 0..70usize,
+            parts in proptest::collection::vec(prop_oneof![
+                Just("database"), Just("databse"), Just("dtaabase"), Just("xdatabase"), Just("migratoin"), Just("migration"),
+                Just("cart"), Just("crat"), Just("cartt"), Just("é"), Just("検索"), Just(" "), Just(" "), Just(" "), Just("_"),
+                Just("\n"), Just("7"), Just("a"), Just("\u{0}"), Just("@"), Just("["), Just("`"), Just("{"), Just("/"), Just(":"),
+            ], 0..60),
+        ) {
+            let text = "x ".repeat(before) + &parts.concat();
+            for min in [4, 5] {
+                let scoring = Scoring { typo_min_length: min, ..Scoring::default() };
+                let slips = Slips::new(&["database".into(), "migration".into(), "cart".into()], &scoring);
+                let mut found = vec![];
+                slips.scan(&text, |term, at| found.push((term, at)));
+                prop_assert_eq!(found, scanned_plainly(&slips, &text));
+            }
+        }
+
+        #[test]
+        fn plain_text_needs_no_look_at_each_character(text in "[\\x00-\\x7f]{0,80}|[ -~\n\t]{0,80}") {
+            prop_assert_eq!(clean(&text), clean_each(&text));
+            let places: Vec<usize> = (0..text.len()).collect();
+            prop_assert_eq!((text.to_ascii_lowercase(), places), with_places(&text, true));
+            let line = clean_each(&text).split_whitespace().collect::<Vec<_>>().join(" ");
+            prop_assert_eq!(clean_line(&text), line);
+        }
+
         #[test]
         fn cleaned_text_has_no_control_characters(s in any::<String>()) {
             prop_assert!(clean(&s).chars().all(|c| !c.is_control() || c == '\n' || c == '\t'));

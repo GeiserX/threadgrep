@@ -837,7 +837,7 @@ fn parse_message_row(row: &rusqlite::Row, base: usize) -> Option<Message> {
     let key = row.get::<_, String>(base).ok()?;
     let role = row.get::<_, String>(base + 1).ok()?;
     let when = row.get::<_, String>(base + 2).ok().and_then(|t| time::parse(&t));
-    let payload = String::from_utf8_lossy(row.get_ref(base + 3).ok()?.as_bytes().ok()?);
+    let payload = json::lossy(row.get_ref(base + 3).ok()?.as_bytes().ok()?);
     let payload: MessagePayload = serde_json::from_str(&payload).ok()?;
     let text = json::string(payload.text)?;
     let typed = match payload.created_by {
@@ -855,7 +855,7 @@ fn parse_message_row(row: &rusqlite::Row, base: usize) -> Option<Message> {
 /// Returns `Some(mark)` if a `role = 'user'` payload was not typed by a user.
 fn not_typed_mark(row: &rusqlite::Row, payload_col: usize) -> Option<u64> {
     let bytes = row.get_ref(payload_col).ok()?.as_bytes().ok()?;
-    let payload = String::from_utf8_lossy(bytes);
+    let payload = json::lossy(bytes);
     // Fast skip: if neither `createdBy` nor a `\u` escape appears, `created_by` is None (user-typed).
     if !payload.contains("createdBy") && !payload.contains("\\u") {
         return None;
