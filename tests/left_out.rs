@@ -189,3 +189,28 @@ fn an_entry_that_can_match_nothing_is_an_error() {
     home.config("[search]\nexclude_folders = [\"/w/shop\"]\n");
     assert_eq!(home.run(&["lantern", "--exclude-folder", ""]).code, 2);
 }
+
+#[test]
+fn an_excluded_parent_removes_its_child_from_the_counts_in_either_order() {
+    let home = Home::new();
+    home.config("[search]\nthreads = 1\nexclude_folders = ['shop']\n[loose]\nbelow = 0\n");
+    home.claude("a", "/w/garden", &["lantern in the garden"]);
+    home.claude("b", "/w/garden", &["bench in the garden"]);
+    let search = || home.json(&["--subagents", "lantern bench"]);
+    let control = search();
+    assert_eq!(control["hosts"][0]["coverage"]["messages"], 2);
+    assert!(!refs(&control).is_empty());
+    let child = format!(".claude/projects/p/{A}/subagents/agent-one.jsonl");
+    // A single worker reads the largest file first.
+    for said in ["lantern", "a different subject"] {
+        home.write(&child, claude("/w/garden", &[said, &"x".repeat(500)]));
+        home.claude(A, "/w/garden", &["parent"]);
+        assert_eq!(search()["hosts"][0]["coverage"]["messages"], 5);
+        for size in [1000, 1] {
+            home.claude(A, "/w/shop", &[&"p".repeat(size)]);
+            let answer = search();
+            assert_eq!(answer["hosts"], control["hosts"], "{said}, parent size {size}");
+            assert_eq!(answer["conversations"], control["conversations"], "{said}, parent size {size}");
+        }
+    }
+}

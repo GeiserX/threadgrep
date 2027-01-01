@@ -412,6 +412,8 @@ struct Part {
     marks: Marks,
     /// What waits until every copy of a conversation is known, by its name.
     apart: Vec<(String, Part)>,
+    /// Counts and matches that wait for the parent, even when there was no hit.
+    children: Vec<(String, Part)>,
 }
 
 /// The marks of all conversations whose id is not unique by itself. With each one, a bit for
@@ -461,6 +463,13 @@ impl Part {
         self.undated += part.undated;
         self.marks.extend(part.marks);
         self.apart.extend(part.apart);
+        self.children.extend(part.children);
+    }
+
+    fn discard_texts(&self) {
+        let texts = self.talks.iter().flat_map(|t| t.matches.iter()).flat_map(|m| &m.snippets);
+        self.kept.fetch_sub(texts.map(|s| s.1.len()).sum(), Ordering::Relaxed);
+        self.children.iter().for_each(|(_, child)| child.discard_texts());
     }
 
     /// Adds what waited, without the conversations that a copy hides. Nothing about them
@@ -471,8 +480,7 @@ impl Part {
                 self.add(part);
                 continue;
             }
-            let texts = part.talks.iter().flat_map(|t| t.matches.iter()).flat_map(|m| &m.snippets);
-            self.kept.fetch_sub(texts.map(|s| s.1.len()).sum(), Ordering::Relaxed);
+            part.discard_texts();
             if tells {
                 self.outside += part.outside;
                 self.unknown += part.unknown;
@@ -1216,6 +1224,17 @@ impl Engine<'_> {
             let mut all = read_before.barred.lock().unwrap_or_else(|e| e.into_inner());
             all.extend(barred);
             whole.settle(&all, self.policy.totals);
+        }
+        if !whole.children.is_empty() {
+            let mut left_out = filter.left_out.lock().unwrap_or_else(|e| e.into_inner());
+            left_out.settle();
+            for (parent, child) in std::mem::take(&mut whole.children) {
+                if left_out.has_parent(&parent) {
+                    child.discard_texts();
+                } else {
+                    whole.add(child);
+                }
+            }
         }
         filter.drop_left_out(&mut whole.talks);
         let messages: u64 = whole.counts.values().map(|c| c.1).sum();
@@ -2832,9 +2851,12 @@ struct LeftOut {
 }
 
 impl LeftOut {
+    fn has_parent(&self, parent: &str) -> bool {
+        self.names.contains(parent) || self.parents.contains(parent)
+    }
+
     fn has<'a>(&self, names: impl IntoIterator<Item = &'a String>, parent: Option<&String>) -> bool {
-        names.into_iter().any(|name| self.names.contains(name))
-            || parent.is_some_and(|p| self.names.contains(p) || self.parents.contains(p))
+        names.into_iter().any(|name| self.names.contains(name)) || parent.is_some_and(|p| self.has_parent(p))
     }
 
     /// Adds what the subagents of something that is left out started, after everything was read.
@@ -2979,7 +3001,18 @@ impl Filter<'_> {
         matcher: &Matcher,
         part: &mut Part,
     ) {
-        if self.admits(source, unit, c, mark, part) {
+        if !self.admits(source, unit, c, mark, part) {
+            return;
+        }
+        // The guarded search already knows the families before it scores anything.
+        if let Some(parent) = &c.parent
+            && !self.policy.is_guarded()
+            && !(self.skip.is_empty() && self.exclude.is_empty())
+        {
+            let mut child = Part::new(matcher, part.kept.clone());
+            self.look(source, unit, c, mark, left, matcher, &mut child);
+            part.children.push((parent.clone(), child));
+        } else {
             self.look(source, unit, c, mark, left, matcher, part);
         }
     }
