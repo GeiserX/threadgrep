@@ -478,6 +478,14 @@ fn two_files_with_one_id_are_two_conversations() {
         home.write(&format!("notes/{part}.jsonl"), format!(r#"{{"id":"1","who":"user","text":"cart in {part}"}}"#));
     }
     each_can_be_opened(&home, "n:1");
+    let both = titles(&home.json(&["cart"]));
+    for (omit, keep) in [(&both[0], &both[1]), (&both[1], &both[0])] {
+        let rule = format!("search.exclude_conversations={}", json!([omit]));
+        for query in ["cart", "recent"] {
+            assert_eq!(titles(&home.json(&["--set", &rule, query])), std::slice::from_ref(keep));
+        }
+    }
+    assert!(titles(&home.json(&["--set", r#"search.exclude_conversations=["n:1"]"#, "cart"])).is_empty());
 }
 
 #[test]

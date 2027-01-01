@@ -2825,23 +2825,26 @@ fn has_term(matcher: &Matcher, low: &Low, ctx: &Ctx) -> bool {
 #[derive(Clone, Default)]
 struct LeftOut {
     names: HashSet<String>,
+    /// A child names only its parent's id, even when the search left out a specific mark.
+    parents: HashSet<String>,
     /// The names of the others, and who started them.
     started: Vec<(Vec<String>, String)>,
 }
 
 impl LeftOut {
-    fn has<'a>(&self, names: impl IntoIterator<Item = &'a String>) -> bool {
+    fn has<'a>(&self, names: impl IntoIterator<Item = &'a String>, parent: Option<&String>) -> bool {
         names.into_iter().any(|name| self.names.contains(name))
+            || parent.is_some_and(|p| self.names.contains(p) || self.parents.contains(p))
     }
 
     /// Adds what the subagents of something that is left out started, after everything was read.
     fn settle(&mut self) {
         let mut before = usize::MAX;
-        while !self.names.is_empty() && self.started.len() < before {
+        while (!self.names.is_empty() || !self.parents.is_empty()) && self.started.len() < before {
             before = self.started.len();
             let (more, rest) = std::mem::take(&mut self.started)
                 .into_iter()
-                .partition(|(names, parent)| self.has(names.iter().chain([parent])));
+                .partition(|(names, parent)| self.has(names, Some(parent)));
             self.started = rest;
             let more: Vec<(Vec<String>, String)> = more;
             self.names.extend(more.into_iter().flat_map(|(names, _)| names));
@@ -3042,15 +3045,17 @@ impl Filter<'_> {
         let skipped = |name: &str| self.skip.contains(name);
         let mut left_out = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
         let is_skipped = skipped(&c.key())
-            || mark.all().any(|mark| skipped(&marked(&c.key(), mark)))
             || skipped(&c.id)
             || c.aliases.iter().chain(&c.parent).chain(outer).any(|name| skipped(name))
-            || left_out.has(c.aliases.iter().chain(&c.parent).chain(outer).chain([&c.key()]));
-        let is_out = is_skipped || self.exclude.iter().any(|f| self.ran_in(c, f)) || self.really_ran_out(c);
+            || left_out.has(c.aliases.iter().chain(outer).chain([&c.key()]), c.parent.as_ref());
+        let by_mark = !is_skipped && mark.all().any(|mark| skipped(&marked(&c.key(), mark)));
+        let is_out = is_skipped || by_mark || self.exclude.iter().any(|f| self.ran_in(c, f)) || self.really_ran_out(c);
         let mut names: Vec<String> = c.aliases.iter().chain(outer).cloned().collect();
         // Two conversations can have one name when it is not unique.
         if is_unique(&c.key()) || !c.id.starts_with("agent-") && (is_skipped || !is_out) {
             names.push(c.key());
+        } else if by_mark && !c.id.starts_with("agent-") {
+            left_out.parents.insert(c.key());
         }
         if is_out {
             left_out.names.extend(names);
@@ -3300,7 +3305,7 @@ impl Filter<'_> {
     fn drop_left_out(&self, talks: &mut Vec<Talk>) {
         let mut left_out = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
         left_out.settle();
-        talks.retain(|t| !left_out.has(t.head.keys.iter().chain(&t.head.parent)));
+        talks.retain(|t| !left_out.has(&t.head.keys, t.head.parent.as_ref()));
     }
 }
 
