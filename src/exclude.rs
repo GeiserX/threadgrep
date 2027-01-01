@@ -518,12 +518,13 @@ fn bytes_read(text: &str) -> Option<String> {
 /// text just before.
 fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
     // An answer has no escape sequences of a terminal, so what is left without them counts too.
-    let mut each = |text: &str, is_same: bool| {
-        // No letter is lost in this form, so it is only one more look at the same text.
-        if let Some(other) = bytes_read(text)
-            && !each(&other, false)
-        {
-            return false;
+    let mut each = |text: &str, mut is_same: bool| {
+        // Only the immediately preceding reading can tell us whether to skip this one.
+        if let Some(other) = bytes_read(text) {
+            if !each(&other, false) {
+                return false;
+            }
+            is_same = false;
         }
         let has_codes = text.contains(is_terminal_escape);
         (!has_codes || each(&text::clean(text), false)) && each(text, is_same && !has_codes)
@@ -2261,6 +2262,18 @@ mod tests {
         // Another letter, and what is no escape.
         for text in [r"C:\2030\314 wool", r"J\303\251niper Bay", "50%FA", "&#154;", r"\u{110000} \U00110000 \u{}"] {
             assert_eq!(left(rules, &talk("/w", &["hello", text])), Left::All, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_byte_reading_does_not_replace_the_literal_pattern_check() {
+        let rules = "[[terms]]\npatterns = ['FA/Juniper']";
+        for (text, want) in [
+            ("%FA/Juniper lantern", Left::Nothing),
+            (r"%FA\/Juniper lantern", Left::Nothing),
+            (r"%FA\/Cedar lantern", Left::All),
+        ] {
+            assert_eq!(left(rules, &talk("/w", &[text])), want, "{text}");
         }
     }
 
