@@ -1968,6 +1968,26 @@ impl Loaded {
         if s.serve.exclude_file.is_empty() && matches!(self.origins.get("serve.exclude_file"), Some(Origin::Flag(_))) {
             bad("serve.exclude_file", "names no file".into());
         }
+        for entry in &s.search.exclude_conversations {
+            let is_message = entry.rsplit_once('@').is_some_and(|(_, n)| n.parse::<u64>().is_ok());
+            let why = match entry {
+                _ if entry.trim() != entry || entry.is_empty() => "is empty or has a space around it",
+                _ if is_message => "names a message. Omit the `@` and the number, to leave out the conversation",
+                _ => continue,
+            };
+            bad("search.exclude_conversations", format!("\"{entry}\" {why}"));
+        }
+        for entry in &s.search.exclude_folders {
+            let is_home = entry.starts_with('~') && entry != "~" && !entry.starts_with("~/");
+            let why = match entry {
+                _ if entry.is_empty() => "is empty. For none, write `--set 'search.exclude_folders=[]'`",
+                _ if entry.trim() != entry => "has a space around it",
+                _ if entry.split('/').any(|part| matches!(part, "." | "..")) => "has `.` or `..` in it",
+                _ if is_home => "names the home folder of another account. Write the whole path",
+                _ => continue,
+            };
+            bad("search.exclude_folders", format!("\"{entry}\" {why}"));
+        }
         if !(s.serve.cache.is_empty() || s.serve.cache.starts_with(['/', '~'])) {
             bad("serve.cache", "must start with / or ~".into());
         }

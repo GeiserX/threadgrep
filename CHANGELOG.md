@@ -25,6 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `--json` writes control characters and marks that reorder text as `\u` escapes, so that a terminal does not obey them. A program reads the same values as before.
 - Errors and the output of `index` and `config` no longer have escape sequences from an argument or a config value. `name` and the names of hosts cannot have control characters or marks that reorder text.
 - A config file, a settings file of Claude Code, the installation id of T3 Code and the list of projects of Crush are read up to 4 MB, and a name in a packed conversation up to 4096 bytes. Before, a link to a file without an end or a small compressed list could use up the memory.
+- An entry of `exclude_conversations` or `exclude_folders` that can match nothing is an error, such as an empty one or `claude:s1@3`. Before, the search ran without it and said nothing.
 
 ## [0.3.0] - 2026-12-31
 

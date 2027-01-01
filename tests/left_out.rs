@@ -121,3 +121,33 @@ fn another_record_of_a_conversation_in_a_folder_is_left_out_too() {
     assert!(!found(&home, NOTHING, "lantern").is_empty(), "the control");
     assert_eq!(found(&home, "search.exclude_folders=[\"/w/secret\"]", "lantern"), [""; 0]);
 }
+
+/// The search would run without it, and the conversation would be found.
+#[test]
+fn an_entry_that_can_match_nothing_is_an_error() {
+    let home = Home::new();
+    home.claude("s1", "/w/shop", &["a lantern", "ok"]);
+    let run = |key: &str, entry: &str| home.run(&["--set", &format!("search.{key}=[{}]", json!(entry)), "lantern"]);
+    for (key, entry, is_valid) in [
+        ("exclude_conversations", "claude:s1", true),
+        ("exclude_conversations", "s1", true),
+        ("exclude_conversations", "", false),
+        ("exclude_conversations", "claude:s1 ", false),
+        ("exclude_conversations", "claude:s1@3", false),
+        ("exclude_folders", "/w/shop/", true),
+        ("exclude_folders", "shop", true),
+        ("exclude_folders", "~/shop", true),
+        ("exclude_folders", "", false),
+        ("exclude_folders", " shop", false),
+        ("exclude_folders", "./shop", false),
+        ("exclude_folders", "/w/other/../shop", false),
+        ("exclude_folders", "~somebody/shop", false),
+    ] {
+        let run = run(key, entry);
+        assert_eq!(run.code != 2, is_valid, "{key} {entry:?}: {run:?}");
+        assert_eq!(run.err.contains(key), !is_valid, "{key} {entry:?}: {run:?}");
+    }
+    // A variable that is not set.
+    home.config("[search]\nexclude_folders = [\"/w/shop\"]\n");
+    assert_eq!(home.run(&["lantern", "--exclude-folder", ""]).code, 2);
+}
