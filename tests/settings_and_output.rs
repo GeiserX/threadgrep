@@ -594,6 +594,52 @@ fn an_id_or_a_title_is_never_an_option_of_the_tool() {
     assert_eq!(run.out.matches("continue: ").count(), 2, "{run:?}");
 }
 
+/// The characters that [`threadgrep::text::clean`] takes out, without line breaks.
+const STEERING: &str =
+    "\u{7f}\u{80}\u{85}\u{9b}\u{9d}\u{9f}\u{61c}\u{200e}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}\u{2028}\u{2029}";
+
+fn is_plain(text: &str) -> bool {
+    text.chars().all(|c| matches!(c, '\n' | '\t') || !c.is_control() && !STEERING.contains(c))
+}
+
+/// A program gets the exact value, and a terminal gets nothing that it obeys.
+#[test]
+fn json_escapes_what_could_drive_a_terminal() {
+    let home = Home::new();
+    let (id, folder) = (format!("a{STEERING}é😀"), format!("/w/{STEERING}"));
+    home.claude(&id, &folder, &["lantern"]);
+    let root = home.path(&format!("r{STEERING}")).display().to_string();
+    let quoted = serde_json::json!(root).to_string().replace('\u{7f}', "\\u007f");
+    home.config(&format!("[sources.claude]\nroots = [\"~/.claude\", {quoted}]\n"));
+    home.write(&format!("r{STEERING}/projects/p/b.jsonl"), common::claude("/w", &["roses"]));
+    let name = format!("claude:{id}");
+    let wording = format!("lantern {STEERING}");
+    for args in [&[wording.as_str()][..], &["recent"], &["show", &name], &["sources"], &["config", "list"]] {
+        let run = home.run(&[&["--json"], args].concat());
+        assert!(run.code == 0 && is_plain(&run.out), "{args:?}: {run:?}");
+        let v: serde_json::Value = serde_json::from_str(&run.out).unwrap();
+        let found = match args[0] {
+            "show" => &v,
+            "recent" => v["conversations"].as_array().unwrap().iter().find(|c| c["ref"] == name.as_str()).unwrap(),
+            "config" => continue,
+            "sources" => {
+                let claude = v["sources"].as_array().unwrap().iter().find(|s| s["source"] == "claude").unwrap();
+                assert!(claude["roots"].as_array().unwrap().iter().any(|r| r == root.as_str()), "{claude:#}");
+                continue;
+            }
+            _ => {
+                assert_eq!(v["queries"][0], wording.as_str());
+                &v["conversations"][0]
+            }
+        };
+        assert_eq!(found["ref"], name.as_str());
+        assert_eq!(found["resume"]["folder"], folder.as_str());
+        assert_eq!(found["resume"]["argv"][2], id.as_str());
+    }
+    // Other letters stay as they are.
+    assert!(home.run(&["--json", "lantern"]).out.contains("é😀"));
+}
+
 #[test]
 fn sources_gives_one_hint_for_each_claude_folder_and_none_for_damaged_settings() {
     let home = Home::new();

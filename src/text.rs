@@ -571,6 +571,12 @@ fn best_piece<'a>(text: &'a str, sought: &[Seek], slips: Option<&Slips>, fold: b
     best.1
 }
 
+/// A control character, or a mark that reorders text or breaks the line.
+pub fn is_steering(c: char) -> bool {
+    let is_mark = matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    c.is_control() || is_mark
+}
+
 /// Removes everything that could drive a terminal: escape sequences, control
 /// characters other than line break and tab, and marks that reorder text.
 pub fn clean(text: &str) -> String {
@@ -610,14 +616,7 @@ pub fn clean(text: &str) -> String {
                     _ => {}
                 }
             }
-            c if c.is_control() => {}
-            '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{2028}'
-            | '\u{2029}' => {}
+            c if is_steering(c) => {}
             c => out.push(c),
         }
     }

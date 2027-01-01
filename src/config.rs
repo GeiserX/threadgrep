@@ -1378,7 +1378,7 @@ pub fn list_settings(filter: Option<&str>, as_json: bool) -> String {
                 .collect(),
             profiles: BUILTIN_PROFILES.iter().map(|(name, description)| ProfileEntry { name, description }).collect(),
         };
-        return serde_json::to_string_pretty(&out).unwrap_or_default() + "\n";
+        return crate::output::json(&out);
     }
     let mut out = String::new();
     for (key, default, env, desc) in &rows {

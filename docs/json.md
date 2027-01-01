@@ -6,6 +6,8 @@ Both have a `version` number, which is 1. A later version of threadgrep can add 
 
 When a command or the config is wrong, the exit code is 2, standard output is empty and the reason is plain text on standard error.
 
+With `--json`, control characters and marks that reorder text or break the line are written as `\u` escapes, so a terminal does not obey them. A JSON parser returns the exact value.
+
 Times are UTC in ISO 8601, for example `2030-01-02T10:00:00.000Z`. A value that is not known is `null`.
 
 ## Read a search in a script

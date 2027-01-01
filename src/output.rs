@@ -6,7 +6,7 @@ use crate::context::Warning;
 use crate::engine::Inventory;
 use crate::model::{Resume, Role};
 use crate::protocol::{Code, Coverage, Found, ShowAnswer};
-use crate::text::{clean, clean_line, shell_quote};
+use crate::text::{clean, clean_line, is_steering, shell_quote};
 use crate::time;
 use serde::Serialize;
 use std::fmt::Write;
@@ -56,6 +56,20 @@ pub struct Results {
     pub sorted: Option<SortedPool>,
     pub conversations: Vec<Placed>,
     pub hosts: Vec<HostReport>,
+}
+
+/// JSON that a program reads and a terminal can show. What could drive a terminal is only inside
+/// of texts there, where an escape means the same.
+pub fn json(value: &impl Serialize) -> String {
+    let mut out = String::new();
+    for c in serde_json::to_string_pretty(value).unwrap_or_default().chars() {
+        if c != '\n' && is_steering(c) {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out + "\n"
 }
 
 struct Paint(bool);
@@ -416,7 +430,7 @@ pub fn pool_note(r: &Results) -> Option<String> {
 
 pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String {
     if settings.output.format == Format::Json {
-        return serde_json::to_string_pretty(r).unwrap_or_default() + "\n";
+        return json(r);
     }
     let paint = Paint::new(settings);
     let terms = highlight_terms(&r.queries, settings);
@@ -659,7 +673,7 @@ pub fn shown(host: &str, remote: bool, s: &ShowAnswer, settings: &Settings) -> S
             #[serde(flatten)]
             shown: &'a ShowAnswer,
         }
-        return serde_json::to_string_pretty(&Out { version: JSON_VERSION, host, shown: s }).unwrap_or_default() + "\n";
+        return json(&Out { version: JSON_VERSION, host, shown: s });
     }
     let paint = Paint::new(settings);
     let mut out = format!("{host}  {}\n", title(&s.title, s.link.as_deref(), &paint));
@@ -710,7 +724,7 @@ fn size(bytes: u64) -> String {
 
 pub fn survey(s: &Survey, settings: &Settings) -> String {
     if settings.output.format == Format::Json {
-        return serde_json::to_string_pretty(s).unwrap_or_default() + "\n";
+        return json(s);
     }
     let paint = Paint::new(settings);
     let mut out = String::new();
