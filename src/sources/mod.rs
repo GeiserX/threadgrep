@@ -9,7 +9,7 @@ use crate::index::{self, Picked};
 use crate::lines::{self, Guard, Line, Lines};
 use crate::model::Conversation;
 use crate::pack::{self, Pack};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Read as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -100,7 +100,14 @@ impl Unit {
     fn folders_elsewhere(&self, adapter: &dyn Adapter) -> Vec<PathBuf> {
         let folders = self.tool.folders.get_or_init(|| {
             let mut all: HashMap<String, Vec<PathBuf>> = HashMap::new();
-            for folder in self.tool.roots.iter().flat_map(|root| adapter.session_folders(root)) {
+            // The walk through the root reports a folder that cannot be read.
+            let below = |folder: &Path| {
+                let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+                entries.filter(|e| e.file_type().is_ok_and(|kind| !kind.is_file())).map(|entry| entry.path())
+            };
+            let projects = adapter.project_folder().into_iter();
+            let projects = projects.flat_map(|name| self.tool.roots.iter().map(move |root| root.join(name)));
+            for folder in projects.flat_map(|all| below(&all)).flat_map(|project| below(&project)) {
                 let name = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 all.entry(name).or_default().push(folder);
             }
@@ -440,9 +447,10 @@ pub trait Adapter: Send + Sync {
         vec![unit.path.with_file_name(stem(&unit.path))]
     }
 
-    /// The folders that the tool named after a session, in all projects of this root.
-    fn session_folders(&self, _root: &Path) -> Vec<PathBuf> {
-        vec![]
+    /// The folder below a root with the projects, when each of them has folders named after
+    /// its sessions.
+    fn project_folder(&self) -> Option<&str> {
+        None
     }
 
     /// Whether the tool has its archived conversations at this place below a root.
@@ -1176,7 +1184,7 @@ impl Configured {
             return;
         }
         if top != root {
-            ctx.follow(root.to_owned(), top.clone());
+            follow(root, &top, ctx);
         }
         if top.is_file() {
             // A root may name one file.
@@ -1245,7 +1253,7 @@ impl Configured {
                     let real = path.canonicalize()?;
                     ctx.follow(root.join(&rel), real.clone());
                     let link = std::mem::replace(&mut path, real.clone());
-                    ctx.follow(link, real);
+                    follow(&link, &real, ctx);
                     Ok(path.metadata()?.file_type())
                 });
                 let is_database = is_database(&rel);
@@ -1306,6 +1314,48 @@ impl Configured {
             }
         }
     }
+}
+
+/// Remembers that this path led to the real one, with every other link on the way.
+fn follow(from: &Path, real: &Path, ctx: &Ctx) {
+    let mut last = from.to_owned();
+    for step in steps(from).into_iter().filter(|step| step != real) {
+        ctx.follow(std::mem::replace(&mut last, step.clone()), step);
+    }
+    ctx.follow(last, real.to_owned());
+}
+
+/// What a path becomes each time that the first link in it is replaced by its target.
+fn steps(path: &Path) -> Vec<PathBuf> {
+    // No system follows more links in one path.
+    const MOST: usize = 40;
+    let parts = |path: &Path| path.components().map(|part| part.as_os_str().to_owned()).collect::<Vec<_>>();
+    let (mut done, mut rest) = (PathBuf::new(), VecDeque::from(parts(path)));
+    let mut out = Vec::new();
+    while let Some(part) = rest.pop_front() {
+        if part == ".." {
+            done.pop();
+            continue;
+        }
+        let next = done.join(&part);
+        let Ok(target) = next.read_link() else {
+            done = next;
+            continue;
+        };
+        if out.len() == MOST {
+            break;
+        }
+        parts(&target).into_iter().rev().for_each(|part| rest.push_front(part));
+        if target.is_absolute() {
+            done = PathBuf::new();
+        }
+        while rest.front().is_some_and(|part| part == "..") {
+            rest.pop_front();
+            done.pop();
+        }
+        out.push(rest.iter().fold(done.clone(), |path, part| path.join(part)));
+    }
+    out
 }
 
 /// What the walks through the folders of one source found.

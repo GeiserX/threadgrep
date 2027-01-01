@@ -153,6 +153,28 @@ fn a_link_out_of_an_excluded_folder_is_followed_back() {
     assert_eq!(found(&home, "roots = [\"~/store\"]"), ["claude:s0"], "as resolved");
 }
 
+#[test]
+fn a_rule_for_a_place_counts_for_every_link_on_the_way_to_a_file() {
+    for (link, rest) in
+        [(".claude/projects/p/s1.jsonl", ""), (".claude/projects/p", "/s1.jsonl"), (".claude", "/projects/p/s1.jsonl")]
+    {
+        let home = Home::new();
+        home.write(&format!("real/it{rest}"), claude("/w/shop", &["a lantern at work"]));
+        for folder in ["one", "two"] {
+            std::fs::create_dir_all(home.path(folder)).unwrap();
+        }
+        std::fs::create_dir_all(home.path(link).parent().unwrap()).unwrap();
+        symlink(home.path("one/it"), home.path(link)).unwrap();
+        // One of them is relative to its own folder.
+        symlink("../two/it", home.path("one/it")).unwrap();
+        symlink(home.path("real/it"), home.path("two/it")).unwrap();
+        assert_eq!(found(&home, "roots = [\"~/three\"]").len(), 1, "{link}: the control");
+        for folder in ["one", "two", "real"] {
+            assert_eq!(found(&home, &format!("roots = [\"~/{folder}\"]")), Vec::<String>::new(), "{link}: {folder}");
+        }
+    }
+}
+
 /// The paths to a file then repeat the link up to the longest path that a system opens.
 /// A word that only such a path has counts, and to look at them takes no long time.
 #[test]
