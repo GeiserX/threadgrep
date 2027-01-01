@@ -23,7 +23,7 @@ use crate::time;
 use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::value::RawValue;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 pub struct Goose;
@@ -269,10 +269,29 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
         &[("sessions", &["thread_id"]), ("threads", &["id", "name", "working_dir", "archived_at"])],
     )?;
     let (thread, join) = if threads {
-        ("t.name, t.working_dir, t.archived_at", "left join threads t on t.id = s.thread_id")
+        ("t.name, t.working_dir, t.archived_at, s.thread_id", "left join threads t on t.id = s.thread_id")
     } else {
-        ("null, null, null", "")
+        ("null, null, null, null", "")
     };
+    let thread_rows = [
+        ("threads", "id", "select t.* from threads t where t.id = ?1"),
+        ("thread_messages", "thread_id", "select t.* from thread_messages t where t.thread_id = ?1"),
+    ];
+    let mut about_thread = Vec::new();
+    for (table, column, query) in thread_rows.into_iter().filter(|_| threads && ctx.checks()) {
+        about_thread.extend(db::has_columns(db, &[(table, &[column])])?.then_some(query));
+    }
+    // Sessions of one thread belong together, and only a message of the thread names one.
+    let mut by_thread: HashMap<String, Vec<String>> = HashMap::new();
+    if threads {
+        let mut stmt = db.prepare("select thread_id, id from sessions where thread_id is not null")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if let (Some(thread), Some(id)) = (text(row, 0), text(row, 1)) {
+                by_thread.entry(thread).or_default().push(id);
+            }
+        }
+    }
     // Subagents, schedules and `goose run --no-session`: nobody typed in them.
     // A schedule from before `session_type` has the type `user`.
     let subagent =
@@ -310,6 +329,12 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
             c.parent = db::origin(row, 6, &c.key(), ctx).filter(|p| !p.is_empty()).map(|p| format!("{ID}:{p}"));
             for folder in [text(row, 3), text(row, 13)].into_iter().flatten() {
                 c.add_folder(&folder);
+            }
+            if let Some(thread) = text(row, 15) {
+                by_thread.get(&thread).into_iter().flatten().for_each(|id| c.relate(id));
+                for query in &about_thread {
+                    db::hear_rows(db, query, &thread, &c.id, ID, ctx)?;
+                }
             }
             current = Some(c);
         }

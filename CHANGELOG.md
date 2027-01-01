@@ -18,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - With `--no-subagents`, the title and the folder of a Claude Code session no longer come from a subagent that is stored in the same file.
 - A subagent in the folder of a hidden Claude Code session is hidden too when its records name another session.
 - A rule with `hide = "messages"` also hides a message of Gemini CLI, Continue, Cline, Kimi CLI and OpenCode when the word is in a tool result or an attachment in the same record. A title that is the start of a hidden message is no longer shown.
+- An exclusion list also counts for earlier titles and texts in the log of changes of OpenCode, and for the thread of a Goose session with its other sessions.
 
 ## [0.3.0] - 2026-12-31
 

@@ -2339,6 +2339,19 @@ fn hear(db: &Connection, about: &About, id: &str, source: &str, ctx: &Ctx) -> ru
     Ok(())
 }
 
+/// Hears the rows of a query about a conversation that they do not name. `?1` stands for `stored`.
+pub fn hear_rows(
+    db: &Connection,
+    query: &str,
+    stored: &str,
+    id: &str,
+    source: &str,
+    ctx: &Ctx,
+) -> rusqlite::Result<()> {
+    let about = About { query: query.to_owned(), ids: vec![stored.to_owned()], message: None, is_main: false };
+    hear(db, &about, id, source, ctx)
+}
+
 /// Owned text/blob columns of one matching row, handed to a worker thread.
 struct CapturedRow {
     ids: Vec<String>,
