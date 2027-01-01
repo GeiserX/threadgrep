@@ -226,7 +226,10 @@ fn exchange(mut command: Command, body: &[u8], deadline: Instant, max: usize) ->
             (None, None) => "ssh ended with no answer".into(),
         });
     };
-    let mut value: Value = serde_json::from_slice(line).map_err(|e| format!("unreadable answer: {e}"))?;
+    // Read into the known fields first. A tree of everything would take a hundred times the
+    // memory of the answer, also for what nobody uses.
+    let known: Response = serde_json::from_slice(line).map_err(|e| format!("unreadable answer: {e}"))?;
+    let mut value = serde_json::to_value(known).map_err(|e| format!("unreadable answer: {e}"))?;
     clean(&mut value, text::clean);
     let response: Response = serde_json::from_value(value).map_err(|e| format!("unreadable answer: {e}"))?;
     if response.version != VERSION {

@@ -20,6 +20,7 @@ use regex_syntax::hir::{Hir, HirKind, Look, Repetition};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{ErrorKind, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,9 @@ const MAX_GIT_FILE: u64 = 1 << 20;
 /// In how many ways a text can be read. A link that went through several tools has a
 /// few levels of escapes. A text with more than this counts as hidden.
 const MAX_READINGS: usize = 64;
+/// How many texts may wait to be read when they are long together.
+const MAX_WAITING: usize = 5;
+const MAX_WAITING_BYTES: usize = 32 << 20;
 const PATTERN_SIZE: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
@@ -452,9 +456,13 @@ fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
         (!has_codes || each(&text::clean(text), false)) && each(text, is_same && !has_codes)
     };
     let mut open = vec![(Cow::Borrowed(text), false)];
-    let mut seen: Vec<Cow<str>> = Vec::new();
+    // A text can have many megabytes, so only a mark of each one stays. Nobody can choose two
+    // texts with the same mark, because its keys are new each time.
+    let keys = [RandomState::new(), RandomState::new()];
+    let mut seen: Vec<(usize, [u64; 2])> = Vec::new();
     while let Some((at, is_same)) = open.pop() {
-        if seen.contains(&at) {
+        let mark = (at.len(), [0, 1].map(|i: usize| keys[i].hash_one(&*at)));
+        if seen.contains(&mark) {
             continue;
         }
         if seen.len() == MAX_READINGS {
@@ -489,7 +497,11 @@ fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
             }
             open.extend(level(Step::Ands).or_else(|| level(Step::Open)));
         }
-        seen.push(at);
+        seen.push(mark);
+        let waiting: usize = open.iter().map(|(text, _)| text.len()).sum();
+        if open.len() > MAX_WAITING && waiting > MAX_WAITING_BYTES {
+            return false;
+        }
     }
     true
 }
@@ -1367,10 +1379,7 @@ impl Exclusions {
                 }
                 Place::About => None,
             };
-            match key {
-                Some(m) => keys.insert(m.key.clone()),
-                None => return None,
-            };
+            keys.insert(key?.key.clone());
         }
         Some(c.messages.extract_if(.., |m| keys.contains(&m.key)).collect())
     }

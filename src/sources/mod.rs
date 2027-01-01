@@ -2131,7 +2131,7 @@ pub mod testing {
             }
             let text = std::fs::read_to_string(&path).unwrap();
             let code = text.split("\n#[cfg(test)]").next().unwrap();
-            let count: usize = ["fs::read", "read_dir(", "File::open", "read_to_string("]
+            let count: usize = ["fs::read", "read_dir(", "File::open", "read_to_string(", "small_regular_file("]
                 .iter()
                 .map(|call| code.matches(call).count())
                 .sum::<usize>()
