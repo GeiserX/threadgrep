@@ -219,9 +219,9 @@ fn continued(resume: &Resume, unpack: Option<&str>, on: &str) -> String {
     format!("continue{on}, unpack it first: {tool} {} && {}", argument(file), command(resume))
 }
 
-/// One word of a command. Its spaces stay, because a path can have two in a row.
+/// One word of a command. What it cannot show leaves a sign, as in [`reference`].
 fn argument(word: &str) -> String {
-    shell_quote(&clean(word).replace(['\n', '\t'], " "))
+    shell_quote(&reference(word))
 }
 
 /// The name of a conversation, to copy into `show`. Its spaces stay. A character that cannot be
@@ -774,7 +774,7 @@ mod tests {
             .into(),
             argv: vec!["claude".into(), "--resume".into(), "`x`\u{1b}[2J".into()],
         };
-        assert_eq!(command(&resume), "cd '/w/$(touch x) ; reboot' && A='b c' claude --resume '`x`'");
+        assert_eq!(command(&resume), "cd '/w/$(touch x)\u{fffd}; reboot' && A='b c' claude --resume '`x`\u{fffd}[2J'");
     }
 
     #[test]

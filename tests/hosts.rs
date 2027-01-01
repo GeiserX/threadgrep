@@ -176,8 +176,37 @@ fn what_a_host_sends_cannot_drive_the_terminal() {
         );
     }
     let out = me.run(&["--host", "desktop", "cart"]).out;
-    assert!(out.contains("cd '/w; reboot' && claude '$(reboot)'"), "{out}");
+    assert!(out.contains("cd '/w; reboot' && claude '$(reboot)\u{fffd}[2J'"), "{out}");
     assert!(out.contains(r"show --host desktop 'claude:a@1'\''; reboot'"), "{out}");
+}
+
+/// A character that is taken out must leave a sign, or the command opens another conversation.
+#[test]
+fn a_printed_command_never_names_another_conversation_or_folder() {
+    let (me, desktop) = fleet(DESKTOP);
+    for home in [&me, &desktop] {
+        home.claude("ab", "/work/ship", &["lantern one"]);
+        home.claude("a\u{202e}b", "/work/sh\u{7f}i\np", &["lantern two"]);
+    }
+    let lines = |out: &str, start: &str| -> Vec<String> {
+        out.lines().filter_map(|l| l.split_once(start)).map(|(_, rest)| rest.to_owned()).collect()
+    };
+    let want = "cd '/work/sh\u{fffd}i\u{fffd}p' && claude --resume 'a\u{fffd}b'";
+    for (place, on) in [("laptop", ""), ("desktop", " on desktop")] {
+        let run = me.run(&["--host", place, "lantern two"]);
+        assert_eq!(lines(&run.out, &format!("continue{on}: "))[0], want, "{run:?}");
+        // The name that is printed opens this conversation or none.
+        let read = lines(&run.out, "read: threadgrep ")[0].replace('\'', "");
+        assert!(read.ends_with("claude:a\u{fffd}b@1"), "{read}");
+        let shown = me.run(&read.split(' ').collect::<Vec<_>>());
+        assert!(shown.code == 1 && shown.out.is_empty(), "{shown:?}");
+        let v = me.json(&["--host", place, "lantern"]);
+        assert_eq!(v["conversations"].as_array().unwrap().len(), 2, "{v:#}");
+    }
+    let run = me.run(&["resume", "--print", "claude:a\u{202e}b"]);
+    assert_eq!(run.out, format!("{want}\n"), "{run:?}");
+    let run = me.run(&["--host", "desktop", "lantern one"]);
+    assert!(run.out.contains("cd /work/ship && claude --resume ab"), "{run:?}");
 }
 
 #[test]

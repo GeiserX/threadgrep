@@ -141,12 +141,18 @@ fn cut(mut response: Response, request: &Request) -> Response {
     response
 }
 
-/// Another computer is not trusted to have cleaned its texts.
-fn clean(value: &mut Value) {
+/// Another computer is not trusted to have cleaned its texts. In a name or a command, what is
+/// taken out leaves a sign, because without it the name could be that of something else.
+fn clean(value: &mut Value, change: fn(&str) -> String) {
     match value {
-        Value::String(s) => *s = text::clean(s),
-        Value::Array(all) => all.iter_mut().for_each(clean),
-        Value::Object(all) => all.values_mut().for_each(clean),
+        Value::String(s) => *s = change(s),
+        Value::Array(all) => all.iter_mut().for_each(|v| clean(v, change)),
+        Value::Object(all) => {
+            for (key, v) in all {
+                let is_name = matches!(key.as_str(), "ref" | "also" | "resume");
+                clean(v, if is_name { crate::output::reference } else { change });
+            }
+        }
         _ => {}
     }
 }
@@ -221,7 +227,7 @@ fn exchange(mut command: Command, body: &[u8], deadline: Instant, max: usize) ->
         });
     };
     let mut value: Value = serde_json::from_slice(line).map_err(|e| format!("unreadable answer: {e}"))?;
-    clean(&mut value);
+    clean(&mut value, text::clean);
     let response: Response = serde_json::from_value(value).map_err(|e| format!("unreadable answer: {e}"))?;
     if response.version != VERSION {
         return Err(format!(
