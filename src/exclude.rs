@@ -624,7 +624,8 @@ struct Forms {
     /// folder is not really there.
     read: Vec<String>,
     /// The first ones with the marks that `squeeze` drops. An exception asks these, so
-    /// that two names that differ only in such marks stay two.
+    /// that two names that differ only in such marks stay two. Without the folder as it is
+    /// written: a link or `..` in it can lead out of the exception.
     exact: Vec<String>,
 }
 
@@ -1090,7 +1091,9 @@ impl Exclusions {
         let place = resolve(Path::new(folder)).and_then(|real| {
             let main = main_of_worktree(&real)?;
             let mut out = Forms::default();
-            for path in [Some(Path::new(folder)), Some(&*real), main.as_deref()].into_iter().flatten() {
+            out.own.push(comparable(Path::new(folder), squeeze));
+            out.read.extend(unescaped_forms(folder)?);
+            for path in [Some(&*real), main.as_deref()].into_iter().flatten() {
                 out.own.push(comparable(path, squeeze));
                 out.exact.push(comparable(path, with_marks));
                 out.read.extend(unescaped_forms(&path.to_string_lossy())?);
@@ -1785,6 +1788,26 @@ mod tests {
         ] {
             let rules = format!("[[terms]]\npatterns = ['{pattern}']");
             assert_eq!(left(&rules, &talk("/w", &["hello", text])), Left::Nothing, "{pattern} {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_leads_out_of_an_exception_is_no_exception() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for folder in ["shop/api", "quarry"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("quarry"), root.join("shop/out")).unwrap();
+        std::os::unix::fs::symlink(root.join("shop/api"), root.join("into")).unwrap();
+        let root = root.display();
+        let rules = format!("[[terms]]\nwords = ['Juniper Bay']\nexcept_folders = ['{root}/shop']");
+        let left = |folder: &str| left(&rules, &talk(&format!("{root}/{folder}"), &["for Juniper Bay"]));
+        for folder in ["shop", "shop/api", "shop/gone", "into"] {
+            assert_eq!(left(folder), Left::All, "{folder}");
+        }
+        for folder in ["quarry", "shop/out", "shop/../quarry", "shop/gone/../../quarry"] {
+            assert_eq!(left(folder), Left::Nothing, "{folder}");
         }
     }
 
