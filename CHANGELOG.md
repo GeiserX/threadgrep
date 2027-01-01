@@ -4,6 +4,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Security
+
+- A compressed file in a format from before zstd 0.8 is no longer unpacked. That needed old C code that is not made for files from elsewhere.
+
 ## [0.3.0] - 2026-12-31
 
 ### Update if you use `serve` with restrictions

@@ -29,7 +29,8 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 toml = "1.2.3"
 unicode-normalization = "0.1.26"
-zstd = "0.14.6"
+# Without its default features: one of them unpacks the formats of before 0.8 with old C code.
+zstd = { version = "0.14.6", default-features = false }
 
 [dev-dependencies]
 nix = { version = "0.29.0", default-features = false, features = ["resource"] }
