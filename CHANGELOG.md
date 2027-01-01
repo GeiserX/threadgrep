@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A compressed file in a format from before zstd 0.8 is no longer unpacked. That needed old C code that is not made for files from elsewhere.
 - An exclusion list finds a word, a title and a folder name also when terminal colours or links are stored inside it. The answer leaves these codes out, so a caller could read the name that the list should hide.
 - An exclusion list takes `ς` and `σ`, `ß` and `ss`, `ı` and `i`, `œ` and `oe`, and `æ` and `ae` for the same letters, so a name in capitals is found too. White letters on black circles or squares and blank letters no longer hide a name from a rule. A pattern ignores marks of the writing direction and other signs without a width.
+- An exclusion list resolves more escapes: bytes as git, Python and shells write them (`\303\272`, `\xc3\xba`), a single byte in a link (`%FA`), `\u{fa}`, `\U000000fa` and `&#154;`. Before, a file name that git had quoted did not match.
 - `except_folders` no longer counts for a folder that a link or `..` leads out of the exception.
 - `--no-archive` also leaves out the archived sessions of Codex and Qwen Code when their archive folder, or a file in it, is a link.
 - An exclusion list also finds a word in the folder of a Claude Code session when the transcript is a link, lies in an archive or belongs to another project folder.

@@ -60,6 +60,11 @@ pub fn is_terminal_escape(c: char) -> bool {
     matches!(c, '\u{1b}' | '\u{9b}' | '\u{9d}')
 }
 
+/// True for the three digits of one byte, as git and shells write it after a backslash.
+pub fn is_octal(digits: &[u8]) -> bool {
+    matches!(digits, [b'0'..=b'3', b'0'..=b'7', b'0'..=b'7'])
+}
+
 /// The same as `squeeze`, but only accents such as the one in `é` are left out. All
 /// other marks count.
 pub fn with_marks(text: &str) -> String {
@@ -260,6 +265,13 @@ fn record(
                 at += run;
                 // A string with an escape that JSON does not have is compared as it is.
                 let next = bytes.get(at).copied().unwrap_or(b' ');
+                // Forms that only `exclude::bytes_read` resolves.
+                let is_octal = bytes.get(at..at + 3).is_some_and(is_octal);
+                let is_long =
+                    next == b'u' && bytes.get(at + 1) == Some(&b'{') || next == b'U' && hex(at + 1, 8).is_some();
+                if is_octal || is_long || next == b'x' && hex(at + 1, 2).is_some_and(|code| code >= 0x80) {
+                    return Err(());
+                }
                 let is_valid = b"\"/bfnrt".contains(&next) || next == b'u' && hex(at + 1, 4).is_some();
                 if is_json && run % 2 == 1 && !is_valid {
                     return Err(());

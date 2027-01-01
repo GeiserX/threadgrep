@@ -9,7 +9,7 @@ use crate::entities;
 use crate::model::{Conversation, Message, Role};
 use crate::needles::needles;
 use crate::policy::resolve;
-use crate::squeeze::{entity_end, is_accent, is_blank, is_terminal_escape, may_have, squeeze, with_marks};
+use crate::squeeze::{entity_end, is_accent, is_blank, is_octal, is_terminal_escape, may_have, squeeze, with_marks};
 use crate::{glob, json, text};
 use memchr::memmem::Finder;
 use regex::{Regex, RegexBuilder};
@@ -440,6 +440,66 @@ fn is_ambiguous(text: &str) -> bool {
     false
 }
 
+/// The text with the escapes that stand for bytes, such as `\303\272` from git, `\xc3\xba` from
+/// Python and `%FA` from an old link, and with `\u{fa}`, `\U000000fa` and `&#154;`. `None`
+/// without one of them. Bytes that are no UTF-8 are Latin-1.
+fn bytes_read(text: &str) -> Option<String> {
+    // What browsers make of the numbers 128 to 159.
+    const WINDOWS: &str = "\u{20ac}\u{81}\u{201a}\u{192}\u{201e}\u{2026}\u{2020}\u{2021}\u{2c6}\u{2030}\u{160}\u{2039}\u{152}\u{8d}\u{17d}\u{8f}\u{90}\u{2018}\u{2019}\u{201c}\u{201d}\u{2022}\u{2013}\u{2014}\u{2dc}\u{2122}\u{161}\u{203a}\u{153}\u{9d}\u{17e}\u{178}";
+    let bytes = text.as_bytes();
+    let hex = |digits: &str| u32::from_str_radix(digits, 16).ok();
+    // The length of an escape of one byte, and the byte.
+    let byte = |at: usize| -> Option<(usize, u8)> {
+        match (bytes.get(at)?, bytes.get(at + 1)?) {
+            (b'\\', b'x') => Some((4, hex(text.get(at + 2..at + 4)?)? as u8)).filter(|(_, b)| *b >= 0x80),
+            (b'\\', _) => {
+                let digits = text.get(at + 1..at + 4).filter(|d| is_octal(d.as_bytes()))?;
+                Some((4, u8::from_str_radix(digits, 8).ok()?))
+            }
+            (b'%', _) => Some((3, hex(text.get(at + 1..at + 3)?)? as u8)).filter(|(_, b)| *b >= 0x80),
+            _ => None,
+        }
+    };
+    let one = |at: usize| -> Option<(usize, char)> {
+        let rest = text.get(at..)?;
+        if let Some(rest) = rest.strip_prefix("\\u{") {
+            let end = rest.find('}').filter(|end| *end <= 6)?;
+            return Some((end + 4, char::from_u32(hex(&rest[..end])?)?));
+        }
+        if let Some(rest) = rest.strip_prefix("\\U") {
+            return Some((10, char::from_u32(hex(rest.get(..8)?)?)?));
+        }
+        let (len, c) = open_number(rest.strip_prefix('&')?)?;
+        let c = WINDOWS.chars().nth((c as usize).checked_sub(0x80)?)?;
+        Some((1 + len + usize::from(rest[1 + len..].starts_with(';')), c))
+    };
+    let (mut out, mut from, mut at) = (String::new(), 0, 0);
+    while let Some(next) = memchr::memchr3(b'\\', b'%', b'&', &bytes[at..]) {
+        at += next;
+        let (mut end, mut run) = (at, Vec::new());
+        while let Some((len, byte)) = byte(end) {
+            run.push(byte);
+            end += len;
+        }
+        if let Some((len, c)) = one(at).filter(|_| run.is_empty()) {
+            out.push_str(&text[from..at]);
+            out.push(c);
+            at += len;
+            from = at;
+        } else if run.is_empty() {
+            at += 1;
+        } else {
+            out.push_str(&text[from..at]);
+            match std::str::from_utf8(&run) {
+                Ok(text) => out.push_str(text),
+                Err(_) => out.extend(run.iter().map(|b| char::from(*b))),
+            }
+            (from, at) = (end, end);
+        }
+    }
+    (from > 0).then(|| out + &text[from..])
+}
+
 /// Calls `each` with the text as it is, and with every text that comes out when its
 /// escapes are resolved one level at a time, until nothing changes or `each`
 /// returns false. The levels can be of different kinds. Backslashes go first,
@@ -452,6 +512,12 @@ fn is_ambiguous(text: &str) -> bool {
 fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
     // An answer has no escape sequences of a terminal, so what is left without them counts too.
     let mut each = |text: &str, is_same: bool| {
+        // No letter is lost in this form, so it is only one more look at the same text.
+        if let Some(other) = bytes_read(text)
+            && !each(&other, false)
+        {
+            return false;
+        }
         let has_codes = text.contains(is_terminal_escape);
         (!has_codes || each(&text::clean(text), false)) && each(text, is_same && !has_codes)
     };
@@ -2136,6 +2202,34 @@ mod tests {
     }
 
     /// An id or a link can be escaped many times without a name in it.
+    #[test]
+    fn a_name_is_found_in_escaped_bytes() {
+        let rules = "[[terms]]\nwords = [\"J\u{fa}niper Bay\", \"Ji\u{161}ka\"]";
+        for text in [
+            r#"modified: "J\303\272niper Bay/x""#,
+            r"b'J\xc3\xbaniper Bay'",
+            "a?q=J%FAniper%20Bay",
+            r"J\u{fa}niper Bay",
+            r"J\U000000faniper\u{20}Bay",
+            r"J\303\272niper\040Bay",
+            "Ji&#154;ka",
+            "Ji&#x9A;ka",
+            r"J\\303\\272niper Bay",
+            r"%4A\303\272niper Bay",
+        ] {
+            let record = serde_json::json!({ "text": text }).to_string();
+            for text in [text, &*record] {
+                assert_eq!(left(rules, &talk("/w", &["hello", text])), Left::Nothing, "{text}");
+                let heard = list(rules).listen(text, Spot::Whole, &Heard::default());
+                assert!(!heard.is_empty(), "{text}");
+            }
+        }
+        // Another letter, and what is no escape.
+        for text in [r"C:\2030\314 wool", r"J\303\251niper Bay", "50%FA", "&#154;", r"\u{110000} \U00110000 \u{}"] {
+            assert_eq!(left(rules, &talk("/w", &["hello", text])), Left::All, "{text}");
+        }
+    }
+
     #[test]
     fn deep_escapes_alone_hide_nothing() {
         let deep = |levels: usize| format!("agent%{}3Aa1/b2", "25".repeat(levels));
