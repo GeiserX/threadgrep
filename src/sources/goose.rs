@@ -283,7 +283,8 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
     }
     // Sessions of one thread belong together, and only a message of the thread names one.
     let mut by_thread: HashMap<String, Vec<String>> = HashMap::new();
-    if threads {
+    let may_skip = ctx.may_leave_out();
+    if threads && !may_skip {
         let mut stmt = db.prepare("select thread_id, id from sessions where thread_id is not null")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -296,7 +297,7 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
     // A schedule from before `session_type` has the type `user`.
     let subagent =
         format!("(coalesce({kind}, 'user') in ('sub_agent', 'scheduled', 'hidden') or coalesce({schedule}, '') <> '')");
-    let all = if ctx.may_leave_out() { "cross" } else { "left" };
+    let all = if may_skip { "cross" } else { "left" };
     // Some messages have their time in seconds and some in milliseconds.
     let query = format!(
         "select s.id, {name}, s.description, s.working_dir, {subagent}, {archived} is not null, {parent}, \
@@ -645,6 +646,25 @@ mod tests {
         assert_eq!((all[0].title.as_deref(), all[0].archived), (Some("Pond"), true));
         assert_eq!(all[0].folders, ["/work", "/work/pond"]);
         assert_eq!((all[1].title.as_deref(), all[1].archived), (None, false));
+    }
+
+    #[test]
+    fn only_a_search_that_needs_relations_collects_the_other_sessions_of_a_thread() {
+        let db = Connection::open_in_memory().unwrap();
+        let data = r#"insert into threads(id) values('t1');
+            insert into sessions(id, working_dir, thread_id) values('s1', '/w', 't1'), ('s2', '/w', 't1');
+            insert into messages(session_id, role, content_json, created_timestamp) values
+              ('s1', 'user', '[{"type":"text","text":"A pond"}]', 1893578400);"#;
+        db.execute_batch(&format!("{FIRST}{TO_9}{THREADS}{data}")).unwrap();
+        let family = |ctx: &Ctx| {
+            let mut found = Vec::new();
+            rows(&db, &Ask::default(), ctx, &mut |c| found.push(c)).unwrap();
+            assert_eq!(found[0].id, "s1");
+            found.remove(0).family
+        };
+        let ctx = Ctx::new(Env::default(), None);
+        assert_eq!(family(&ctx.ruled()), ["goose:s2"]);
+        assert!(family(&ctx).is_empty());
     }
 
     const CURRENT_ROWS: &str = r#"
