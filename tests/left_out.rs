@@ -110,6 +110,31 @@ fn a_worktree_is_left_out_with_its_project() {
     }
 }
 
+/// The tool writes the folder as its shell names it, and the user can write it in another way.
+#[test]
+fn a_folder_is_left_out_through_a_link_too() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.path("real/shop")).unwrap();
+    std::fs::create_dir_all(home.path("real/other")).unwrap();
+    std::os::unix::fs::symlink(home.path("real"), home.path("ln")).unwrap();
+    let at = |folder: &str| home.path(folder).display().to_string();
+    for (ran_in, excluded, is_found) in [
+        ("ln/shop", "~/ln/shop", false),
+        ("ln/shop", "~/real/shop", false),
+        ("real/shop", "~/ln/shop", false),
+        ("real/shop/gone", "~/ln/shop", false),
+        ("ln/other", "~/real/shop", true),
+        ("gone/shop", "~/real/shop", true),
+    ] {
+        home.claude("s1", &at(ran_in), &["a lantern", "an answer"]);
+        let leave_out = format!("search.exclude_folders=[\"{excluded}\"]");
+        let mut all = found(&home, &leave_out, "lantern");
+        // A caller is not told where a link goes.
+        all.retain(|f| !f.starts_with("serve"));
+        assert_eq!(!all.is_empty(), is_found, "{ran_in}, without {excluded}");
+    }
+}
+
 #[test]
 fn another_record_of_a_conversation_in_a_folder_is_left_out_too() {
     let home = Home::new();

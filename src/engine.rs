@@ -18,7 +18,7 @@ use crate::sources::{self, Adapter, Ask, Configured, Link, Place, Unit};
 use crate::text::{self, Finder, Seek, Seen, Slips};
 use crate::time;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1406,11 +1406,13 @@ impl Engine<'_> {
         if out.is_empty() {
             return out;
         }
+        let real = self.really_excluded();
         let quiet = self.ctx.quiet(None);
         for s in sources.iter().filter(|s| s.enabled && s.adapter.drives_others()) {
             for unit in s.units(&quiet, &mut HashSet::new()) {
                 let all = s.adapter.worktrees(&unit, &quiet).into_iter();
-                let of_project = |root: &str| out.iter().any(|f| is_under(&self.ctx.env, root, f));
+                let of_project =
+                    |root: &str| out.iter().any(|f| is_under(&self.ctx.env, root, f)) || is_really_under(root, &real);
                 let more: Vec<String> =
                     all.filter(|(_, root)| root.as_deref().is_some_and(of_project)).map(|w| w.0).collect();
                 out.extend(more);
@@ -1418,6 +1420,13 @@ impl Engine<'_> {
         }
         self.ctx.absorb_fd_flags(&quiet);
         out
+    }
+
+    /// Where the folders of the user's own setting really are. Not those of a caller: what it
+    /// finds must not tell it where the links on this computer go.
+    fn really_excluded(&self) -> Vec<PathBuf> {
+        let all = self.settings.search.exclude_folders.iter();
+        all.filter_map(|f| crate::policy::resolve(&self.ctx.env.expand(f))).collect()
     }
 
     fn filter_without<'b>(
@@ -1454,6 +1463,8 @@ impl Engine<'_> {
             lost: None,
             sources,
             exclude,
+            really_excluded: self.really_excluded(),
+            really_out: Mutex::default(),
             skip,
             left_out: Mutex::default(),
             is_first,
@@ -2848,6 +2859,9 @@ struct Filter<'a> {
     lost: Option<&'a Lost>,
     sources: &'a [Configured],
     exclude: Vec<String>,
+    really_excluded: Vec<PathBuf>,
+    /// Whether a recorded folder is really in one of them. Many conversations have the same one.
+    really_out: Mutex<HashMap<String, bool>>,
     skip: HashSet<&'a str>,
     left_out: Mutex<LeftOut>,
     /// With an exclusion list, everything is matched twice. The first time only
@@ -3032,7 +3046,7 @@ impl Filter<'_> {
             || skipped(&c.id)
             || c.aliases.iter().chain(&c.parent).chain(outer).any(|name| skipped(name))
             || left_out.has(c.aliases.iter().chain(&c.parent).chain(outer).chain([&c.key()]));
-        let is_out = is_skipped || self.exclude.iter().any(|f| self.ran_in(c, f));
+        let is_out = is_skipped || self.exclude.iter().any(|f| self.ran_in(c, f)) || self.really_ran_out(c);
         let mut names: Vec<String> = c.aliases.iter().chain(outer).cloned().collect();
         // Two conversations can have one name when it is not unique.
         if is_unique(&c.key()) || !c.id.starts_with("agent-") && (is_skipped || !is_out) {
@@ -3268,6 +3282,19 @@ impl Filter<'_> {
         c.folders.iter().any(|f| is_under(&self.ctx.env, f, wanted))
     }
 
+    /// Whether it ran in an excluded folder that is written in another way, as through a link.
+    fn really_ran_out(&self, c: &Conversation) -> bool {
+        if self.really_excluded.is_empty() {
+            return false;
+        }
+        let mut known = self.really_out.lock().unwrap_or_else(|e| e.into_inner());
+        let mut is_out = |f: &String| match known.get(f) {
+            Some(is_out) => *is_out,
+            None => *known.entry(f.clone()).or_insert(is_really_under(f, &self.really_excluded)),
+        };
+        c.folders.iter().any(&mut is_out)
+    }
+
     /// Removes what belongs to something that the request leaves out: another record of it, and
     /// what its subagents started.
     fn drop_left_out(&self, talks: &mut Vec<Talk>) {
@@ -3286,6 +3313,11 @@ fn is_under(env: &crate::context::Env, folder: &str, wanted: &str) -> bool {
     let parts: Vec<&str> = folder.split('/').filter(|p| !p.is_empty()).collect();
     let want: Vec<&str> = wanted.split('/').filter(|p| !p.is_empty()).collect();
     !want.is_empty() && parts.windows(want.len()).any(|w| w == want)
+}
+
+/// Whether a recorded folder is in one of these, which are real places, after following links.
+fn is_really_under(folder: &str, real: &[PathBuf]) -> bool {
+    !real.is_empty() && crate::policy::resolve(Path::new(folder)).is_some_and(|f| real.iter().any(|r| f.starts_with(r)))
 }
 
 /// Another agent wrote these in the user's name.
