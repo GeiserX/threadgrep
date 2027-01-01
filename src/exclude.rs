@@ -1323,12 +1323,12 @@ impl Exclusions {
     }
 
     /// Removes the messages whose records have a word that is not in their text,
-    /// such as an attachment, a reminder or a linked pull request. False when no
-    /// message can be blamed: the whole conversation is then hidden. `titles`
-    /// are titles from other records.
-    pub fn mute(&self, c: &mut Conversation, titles: &[&str], heard: &Heard) -> bool {
+    /// such as an attachment, a reminder or a linked pull request, and returns them.
+    /// `None` when no message can be blamed: the whole conversation is then hidden.
+    /// `titles` are titles from other records.
+    pub fn mute(&self, c: &mut Conversation, titles: &[&str], heard: &Heard) -> Option<Vec<Message>> {
         if heard.parts.is_empty() {
-            return true;
+            return Some(vec![]);
         }
         let places = self.places(c.sure_folders());
         let known: Vec<&str> =
@@ -1369,21 +1369,28 @@ impl Exclusions {
             };
             match key {
                 Some(m) => keys.insert(m.key.clone()),
-                None => return false,
+                None => return None,
             };
         }
-        c.messages.retain(|m| !keys.contains(&m.key));
-        true
+        Some(c.messages.extract_if(.., |m| keys.contains(&m.key)).collect())
     }
 
     /// Removes what the rules hide. `titles` are titles from other records,
     /// and `files` is every path that leads to the file.
     pub fn apply(&self, c: &mut Conversation, titles: &[&str], files: &[PathBuf]) -> Left {
-        self.apply_with(&Spare::new(0), c, titles, files)
+        self.apply_with(&Spare::new(0), c, titles, files, &[])
     }
 
-    /// The same, with the help of these threads for a long conversation.
-    pub fn apply_with(&self, spare: &Spare, c: &mut Conversation, titles: &[&str], files: &[PathBuf]) -> Left {
+    /// The same, with the help of these threads for a long conversation. `muted` are the
+    /// messages that are already removed.
+    pub fn apply_with(
+        &self,
+        spare: &Spare,
+        c: &mut Conversation,
+        titles: &[&str],
+        files: &[PathBuf],
+        muted: &[Message],
+    ) -> Left {
         let places = self.places(c.sure_folders());
         if !self.folders.0.is_empty() && places.as_ref().is_none_or(|p| p.iter().any(|p| self.folders.may_have(p))) {
             return Left::Nothing;
@@ -1477,10 +1484,15 @@ impl Exclusions {
         if whole.into_inner() {
             return Left::Nothing;
         }
-        if !hidden.is_empty() {
-            let mut at = 0..;
-            c.messages.retain(|_| at.next().is_none_or(|at: usize| !hidden.contains(&at)));
-        }
+        // Many tools store a tool result in the same record as what was said, and the reader
+        // makes two messages with one key of it.
+        let keys: HashSet<String> =
+            hidden.iter().map(|at| c.messages[*at].key.clone()).filter(|k| !k.is_empty()).collect();
+        // A tool can take the start of the first message for a title, also without the word.
+        let gone = || c.messages.iter().filter(|m| keys.contains(&m.key)).chain(muted);
+        let title = title && !names.iter().any(|title| gone().any(|m| starts_as(&m.text, title)));
+        let mut at = 0..;
+        c.messages.retain(|m| at.next().is_none_or(|at: usize| !hidden.contains(&at)) && !keys.contains(&m.key));
         if title && folder && c.messages.len() == before {
             return Left::All;
         }
@@ -1492,6 +1504,17 @@ impl Exclusions {
         }
         Left::Some { title, folder }
     }
+}
+
+/// Whether a title is the start of this text, or all of it. A tool can have cut it anywhere.
+fn starts_as(text: &str, title: &str) -> bool {
+    let title = title.trim().trim_end_matches(['.', '\u{2026}']);
+    let (mut said, mut words) = (text.split_whitespace(), title.split_whitespace().peekable());
+    let mut is_start = words.peek().is_some();
+    while let Some(word) = words.next().filter(|_| is_start) {
+        is_start = said.next().is_some_and(|own| own == word || words.peek().is_none() && own.starts_with(word));
+    }
+    is_start
 }
 
 #[cfg(test)]
@@ -1614,7 +1637,7 @@ mod tests {
                 places.iter().for_each(|at| said[*at] = "it is for Juniper Bay");
                 let run = |threads| {
                     let mut c = talk("/w", &said);
-                    let left = list.apply_with(&Spare::new(threads), &mut c, &[], &["/s/1".into()]);
+                    let left = list.apply_with(&Spare::new(threads), &mut c, &[], &["/s/1".into()], &[]);
                     (left, c.messages.iter().map(|m| m.key.clone()).collect::<Vec<_>>())
                 };
                 let one = run(0);

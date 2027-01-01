@@ -1612,7 +1612,7 @@ impl<'a> Gate<'a> {
                 // Its folder is not known. A record that the survey saw is gone now.
                 let heard = ctx.heard_about(id);
                 let mut nobody = Conversation::new(adapter.id(), id);
-                let is_named = |l: &Arc<Exclusions>| l.hides(&[], &heard) || !l.mute(&mut nobody, &[], &heard);
+                let is_named = |l: &Arc<Exclusions>| l.hides(&[], &heard) || l.mute(&mut nobody, &[], &heard).is_none();
                 if self.is_member(family, job, id) || self.list.as_ref().is_some_and(is_named) {
                     return false;
                 }
@@ -1660,13 +1660,15 @@ impl<'a> Gate<'a> {
                 // A word in an older state or in a subagent that only the pack has
                 // counts for the whole conversation, whatever the rule hides.
                 let (is_aside, before) = (visit.is_none() || is_agent, c.messages.len());
-                if list.hides(c.sure_folders(), &heard)
-                    || !list.mute(&mut c, &titles, &heard)
-                    || is_aside && c.messages.len() != before
-                {
+                if list.hides(c.sure_folders(), &heard) {
                     return false;
                 }
-                left = list.apply_with(&self.spare, &mut c, &titles, &ways);
+                let Some(muted) =
+                    list.mute(&mut c, &titles, &heard).filter(|_| !is_aside || c.messages.len() == before)
+                else {
+                    return false;
+                };
+                left = list.apply_with(&self.spare, &mut c, &titles, &ways, &muted);
                 if is_aside && left != Left::All {
                     return false;
                 }
