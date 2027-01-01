@@ -1981,18 +1981,23 @@ impl Loaded {
             };
             bad("search.exclude_conversations", format!("\"{entry}\" {why}"));
         }
-        for entry in &s.search.exclude_folders {
+        let folder_problem = |entry: &str| {
             let is_home = entry.starts_with('~') && entry != "~" && !entry.starts_with("~/");
             let why = match entry {
-                _ if entry.is_empty() => "is empty. For none, write `--set 'search.exclude_folders=[]'`",
+                _ if entry.is_empty() => "is empty. Remove this entry or use `exclude_folders = []`",
                 _ if entry.trim() != entry => "has a space around it. Remove the surrounding spaces",
                 _ if entry.split('/').any(|part| matches!(part, "." | "..")) => {
                     "has `.` or `..` in it. Write the whole path without these parts"
                 }
                 _ if is_home => "names the home folder of another account. Write the whole path",
-                _ => continue,
+                _ => return None,
             };
-            bad("search.exclude_folders", format!("\"{entry}\" {why}"));
+            Some(format!("\"{entry}\" {why}"))
+        };
+        for entry in &s.search.exclude_folders {
+            if let Some(why) = folder_problem(entry) {
+                bad("search.exclude_folders", why);
+            }
         }
         if !(s.serve.cache.is_empty() || s.serve.cache.starts_with(['/', '~'])) {
             bad("serve.cache", "must start with / or ~".into());
@@ -2114,6 +2119,11 @@ impl Loaded {
                 && days > 100_000
             {
                 bad(&format!("{key}.days"), format!("{days} is out of range. Use 0 to 100000"));
+            }
+            for entry in saved.exclude_folders.iter().flatten() {
+                if let Some(why) = folder_problem(entry) {
+                    bad(&format!("{key}.exclude_folders"), why);
+                }
             }
             if let Some(hosts) = &saved.hosts {
                 for h in hosts {

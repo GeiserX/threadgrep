@@ -202,6 +202,20 @@ fn config_check_validates_unused_profiles_and_the_hosts_of_saved_searches() {
     assert_eq!(c3.code, 2, "unknown saved host should fail config check: {c3:?}");
 }
 
+#[test]
+fn config_check_validates_the_folders_of_an_unused_saved_search() {
+    let home = Home::new();
+    for (folder, valid) in [("./shop", false), ("", false), (" shop", false), ("~other/shop", false), ("~/shop", true)]
+    {
+        home.config(&format!("[searches.pick]\nqueries = ['lantern']\nexclude_folders = ['{folder}']\n"));
+        let checked = home.run(&["config", "check"]);
+        assert_eq!(checked.code, if valid { 0 } else { 2 }, "{checked:?}");
+        if !valid {
+            assert!(checked.err.contains("searches.pick.exclude_folders"), "{checked:?}");
+        }
+    }
+}
+
 /// The same number of profiles, once in one long chain and once without a chain. Only the
 /// ratio counts, because a busy computer makes both slower.
 #[test]
