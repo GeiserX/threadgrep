@@ -108,7 +108,14 @@ pub fn resume(template: &str, vars: &Vars) -> Option<Resume> {
             Some((name, value)) => {
                 out.env.insert(name.to_owned(), filled(value)?);
             }
-            None => out.argv.push(filled(&word)?),
+            None => {
+                let whole = filled(&word)?;
+                // A conversation does not choose an option of its tool.
+                if word.starts_with('{') && whole.starts_with('-') {
+                    return None;
+                }
+                out.argv.push(whole);
+            }
         }
     }
     Some(out)
@@ -127,6 +134,18 @@ mod tests {
         assert_eq!(got.folder.as_deref(), Some("/w"));
         assert_eq!(link("app://t/{id}", &vars).unwrap(), "app://t/a%20b%3B%20rm%20-rf%20%2F%3Fx%23y");
         assert_eq!(link("app://{environment}/{id}", &vars), None);
+    }
+
+    #[test]
+    fn a_value_does_not_begin_an_option() {
+        let vars: Vars = [("id", "--yes".to_owned()), ("folder", String::new())].into();
+        for template in ["tool {id}", "tool '{id} z'", "tool {folder}{id}", "{id}"] {
+            assert_eq!(resume(template, &vars), None, "{template}");
+        }
+        assert_eq!(
+            resume("X={id} tool --go={id} -{id} n{id}", &vars).unwrap().argv[1..],
+            ["--go=--yes", "---yes", "n--yes"]
+        );
     }
 
     #[test]

@@ -76,6 +76,7 @@ threadgrep resume --print 5f0c2f8e    # only print the command
 - With `--host` and another computer, it prints the command and does not run it. Run it on that computer.
 - It does not start a conversation from a compressed file, except from a `.zst` file of Codex. With `--print`, it names the file that you must unpack first.
 - [Some tools](#supported-tools) have no command for this.
+- A conversation whose id begins with `-` has no command either, because the tool could take the id for an option.
 
 To search for the word `recent` or `resume` itself, write `threadgrep search recent`.
 

@@ -566,6 +566,34 @@ fn a_printed_name_leads_to_its_own_conversation_or_to_none() {
     assert!(text.contains("show 'claude:a  b@1'") && compact.contains("claude:a  b"), "{text}\n{compact}");
 }
 
+/// Whoever can put a file into a history folder chooses its id, and must not choose an option.
+#[test]
+fn an_id_or_a_title_is_never_an_option_of_the_tool() {
+    let home = Home::new();
+    let folder = home.dir.path().to_str().unwrap();
+    for id in ["--skip-all", "s1"] {
+        home.claude(id, folder, &["lantern"]);
+    }
+    home.write("notes/n1.jsonl", "{\"role\":\"user\",\"text\":\"-rf lantern\"}\n");
+    home.write("notes/n2.jsonl", "{\"role\":\"user\",\"text\":\"lantern -rf\"}\n");
+    home.config(
+        "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nfields = { text = \"text\", role = \"role\" }\nresume = \"claude {title}\"\n",
+    );
+    let tool = home.write("bin/claude", "#!/bin/sh\nprintf '[%s]' \"$@\"\n");
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", home.path("bin").display());
+    for (name, want) in
+        [("claude:s1", "[--resume][s1]"), ("notes:n2", "[lantern -rf]"), ("claude:--skip-all", ""), ("notes:n1", "")]
+    {
+        let run: common::Run = home.command(&["resume", name]).env("PATH", &path).output().unwrap().into();
+        assert_eq!((run.code, run.out.as_str()), (if want.is_empty() { 2 } else { 0 }, want), "{name}: {run:?}");
+        let printed = home.run(&["resume", "--print", name]);
+        assert_eq!(printed.out.is_empty(), want.is_empty(), "{name}: {printed:?}");
+    }
+    let run = home.run(&["lantern"]);
+    assert_eq!(run.out.matches("continue: ").count(), 2, "{run:?}");
+}
+
 #[test]
 fn sources_gives_one_hint_for_each_claude_folder_and_none_for_damaged_settings() {
     let home = Home::new();
