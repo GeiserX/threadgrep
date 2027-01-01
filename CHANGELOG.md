@@ -4,6 +4,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- A search needs less processor time: about 20 to 35 % less with `--subagents`, with or without `--include-hidden`, on two histories of 10 and 13 GB. The answers are the same. [A search index](https://github.com/GeiserX/threadgrep/blob/main/docs/search-index.md) still helps a repeated search with `--subagents` more. A search with `--include-hidden` does not use it.
+
 ## [0.3.0] - 2026-12-31
 
 ### Update if you use `serve` with restrictions
