@@ -640,6 +640,55 @@ fn json_escapes_what_could_drive_a_terminal() {
     assert!(home.run(&["--json", "lantern"]).out.contains("é😀"));
 }
 
+/// An argument or a value of the config can come from somebody else. Line breaks stay.
+#[test]
+fn errors_and_output_about_the_config_cannot_drive_the_terminal() {
+    let home = Home::new();
+    home.claude("s1", "/work/shop", &["lantern"]);
+    let bad = format!("x\x1b[2J\x1b]52;c;QQ==\x07{STEERING}");
+    let mut raw = Vec::new();
+    let mut check = |what: &str, run: &common::Run, code: i32| {
+        if run.code != code || !is_plain(&run.out) || !is_plain(&run.err) {
+            raw.push(format!("{what}: {run:?}"));
+        }
+    };
+    let flag = format!("--{bad}");
+    for args in [
+        &["--host", &bad, "x"][..],
+        &["--saved", &bad, "x"],
+        &["--set", &bad, "x"],
+        &["--config", &bad, "x"],
+        &["--since", &bad, "x"],
+        &[&flag],
+    ] {
+        check(args[0], &home.run(args), 2);
+        // Also when the parser of the arguments uses colours.
+        check(args[0], &home.command(args).env("CLICOLOR_FORCE", "1").output().unwrap().into(), 2);
+    }
+    let init = home.path(&format!("new {bad}")).display().to_string();
+    check("config init", &home.run(&["--config", &init, "config", "init"]), 0);
+    let quoted = serde_json::json!(format!("~/{bad}")).to_string().replace('\u{7f}', "\\u007f");
+    for (config, args, code) in [
+        (format!("[index]\nfolder = {quoted}\n"), &["index", "state"][..], 0),
+        (format!("[index]\nfolder = {quoted}\n"), &["config", "show"], 0),
+        (format!("[sources.claude]\nroots = [{quoted}]\n"), &["config", "check"], 0),
+        (format!("[custom.{quoted}]\nkind = \"jsonl\"\n"), &["lantern"], 2),
+        (format!("name = {quoted}\n"), &["lantern"], 2),
+        (format!("[[hosts]]\nname = {quoted}\nenabled = false\n"), &["lantern"], 2),
+        ("[[hosts]]\nname = \"a\\u202eb\"\nenabled = false\n".into(), &["lantern"], 2),
+    ] {
+        home.config(&config);
+        check(&format!("{} {args:?}", config.lines().next().unwrap()), &home.run(args), code);
+    }
+    assert!(raw.is_empty(), "{raw:#?}");
+
+    home.config("[search]\nlimit = \n");
+    assert!(home.run(&["lantern"]).err.lines().count() > 2, "an error over several lines keeps them");
+    home.config("");
+    let coloured: common::Run = home.command(&["--since"]).env("CLICOLOR_FORCE", "1").output().unwrap().into();
+    assert!(coloured.err.contains("\x1b["), "{coloured:?}");
+}
+
 #[test]
 fn sources_gives_one_hint_for_each_claude_folder_and_none_for_damaged_settings() {
     let home = Home::new();

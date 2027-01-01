@@ -2157,10 +2157,16 @@ impl Loaded {
                 bad(&format!("{key}.resume"), why);
             }
         }
+        // Every result begins with such a name.
+        let is_odd = |name: &str| name.chars().any(crate::text::is_steering);
+        if is_odd(&s.name) {
+            bad("name", "has control characters or marks that reorder text".into());
+        }
         let mut names = std::collections::HashSet::new();
         for (i, h) in s.hosts.iter().enumerate() {
-            if h.name.is_empty() || h.name.chars().any(char::is_control) {
-                bad(&format!("hosts[{i}].name"), "is empty or has control characters".into());
+            if h.name.is_empty() || is_odd(&h.name) {
+                let why = "is empty or has control characters or marks that reorder text";
+                bad(&format!("hosts[{i}].name"), why.into());
             }
             if !names.insert(&h.name) {
                 bad(&format!("hosts[{i}].name"), format!("\"{}\" is listed twice", h.name));
