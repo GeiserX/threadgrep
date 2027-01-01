@@ -317,7 +317,14 @@ fn escape(text: &str, step: Step) -> Option<(usize, Cow<'static, str>)> {
             }
         }
         // Old scripts write `%u0020`.
-        (b'%', Step::Links | Step::Codes) if rest.starts_with('u') => one(6, char::from_u32(hex(rest.get(1..5))?)?),
+        (b'%', Step::Links | Step::Codes) if rest.starts_with('u') => {
+            let code = hex(rest.get(1..5))?;
+            if let Some(c) = char::from_u32(code) {
+                return one(6, c);
+            }
+            let low = hex(rest.get(5..)?.strip_prefix("%u")?.get(..4))?;
+            one(12, char::decode_utf16([code as u16, low as u16]).next()?.ok()?)
+        }
         (b'%', Step::Links | Step::Codes) => {
             // Letters outside ASCII take several of these.
             let (mut bytes, mut len) = (vec![hex(rest.get(..2))? as u8], 3);
@@ -2238,6 +2245,7 @@ mod tests {
             r"J\u{fa}niper Bay",
             r"J\U000000faniper\u{20}Bay",
             r"J\303\272niper\040Bay",
+            "%uD835%uDC09%FAniper%u0020Bay",
             "Ji&#154;ka",
             "Ji&#x9A;ka",
             r"J\\303\\272niper Bay",
