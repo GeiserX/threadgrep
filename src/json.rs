@@ -190,9 +190,15 @@ pub fn texts(json: &str, each: &mut dyn FnMut(&str, &str)) -> bool {
     })
 }
 
+/// The same as [`String::from_utf8_lossy`]. That one looks at every byte alone, which was a
+/// quarter of the time of a search. Nearly every record is valid, and that is quick to see.
+pub fn lossy(bytes: &[u8]) -> Cow<'_, str> {
+    std::str::from_utf8(bytes).map_or_else(|_| String::from_utf8_lossy(bytes), Cow::Borrowed)
+}
+
 /// Parses one record. Bytes that are not UTF-8 are replaced, not refused.
 pub fn with_record<T>(bytes: &[u8], read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
-    let text = String::from_utf8_lossy(bytes);
+    let text = lossy(bytes);
     match repaired(&text) {
         Some(text) => read(&text),
         None => read(&text),
@@ -208,6 +214,14 @@ pub fn text_of(bytes: Vec<u8>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bytes_that_are_no_text_are_replaced_as_before() {
+        for bytes in [&b"plain"[..], "caf\u{e9} \u{1f642}".as_bytes(), b"a\xff\xfeb", b"cut \xe6\xa4", b""] {
+            assert_eq!(lossy(bytes), String::from_utf8_lossy(bytes));
+        }
+        assert!(matches!(lossy(b"plain"), Cow::Borrowed(_)));
+    }
 
     #[test]
     fn half_an_emoji_does_not_lose_the_text() {
