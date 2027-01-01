@@ -174,6 +174,12 @@ impl Adapter for Qwen {
         Some("QWEN_RUNTIME_DIR")
     }
 
+    fn is_archive(&self, below: &str) -> bool {
+        // `projects/<project>/chats/archive`
+        let mut parts = below.split('/').skip(2);
+        parts.next() == Some("chats") && parts.next() == Some("archive")
+    }
+
     /// Beside `chats/<id>.jsonl`, other files have a further ending. The subagents and the
     /// messages that are kept outside of it have folders of their own.
     fn beside(&self, unit: &Unit, id: &str, ctx: &Ctx) -> Vec<PathBuf> {
@@ -232,7 +238,7 @@ impl Adapter for Qwen {
         c.subagent = subagent;
         c.no_resume = subagent;
         let folder = unit.path.parent();
-        c.archived = folder.is_some_and(|f| f.ends_with("chats/archive"));
+        c.archived = unit.is_archived || folder.is_some_and(|f| f.ends_with("chats/archive"));
         let mut store = Store { folder: None, tried: false, missing: 0 };
         records(ID, unit, ctx, |number, line| {
             // A write that was cut off can leave two records on one line.
@@ -725,6 +731,9 @@ mod tests {
             changed: 0,
             pack: None,
             listed: Default::default(),
+            ways: vec![],
+            is_archived: false,
+            tool: Default::default(),
         };
         assert!(Qwen.may_hold(&unit, "s1"));
         assert!(!Qwen.may_hold(&unit, "s2"));

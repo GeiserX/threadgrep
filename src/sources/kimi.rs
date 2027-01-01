@@ -897,6 +897,9 @@ mod tests {
             changed: 0,
             pack: None,
             listed: Default::default(),
+            ways: vec![],
+            is_archived: false,
+            tool: Default::default(),
         };
         assert!(Kimi.may_hold(&unit(shop("/context.jsonl")), "s1"));
         assert!(!Kimi.may_hold(&unit(shop("/context.jsonl")), "s2"));

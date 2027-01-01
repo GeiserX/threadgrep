@@ -7286,6 +7286,9 @@ mod tests {
             changed,
             pack: None,
             listed: Default::default(),
+            ways: vec![],
+            is_archived: false,
+            tool: Default::default(),
         };
         let since = 100 * time::DAY_MS;
         for adapter in sources::builtin() {

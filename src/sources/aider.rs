@@ -362,6 +362,9 @@ mod tests {
             changed: 0,
             pack: None,
             listed: Default::default(),
+            ways: vec![],
+            is_archived: false,
+            tool: Default::default(),
         };
         assert!(Aider.may_hold(&unit, &format!("{}-start", project(&unit))));
         assert!(!Aider.may_hold(&unit, "shop-2030-01-02T10-00-00"));

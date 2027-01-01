@@ -1298,6 +1298,9 @@ mod tests {
             changed: 0,
             pack: None,
             listed: Default::default(),
+            ways: vec![],
+            is_archived: false,
+            tool: Default::default(),
         };
         let name = format!("/r/{FILE}");
         assert!(may_hold(&unit(&name, Place::Default), ID1));

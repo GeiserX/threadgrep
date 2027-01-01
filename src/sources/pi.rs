@@ -490,6 +490,9 @@ mod tests {
             changed: 0,
             pack: None,
             listed: Default::default(),
+            ways: vec![],
+            is_archived: false,
+            tool: Default::default(),
         };
         assert!(Pi.may_hold(&unit("/r/mine.jsonl"), "own-id"));
         assert!(Pi.may_hold(&unit(NAME), "s1") && !Pi.may_hold(&unit(NAME), "s2"));

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use unicode_normalization::UnicodeNormalization;
 
 mod aider;
@@ -80,9 +80,37 @@ pub struct Unit {
     /// [looks beside](Adapter::looks_beside) the file. What is not here is not read. A database
     /// that is a link is also here with the path of the link.
     pub listed: Arc<HashSet<PathBuf>>,
+    /// Where it was found, for each link that led to it.
+    pub ways: Vec<PathBuf>,
+    /// The tool had it in [its own archive](Adapter::is_archive), also when a link led there.
+    pub is_archived: bool,
+    pub tool: Arc<Tool>,
+}
+
+/// What a tool has beside its conversations, wherever the file of one of them is now.
+#[derive(Debug, Default)]
+pub struct Tool {
+    pub roots: Vec<PathBuf>,
+    folders: OnceLock<HashMap<String, Vec<PathBuf>>>,
 }
 
 impl Unit {
+    /// The folders of this conversation that are not beside the real path of its file: the one
+    /// beside a link, and the one that stayed in the tool when the file was moved.
+    fn folders_elsewhere(&self, adapter: &dyn Adapter) -> Vec<PathBuf> {
+        let folders = self.tool.folders.get_or_init(|| {
+            let mut all: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            for folder in self.tool.roots.iter().flat_map(|root| adapter.session_folders(root)) {
+                let name = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                all.entry(name).or_default().push(folder);
+            }
+            all
+        });
+        let beside = self.ways.iter().map(|way| way.with_file_name(stem(way)));
+        let all = beside.chain(folders.get(&stem(&self.path)).into_iter().flatten().cloned());
+        all.filter_map(|folder| folder.canonicalize().ok()).filter(|folder| folder.is_dir()).collect()
+    }
+
     /// The file on the disk.
     pub fn file(&self) -> &Path {
         self.pack.as_ref().map_or(&self.path, |p| &p.file)
@@ -412,6 +440,16 @@ pub trait Adapter: Send + Sync {
         vec![unit.path.with_file_name(stem(&unit.path))]
     }
 
+    /// The folders that the tool named after a session, in all projects of this root.
+    fn session_folders(&self, _root: &Path) -> Vec<PathBuf> {
+        vec![]
+    }
+
+    /// Whether the tool has its archived conversations at this place below a root.
+    fn is_archive(&self, _below: &str) -> bool {
+        false
+    }
+
     /// The conversations that something in this folder below a root belongs to. An
     /// empty list means that it can hold the transcripts of any. `None` when the path
     /// tells nothing. If it cannot be read, the exclusion list hides the whole source.
@@ -672,13 +710,15 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
         // One file or folder can hold several conversations, and then it counts for all.
         let top = ids.first().and_then(|_| unit.root.canonicalize().ok());
         let mut places: Vec<PathBuf> = ids.iter().flat_map(|id| adapter.beside(unit, id, ctx)).collect();
+        if !ids.is_empty() {
+            let known: HashSet<PathBuf> = places.iter().filter_map(|place| place.canonicalize().ok()).collect();
+            places.extend(unit.folders_elsewhere(adapter).into_iter().filter(|folder| !known.contains(folder)));
+        }
         places.sort();
         places.dedup();
         let is_own = |p: &&PathBuf| **p == unit.path || top.as_ref().is_some_and(|top| top.starts_with(p));
         for place in places.iter().filter(|p| !is_own(p)) {
-            for (path, _) in files_below(adapter.id(), place, ctx) {
-                hear_file(adapter.id(), &path, Spot::About, ctx);
-            }
+            hear_folder(adapter.id(), place, ctx);
         }
         return;
     };
@@ -734,6 +774,9 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
                 }
                 ctx.hear(&String::from_utf8_lossy(&bytes), Spot::About);
             }
+        }
+        if ctx.checks() && !ctx.may_leave_out() {
+            unit.folders_elsewhere(adapter).iter().for_each(|folder| hear_folder(id, folder, ctx));
         }
         Ok(())
     };
@@ -1063,7 +1106,7 @@ impl Configured {
         for (root, place) in self.roots(ctx) {
             self.walk(&root, place, &self.files, ctx, seen, &mut out);
         }
-        out.done()
+        out.done(self.tool(ctx))
     }
 
     /// The files of one archive folder.
@@ -1074,7 +1117,14 @@ impl Configured {
         for root in self.expanded(root, ctx) {
             self.walk(&root, Place::Archive, files, ctx, seen, &mut out);
         }
-        out.done()
+        out.done(self.tool(ctx))
+    }
+
+    fn tool(&self, ctx: &Ctx) -> Tool {
+        Tool {
+            roots: self.roots(ctx).into_iter().map(|(root, _)| root).filter(|root| root.is_dir()).collect(),
+            ..Tool::default()
+        }
     }
 
     fn walk(
@@ -1103,6 +1153,9 @@ impl Configured {
             size: 0,
             changed: 0,
             listed: Default::default(),
+            ways: vec![],
+            is_archived: false,
+            tool: Default::default(),
         };
         let id = self.adapter.id();
         let looks_beside = self.adapter.looks_beside();
@@ -1147,7 +1200,7 @@ impl Configured {
                 && (rel.ends_with(".db") || rel.ends_with(".sqlite"))
                 && globs.iter().any(|p| glob::matches(p, rel))
         };
-        let mut folders = HashSet::from([(top.clone(), left(""))]);
+        let mut folders = HashSet::from([(top.clone(), left(""), false)]);
         let mut databases = HashSet::new();
         let mut todo = vec![(top.clone(), String::new())];
         while let Some((folder, below)) = todo.pop() {
@@ -1212,13 +1265,19 @@ impl Configured {
                     Ok(kind) if index::is_reserved(&path, kind.is_dir()) => {}
                     Ok(kind) if kind.is_dir() && index::is_reserved(Path::new(&rel), true) => {}
                     Ok(kind) if kind.is_dir() => {
-                        if may_contain && folders.insert((path.clone(), left(&rel))) {
+                        if may_contain && folders.insert((path.clone(), left(&rel), self.adapter.is_archive(&rel))) {
                             todo.push((path, rel));
                         }
                     }
                     Ok(_) if !is_file => {}
                     Ok(_) => {
                         out.listed.extend(looks_beside.then(|| path.clone()));
+                        // The first way to a file finds it, and each one tells something about it.
+                        out.archived.extend(self.adapter.is_archive(&rel).then(|| path.clone()));
+                        let way = top.join(&rel);
+                        if way != path {
+                            out.ways.entry(path.clone()).or_default().push(way);
+                        }
                         if seen.insert(path.clone()) {
                             out.units.extend(self.unit(as_unit(&path, in_pack(&path, &rel)), ctx));
                         }
@@ -1254,12 +1313,19 @@ impl Configured {
 struct Walked {
     units: Vec<Unit>,
     listed: HashSet<PathBuf>,
+    ways: HashMap<PathBuf, Vec<PathBuf>>,
+    archived: HashSet<PathBuf>,
 }
 
 impl Walked {
-    fn done(mut self) -> Vec<Unit> {
-        let listed = Arc::new(self.listed);
-        self.units.iter_mut().for_each(|unit| unit.listed = listed.clone());
+    fn done(mut self, tool: Tool) -> Vec<Unit> {
+        let (listed, tool) = (Arc::new(self.listed), Arc::new(tool));
+        for unit in &mut self.units {
+            unit.listed = listed.clone();
+            unit.tool = tool.clone();
+            unit.ways = self.ways.remove(unit.file()).unwrap_or_default();
+            unit.is_archived = self.archived.contains(unit.file());
+        }
         self.units
     }
 }
@@ -1511,6 +1577,12 @@ fn files_below(source: &str, place: &Path, ctx: &Ctx) -> Vec<(PathBuf, String)> 
     out
 }
 
+fn hear_folder(source: &str, folder: &Path, ctx: &Ctx) {
+    for (path, _) in files_below(source, folder, ctx) {
+        hear_file(source, &path, Spot::About, ctx);
+    }
+}
+
 fn hear_file(source: &str, path: &Path, spot: Spot, ctx: &Ctx) {
     if !ctx.expired()
         && !ctx.is_cancelled()
@@ -1755,6 +1827,9 @@ pub mod testing {
             changed: 0,
             pack: None,
             listed: Default::default(),
+            ways: vec![],
+            is_archived: false,
+            tool: Default::default(),
         }
     }
 

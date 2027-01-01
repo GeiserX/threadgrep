@@ -374,7 +374,18 @@ mod tests {
         let job = |source: &str, path: std::path::PathBuf, is_pack: bool| -> Job {
             let pack = is_pack.then(|| sources::Packed { file: path.clone(), open: None });
             let (root, place) = (home.path().to_owned(), sources::Place::Default);
-            let unit = Unit { path, root, place, size: 1, changed: 0, pack, listed: Default::default() };
+            let unit = Unit {
+                path,
+                root,
+                place,
+                size: 1,
+                changed: 0,
+                pack,
+                listed: Default::default(),
+                ways: vec![],
+                is_archived: false,
+                tool: Default::default(),
+            };
             (all.iter().position(|s| s.adapter.id() == source).unwrap(), unit)
         };
         let of = |all: &[&str]| -> HashSet<String> { all.iter().map(|name| (*name).to_owned()).collect() };
@@ -424,7 +435,21 @@ mod tests {
         let job = |n: usize| -> Job {
             let (path, root) = (home.path().join(format!("S{n}.jsonl")), home.path().to_owned());
             let place = sources::Place::Default;
-            (source, Unit { path, root, place, size: 1, changed: 0, pack: None, listed: Default::default() })
+            (
+                source,
+                Unit {
+                    path,
+                    root,
+                    place,
+                    size: 1,
+                    changed: 0,
+                    pack: None,
+                    listed: Default::default(),
+                    ways: vec![],
+                    is_archived: false,
+                    tool: Default::default(),
+                },
+            )
         };
         let names: HashSet<String> = (0..MANY).map(|n| format!("claude:s{n}")).collect();
         let ctx = Ctx::new(env.clone(), Some(std::time::Instant::now()));
@@ -460,7 +485,18 @@ mod tests {
                 std::fs::write(&path, format!("{}{meta}\n", format!("{line}\n").repeat(before))).unwrap();
                 let (root, place) = (home.path().to_owned(), sources::Place::Default);
                 let path = path.clone();
-                let unit = Unit { path, root, place, size: 1, changed: 0, pack: None, listed: Default::default() };
+                let unit = Unit {
+                    path,
+                    root,
+                    place,
+                    size: 1,
+                    changed: 0,
+                    pack: None,
+                    listed: Default::default(),
+                    ways: vec![],
+                    is_archived: false,
+                    tool: Default::default(),
+                };
                 let ids = ids_inside(codex, &unit, &Ctx::new(env.clone(), None)).unwrap();
                 assert_eq!(ids.len(), count, "{before} times {line}: {ids:?}");
             }

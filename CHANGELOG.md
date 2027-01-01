@@ -11,6 +11,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - An exclusion list finds a word, a title and a folder name also when terminal colours or links are stored inside it. The answer leaves these codes out, so a caller could read the name that the list should hide.
 - An exclusion list takes `ς` and `σ`, `ß` and `ss`, `ı` and `i`, `œ` and `oe`, and `æ` and `ae` for the same letters, so a name in capitals is found too. White letters on black circles or squares and blank letters no longer hide a name from a rule. A pattern ignores marks of the writing direction and other signs without a width.
 - `except_folders` no longer counts for a folder that a link or `..` leads out of the exception.
+- `--no-archive` also leaves out the archived sessions of Codex and Qwen Code when their archive folder, or a file in it, is a link.
+- An exclusion list also finds a word in the folder of a Claude Code session when the transcript is a link, lies in an archive or belongs to another project folder.
+- The names of sessions in the lists of Codex, Continue and Cline also count for a file that was moved to an archive or to another root. Before, such a session was shown although its name was on the list.
 
 ## [0.3.0] - 2026-12-31
 

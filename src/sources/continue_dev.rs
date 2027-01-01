@@ -195,7 +195,7 @@ impl Adapter for Continue {
         }
         // Messages have no time of their own. The best known time is that of
         // the last reasoning before them, or else the start of the session.
-        let listed = in_list(&unit.path, &c.id, ctx);
+        let listed = in_lists(unit, &c.id, ctx);
         let mut when = listed.iter().find_map(|entry| entry.created);
         // The tool writes the list after the session and without a lock, so the list can
         // still have the folder that the session had before. It does not make a folder known.
@@ -223,10 +223,19 @@ impl Adapter for Continue {
     }
 }
 
-/// The entries of all copies of the list. Those of the plain one come first, and in a
+/// The entries of the list beside a session, and then those of the lists at the roots, for a
+/// session that was moved.
+fn in_lists(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<Entry> {
+    let own = unit.path.parent().unwrap_or(Path::new("")).to_owned();
+    let real = |folder: &Path| folder.canonicalize().ok();
+    let others = unit.tool.roots.iter().map(|root| root.join("sessions"));
+    let others: Vec<_> = others.filter(|folder| real(folder) != real(&own)).collect();
+    [own].iter().chain(&others).flat_map(|folder| in_list(folder, id, ctx)).collect()
+}
+
+/// The entries of all copies of the list in a folder. Those of the plain one come first, and in a
 /// list the last one.
-fn in_list(path: &Path, id: &str, ctx: &Ctx) -> Vec<Entry> {
-    let folder = path.parent().unwrap_or(Path::new(""));
+fn in_list(folder: &Path, id: &str, ctx: &Ctx) -> Vec<Entry> {
     let mut found = Vec::new();
     for list in copies(&folder.join("sessions.json")) {
         let known = LISTS.get(ID, &list, ctx, || {

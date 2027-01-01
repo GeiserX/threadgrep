@@ -173,7 +173,8 @@ fn is_own(meta: &Metadata) -> bool {
 }
 
 fn key(source: &str, unit: &Unit) -> Option<String> {
-    Some(format!("{source}:{}", unit.path.to_str()?))
+    let archive = if unit.is_archived { "archive:" } else { "" };
+    Some(format!("{source}:{archive}{}", unit.path.to_str()?))
 }
 
 /// Whether the last change was so long before `now` that the next one gets another time. A

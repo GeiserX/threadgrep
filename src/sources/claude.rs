@@ -318,6 +318,15 @@ impl Adapter for Claude {
         out
     }
 
+    fn session_folders(&self, root: &Path) -> Vec<PathBuf> {
+        // The walk through the root reports a folder that cannot be read.
+        let below = |folder: &Path| {
+            let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+            entries.filter(|e| e.file_type().is_ok_and(|kind| !kind.is_file())).map(|entry| entry.path())
+        };
+        below(&root.join("projects")).flat_map(|project| below(&project)).collect()
+    }
+
     /// `projects/<project>/<session>/...`
     fn owners_in(&self, folder: &str) -> Option<Vec<String>> {
         let mut parts = folder.split('/').skip_while(|part| *part != "projects").skip(2);

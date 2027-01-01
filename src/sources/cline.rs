@@ -475,7 +475,7 @@ fn task(unit: &Unit, ask: &Ask, ctx: &Ctx, is_second: bool) -> Option<Conversati
     }
     let mut c = Conversation::new(ID, id);
     c.gone = is_older;
-    let about = About::join(abouts(folder, id, ctx), folder, &mut c, ctx);
+    let about = About::join(abouts(folder, id, unit, ctx), folder, &mut c, ctx);
     c.subagent = about.parent.is_some();
     c.parent = about.parent.map(|p| format!("{ID}:{p}"));
     if c.subagent && !ask.subagents {
@@ -495,8 +495,9 @@ fn task(unit: &Unit, ask: &Ask, ctx: &Ctx, is_second: bool) -> Option<Conversati
 }
 
 /// What each copy of the task's own file says about it, and then each entry in the tool's
-/// lists. The plain file comes first, and in a list the last entry.
-fn abouts(folder: &Path, id: &str, ctx: &Ctx) -> Vec<About> {
+/// lists, also in those of the other roots, for a task that was moved. The plain file comes
+/// first, and in a list the last entry.
+fn abouts(folder: &Path, id: &str, unit: &Unit, ctx: &Ctx) -> Vec<About> {
     let own: Vec<_> = copies(&folder.join("history_item.json")).into_iter().filter(|p| p.is_file()).collect();
     let read = |own: &PathBuf| {
         let own = own.as_path();
@@ -512,10 +513,14 @@ fn abouts(folder: &Path, id: &str, ctx: &Ctx) -> Vec<About> {
         item.as_ref().map(About::from)
     };
     let mut found: Vec<About> = own.iter().filter_map(read).collect();
-    let Some(list) = folder.ancestors().nth(2).map(|h| h.join("state/taskHistory.json")) else {
-        return found;
-    };
-    for list in copies(&list) {
+    let own = folder.ancestors().nth(2);
+    let real = own.and_then(|own| own.canonicalize().ok());
+    let others = unit.tool.roots.iter().filter(|root| root.canonicalize().ok() != real);
+    for list in own
+        .into_iter()
+        .chain(others.map(PathBuf::as_path))
+        .flat_map(|home| copies(&home.join("state/taskHistory.json")))
+    {
         let known = LISTS.get(ID, &list, ctx, || {
             let mut known = Tasks::new();
             let text = load(ID, &list, ctx);
@@ -637,7 +642,7 @@ fn session(unit: &Unit, stem: &str, ask: &Ask, ctx: &Ctx) -> Option<Conversation
     let task = before(unit, &c.id, ctx).filter(|_| !c.subagent);
     let mut old_title = None;
     if let Some(task) = &task {
-        let about = About::join(abouts(task, &c.id, ctx), task, &mut c, ctx);
+        let about = About::join(abouts(task, &c.id, unit, ctx), task, &mut c, ctx);
         old_title = about.title;
         if let Some(other) = c.parent.take() {
             c.relate(&other);
@@ -1413,6 +1418,9 @@ mod tests {
             changed: 0,
             pack: None,
             listed: Default::default(),
+            ways: vec![],
+            is_archived: false,
+            tool: Default::default(),
         };
         let session = unit("/r/sessions/s/s.messages.json");
         assert!(Cline.may_hold(&session, "s") && !Cline.may_hold(&session, "t") && !Cline.may_hold(&session, "ts"));
