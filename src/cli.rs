@@ -1366,7 +1366,7 @@ fn claude_cleanup_notes(found: &[crate::engine::Inventory]) -> Vec<String> {
             continue;
         }
         let settings_path = std::path::Path::new(root).join("settings.json");
-        let parsed = match crate::lines::small_file(&settings_path) {
+        let parsed = match crate::lines::small_regular_file(&settings_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
             Err(_) => None,
             Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {

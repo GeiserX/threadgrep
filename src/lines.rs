@@ -148,6 +148,14 @@ pub fn open(path: &Path, guard: Guard) -> io::Result<Box<dyn BufRead + Send>> {
     read(file(path)?, guard)
 }
 
+/// Reads a small file that a tool keeps. To open a pipe would wait for a writer.
+pub fn small_regular_file(path: &Path) -> io::Result<String> {
+    if !path.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    small_file(path)
+}
+
 /// Reads a small file of settings. A link to something without an end, such as `/dev/zero`,
 /// would fill the memory. A pipe is allowed, because a shell gives one for `<(command)`.
 pub fn small_file(path: &Path) -> io::Result<String> {

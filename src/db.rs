@@ -224,6 +224,11 @@ fn wait_for_lock(tries: i32) -> bool {
 
 /// The caller sets `WAIT` before.
 pub(crate) fn open(path: &Path, immutable: bool) -> Result<GuardedConn, String> {
+    // SQLite would wait for a writer of a pipe, and no time limit ends that.
+    let is_odd = |end: &&str| side_file(path, end).metadata().is_ok_and(|meta| !meta.is_file());
+    if let Some(end) = ["-wal", "-shm", "-journal"].into_iter().filter(|_| !immutable).find(is_odd) {
+        return Err(format!("cannot be read: the file beside it that ends with {end} is not a regular file"));
+    }
     let uri = uri(path, if immutable { "mode=ro&immutable=1" } else { "mode=ro" });
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let (conn, _counted) = handles::connect(&uri, flags).map_err(explain)?;

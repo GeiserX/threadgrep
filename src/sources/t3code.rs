@@ -389,10 +389,8 @@ impl Adapter for T3Code {
 }
 
 fn environment(unit: &Unit) -> Option<String> {
-    let file = unit.path.parent()?.join("environment-id");
-    // To open a pipe would wait for a writer.
-    let text = file.is_file().then(|| crate::lines::small_file(&file).ok())?;
-    text.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    let text = crate::lines::small_regular_file(&unit.path.parent()?.join("environment-id")).ok()?;
+    Some(text.trim().to_owned()).filter(|text| !text.is_empty())
 }
 
 fn read_ids_in_tx(
