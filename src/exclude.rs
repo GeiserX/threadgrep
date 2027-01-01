@@ -447,6 +447,11 @@ fn is_ambiguous(text: &str) -> bool {
     false
 }
 
+/// The closing brace after at most six hexadecimal digits.
+fn unicode_end(bytes: impl Iterator<Item = u8>) -> Option<usize> {
+    bytes.take(7).position(|b| b == b'}')
+}
+
 /// The text with the escapes that stand for bytes, such as `\303\272` from git, `\xc3\xba` from
 /// Python and `%FA` from an old link, and with `\u{fa}`, `\U000000fa` and `&#154;`. `None`
 /// without one of them. Bytes that are no UTF-8 are Latin-1.
@@ -470,7 +475,7 @@ fn bytes_read(text: &str) -> Option<String> {
     let one = |at: usize| -> Option<(usize, char)> {
         let rest = text.get(at..)?;
         if let Some(rest) = rest.strip_prefix("\\u{") {
-            let end = rest.find('}').filter(|end| *end <= 6)?;
+            let end = unicode_end(rest.bytes())?;
             return Some((end + 4, char::from_u32(hex(&rest[..end])?)?));
         }
         if let Some(rest) = rest.strip_prefix("\\U") {
@@ -2275,6 +2280,19 @@ mod tests {
         ] {
             assert_eq!(left(rules, &talk("/w", &[text])), want, "{text}");
         }
+    }
+
+    #[test]
+    fn an_unfinished_unicode_escape_reads_at_most_seven_bytes() {
+        let text = r"\u{".repeat(100);
+        let mut rest = text[3..].bytes();
+        let before = rest.len();
+        assert_eq!(unicode_end(&mut rest), None);
+        assert!(before - rest.len() <= 7, "read {} bytes", before - rest.len());
+        assert_eq!(bytes_read(&text), None);
+        assert_eq!(bytes_read(r"\u{000041}").as_deref(), Some("A"));
+        assert_eq!(bytes_read(r"\u{0000041}"), None);
+        assert_eq!(bytes_read(r"\u{00000灯}"), None);
     }
 
     #[test]
