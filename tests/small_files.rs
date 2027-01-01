@@ -448,9 +448,11 @@ const VARIABLES: &[(&str, &str, &str)] = &[
     ("claude custom kimi qwen mod", "stem(&unit.path", "the folder beside a transcript, where every file is checked"),
     (
         "mod",
-        "p n &rel &name &entry.path fixed(f",
+        "p n &rel &name &entry.path fixed(f name",
         "from a folder, or from the patterns of an adapter, which are checked",
     ),
+    ("mod", "part &part", "a part of a path, to follow the links in it"),
+    ("mod", "stem(way", "the folder beside a link to a transcript, where every file is checked"),
 ];
 
 /// The file names in the code of an adapter: each text with the ending of a file, and each
