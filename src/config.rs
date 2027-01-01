@@ -1652,7 +1652,7 @@ fn load_inner(
 ) -> Result<Loaded, String> {
     let chosen = path.or_else(|| env.var("THREADGREP_CONFIG").filter(|_| use_env));
     let file = chosen.map_or_else(|| default_path(env), |p| env.expand(p));
-    let text = match std::fs::read_to_string(&file) {
+    let text = match crate::lines::small_file(&file) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && chosen.is_none() => None,
         Err(e) => return Err(format!("{}: {e}", file.display())),

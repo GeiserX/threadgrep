@@ -389,11 +389,10 @@ impl Adapter for T3Code {
 }
 
 fn environment(unit: &Unit) -> Option<String> {
-    unit.path
-        .parent()
-        .and_then(|p| std::fs::read_to_string(p.join("environment-id")).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    let file = unit.path.parent()?.join("environment-id");
+    // To open a pipe would wait for a writer.
+    let text = file.is_file().then(|| crate::lines::small_file(&file).ok())?;
+    text.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 fn read_ids_in_tx(
