@@ -88,3 +88,34 @@ fn a_subagent_belongs_to_the_session_whose_folder_it_is_in() {
         assert!(refs(&answer).is_empty(), "{named}: {answer}");
     }
 }
+
+/// The records of a subagent of Qwen Code and of Gemini CLI can name another one as well.
+#[test]
+fn a_subagent_of_another_tool_belongs_to_the_session_of_its_folder_too() {
+    let (s1, gone, sub) = (format!("{:036}", 1), format!("{:036}", 2), format!("{:036}", 3));
+    for named in [&s1, &gone, &sub] {
+        let home = Home::new();
+        let qwen = |session: &str, said: &str| {
+            let parts = json!({"role": "user", "parts": [{"text": said}]});
+            json!({"uuid": "u", "sessionId": session, "type": "user", "cwd": "/w", "message": parts}).to_string() + "\n"
+        };
+        home.write(&format!(".qwen/projects/p/chats/{s1}.jsonl"), qwen(&s1, "at Juniper Bay"));
+        home.write(&format!(".qwen/projects/p/subagents/{s1}/agent-1.jsonl"), qwen(named, "the lantern"));
+
+        let gemini = |mut head: Value, said: &str| {
+            head["projectHash"] = json!("0");
+            format!("{head}\n{}\n", json!({"id": "u", "type": "user", "content": said}))
+        };
+        home.write(".gemini/tmp/g/.project_root", "/w");
+        let first = gemini(json!({"sessionId": s1}), "at Juniper Bay");
+        home.write(".gemini/tmp/g/chats/session-2030-01-02T10-00-00000000.jsonl", first);
+        let by = json!({"sessionId": sub, "kind": "subagent", "subagentMetadata": {"parentSessionId": named}});
+        home.write(&format!(".gemini/tmp/g/chats/{s1}/{sub}.jsonl"), gemini(by, "the lantern"));
+
+        for (word, is_found) in [("Maple Bay", true), ("Juniper Bay", false)] {
+            let rules = home.write("rules.toml", format!("[[terms]]\nwords = [\"{word}\"]\n")).display().to_string();
+            let (answer, _) = home.serve(&["--exclude-file", &rules], SEARCH);
+            assert_eq!(refs(&answer).len(), if is_found { 2 } else { 0 }, "{word}, {named}: {answer}");
+        }
+    }
+}

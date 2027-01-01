@@ -344,9 +344,9 @@ fn session(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn Fn
     if subagent && !ask.subagents {
         return;
     }
-    let (id, parent) = match (subagent, nested) {
+    let (id, parent) = match (subagent, &nested) {
         (false, _) => (own, None),
-        (true, Some(folder)) => (own, Some(s.parent.unwrap_or(folder))),
+        (true, Some(folder)) => (own, Some(s.parent.unwrap_or_else(|| folder.clone()))),
         (true, None) => (name, Some(s.parent.unwrap_or(own))),
     };
     let mut c = Conversation::new(family.id, id);
@@ -354,6 +354,8 @@ fn session(family: &Family, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn Fn
     c.titles = s.titles;
     c.subagent = subagent;
     c.parent = parent.map(|p| format!("{}:{p}", family.id));
+    // The record can name another subagent, whose file is gone.
+    nested.iter().for_each(|session| c.relate(session));
     let project = project(unit);
     let folders = project.map(|p| folders(family, p, s.hash.as_deref(), ctx)).unwrap_or_default();
     folders.iter().for_each(|f| c.add_folder(f));

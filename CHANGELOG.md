@@ -17,7 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The names of sessions in the lists of Codex, Continue and Cline also count for a file that was moved to an archive or to another root. Before, such a session was shown although its name was on the list.
 - A `roots` rule also counts for a link between two other links on the way to a file.
 - With `--no-subagents`, the title and the folder of a Claude Code session no longer come from a subagent that is stored in the same file.
-- A subagent in the folder of a hidden Claude Code session is hidden too when its records name another session.
+- A subagent in the folder of a hidden session of Claude Code, Qwen Code or Gemini CLI is hidden too when its records name another session.
 - A rule with `hide = "messages"` also hides a message of Gemini CLI, Continue, Cline, Kimi CLI and OpenCode when the word is in a tool result or an attachment in the same record. A title that is the start of a hidden message is no longer shown.
 - An exclusion list also counts for earlier titles and texts in the log of changes of OpenCode, and for the thread of a Goose session with its other sessions.
 - A conversation whose id begins with `-` has no command to continue it. The id could be read as an option of the tool, such as one that skips questions. In a `resume` template of your own, this holds for every word that begins with a placeholder.

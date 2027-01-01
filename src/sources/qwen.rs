@@ -269,8 +269,10 @@ impl Adapter for Qwen {
         );
         if subagent {
             // `subagents/<session>/agent-1.jsonl`
-            let session = folder.and_then(std::path::Path::file_name).unwrap_or_default();
-            let session = format!("{ID}:{}", session.to_string_lossy());
+            let session = folder.and_then(std::path::Path::file_name).unwrap_or_default().to_string_lossy();
+            // Its records can name another one.
+            c.relate(&session);
+            let session = format!("{ID}:{session}");
             if ctx.lost().unit {
                 ctx.lose_family(session.clone());
             }
