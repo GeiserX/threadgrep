@@ -15,6 +15,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - An exclusion list also finds a word in the folder of a Claude Code session when the transcript is a link, lies in an archive or belongs to another project folder.
 - The names of sessions in the lists of Codex, Continue and Cline also count for a file that was moved to an archive or to another root. Before, such a session was shown although its name was on the list.
 - A `roots` rule also counts for a link between two other links on the way to a file.
+- With `--no-subagents`, the title and the folder of a Claude Code session no longer come from a subagent that is stored in the same file.
+- A subagent in the folder of a hidden Claude Code session is hidden too when its records name another session.
 
 ## [0.3.0] - 2026-12-31
 

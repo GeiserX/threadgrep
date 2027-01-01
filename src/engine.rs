@@ -2400,7 +2400,7 @@ impl Engine<'_> {
             hide_not_typed(&mut c, late.links.get(&key));
         }
         c.messages.retain(|m| (hidden || !m.hidden) && !(m.sidechain && self.policy.no_subagents));
-        let mut head = head(i, &all[i], &unit, &c, link, 200, left);
+        let mut head = head(i, &all[i], &unit, &c, link, 200, left, self.policy.no_subagents);
         head.unpack = head.unpack.map(|file| self.policy.unpack(file));
         // Several messages can share one line of a file.
         let first = message.and_then(|key| c.messages.iter().position(|m| m.key == key));
@@ -3048,7 +3048,16 @@ impl Filter<'_> {
 
     fn head(&self, source: usize, unit: &Unit, c: &Conversation, mark: Mark, left: Left) -> Head {
         let link = self.links.get(&c.key());
-        let mut head = head(source, &self.sources[source], unit, c, link, self.request.title_chars, left);
+        let mut head = head(
+            source,
+            &self.sources[source],
+            unit,
+            c,
+            link,
+            self.request.title_chars,
+            left,
+            self.policy.no_subagents,
+        );
         head.unpack = head.unpack.map(|file| self.policy.unpack(file));
         head.mark = mark;
         head.subagent = c.subagent || link.is_some_and(|l| l.subagent);
@@ -3305,6 +3314,7 @@ fn title_of<'a>(c: &'a Conversation, link: Option<&'a Link>, left: Left) -> Opti
     c.title.as_deref().filter(real).or_else(|| link.and_then(|l| l.title.as_deref()).filter(real))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn head(
     index: usize,
     s: &Configured,
@@ -3313,12 +3323,16 @@ fn head(
     link: Option<&Link>,
     title_chars: usize,
     left: Left,
+    no_subagents: bool,
 ) -> Head {
     let may_folder = !matches!(left, Left::Some { folder: false, .. });
     let given = title_of(c, link, left).map(str::to_owned);
     let first = || {
-        let typed = |m: &&Message| !m.hidden && m.role == Role::User;
-        c.messages.iter().find(typed).or_else(|| c.messages.iter().find(|m| !m.hidden)).map(|m| m.text.clone())
+        // What a subagent in the same file was asked comes last.
+        let shown = || c.messages.iter().filter(|m| !m.hidden);
+        let own = || shown().filter(|m| !m.sidechain);
+        let any = || shown().next().filter(|_| !no_subagents);
+        own().find(|m| m.role == Role::User).or_else(|| own().next()).or_else(any).map(|m| m.text.clone())
     };
     let title = given.or_else(first).map_or_else(|| "(no title)".into(), |t| text::shorten(&t, title_chars));
     let own = c.folders.first().filter(|_| !c.no_folder);

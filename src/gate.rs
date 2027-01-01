@@ -699,7 +699,9 @@ impl<'a> Gate<'a> {
         for r in records {
             let name = r.names[0].as_str();
             r.origins.iter().for_each(|o| children.entry(o).or_default().push(name));
-            r.parent.iter().for_each(|p| parents.entry(name).or_default().push(p));
+            // It can be in the folder of one session and name another one.
+            let origins = r.origins.iter().filter(|_| r.is_subagent);
+            r.parent.iter().chain(origins).for_each(|p| parents.entry(name).or_default().push(p));
             for copy in &r.copies {
                 leads.entry(copy).or_default().push(name);
                 leads.entry(name).or_default().push(copy);
