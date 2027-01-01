@@ -19,7 +19,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Raise it when the meaning of anything in the file changes.
 const FORMAT: u32 = 5;
@@ -167,6 +167,23 @@ pub struct Facts {
     new: Mutex<HashMap<String, Entry>>,
 }
 
+/// The name of a file that is not written to its end, before the number of the process.
+const PART: &str = "facts.json.part-";
+
+/// Removes what requests left which were stopped while they wrote.
+fn remove_parts(folder: &Path) {
+    const STALE: Duration = Duration::from_secs(60 * 60);
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let number = name.to_str().and_then(|name| name.strip_prefix(PART));
+        let is_part = number.is_some_and(|n| n.parse::<u32>().is_ok());
+        let is_stale = |m: &Metadata| m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|age| age > STALE));
+        if is_part && entry.metadata().is_ok_and(|m| m.is_file() && is_own(&m) && is_stale(&m)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Only this account may have written it, and may read it.
 fn is_own(meta: &Metadata) -> bool {
     meta.uid() == nix::unistd::getuid().as_raw() && meta.mode() & 0o077 == 0
@@ -207,6 +224,7 @@ impl Facts {
         if !folder.metadata().is_ok_and(|m| m.is_dir() && is_own(&m)) {
             return None;
         }
+        remove_parts(&folder);
         // Another program, also one with the same version, can read a transcript
         // in another way, and another limit can leave something out.
         let program = std::env::current_exe().and_then(std::fs::metadata).ok()?;
@@ -272,10 +290,11 @@ impl Facts {
         let files = files.into_iter().filter_map(seal).map(|(e, k)| (k, e)).collect();
         let Ok(bytes) = serde_json::to_vec(&Stored { head: self.head, files }) else { return };
         // Another request can write at the same time. A reader never sees half a file.
-        let part = self.file.with_file_name(format!("facts.{}", std::process::id()));
-        let _ = std::fs::remove_file(&part);
+        let part = self.file.with_file_name(format!("{PART}{}", std::process::id()));
         let made = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part);
-        let done = made.and_then(|mut f| f.write_all(&bytes)).and_then(|()| std::fs::rename(&part, &self.file));
+        // A part that is there already belongs to somebody else, or is from a request that was stopped.
+        let Ok(mut made) = made else { return };
+        let done = made.write_all(&bytes).and_then(|()| std::fs::rename(&part, &self.file));
         if done.is_err() {
             let _ = std::fs::remove_file(&part);
         }
@@ -322,6 +341,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn what_a_stopped_request_left_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("cache");
+        let ctx = Ctx::new(Env { home: dir.path().to_owned(), ..Env::default() }, None);
+        let open = || Facts::open(folder.to_str().unwrap(), &ctx).unwrap();
+        open();
+        let put = |name: &str, age: u64| {
+            let mut made = std::fs::OpenOptions::new();
+            let file = made.write(true).create_new(true).mode(0o600).open(folder.join(name)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+        };
+        put(&format!("{PART}1"), 2 * 60 * 60);
+        put(&format!("{PART}2"), 60);
+        put(&format!("{PART}a"), 2 * 60 * 60);
+        put("facts.1", 2 * 60 * 60);
+        open();
+        let mut left: Vec<String> =
+            std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["facts.1", &format!("{PART}2"), &format!("{PART}a")]);
     }
 
     /// Format 4 could hold what another file said.

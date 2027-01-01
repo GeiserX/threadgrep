@@ -394,7 +394,9 @@ To turn the cache off in 0.2.0, remove `cache` from `[serve]`, also in a file th
 - For each transcript, the file holds its path, the id, the folders, the logins and the ids of the conversations that it belongs to. It holds no title, no message, no rule and no decision about what may be shown.
 - An entry counts only while the file is the same: its device, inode, size, and the times of its last change, to the nanosecond. A transcript that changed in the last two seconds is not remembered. Another version of threadgrep starts again.
 - The rules are applied anew for each request. Before a conversation is returned, everything that belongs to it is read from the real files.
-- `serve` makes the folder and the file so that only your account can open them. If another account owns them or can read them, or if the file is damaged, the cache is not used. For a folder that you make yourself, run `chmod 700` on it.
+- `serve` makes the folder and the file so that only your account can open them. If another account owns them or can read them, or if the file is damaged, the cache is not used. For a folder that you make yourself, run `chmod 700` on it, and keep nothing else there: a `facts.json` in it is replaced.
+- On macOS, threadgrep does not look at access lists. Do not put the folder below one that gives its access on to new files. `ls -le` shows such an entry as `file_inherit`.
+- A request that is stopped while it writes can leave a file `facts.json.part-` with a number. A later request removes it after an hour.
 - The cache is not used with `totals = true`, because the totals need every message.
 
 Rules cost time. They are checked on every copy of a conversation, and once more just before the answer. In tests with invented data, a search in version 0.3.0 did about a fifth to a half more work with an exclusion list than in 0.2.0. With `--only-under` or `--no-subagents`, it took up to about twice the time. Without rules, the time is about the same.
