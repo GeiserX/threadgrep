@@ -130,7 +130,7 @@ exclude_folders = ["scratch"]
 exclude_conversations = ["claude:s1"]
 ```
 
-Copy `source:id` from a result. When two conversations share an id, keep the `~` and eight characters to omit just one. A subagent that names only the shared id stays out either way.
+Copy `source:id` from a result. When two conversations share an id, keep the `~` and eight characters to omit just one. A subagent that names only the shared id stays out either way. When a search leaves out a parent and its subagent, it can also hide an unrelated conversation with the same tool and id as the subagent.
 
 Omit the `@message` part. This setting rejects an id that ends in `@` and a number, even if they belong to the id itself. To omit the entire folder, use `exclude_folders`.
 
