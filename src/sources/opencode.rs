@@ -546,7 +546,11 @@ impl Run<'_> {
     /// False when the caller wants only newer messages than this session has.
     fn wanted(&self, table: &str, id: &str) -> rusqlite::Result<bool> {
         let Some(since) = self.ask.since else { return Ok(!self.ctx.expired()) };
-        let query = format!("select exists(select 1 from {table} where session_id = ?1 and time_created >= ?2)");
+        let query = format!(
+            "select exists(select 1 from {table} where session_id = ?1 and \
+             (typeof(time_created) not in ('integer', 'real') or time_created >= ?2 \
+              or (time_created > 0 and time_created < 100000000000 and time_created * 1000 >= ?2)))"
+        );
         Ok(!self.ctx.expired()
             && self.db.prepare_cached(&query)?.query_row(rusqlite::params![id, since], |r| r.get(0))?)
     }
@@ -1451,5 +1455,32 @@ mod tests {
         let (heard, lost) = listen_to(&OpenCode, dir.path());
         assert_eq!(heard, ["a", "b"]);
         assert!(!lost.unit && lost.names.iter().eq(["opencode:c"]), "{lost:?}");
+    }
+
+    #[test]
+    fn since_keeps_sessions_with_seconds_or_null_time_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = make(&dir.path().join("opencode.db"), &[
+            "CREATE TABLE session (id text PRIMARY KEY, project_id text, parent_id text, slug text, directory text, title text, version text, share_url text, time_created integer, time_updated integer, time_archived integer);
+             CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL, time_created integer, time_updated integer, data text NOT NULL);
+             CREATE TABLE part (id text PRIMARY KEY, message_id text NOT NULL, session_id text NOT NULL, time_created integer, time_updated integer, data text NOT NULL);",
+        ]);
+        let sec = T / 1000;
+        db.execute("INSERT INTO session VALUES ('s_sec','p',NULL,'s','/w','Sec','1',NULL,?1,?1,NULL)", [sec]).unwrap();
+        db.execute("INSERT INTO message VALUES ('m_sec','s_sec',?1,?1,'{\"role\":\"user\"}')", [sec]).unwrap();
+        db.execute(
+            "INSERT INTO part VALUES ('p_sec','m_sec','s_sec',?1,?1,'{\"type\":\"text\",\"text\":\"sec msg\"}')",
+            [sec],
+        )
+        .unwrap();
+        db.execute("INSERT INTO session VALUES ('s_null','p',NULL,'s','/w','Null','1',NULL,?1,?1,NULL)", [T]).unwrap();
+        let data = format!(r#"{{"role":"user","time":{{"created":{T}}}}}"#);
+        db.execute("INSERT INTO message VALUES ('m_null','s_null',NULL,NULL,?1)", [&data]).unwrap();
+        db.execute("INSERT INTO part VALUES ('p_null','m_null','s_null',NULL,NULL,'{\"type\":\"text\",\"text\":\"null msg\"}')", []).unwrap();
+        let ask = Ask { since: Some(T - 1000), ..Ask::default() };
+        let (all, warnings) = read_root(&OpenCode, dir.path(), &ask);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let got: Vec<_> = all.iter().filter(|c| !c.messages.is_empty()).map(|c| c.id.as_str()).collect();
+        assert_eq!(got, ["s_null", "s_sec"]);
     }
 }
