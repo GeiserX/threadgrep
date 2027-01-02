@@ -753,6 +753,13 @@ impl Ctx {
         }
     }
 
+    /// Adds already-heard exclusion state for one conversation id.
+    pub fn add_heard(&self, id: &str, heard: Heard) {
+        if !heard.is_empty() {
+            self.notes().heard_by_id.entry(id.to_owned()).or_default().add(heard);
+        }
+    }
+
     /// Cancels the current family check if `id` is already unconditionally hidden.
     pub fn cancel_if_hidden(&self, id: &str) {
         let (Some(list), Some(cancel)) = (&self.list, &self.cancel) else { return };
