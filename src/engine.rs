@@ -1920,6 +1920,10 @@ impl Engine<'_> {
             let exclude = second.exclude.clone();
             let fresh_filter =
                 self.filter_without(exclude, request, &fresh_links, second.sources, false, Extra::default());
+            {
+                let prior = second.left_out.lock().unwrap_or_else(|e| e.into_inner());
+                fresh_filter.left_out.lock().unwrap_or_else(|e| e.into_inner()).extend(&prior);
+            }
             let mut parts = Both::new(matchers).parts;
             for ((source, unit), mut c, left) in convs {
                 let mark = mark_of(&c, self.policy);
@@ -1927,7 +1931,15 @@ impl Engine<'_> {
                     fresh_filter.take(source, &unit, &mut c, mark, left, matcher, part);
                 }
             }
-            Some(parts.into_iter().map(|part| part.talks).collect())
+            Some(
+                parts
+                    .into_iter()
+                    .map(|mut part| {
+                        fresh_filter.drop_left_out(&mut part.talks);
+                        part.talks
+                    })
+                    .collect(),
+            )
         };
         let mut fresh: HashMap<usize, Option<Vec<Vec<Talk>>>> = HashMap::new();
         // The normal results come last, so that a long weak one does not make them older.
@@ -2871,6 +2883,12 @@ impl LeftOut {
         names.into_iter().any(|name| self.names.contains(name)) || parent.is_some_and(|p| self.has_parent(p))
     }
 
+    fn extend(&mut self, other: &Self) {
+        self.names.extend(other.names.iter().cloned());
+        self.parents.extend(other.parents.iter().cloned());
+        self.started.extend(other.started.iter().cloned());
+    }
+
     /// Adds what the subagents of something that is left out started, after everything was read.
     fn settle(&mut self) {
         let mut before = usize::MAX;
@@ -2996,7 +3014,9 @@ impl Filter<'_> {
                 self.take(source, &unit, &mut c, mark, left, matcher, &mut both.parts[at]);
             }
         }
-        both.parts.get_mut(at).map(|part| &mut part.talks)
+        let talks = &mut both.parts.get_mut(at)?.talks;
+        self.drop_left_out(talks);
+        Some(talks)
     }
 
     /// Checks one conversation, then counts and matches its messages. What the
@@ -3035,11 +3055,12 @@ impl Filter<'_> {
     /// Whether the policy and the request let this conversation through. `mark` is the one it
     /// had before anything in it was hidden here.
     fn admits(&self, source: usize, unit: &Unit, c: &mut Conversation, mark: Mark, part: &mut Part) -> bool {
-        if !self.wants(source) {
-            return false;
-        }
         // Half a conversation does not name all of its folders.
         if self.policy.is_restricted() && self.ctx.expired() {
+            return false;
+        }
+        if !self.wants(source) {
+            self.leaves_out(c, mark);
             return false;
         }
         let link = self.links.get(&c.key());
@@ -8955,6 +8976,61 @@ mod tests {
             let answer = Engine { settings: &settings, policy: &policy, ctx: &ctx }.search(&request).unwrap();
             assert_eq!((answer.conversations.len(), answer.searched.incomplete), (1, is_late));
             assert_eq!(answer.searched.hints.len(), usize::from(!is_late), "{:?}", answer.searched);
+        }
+    }
+
+    #[test]
+    fn a_parent_moving_into_an_excluded_folder_drops_its_subagent_in_guarded_search() {
+        let line = |folder: &str, text: &str| {
+            json!({"type": "user", "cwd": folder, "timestamp": "2030-01-02T10:00:00Z",
+                "message": {"role": "user", "content": text}})
+            .to_string()
+                + "\n"
+        };
+        for parent in [SESSION, "ses_parent"] {
+            for moment in [LAST_CHECK, FIRST_CHECK] {
+                let home = tempfile::tempdir().unwrap();
+                let dir = home.path().join(".claude/projects/p");
+                let sub = dir.join(parent).join("subagents");
+                std::fs::create_dir_all(&sub).unwrap();
+                let parent_path = dir.join(format!("{parent}.jsonl"));
+                std::fs::write(&parent_path, line("/w/garden", "parent")).unwrap();
+                // Larger than the parent so family_work reads the child first.
+                std::fs::write(sub.join("agent-one.jsonl"), line("/w/garden", &format!("lantern {}", "x".repeat(500))))
+                    .unwrap();
+                let backup = "0190a000-0000-7000-8000-000000000099";
+                std::fs::write(
+                    dir.join(format!("{backup}.jsonl")),
+                    line("/w/garden", &format!("lantern {}", "word ".repeat(300))),
+                )
+                .unwrap();
+                let ask = json!({
+                    "search": {
+                        "queries": ["lantern"],
+                        "subagents": true,
+                        "exclude_folders": ["/w/shop"],
+                        "limit": 1,
+                    }
+                });
+                // Control: parent stays in /w/garden, so the higher-scoring child wins.
+                let control = ask_with_list(home.path(), &ask);
+                let control_refs = found_and_told(&control).0;
+                assert_eq!(control_refs, ["claude:agent-one"], "control {parent} {moment}");
+
+                // Move parent into /w/shop right before FIRST_CHECK or LAST_CHECK.
+                let moved = parent_path.clone();
+                let moved_text = line("/w/shop", "parent");
+                WRITE.set(Some((moment, Box::new(move || std::fs::write(&moved, &moved_text).unwrap()))));
+                let answer = ask_with_list(home.path(), &ask);
+                assert!(WRITE.take().is_none(), "moment {moment} did not fire for {parent}");
+                let search = answer.search.as_ref().unwrap_or_else(|| panic!("{answer:?}"));
+                let all_refs: Vec<&str> =
+                    search.conversations.iter().chain(&search.weak).map(|c| c.reference.as_str()).collect();
+                assert!(!all_refs.contains(&"claude:agent-one"), "{parent} at {moment}: {all_refs:?}");
+                if moment == FIRST_CHECK {
+                    assert_eq!(all_refs, [format!("claude:{backup}")], "sibling slot {parent}");
+                }
+            }
         }
     }
 }
