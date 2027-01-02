@@ -460,7 +460,8 @@ impl<'a> Gate<'a> {
                     learned.push((c.clone(), earliest, latest));
                     c.messages = messages;
                 }
-                let is_wanted = self.policy.totals || c.gone || wanted(number, &c, earliest, latest);
+                let want = wanted(number, &c, earliest, latest);
+                let is_wanted = self.policy.totals || c.gone || want;
                 let record = self.record(number, None, &mut c, &files, is_wanted);
                 let shown = is_wanted && record.left != Left::Nothing && !record.gone && !record.refused;
                 let left = record.left;

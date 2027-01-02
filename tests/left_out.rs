@@ -214,3 +214,59 @@ fn an_excluded_parent_removes_its_child_from_the_counts_in_either_order() {
         }
     }
 }
+
+#[test]
+fn a_folder_excluded_non_uuid_parent_omits_its_subagent_in_another_folder() {
+    let home = Home::new();
+    let parent = "ses_parent";
+    home.claude(parent, "/w/shop", &["plan the trip"]);
+    let child = format!(".claude/projects/p/{parent}/subagents/agent-one.jsonl");
+    home.write(&child, claude("/w/garden", &["find the lantern", &"x".repeat(500)]));
+    assert!(!found(&home, NOTHING, "lantern").is_empty(), "the control");
+    assert_eq!(found(&home, "search.exclude_folders=[\"shop\"]", "lantern"), [""; 0]);
+    // An unrelated conversation with the same non-UUID id in another folder stays visible.
+    home.write(&format!(".claude/projects/other/{parent}.jsonl"), claude("/w/garden", &["bench in the garden"]));
+    let kept = home.json(&["--set", "search.exclude_folders=[\"shop\"]", "--subagents", "bench"]);
+    assert_eq!(refs(&kept).len(), 1, "{kept:#}");
+    let hidden = home.json(&["--set", "search.exclude_folders=[\"shop\"]", "--subagents", "lantern"]);
+    assert!(refs(&hidden).is_empty(), "{hidden:#}");
+}
+
+#[test]
+fn a_folder_excluded_t3_parent_omits_its_subagent_session_in_another_folder() {
+    let home = Home::new();
+    let db = whole_t3(&home, "human");
+    db.execute_batch(
+        r#"insert into projection_projects values('p2','/work/garden');
+        insert into orchestration_v2_projection_threads values('t3','p2','Sub',null,null,
+            '{"lineage":{"relationshipToParent":"subagent","parentThreadId":"t1"}}');
+        insert into orchestration_v2_projection_provider_threads values('y','t3','claudeAgent',
+            '{"nativeThreadRef":{"nativeId":"s2"}}');"#,
+    )
+    .unwrap();
+    home.claude("s2", "/work/garden", &["find the lantern", &"x".repeat(500)]);
+    assert!(!found(&home, NOTHING, "lantern").is_empty(), "the control");
+    assert_eq!(found(&home, "search.exclude_folders=[\"shop\"]", "lantern"), [""; 0]);
+}
+
+#[test]
+fn another_record_excluded_by_folder_is_removed_from_counts_in_either_order() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.path("attic")).unwrap();
+    home.config(
+        "[search]\nthreads = 1\nexclude_folders = ['/w/secret']\n[loose]\nbelow = 0\n\
+         [[archives]]\npath = '~/attic'\nsource = 'claude'\n",
+    );
+    home.claude("a", "/w/garden", &["lantern in the garden"]);
+    home.claude("b", "/w/garden", &["bench in the garden"]);
+    let search = || home.json(&["lantern bench"]);
+    let control = search();
+    assert_eq!(control["hosts"][0]["coverage"]["messages"], 2);
+    home.write(&format!("attic/{A}.jsonl"), claude("/w/shop", &["lantern", &"x".repeat(500)]));
+    for size in [1000, 1] {
+        home.write(&format!(".claude/projects/p/{A}.jsonl"), claude("/w/secret", &[&"p".repeat(size)]));
+        let answer = search();
+        assert_eq!(answer["hosts"], control["hosts"], "live size {size}");
+        assert_eq!(answer["conversations"], control["conversations"], "live size {size}");
+    }
+}

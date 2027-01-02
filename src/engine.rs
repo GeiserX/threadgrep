@@ -412,8 +412,8 @@ struct Part {
     marks: Marks,
     /// What waits until every copy of a conversation is known, by its name.
     apart: Vec<(String, Part)>,
-    /// Counts and matches that wait for the parent, even when there was no hit.
-    children: Vec<(String, Part)>,
+    /// Counts and matches that wait until every excluded conversation is known.
+    deferred: Vec<(Vec<String>, Option<String>, Part)>,
 }
 
 /// The marks of all conversations whose id is not unique by itself. With each one, a bit for
@@ -463,13 +463,13 @@ impl Part {
         self.undated += part.undated;
         self.marks.extend(part.marks);
         self.apart.extend(part.apart);
-        self.children.extend(part.children);
+        self.deferred.extend(part.deferred);
     }
 
     fn discard_texts(&self) {
         let texts = self.talks.iter().flat_map(|t| t.matches.iter()).flat_map(|m| &m.snippets);
         self.kept.fetch_sub(texts.map(|s| s.1.len()).sum(), Ordering::Relaxed);
-        self.children.iter().for_each(|(_, child)| child.discard_texts());
+        self.deferred.iter().for_each(|(_, _, part)| part.discard_texts());
     }
 
     /// Adds what waited, without the conversations that a copy hides. Nothing about them
@@ -1225,14 +1225,14 @@ impl Engine<'_> {
             all.extend(barred);
             whole.settle(&all, self.policy.totals);
         }
-        if !whole.children.is_empty() {
+        if !whole.deferred.is_empty() {
             let mut left_out = filter.left_out.lock().unwrap_or_else(|e| e.into_inner());
             left_out.settle();
-            for (parent, child) in std::mem::take(&mut whole.children) {
-                if left_out.has_parent(&parent) {
-                    child.discard_texts();
+            for (names, parent, own) in std::mem::take(&mut whole.deferred) {
+                if left_out.has(&names, parent.as_ref()) {
+                    own.discard_texts();
                 } else {
-                    whole.add(child);
+                    whole.add(own);
                 }
             }
         }
@@ -1473,6 +1473,18 @@ impl Engine<'_> {
             }
             skip.extend(more);
         }
+        let really_excluded = self.really_excluded();
+        let mut left_out = LeftOut::default();
+        if !exclude.is_empty() {
+            for l in links.values().filter(|l| !l.outer.is_empty()) {
+                if let Some(folder) = &l.folder
+                    && (exclude.iter().any(|f| is_under(&self.ctx.env, folder, f))
+                        || is_really_under(folder, &really_excluded))
+                {
+                    left_out.parents.insert(l.outer.clone());
+                }
+            }
+        }
         Filter {
             request,
             policy: self.policy,
@@ -1482,10 +1494,10 @@ impl Engine<'_> {
             lost: None,
             sources,
             exclude,
-            really_excluded: self.really_excluded(),
+            really_excluded,
             really_out: Mutex::default(),
             skip,
-            left_out: Mutex::default(),
+            left_out: left_out.into(),
             is_first,
             extra,
             ctx: self.ctx,
@@ -3005,13 +3017,16 @@ impl Filter<'_> {
             return;
         }
         // The guarded search already knows the families before it scores anything.
-        if let Some(parent) = &c.parent
-            && !self.policy.is_guarded()
-            && !(self.skip.is_empty() && self.exclude.is_empty())
-        {
-            let mut child = Part::new(matcher, part.kept.clone());
-            self.look(source, unit, c, mark, left, matcher, &mut child);
-            part.children.push((parent.clone(), child));
+        if !self.policy.is_guarded() && !(self.skip.is_empty() && self.exclude.is_empty()) {
+            let key = c.key();
+            let link = self.link_of(&key);
+            let parent = self.parent_of(&key, c.parent.as_ref()).cloned();
+            let mut names = vec![key];
+            names.extend(c.aliases.iter().cloned());
+            names.extend(link.map(|l| l.outer.clone()));
+            let mut own = Part::new(matcher, part.kept.clone());
+            self.look(source, unit, c, mark, left, matcher, &mut own);
+            part.deferred.push((names, parent, own));
         } else {
             self.look(source, unit, c, mark, left, matcher, part);
         }
@@ -3069,30 +3084,49 @@ impl Filter<'_> {
         !is_out
     }
 
+    /// The allowed link of a conversation, when another tool drives it.
+    fn link_of(&self, key: &str) -> Option<&Link> {
+        self.links.get(key).filter(|l| !l.outer.is_empty())
+    }
+
+    /// Who started this conversation, from its own record or from the tool that drives it.
+    fn parent_of<'a>(&'a self, key: &str, own: Option<&'a String>) -> Option<&'a String> {
+        own.or_else(|| self.link_of(key).map(|l| &l.parent).filter(|p| !p.is_empty()))
+    }
+
     /// Whether the request leaves it out by name or by folder. Its names are remembered then.
     fn leaves_out(&self, c: &Conversation, mark: Mark) -> bool {
         if self.skip.is_empty() && self.exclude.is_empty() {
             return false;
         }
-        let outer = self.links.get(&c.key()).map(|l| &l.outer).filter(|o| !o.is_empty());
+        let key = c.key();
+        let link = self.link_of(&key);
+        let outer = link.map(|l| &l.outer);
+        let parent = self.parent_of(&key, c.parent.as_ref());
         let skipped = |name: &str| self.skip.contains(name);
         let mut left_out = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
-        let is_skipped = skipped(&c.key())
+        let is_skipped = skipped(&key)
             || skipped(&c.id)
-            || c.aliases.iter().chain(&c.parent).chain(outer).any(|name| skipped(name))
-            || left_out.has(c.aliases.iter().chain(outer).chain([&c.key()]), c.parent.as_ref());
-        let by_mark = !is_skipped && mark.all().any(|mark| skipped(&marked(&c.key(), mark)));
-        let is_out = is_skipped || by_mark || self.exclude.iter().any(|f| self.ran_in(c, f)) || self.really_ran_out(c);
+            || c.aliases.iter().chain(parent).chain(outer).any(|name| skipped(name))
+            || left_out.has(c.aliases.iter().chain(outer).chain([&key]), parent);
+        let by_mark = !is_skipped && mark.all().any(|mark| skipped(&marked(&key, mark)));
+        let link_folder = link.and_then(|l| l.folder.as_ref());
+        let is_out = is_skipped
+            || by_mark
+            || c.folders
+                .iter()
+                .chain(link_folder)
+                .any(|f| self.exclude.iter().any(|w| is_under(&self.ctx.env, f, w)) || self.is_really_out(f));
         let mut names: Vec<String> = c.aliases.iter().chain(outer).cloned().collect();
         // Two conversations can have one name when it is not unique.
-        if is_unique(&c.key()) || !c.id.starts_with("agent-") && (is_skipped || !is_out) {
-            names.push(c.key());
-        } else if by_mark && !c.id.starts_with("agent-") {
-            left_out.parents.insert(c.key());
+        if is_unique(&key) || !c.id.starts_with("agent-") && (is_skipped || !is_out) {
+            names.push(key);
+        } else if is_out && !c.id.starts_with("agent-") {
+            left_out.parents.insert(key);
         }
         if is_out {
             left_out.names.extend(names);
-        } else if let Some(parent) = &c.parent {
+        } else if let Some(parent) = parent {
             left_out.started.push((names, parent.clone()));
         }
         is_out
@@ -3320,17 +3354,16 @@ impl Filter<'_> {
         c.folders.iter().any(|f| is_under(&self.ctx.env, f, wanted))
     }
 
-    /// Whether it ran in an excluded folder that is written in another way, as through a link.
-    fn really_ran_out(&self, c: &Conversation) -> bool {
+    /// Whether a recorded folder is in an excluded folder written in another way, as through a link.
+    fn is_really_out(&self, folder: &str) -> bool {
         if self.really_excluded.is_empty() {
             return false;
         }
         let mut known = self.really_out.lock().unwrap_or_else(|e| e.into_inner());
-        let mut is_out = |f: &String| match known.get(f) {
+        match known.get(folder) {
             Some(is_out) => *is_out,
-            None => *known.entry(f.clone()).or_insert(is_really_under(f, &self.really_excluded)),
-        };
-        c.folders.iter().any(&mut is_out)
+            None => *known.entry(folder.to_owned()).or_insert(is_really_under(folder, &self.really_excluded)),
+        }
     }
 
     /// Removes what belongs to something that the request leaves out: another record of it, and
@@ -3338,7 +3371,7 @@ impl Filter<'_> {
     fn drop_left_out(&self, talks: &mut Vec<Talk>) {
         let mut left_out = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
         left_out.settle();
-        talks.retain(|t| !left_out.has(&t.head.keys, t.head.parent.as_ref()));
+        talks.retain(|t| !left_out.has(&t.head.keys, self.parent_of(&t.head.keys[0], t.head.parent.as_ref())));
     }
 }
 
