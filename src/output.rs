@@ -224,44 +224,54 @@ fn title(title: &str, link: Option<&str>, paint: &Paint) -> String {
 }
 
 /// How to continue a conversation on `host`. A tool does not find a compressed file.
-fn continued(resume: &Resume, unpack: Option<&str>, on: &str) -> String {
-    let Some(file) = unpack else { return format!("continue{on}: {}", command(resume)) };
+fn continued(resume: &Resume, unpack: Option<&str>, on: &str) -> Option<String> {
+    let cmd = command(resume)?;
+    let Some(file) = unpack else { return Some(format!("continue{on}: {cmd}")) };
     if matches!(file, ".gz" | ".zst") {
-        return format!("continue{on}, unpack its {file} file first: {}", command(resume));
+        return Some(format!("continue{on}, unpack its {file} file first: {cmd}"));
     }
     let tool = if file.ends_with(".gz") { "gzip -dk --" } else { "zstd -d --long=27 --" };
-    format!("continue{on}, unpack it first: {tool} {} && {}", argument(file), command(resume))
+    Some(format!("continue{on}, unpack it first: {tool} {} && {cmd}", argument(file)?))
 }
 
-/// One word of a command. What it cannot show leaves a sign, as in [`reference`].
-fn argument(word: &str) -> String {
-    shell_quote(&reference(word))
+fn can_print(c: char) -> bool {
+    !matches!(c, '\n' | '\t') && !clean(c.encode_utf8(&mut [0; 4])).is_empty()
+}
+
+/// True when every character can be printed in one line without replacement.
+pub fn is_printable(text: &str) -> bool {
+    text.chars().all(can_print)
+}
+
+/// One word of a command. `None` when a character cannot be shown without changing the word.
+fn argument(word: &str) -> Option<String> {
+    is_printable(word).then(|| shell_quote(word))
 }
 
 /// The name of a conversation, to copy into `show`. Its spaces stay. A character that cannot be
 /// printed or that ends the line becomes one that says so, because without it the name could be
 /// that of another conversation.
 pub fn reference(name: &str) -> String {
-    let can_print = |c: char| !matches!(c, '\n' | '\t') && !clean(c.encode_utf8(&mut [0; 4])).is_empty();
     name.chars().map(|c| if can_print(c) { c } else { char::REPLACEMENT_CHARACTER }).collect()
 }
 
-/// The command as one line for a POSIX shell.
-pub fn command(resume: &Resume) -> String {
+/// The command as one line for a POSIX shell. `None` when a word would need replacement.
+pub fn command(resume: &Resume) -> Option<String> {
     let mut out = String::new();
     if let Some(folder) = &resume.folder {
         // `cd -` is the folder before, also after `--`. In zsh, `cd +1` is an older one.
         let here = if folder.starts_with(['-', '+']) { "./" } else { "" };
-        let _ = write!(out, "cd {} && ", argument(&format!("{here}{folder}")));
+        let _ = write!(out, "cd {} && ", argument(&format!("{here}{folder}"))?);
     }
     for (name, value) in &resume.env {
         // A name from another computer is not trusted to be only a name.
         let may_start = |c: char| c.is_ascii_alphabetic() || c == '_';
         if name.starts_with(may_start) && name.chars().all(|c| may_start(c) || c.is_ascii_digit()) {
-            let _ = write!(out, "{name}={} ", argument(value));
+            let _ = write!(out, "{name}={} ", argument(value)?);
         }
     }
-    out + &resume.argv.iter().map(|a| argument(a)).collect::<Vec<_>>().join(" ")
+    let argv: Vec<String> = resume.argv.iter().map(|a| argument(a)).collect::<Option<_>>()?;
+    Some(out + &argv.join(" "))
 }
 
 fn group_key(p: &Placed, group: Group) -> String {
@@ -301,7 +311,7 @@ fn render_template(template: &str, p: &Placed, sort: crate::config::Sort) -> Str
     let first_hit = f.hits.first();
     let date = crate::engine::hit_date(f, sort).map_or_else(|| "no date".into(), |t| when(Some(t)));
     let snippet = first_hit.map(|h| clean_line(&h.text)).unwrap_or_default();
-    let resume = f.resume.as_ref().map(command).unwrap_or_default();
+    let resume = f.resume.as_ref().and_then(command).unwrap_or_default();
     let mut out = String::new();
     let mut rest = template;
     while let Some(open) = rest.find('{') {
@@ -440,7 +450,7 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
     // Consecutive spaces can be part of a file name or reference.
     let mut read = String::from("read: threadgrep show");
     if let Some(path) = config {
-        let _ = write!(read, " --config {}", argument(path));
+        let _ = write!(read, " --config {}", shell_quote(&reference(path)));
     }
     if settings.search.hidden {
         read.push_str(" --include-hidden");
@@ -533,7 +543,9 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
                 && let Some(resume) = &found.resume
             {
                 let on = if *remote { format!(" on {host}") } else { String::new() };
-                let _ = writeln!(out, "      {}", paint.dim(&continued(resume, found.unpack.as_deref(), &on)));
+                if let Some(line) = continued(resume, found.unpack.as_deref(), &on) {
+                    let _ = writeln!(out, "      {}", paint.dim(&line));
+                }
             }
             if show("read")
                 && let Some(h) = found.hits.first()
@@ -681,7 +693,9 @@ pub fn shown(host: &str, remote: bool, s: &ShowAnswer, settings: &Settings) -> S
     let _ = writeln!(out, "{}", paint.dim(&format!("{}{folder}", reference(&s.reference))));
     if let Some(resume) = &s.resume {
         let on = if remote { format!(" on {host}") } else { String::new() };
-        let _ = writeln!(out, "{}", paint.dim(&continued(resume, s.unpack.as_deref(), &on)));
+        if let Some(line) = continued(resume, s.unpack.as_deref(), &on) {
+            let _ = writeln!(out, "{}", paint.dim(&line));
+        }
     }
     if s.earlier > 0 {
         let _ = writeln!(out, "\n… {} earlier messages", s.earlier);
@@ -780,7 +794,7 @@ mod tests {
     #[test]
     fn a_command_from_elsewhere_stays_one_command() {
         let resume = Resume {
-            folder: Some("/w/$(touch x)\n; reboot".into()),
+            folder: Some("/w/$(touch x); reboot".into()),
             env: [
                 ("A".into(), "b c".into()),
                 ("X;reboot;".into(), "1".into()),
@@ -788,15 +802,25 @@ mod tests {
                 ("1BAD".into(), "3".into()),
             ]
             .into(),
-            argv: vec!["claude".into(), "--resume".into(), "`x`\u{1b}[2J".into()],
+            argv: vec!["claude".into(), "--resume".into(), "`x`".into()],
         };
-        assert_eq!(command(&resume), "cd '/w/$(touch x)\u{fffd}; reboot' && A='b c' claude --resume '`x`\u{fffd}[2J'");
+        assert_eq!(command(&resume).as_deref(), Some("cd '/w/$(touch x); reboot' && A='b c' claude --resume '`x`'"));
+        // Unprintable characters in any word omit the command instead of substituting U+FFFD.
+        let unprintable_folder = Resume { folder: Some("/w/sh\u{7f}ip".into()), ..resume.clone() };
+        assert_eq!(command(&unprintable_folder), None);
+        let unprintable_arg = Resume { argv: vec!["claude".into(), "`x`\u{1b}[2J".into()], ..resume.clone() };
+        assert_eq!(command(&unprintable_arg), None);
+        let unprintable_env = Resume { env: [("A".into(), "x\ny".into())].into(), ..resume };
+        assert_eq!(command(&unprintable_env), None);
+        // A literal U+FFFD folder needs no replacement and stays printable.
+        let literal = Resume { folder: Some("/w/sh\u{fffd}ip".into()), argv: vec!["x".into()], ..Resume::default() };
+        assert_eq!(command(&literal).as_deref(), Some("cd '/w/sh\u{fffd}ip' && x"));
     }
 
     #[test]
     fn a_folder_is_never_an_option_of_cd() {
         let to = |folder: &str| {
-            command(&Resume { folder: Some(folder.into()), argv: vec!["x".into()], ..Resume::default() })
+            command(&Resume { folder: Some(folder.into()), argv: vec!["x".into()], ..Resume::default() }).unwrap()
         };
         assert_eq!(to("-"), "cd ./- && x");
         assert_eq!(to("-P"), "cd ./-P && x");

@@ -1319,10 +1319,13 @@ fn resume_cmd(a: &ResumeArgs, settings: &Settings, env: &Env) -> Result<(u8, Str
         return Err("this conversation has no resume command".into());
     };
     if a.print || is_remote {
+        let Some(cmd) = output::command(&resume) else {
+            return Err("this conversation has no printable resume command".into());
+        };
         if let Some(file) = shown.unpack.as_deref() {
             eprintln!("threadgrep: unpack {} before running this command", crate::text::clean_line(file));
         }
-        return Ok((HITS, format!("{}\n", output::command(&resume))));
+        return Ok((HITS, format!("{cmd}\n")));
     }
     if shown.unpack.is_some() {
         return Err("cannot run resume directly on a compressed transcript; unpack it first (use --print)".into());

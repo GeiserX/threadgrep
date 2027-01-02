@@ -430,7 +430,7 @@ A conversation records the folders that it ran in. threadgrep follows symlinks a
 
 A host that you search is not trusted either:
 
-- threadgrep removes control characters and escape sequences from everything that it receives. In `ref`, `also` and `resume`, U+FFFD (`�`) takes their place, so that the rest does not name something else.
+- threadgrep removes control characters and escape sequences from everything that it receives. In `ref` and `also`, U+FFFD (`�`) takes their place, and a `resume` command with an unprintable character is dropped so that it cannot point at another conversation or folder.
 - It limits the size of an answer and the time to wait.
 - In a command from a host, it keeps only the variables that say where a tool stores its data, such as `CODEX_HOME`. A variable such as `PATH` or `LD_PRELOAD` is dropped.
 - It quotes every value in the commands that it prints. Read a printed command before you run it, because a host decides what is in it.
