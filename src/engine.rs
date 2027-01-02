@@ -1085,15 +1085,26 @@ impl Engine<'_> {
         let early = &read_before.links;
         let links = &early.all;
         let filter = Filter { lost: Some(&early.lost), ..self.filter(request, links, all, false, extra) };
+        #[cfg(test)]
+        tests::age_units(&mut jobs);
         // An old parent can exclude a recent subagent. Read it before filtering messages
         // by date. With restrictions the refusal count must also be independent of the date.
         let since = request
             .since
             .filter(|_| !self.policy.is_restricted() && filter.skip.is_empty() && filter.exclude.is_empty());
+        let mut older = Vec::new();
         if let Some(since) = since {
             // A date in the future says nothing about files.
             if since < time::now() {
-                jobs.retain(|(i, u)| may_be_since(&*all[*i].adapter, u, since));
+                let mut kept = Vec::with_capacity(jobs.len());
+                for job in jobs {
+                    if may_be_since(&*all[job.0].adapter, &job.1, since) {
+                        kept.push(job);
+                    } else if extra.to_parent && !judges {
+                        older.push(job);
+                    }
+                }
+                jobs = kept;
             }
         }
         let before = jobs.len();
@@ -1243,7 +1254,7 @@ impl Engine<'_> {
         // rules, a list that hides nothing does not change which ones there are.
         let size = if matcher.loose.is_some() { USUAL_SIZE } else { messages };
         // Nobody has judged the copies of a parent, so with such a rule a subagent stays what it is.
-        let read = |name: &str| if judges { None } else { self.parent(name, &jobs, &filter) };
+        let read = |name: &str| if judges { None } else { self.parent(name, &jobs, &older, &filter) };
         let mut parents = HashMap::new();
         let mut lead = |talks: &mut Vec<Talk>, full: &[f64], limit: usize| {
             if extra.to_parent {
@@ -1385,11 +1396,11 @@ impl Engine<'_> {
     }
 
     /// The head of a conversation that started a subagent, when it passes every filter itself.
-    fn parent(&self, name: &str, jobs: &[Job], filter: &Filter) -> Option<Head> {
+    fn parent(&self, name: &str, jobs: &[Job], older: &[Job], filter: &Filter) -> Option<Head> {
         let (source, id) = name.split_once(':')?;
         let ask = Ask { subagents: true, id: Some(id.to_owned()), ..Ask::default() };
         let mut all: Vec<Head> = Vec::new();
-        for (i, unit) in jobs.iter().filter(|(i, _)| filter.sources[*i].adapter.id() == source) {
+        for (i, unit) in jobs.iter().chain(older).filter(|(i, _)| filter.sources[*i].adapter.id() == source) {
             let adapter = &filter.sources[*i].adapter;
             if !adapter.may_hold(unit, id) {
                 continue;
@@ -7440,6 +7451,169 @@ mod tests {
             // The messages of these are in other files, or in the log of a database.
             assert!(!skipped || !matches!(adapter.id(), "cline" | "kimi" | "t3code" | "opencode"), "{}", adapter.id());
         }
+    }
+
+    thread_local! {
+        static AGED: std::cell::RefCell<Option<(String, i64)>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn age_units(jobs: &mut [Job]) {
+        AGED.with_borrow(|aged| {
+            if let Some((needle, changed)) = aged {
+                for (_, unit) in jobs.iter_mut() {
+                    if unit.path.file_name().is_some_and(|n| n.to_string_lossy().contains(needle)) {
+                        unit.changed = *changed;
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn since_still_loads_older_parent_for_recent_subagent() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let since = time::now() - 10 * time::DAY_MS;
+        let old_time = time::iso(since - 5 * time::DAY_MS);
+        let new_time = time::iso(since + 5 * time::DAY_MS);
+        let proj = home.join(".claude/projects/p");
+        std::fs::create_dir_all(proj.join("parent1/subagents")).unwrap();
+        std::fs::write(
+            proj.join("parent1.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "cwd": "/w/parent",
+                    "sessionId": "parent1",
+                    "timestamp": old_time,
+                    "message": {"role": "user", "content": "Initial parent setup"}
+                })
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("parent1/subagents/agent-sub1.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "cwd": "/w/parent",
+                    "sessionId": "parent1",
+                    "agentId": "sub1",
+                    "isSidechain": true,
+                    "timestamp": new_time,
+                    "message": {"role": "user", "content": "Recent subagent zeppelin finding"}
+                })
+            ),
+        )
+        .unwrap();
+        let settings = Settings::default();
+        let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+        let ctx = Ctx::new(env.clone(), None);
+        let engine = Engine { settings: &settings, policy: &Policy::default(), ctx: &ctx };
+        AGED.replace(Some(("parent1.jsonl".into(), since - 5 * time::DAY_MS)));
+        let res = engine.search(&SearchRequest {
+            queries: vec!["zeppelin".into()],
+            since: Some(since),
+            is_own: true,
+            ..SearchRequest::default()
+        });
+        AGED.replace(None);
+        let answer = res.unwrap();
+        assert_eq!(answer.weak.len(), 1, "{answer:?}");
+        assert_eq!(answer.weak[0].reference, "claude:parent1");
+        assert!(!answer.weak[0].subagent);
+        assert_eq!(answer.weak[0].title, "Initial parent setup");
+    }
+
+    #[test]
+    fn older_excluded_parent_never_shows_for_recent_subagent_under_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let since = time::now() - 10 * time::DAY_MS;
+        let old_time = time::iso(since - 5 * time::DAY_MS);
+        let new_time = time::iso(since + 5 * time::DAY_MS);
+        let proj = home.join(".claude/projects/p");
+        for (parent, folder, text, sub) in [
+            ("parent_open", "/w/open", "Open parent setup", "sub_open"),
+            ("parent_secret", "/w/secret", "Secret parent Juniper Bay", "sub_secret"),
+        ] {
+            std::fs::create_dir_all(proj.join(format!("{parent}/subagents"))).unwrap();
+            std::fs::write(
+                proj.join(format!("{parent}.jsonl")),
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "type": "user",
+                        "cwd": folder,
+                        "sessionId": parent,
+                        "timestamp": old_time,
+                        "message": {"role": "user", "content": text}
+                    })
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                proj.join(format!("{parent}/subagents/agent-{sub}.jsonl")),
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "type": "user",
+                        "cwd": "/w/open",
+                        "sessionId": parent,
+                        "agentId": sub,
+                        "isSidechain": true,
+                        "timestamp": new_time,
+                        "message": {"role": "user", "content": "Recent subagent zeppelin finding"}
+                    })
+                ),
+            )
+            .unwrap();
+        }
+        let settings = Settings::default();
+        let env = crate::context::Env { home: home.to_owned(), ..Default::default() };
+        let ctx = Ctx::new(env.clone(), None);
+        let run = |policy: &Policy, req: SearchRequest| {
+            let engine = Engine { settings: &settings, policy, ctx: &ctx };
+            AGED.replace(Some(("parent_".into(), since - 5 * time::DAY_MS)));
+            let res = engine.search(&req);
+            AGED.replace(None);
+            let ans = res.unwrap();
+            let mut refs: Vec<String> = ans.conversations.into_iter().chain(ans.weak).map(|f| f.reference).collect();
+            refs.sort();
+            refs
+        };
+        let base = SearchRequest {
+            queries: vec!["zeppelin".into()],
+            since: Some(since),
+            is_own: true,
+            ..SearchRequest::default()
+        };
+        // Without exclusions, both older parents are loaded via `older` and promote their subagents.
+        assert_eq!(run(&Policy::default(), base.clone()), ["claude:parent_open", "claude:parent_secret"]);
+        // Folder exclusion on the older parent hides both the parent and its recent subagent.
+        assert_eq!(
+            run(&Policy::default(), SearchRequest { exclude_folders: vec!["/w/secret".into()], ..base.clone() }),
+            ["claude:parent_open"]
+        );
+        // Conversation exclusion on the older parent hides both the parent and its recent subagent.
+        assert_eq!(
+            run(
+                &Policy::default(),
+                SearchRequest { exclude_conversations: vec!["claude:parent_secret".into()], ..base.clone() }
+            ),
+            ["claude:parent_open"]
+        );
+        // A serve exclusion list on the older parent also hides both the parent and its subagent.
+        // Under a guarded policy (`serve` with exclusions), `is_own` is false so weak results are off
+        // unless `subagents: true` is asked; with `subagents: true`, the secret subagent is still hidden.
+        let rules_path = home.join("exclude.toml");
+        std::fs::write(&rules_path, "[[terms]]\nwords = [\"Juniper Bay\"]\n").unwrap();
+        let serve =
+            crate::config::Serve { exclude_file: rules_path.display().to_string(), ..crate::config::Serve::default() };
+        let policy = Policy::new(&serve, &env).unwrap();
+        assert_eq!(run(&policy, SearchRequest { subagents: true, is_own: false, ..base }), ["claude:agent-sub_open"]);
     }
 
     #[test]
