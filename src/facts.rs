@@ -179,7 +179,9 @@ fn remove_parts(folder: &Path) {
         let name = entry.file_name();
         let number = name.to_str().and_then(|name| name.strip_prefix(PART));
         let is_part = number.is_some_and(|n| match n.split_once('-') {
-            Some((pid, tag)) => pid.parse::<u32>().is_ok() && u64::from_str_radix(tag, 16).is_ok(),
+            Some((pid, tag)) => {
+                pid.parse::<u32>().is_ok() && tag.len() == 16 && tag.bytes().all(|b| b.is_ascii_hexdigit())
+            }
             None => n.parse::<u32>().is_ok(),
         });
         let is_stale = |m: &Metadata| m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|age| age > STALE));
@@ -367,6 +369,7 @@ mod tests {
         put(&format!("{PART}2"), 60);
         put(&format!("{PART}2-0123456789abcdef"), 60);
         put(&format!("{PART}a"), 2 * 60 * 60);
+        put(&format!("{PART}1-bad"), 2 * 60 * 60);
         put(&format!("{PART}1-nothex"), 2 * 60 * 60);
         put("facts.1", 2 * 60 * 60);
         open();
@@ -377,6 +380,7 @@ mod tests {
             left,
             [
                 "facts.1",
+                &format!("{PART}1-bad"),
                 &format!("{PART}1-nothex"),
                 &format!("{PART}2"),
                 &format!("{PART}2-0123456789abcdef"),
