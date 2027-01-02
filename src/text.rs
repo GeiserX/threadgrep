@@ -451,6 +451,9 @@ const WINDOW: usize = 200;
 /// Where a text has the name, and not only as a part of a longer one: `probe_rollout` is not
 /// `probe_rollout_old`, but it can be a part of a path.
 pub fn name_at(low: &str, name: &str) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
     let goes_on = |chars: &mut dyn Iterator<Item = char>| match chars.next() {
         Some('_' | '-') => chars.next().is_some_and(char::is_alphanumeric),
         next => next.is_some_and(char::is_alphanumeric),
@@ -459,7 +462,15 @@ pub fn name_at(low: &str, name: &str) -> Option<usize> {
         let (mut before, mut after) = (low[..at].chars().rev(), low[at + name.len()..].chars());
         !goes_on(&mut before) && !goes_on(&mut after)
     };
-    low.match_indices(name).map(|(at, _)| at).find(|at| is_whole(*at))
+    let mut from = 0;
+    while let Some(pos) = low[from..].find(name) {
+        let at = from + pos;
+        if is_whole(at) {
+            return Some(at);
+        }
+        from = at + low[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
 }
 
 /// What an excerpt has to show.
@@ -479,11 +490,22 @@ impl Seek<'_> {
     /// Where it is in `flat`, as it is written.
     fn in_flat(&self, flat: &str) -> Option<usize> {
         let Self::AsWritten(word) = self else { return None };
+        if word.is_empty() {
+            return None;
+        }
         let is_whole = |at: usize| {
             let (before, after) = (flat[..at].chars().next_back(), flat[at + word.len()..].chars().next());
             !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
         };
-        flat.match_indices(word).map(|(at, _)| at).find(|at| is_whole(*at))
+        let mut from = 0;
+        while let Some(pos) = flat[from..].find(word) {
+            let at = from + pos;
+            if is_whole(at) {
+                return Some(at);
+            }
+            from = at + flat[at..].chars().next().map_or(1, char::len_utf8);
+        }
+        None
     }
 
     /// Where it is in `low`, the same text in small letters.
@@ -857,6 +879,12 @@ mod tests {
         let shown = snippet(&text, &finders.iter().collect::<Vec<_>>(), None, true, 260);
         assert!(shown.contains("green red") && shown.starts_with('…') && shown.ends_with('…'), "{shown}");
         assert_eq!(snippet("İİİ green", &[&finders[0]], None, true, 260), "İİİ green");
+    }
+
+    #[test]
+    fn name_and_exact_word_do_not_skip_overlapping_matches() {
+        assert_eq!(name_at("xfoo/foo/foo", "foo/foo"), Some(5));
+        assert_eq!(Seek::AsWritten("A-A").in_flat("xA-A-A"), Some(3));
     }
 
     #[test]
