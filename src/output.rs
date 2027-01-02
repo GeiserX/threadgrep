@@ -134,6 +134,15 @@ fn highlight(text: &str, terms: &[String], whole_below: usize, fold: bool, paint
     for (byte_idx, ch) in text.char_indices() {
         let end = byte_idx + ch.len_utf8();
         let piece = crate::text::normalize(&ch.to_string(), fold);
+        if piece.is_empty() {
+            for entry in byte_map.iter_mut().rev() {
+                if entry.1 == byte_idx {
+                    entry.1 = end;
+                } else {
+                    break;
+                }
+            }
+        }
         for _ in 0..piece.len() {
             byte_map.push((byte_idx, end));
         }
@@ -150,14 +159,15 @@ fn highlight(text: &str, terms: &[String], whole_below: usize, fold: bool, paint
         while let Some(pos) = norm[from..].find(term.as_str()) {
             let start = from + pos;
             let end = start + term.len();
-            from = end;
             if whole {
                 let left_ok = !norm[..start].chars().next_back().is_some_and(is_word);
                 let right_ok = !norm[end..].chars().next().is_some_and(is_word);
                 if !left_ok || !right_ok {
+                    from = start + norm[start..].chars().next().map_or(1, char::len_utf8);
                     continue;
                 }
             }
+            from = end;
             if let (Some(&(orig_start, _)), Some(&(_, orig_end))) = (byte_map.get(start), byte_map.get(end - 1)) {
                 spans.push((orig_start, orig_end));
             }
@@ -876,6 +886,13 @@ mod tests {
             "Una \x1b[1;33mCanción\x1b[0m y commit \x1b[1;33mmit\x1b[0m"
         );
         assert_eq!(highlight("Una Canción", &terms, 4, true, &off), "Una Canción");
+    }
+
+    #[test]
+    fn highlight_keeps_overlapping_matches_and_trailing_combining_marks() {
+        let on = Paint(true);
+        assert_eq!(highlight("xa-a-a", &["a-a".into()], 4, true, &on), "xa-\x1b[1;33ma-a\x1b[0m");
+        assert_eq!(highlight("testx\u{0301}", &["testx".into()], 4, true, &on), "\x1b[1;33mtestx\u{0301}\x1b[0m");
     }
 
     proptest::proptest! {
