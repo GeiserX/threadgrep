@@ -63,6 +63,7 @@ pub fn whole_word(low: &str, at: usize) -> &str {
 /// Lower case and, when `fold` is set, Latin letters without their accents.
 pub(crate) fn normal_char(c: char, fold: bool, out: &mut impl FnMut(char)) {
     for l in c.to_lowercase() {
+        let l = if l == 'ς' { 'σ' } else { l };
         if !fold || l.is_ascii() {
             out(l);
         } else if ('\u{300}'..='\u{36f}').contains(&l) {
@@ -776,6 +777,8 @@ mod tests {
             assert_eq!(normalize(&word.nfd().collect::<String>(), true), normalize(word, true));
         }
         assert_eq!(normalize("한국어 Йод が", true), "한국어 йод が");
+        assert_eq!(normalize("ΧΑΟΣ", false), normalize("χαος", false));
+        assert_eq!(normalize("ΧΑΟΣ", true), normalize("χαος", true));
     }
 
     #[test]
