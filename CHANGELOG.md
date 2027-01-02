@@ -41,7 +41,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Transcript files that begin with a UTF-8 byte order mark are now read normally. Before, JSON transcripts were skipped, JSON lines transcripts lost their first line, and Aider histories lost their first session's date.
 - Packed `.tar.gz` archives with non-file entries that carry data (such as GNU dump directories or Solaris extended headers) no longer fail with a checksum error and skip the transcripts that follow.
 - `threadgrep show` and `threadgrep resume` now open Gemini CLI and Qwen Code checkpoints whose names contain `@`. Before, a search printed a reference that `show` could not find.
-- OpenCode SQLite sessions whose `time_created` column is empty or stored in Unix seconds are no longer skipped by `--since`, and messages with an empty column fall back to the timestamp inside their JSON record.
+- `--since` finds OpenCode messages whose SQLite timestamps are in Unix seconds. For a missing or nonpositive timestamp in the first database format, threadgrep uses the date in the message if it has one.
 - With `--since`, a weak match in a recent subagent still loads its older parent conversation when the parent is not excluded. Before, the date cutoff left out the parent file before promotion.
 - Crush reads `projects.json` when it begins with a UTF-8 byte order mark or contains an unpaired UTF-16 surrogate escape. Before, all registered projects were missed.
 - Kimi CLI metadata files (`state.json`, `metadata.json`, `kimi.json`) with a UTF-8 byte order mark or an unpaired UTF-16 surrogate escape no longer lose their title, folder or archived state.

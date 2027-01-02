@@ -548,8 +548,8 @@ impl Run<'_> {
         let Some(since) = self.ask.since else { return Ok(!self.ctx.expired()) };
         let query = format!(
             "select exists(select 1 from {table} where session_id = ?1 and \
-             (typeof(time_created) not in ('integer', 'real') or time_created >= ?2 \
-              or (time_created > 0 and time_created < 100000000000 and time_created * 1000 >= ?2)))"
+             (typeof(time_created) not in ('integer', 'real') or time_created <= 0 or time_created >= ?2 \
+              or (time_created < 100000000000 and time_created * 1000 >= ?2)))"
         );
         Ok(!self.ctx.expired()
             && self.db.prepare_cached(&query)?.query_row(rusqlite::params![id, since], |r| r.get(0))?)
@@ -1456,6 +1456,21 @@ mod tests {
         let (heard, lost) = listen_to(&OpenCode, dir.path());
         assert_eq!(heard, ["a", "b"]);
         assert!(!lost.unit && lost.names.iter().eq(["opencode:c"]), "{lost:?}");
+    }
+
+    #[test]
+    fn since_uses_the_same_json_date_as_an_unfiltered_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = make(&dir.path().join("opencode.db"), &[FIRST]);
+        session_row(&db, "session", "s", None, "Title", T);
+        message_row(&db, "s", "m", 0, &format!(r#"{{"role":"user","time":{{"created":{T}}}}}"#));
+        part_row(&db, "s", "m", "p", r#"{"type":"text","text":"lantern"}"#);
+        for since in [None, Some(T)] {
+            let (all, warnings) = read_root(&OpenCode, dir.path(), &Ask { since, ..Ask::default() });
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let times: Vec<_> = all.iter().flat_map(|c| &c.messages).map(|m| m.time).collect();
+            assert_eq!(times, [Some(T)], "{since:?}");
+        }
     }
 
     #[test]
