@@ -65,7 +65,7 @@ roles = { user = ["me"], assistant = ["bot"] }
 
 ## Links and commands
 
-`link` and `resume` are templates. They can use `{id}`, `{source}`, `{folder}`, `{title}` and `{root}`. In `resume`, write the command as you would type it. A value that is filled in always stays one word, whatever it contains.
+`link` and `resume` are templates. They can use `{id}`, `{source}`, `{folder}`, `{title}` and `{root}`. In `resume`, write the command as you would type it. A value that is filled in always stays one word, whatever it contains. When a value at the start of a word begins with `-`, the conversation gets no command, because the tool could take the word for an option. `--go={id}` has no such limit.
 
 ## On another computer
 

@@ -318,6 +318,10 @@ impl Adapter for Claude {
         out
     }
 
+    fn project_folder(&self) -> Option<&str> {
+        Some("projects")
+    }
+
     /// `projects/<project>/<session>/...`
     fn owners_in(&self, folder: &str) -> Option<Vec<String>> {
         let mut parts = folder.split('/').skip_while(|part| *part != "projects").skip(2);
@@ -340,13 +344,15 @@ impl Adapter for Claude {
         c.no_resume = subagent;
         let (mut scripted, mut by_hand) = (false, false);
         let (mut custom, mut generated, mut summary) = (None, None, None);
+        let mut side_folders: Vec<String> = Vec::new();
         let mut titles: Vec<String> = Vec::new();
         records(ID, unit, ctx, |number, line| {
             let r: Record = serde_json::from_str(line).ok()?;
             let kind = json::cow(r.kind)?;
             let known =
                 |c: &Conversation| (c.messages.len(), c.folders.len(), c.family.len(), c.driven, c.parent.is_some());
-            let before = (known(&c), titles.len(), scripted, by_hand);
+            let before = (known(&c), titles.len(), side_folders.len(), scripted, by_hand);
+            let side = !subagent && json::flag(r.is_sidechain);
             // A session that began as a copy keeps the id of its origin in the
             // records that it took over, or names it in a field.
             let fork = r.forked_from.and_then(|f| serde_json::from_str::<ForkedFrom>(f.get()).ok());
@@ -365,8 +371,10 @@ impl Adapter for Claude {
                 }
                 "summary" => summary = json::string(r.summary).or(summary.take()).inspect(|t| titles.push(t.clone())),
                 "user" | "assistant" | "attachment" | "system" => {
-                    if let Some(cwd) = json::cow(r.cwd) {
-                        c.add_folder(&cwd);
+                    match json::cow(r.cwd) {
+                        Some(cwd) if !side => c.add_folder(&cwd),
+                        Some(cwd) if !side_folders.iter().any(|f| *f == cwd) => side_folders.push(cwd.into_owned()),
+                        _ => {}
                     }
                     // `claude -p` in a script. Nobody typed in it.
                     // A session can also be continued once from a script.
@@ -382,19 +390,25 @@ impl Adapter for Claude {
                     }
                     let first = c.messages.len();
                     messages(&kind, &r, number, ask, &mut c.messages);
-                    let side = !subagent && json::flag(r.is_sidechain);
                     c.messages[first..].iter_mut().for_each(|m| m.sidechain = side);
                 }
                 // It says what the whole session is about, not one message.
                 "pr-link" => ctx.hear(line, Spot::About),
                 _ => {}
             }
-            if (known(&c), titles.len(), scripted, by_hand) != before {
+            if (known(&c), titles.len(), side_folders.len(), scripted, by_hand) != before {
                 ctx.keep();
             }
             Some(())
         });
         c.subagent |= scripted && !by_hand;
+        // The first folder is the one of the session itself, and the rules judge all of them.
+        side_folders.iter().for_each(|folder| c.add_folder(folder));
+        // The records of a subagent can name another session than the one whose folder it is in.
+        let home = unit.path.ancestors().filter(|a| subagent && a.ends_with("subagents")).last();
+        if let Some(session) = home.and_then(Path::parent).and_then(Path::file_name) {
+            c.relate(&session.to_string_lossy());
+        }
         if subagent && c.parent.is_none() {
             // Then only the name of its folder tells which session it belongs to.
             c.parent = self.owners(unit).and_then(|names| names.into_iter().nth(1));

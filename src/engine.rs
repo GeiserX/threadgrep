@@ -18,7 +18,7 @@ use crate::sources::{self, Adapter, Ask, Configured, Link, Place, Unit};
 use crate::text::{self, Finder, Seek, Seen, Slips};
 use crate::time;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -412,6 +412,8 @@ struct Part {
     marks: Marks,
     /// What waits until every copy of a conversation is known, by its name.
     apart: Vec<(String, Part)>,
+    /// Counts and matches that wait until every excluded conversation is known.
+    deferred: Vec<(Vec<String>, Option<String>, Part)>,
 }
 
 /// The marks of all conversations whose id is not unique by itself. With each one, a bit for
@@ -461,6 +463,13 @@ impl Part {
         self.undated += part.undated;
         self.marks.extend(part.marks);
         self.apart.extend(part.apart);
+        self.deferred.extend(part.deferred);
+    }
+
+    fn discard_texts(&self) {
+        let texts = self.talks.iter().flat_map(|t| t.matches.iter()).flat_map(|m| &m.snippets);
+        self.kept.fetch_sub(texts.map(|s| s.1.len()).sum(), Ordering::Relaxed);
+        self.deferred.iter().for_each(|(_, _, part)| part.discard_texts());
     }
 
     /// Adds what waited, without the conversations that a copy hides. Nothing about them
@@ -471,8 +480,7 @@ impl Part {
                 self.add(part);
                 continue;
             }
-            let texts = part.talks.iter().flat_map(|t| t.matches.iter()).flat_map(|m| &m.snippets);
-            self.kept.fetch_sub(texts.map(|s| s.1.len()).sum(), Ordering::Relaxed);
+            part.discard_texts();
             if tells {
                 self.outside += part.outside;
                 self.unknown += part.unknown;
@@ -1074,18 +1082,20 @@ impl Engine<'_> {
             return Err(Failure { warnings, ..Failure::new(Code::NothingToSearch, "no conversation store found") });
         }
         let read: BTreeMap<usize, (u64, u64)> = jobs.iter().map(|(i, _)| (*i, (0, 0))).collect();
-        // The number of refused conversations must not follow the date, because it
-        // would tell when each of them changed.
-        let since = request.since.filter(|_| !self.policy.is_restricted());
+        let early = &read_before.links;
+        let links = &early.all;
+        let filter = Filter { lost: Some(&early.lost), ..self.filter(request, links, all, false, extra) };
+        // An old parent can exclude a recent subagent. Read it before filtering messages
+        // by date. With restrictions the refusal count must also be independent of the date.
+        let since = request
+            .since
+            .filter(|_| !self.policy.is_restricted() && filter.skip.is_empty() && filter.exclude.is_empty());
         if let Some(since) = since {
             // A date in the future says nothing about files.
             if since < time::now() {
                 jobs.retain(|(i, u)| may_be_since(&*all[*i].adapter, u, since));
             }
         }
-        // What was read before is judged by the same look at the other tools.
-        let early = &read_before.links;
-        let links = &early.all;
         let before = jobs.len();
         if !request.subagents {
             // One tool can start hundreds of subagents in another. Their files
@@ -1099,7 +1109,6 @@ impl Engine<'_> {
         }
         let skipped = before - jobs.len();
         let hidden = self.policy.hidden(request.hidden);
-        let filter = Filter { lost: Some(&early.lost), ..self.filter(request, links, all, false, extra) };
         // What the second search can need from the same files. The filter leaves it out here.
         let loose = &self.settings.loose;
         let is_first = matcher.loose.is_none() && loose.below > 0 && !matcher.browse;
@@ -1217,6 +1226,18 @@ impl Engine<'_> {
             all.extend(barred);
             whole.settle(&all, self.policy.totals);
         }
+        if !whole.deferred.is_empty() {
+            let mut left_out = filter.left_out.lock().unwrap_or_else(|e| e.into_inner());
+            left_out.settle();
+            for (names, parent, own) in std::mem::take(&mut whole.deferred) {
+                if left_out.has(&names, parent.as_ref()) {
+                    own.discard_texts();
+                } else {
+                    whole.add(own);
+                }
+            }
+        }
+        filter.drop_left_out(&mut whole.talks);
         let messages: u64 = whole.counts.values().map(|c| c.1).sum();
         // A weak result is a guess either way. With the same size here and in a search with
         // rules, a list that hides nothing does not change which ones there are.
@@ -1395,8 +1416,76 @@ impl Engine<'_> {
         is_first: bool,
         extra: Extra,
     ) -> Filter<'b> {
+        let exclude = self.excluded(request, sources);
+        self.filter_without(exclude, request, links, sources, is_first, extra)
+    }
+
+    /// The folders to leave out, with the worktrees that T3 Code made for a project in one of them.
+    fn excluded(&self, request: &SearchRequest, sources: &[Configured]) -> Vec<String> {
+        let mut out = [&self.settings.search.exclude_folders[..], &request.exclude_folders].concat();
+        if out.is_empty() {
+            return out;
+        }
+        let real = self.really_excluded();
+        let quiet = self.ctx.quiet(None);
+        for s in sources.iter().filter(|s| s.enabled && s.adapter.drives_others()) {
+            for unit in s.units(&quiet, &mut HashSet::new()) {
+                let all = s.adapter.worktrees(&unit, &quiet).into_iter();
+                let of_project =
+                    |root: &str| out.iter().any(|f| is_under(&self.ctx.env, root, f)) || is_really_under(root, &real);
+                let more: Vec<String> =
+                    all.filter(|(_, root)| root.as_deref().is_some_and(of_project)).map(|w| w.0).collect();
+                out.extend(more);
+            }
+        }
+        self.ctx.absorb_fd_flags(&quiet);
+        out
+    }
+
+    /// Where the folders of the user's own setting really are. Not those of a caller: what it
+    /// finds must not tell it where the links on this computer go.
+    fn really_excluded(&self) -> Vec<PathBuf> {
+        let all = self.settings.search.exclude_folders.iter();
+        all.filter_map(|f| crate::policy::resolve(&self.ctx.env.expand(f))).collect()
+    }
+
+    fn filter_without<'b>(
+        &'b self,
+        exclude: Vec<String>,
+        request: &'b SearchRequest,
+        links: &'b HashMap<String, Link>,
+        sources: &'b [Configured],
+        is_first: bool,
+        extra: Extra,
+    ) -> Filter<'b> {
         let search = &self.settings.search;
-        let all = |own: &'b [String], more: &'b [String]| own.iter().chain(more).map(String::as_str).collect();
+        let mut skip: HashSet<&str> =
+            search.exclude_conversations.iter().chain(&request.exclude_conversations).map(String::as_str).collect();
+        // The record of the tool that ran a conversation is the same conversation. A subagent
+        // can have started another one.
+        loop {
+            let is_new = |l: &&Link| {
+                let is_part = [&l.inner, &l.outer, &l.parent].iter().any(|name| skip.contains(name.as_str()));
+                is_part && !l.outer.is_empty() && !skip.contains(l.outer.as_str())
+            };
+            let more: Vec<&str> = links.values().filter(is_new).map(|l| l.outer.as_str()).collect();
+            if more.is_empty() {
+                break;
+            }
+            skip.extend(more);
+        }
+        let really_excluded = self.really_excluded();
+        let mut left_out = LeftOut::default();
+        if !exclude.is_empty() {
+            for l in links.values().filter(|l| !l.outer.is_empty()) {
+                if let Some(folder) = &l.folder
+                    && (exclude.iter().any(|f| is_under(&self.ctx.env, folder, f))
+                        || is_really_under(folder, &really_excluded))
+                {
+                    left_out.parents.insert(l.outer.clone());
+                }
+            }
+        }
         Filter {
             request,
             policy: self.policy,
@@ -1405,8 +1494,11 @@ impl Engine<'_> {
             links,
             lost: None,
             sources,
-            exclude: all(&search.exclude_folders, &request.exclude_folders),
-            skip: all(&search.exclude_conversations, &request.exclude_conversations),
+            exclude,
+            really_excluded,
+            really_out: Mutex::default(),
+            skip,
+            left_out: left_out.into(),
             is_first,
             extra,
             ctx: self.ctx,
@@ -1434,6 +1526,7 @@ impl Engine<'_> {
             first.hidden,
             // The filter leaves the others out, whatever is in them.
             |job, c, earliest, latest| {
+                first.leaves_out(c, mark_of(c, self.policy));
                 let is_agent = c.subagent || links.get(&c.key()).is_some_and(|l| l.subagent);
                 // Something else that is found can have the same id, and then needs its mark.
                 let is_apart = is_unique(&c.key()) || c.id.starts_with("agent-");
@@ -1475,9 +1568,12 @@ impl Engine<'_> {
             }
             waiting.extend(both.later);
         }
+        candidates.iter_mut().for_each(|talks| first.drop_left_out(talks));
         let mut families: HashSet<usize> = HashSet::new();
         let mut looser_marks = Marks::default();
-        let second = self.filter(request, &links, &all, false, Extra::default());
+        let left_out = first.left_out.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let second =
+            Filter { left_out: left_out.into(), ..self.filter(request, &links, &all, false, Extra::default()) };
         let mut known = Known { later, ..Known::default() };
         let (mut answer, mut weak) = (SearchAnswer::default(), WeakCoverage::default());
         #[cfg(test)]
@@ -1498,7 +1594,8 @@ impl Engine<'_> {
                 let mut own = std::mem::take(&mut candidates[at]);
                 if at > 0 {
                     let (waiting, unwanted) = (std::mem::take(&mut waiting), std::mem::take(&mut unwanted));
-                    let (talks, marks) = self.look_again(&gate, &first, matchers[at], waiting, unwanted);
+                    let (mut talks, marks) = self.look_again(&gate, &first, matchers[at], waiting, unwanted);
+                    first.drop_left_out(&mut talks);
                     own.extend(talks);
                     looser_marks.extend(marks);
                 }
@@ -1821,7 +1918,13 @@ impl Engine<'_> {
         let refresh = |(family, wanted): &(usize, Vec<bool>), place: &Helper| -> Option<Vec<Vec<Talk>>> {
             let (convs, raw_links) = read_again(gate, *family, place)?;
             let fresh_links = self.allowed(raw_links);
-            let fresh_filter = self.filter(request, &fresh_links, second.sources, false, Extra::default());
+            let exclude = second.exclude.clone();
+            let fresh_filter =
+                self.filter_without(exclude, request, &fresh_links, second.sources, false, Extra::default());
+            {
+                let prior = second.left_out.lock().unwrap_or_else(|e| e.into_inner());
+                fresh_filter.left_out.lock().unwrap_or_else(|e| e.into_inner()).extend(&prior);
+            }
             let mut parts = Both::new(matchers).parts;
             for ((source, unit), mut c, left) in convs {
                 let mark = mark_of(&c, self.policy);
@@ -1829,7 +1932,15 @@ impl Engine<'_> {
                     fresh_filter.take(source, &unit, &mut c, mark, left, matcher, part);
                 }
             }
-            Some(parts.into_iter().map(|part| part.talks).collect())
+            Some(
+                parts
+                    .into_iter()
+                    .map(|mut part| {
+                        fresh_filter.drop_left_out(&mut part.talks);
+                        part.talks
+                    })
+                    .collect(),
+            )
         };
         let mut fresh: HashMap<usize, Option<Vec<Vec<Talk>>>> = HashMap::new();
         // The normal results come last, so that a long weak one does not make them older.
@@ -2344,7 +2455,7 @@ impl Engine<'_> {
             hide_not_typed(&mut c, late.links.get(&key));
         }
         c.messages.retain(|m| (hidden || !m.hidden) && !(m.sidechain && self.policy.no_subagents));
-        let mut head = head(i, &all[i], &unit, &c, link, 200, left);
+        let mut head = head(i, &all[i], &unit, &c, link, 200, left, self.policy.no_subagents);
         head.unpack = head.unpack.map(|file| self.policy.unpack(file));
         // Several messages can share one line of a file.
         let first = message.and_then(|key| c.messages.iter().position(|m| m.key == key));
@@ -2754,6 +2865,46 @@ fn has_term(matcher: &Matcher, low: &Low, ctx: &Ctx) -> bool {
     terms.exact != Mask::default() || terms.near != Mask::default()
 }
 
+/// What belongs to something that the request leaves out can come from another file.
+#[derive(Clone, Default)]
+struct LeftOut {
+    names: HashSet<String>,
+    /// A child names only its parent's id, even when the search left out a specific mark.
+    parents: HashSet<String>,
+    /// The names of the others, and who started them.
+    started: Vec<(Vec<String>, String)>,
+}
+
+impl LeftOut {
+    fn has_parent(&self, parent: &str) -> bool {
+        self.names.contains(parent) || self.parents.contains(parent)
+    }
+
+    fn has<'a>(&self, names: impl IntoIterator<Item = &'a String>, parent: Option<&String>) -> bool {
+        names.into_iter().any(|name| self.names.contains(name)) || parent.is_some_and(|p| self.has_parent(p))
+    }
+
+    fn extend(&mut self, other: &Self) {
+        self.names.extend(other.names.iter().cloned());
+        self.parents.extend(other.parents.iter().cloned());
+        self.started.extend(other.started.iter().cloned());
+    }
+
+    /// Adds what the subagents of something that is left out started, after everything was read.
+    fn settle(&mut self) {
+        let mut before = usize::MAX;
+        while (!self.names.is_empty() || !self.parents.is_empty()) && self.started.len() < before {
+            before = self.started.len();
+            let (more, rest) = std::mem::take(&mut self.started)
+                .into_iter()
+                .partition(|(names, parent)| self.has(names, Some(parent)));
+            self.started = rest;
+            let more: Vec<(Vec<String>, String)> = more;
+            self.names.extend(more.into_iter().flat_map(|(names, _)| names));
+        }
+    }
+}
+
 struct Filter<'a> {
     request: &'a SearchRequest,
     policy: &'a Policy,
@@ -2763,8 +2914,12 @@ struct Filter<'a> {
     /// What the damaged records of other tools can be about.
     lost: Option<&'a Lost>,
     sources: &'a [Configured],
-    exclude: Vec<&'a str>,
-    skip: Vec<&'a str>,
+    exclude: Vec<String>,
+    really_excluded: Vec<PathBuf>,
+    /// Whether a recorded folder is really in one of them. Many conversations have the same one.
+    really_out: Mutex<HashMap<String, bool>>,
+    skip: HashSet<&'a str>,
+    left_out: Mutex<LeftOut>,
     /// With an exclusion list, everything is matched twice. The first time only
     /// ranks: its text is not checked yet, so none of it is kept.
     is_first: bool,
@@ -2860,7 +3015,9 @@ impl Filter<'_> {
                 self.take(source, &unit, &mut c, mark, left, matcher, &mut both.parts[at]);
             }
         }
-        both.parts.get_mut(at).map(|part| &mut part.talks)
+        let talks = &mut both.parts.get_mut(at)?.talks;
+        self.drop_left_out(talks);
+        Some(talks)
     }
 
     /// Checks one conversation, then counts and matches its messages. What the
@@ -2877,7 +3034,21 @@ impl Filter<'_> {
         matcher: &Matcher,
         part: &mut Part,
     ) {
-        if self.admits(source, unit, c, mark, part) {
+        if !self.admits(source, unit, c, mark, part) {
+            return;
+        }
+        // The guarded search already knows the families before it scores anything.
+        if !self.policy.is_guarded() && !(self.skip.is_empty() && self.exclude.is_empty()) {
+            let key = c.key();
+            let link = self.link_of(&key);
+            let parent = self.parent_of(&key, c.parent.as_ref()).cloned();
+            let mut names = vec![key];
+            names.extend(c.aliases.iter().cloned());
+            names.extend(link.map(|l| l.outer.clone()));
+            let mut own = Part::new(matcher, part.kept.clone());
+            self.look(source, unit, c, mark, left, matcher, &mut own);
+            part.deferred.push((names, parent, own));
+        } else {
             self.look(source, unit, c, mark, left, matcher, part);
         }
     }
@@ -2885,11 +3056,12 @@ impl Filter<'_> {
     /// Whether the policy and the request let this conversation through. `mark` is the one it
     /// had before anything in it was hidden here.
     fn admits(&self, source: usize, unit: &Unit, c: &mut Conversation, mark: Mark, part: &mut Part) -> bool {
-        if !self.wants(source) {
-            return false;
-        }
         // Half a conversation does not name all of its folders.
         if self.policy.is_restricted() && self.ctx.expired() {
+            return false;
+        }
+        if !self.wants(source) {
+            self.leaves_out(c, mark);
             return false;
         }
         let link = self.links.get(&c.key());
@@ -2923,20 +3095,10 @@ impl Filter<'_> {
             part.marks.add(c.key(), mark, if is_by_word { 0 } else { u32::MAX });
         }
         let subagent = c.subagent || link.is_some_and(|l| l.subagent);
-        let names: Vec<&str> = c
-            .aliases
-            .iter()
-            .map(String::as_str)
-            .chain(c.parent.as_deref())
-            .chain(link.map(|l| l.outer.as_str()).filter(|o| !o.is_empty()))
-            .collect();
-        let skipped = |name: &str| self.skip.contains(&name);
+        let is_left_out = self.leaves_out(c, mark);
         let is_out = (subagent && !self.request.subagents)
             || self.archived == (if c.archived { Archived::Exclude } else { Archived::Only })
-            || skipped(&c.key())
-            || mark.all().any(|mark| skipped(&marked(&c.key(), mark)))
-            || skipped(&c.id)
-            || names.iter().any(|n| skipped(n))
+            || is_left_out
             || !self.folder(c);
         if !is_out {
             hide_not_typed(c, link);
@@ -2944,9 +3106,66 @@ impl Filter<'_> {
         !is_out
     }
 
+    /// The allowed link of a conversation, when another tool drives it.
+    fn link_of(&self, key: &str) -> Option<&Link> {
+        self.links.get(key).filter(|l| !l.outer.is_empty())
+    }
+
+    /// Who started this conversation, from its own record or from the tool that drives it.
+    fn parent_of<'a>(&'a self, key: &str, own: Option<&'a String>) -> Option<&'a String> {
+        own.or_else(|| self.link_of(key).map(|l| &l.parent).filter(|p| !p.is_empty()))
+    }
+
+    /// Whether the request leaves it out by name or by folder. Its names are remembered then.
+    fn leaves_out(&self, c: &Conversation, mark: Mark) -> bool {
+        if self.skip.is_empty() && self.exclude.is_empty() {
+            return false;
+        }
+        let key = c.key();
+        let link = self.link_of(&key);
+        let outer = link.map(|l| &l.outer);
+        let parent = self.parent_of(&key, c.parent.as_ref());
+        let skipped = |name: &str| self.skip.contains(name);
+        let mut left_out = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
+        let is_skipped = skipped(&key)
+            || skipped(&c.id)
+            || c.aliases.iter().chain(parent).chain(outer).any(|name| skipped(name))
+            || left_out.has(c.aliases.iter().chain(outer).chain([&key]), parent);
+        let by_mark = !is_skipped && mark.all().any(|mark| skipped(&marked(&key, mark)));
+        let link_folder = link.and_then(|l| l.folder.as_ref());
+        let is_out = is_skipped
+            || by_mark
+            || c.folders
+                .iter()
+                .chain(link_folder)
+                .any(|f| self.exclude.iter().any(|w| is_under(&self.ctx.env, f, w)) || self.is_really_out(f));
+        let mut names: Vec<String> = c.aliases.iter().chain(outer).cloned().collect();
+        // Two conversations can have one name when it is not unique.
+        if is_unique(&key) || !c.id.starts_with("agent-") && (is_skipped || !is_out) {
+            names.push(key);
+        } else if is_out && !c.id.starts_with("agent-") {
+            left_out.parents.insert(key);
+        }
+        if is_out {
+            left_out.names.extend(names);
+        } else if let Some(parent) = parent {
+            left_out.started.push((names, parent.clone()));
+        }
+        is_out
+    }
+
     fn head(&self, source: usize, unit: &Unit, c: &Conversation, mark: Mark, left: Left) -> Head {
         let link = self.links.get(&c.key());
-        let mut head = head(source, &self.sources[source], unit, c, link, self.request.title_chars, left);
+        let mut head = head(
+            source,
+            &self.sources[source],
+            unit,
+            c,
+            link,
+            self.request.title_chars,
+            left,
+            self.policy.no_subagents,
+        );
         head.unpack = head.unpack.map(|file| self.policy.unpack(file));
         head.mark = mark;
         head.subagent = c.subagent || link.is_some_and(|l| l.subagent);
@@ -3150,22 +3369,48 @@ impl Filter<'_> {
     }
 
     fn folder(&self, c: &Conversation) -> bool {
-        let under = |wanted: &str| {
-            let full = self.ctx.env.expand(wanted);
-            c.folders.iter().any(|f| {
-                if full.is_absolute() {
-                    Path::new(f).starts_with(&full)
-                } else {
-                    // A bare name matches a folder with that name on the way.
-                    let parts: Vec<&str> = f.split('/').filter(|p| !p.is_empty()).collect();
-                    let want: Vec<&str> = wanted.split('/').filter(|p| !p.is_empty()).collect();
-                    !want.is_empty() && parts.windows(want.len()).any(|w| w == want)
-                }
-            })
-        };
-        (self.request.folders.is_empty() || self.request.folders.iter().any(|f| under(f)))
-            && !self.exclude.iter().any(|f| under(f))
+        self.request.folders.is_empty() || self.request.folders.iter().any(|f| self.ran_in(c, f))
     }
+
+    fn ran_in(&self, c: &Conversation, wanted: &str) -> bool {
+        c.folders.iter().any(|f| is_under(&self.ctx.env, f, wanted))
+    }
+
+    /// Whether a recorded folder is in an excluded folder written in another way, as through a link.
+    fn is_really_out(&self, folder: &str) -> bool {
+        if self.really_excluded.is_empty() {
+            return false;
+        }
+        let mut known = self.really_out.lock().unwrap_or_else(|e| e.into_inner());
+        match known.get(folder) {
+            Some(is_out) => *is_out,
+            None => *known.entry(folder.to_owned()).or_insert(is_really_under(folder, &self.really_excluded)),
+        }
+    }
+
+    /// Removes what belongs to something that the request leaves out: another record of it, and
+    /// what its subagents started.
+    fn drop_left_out(&self, talks: &mut Vec<Talk>) {
+        let mut left_out = self.left_out.lock().unwrap_or_else(|e| e.into_inner());
+        left_out.settle();
+        talks.retain(|t| !left_out.has(&t.head.keys, self.parent_of(&t.head.keys[0], t.head.parent.as_ref())));
+    }
+}
+
+fn is_under(env: &crate::context::Env, folder: &str, wanted: &str) -> bool {
+    let full = env.expand(wanted);
+    if full.is_absolute() {
+        return Path::new(folder).starts_with(&full);
+    }
+    // A bare name matches a folder with that name on the way.
+    let parts: Vec<&str> = folder.split('/').filter(|p| !p.is_empty()).collect();
+    let want: Vec<&str> = wanted.split('/').filter(|p| !p.is_empty()).collect();
+    !want.is_empty() && parts.windows(want.len()).any(|w| w == want)
+}
+
+/// Whether a recorded folder is in one of these, which are real places, after following links.
+fn is_really_under(folder: &str, real: &[PathBuf]) -> bool {
+    !real.is_empty() && crate::policy::resolve(Path::new(folder)).is_some_and(|f| real.iter().any(|r| f.starts_with(r)))
 }
 
 /// Another agent wrote these in the user's name.
@@ -3194,6 +3439,7 @@ fn title_of<'a>(c: &'a Conversation, link: Option<&'a Link>, left: Left) -> Opti
     c.title.as_deref().filter(real).or_else(|| link.and_then(|l| l.title.as_deref()).filter(real))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn head(
     index: usize,
     s: &Configured,
@@ -3202,12 +3448,16 @@ fn head(
     link: Option<&Link>,
     title_chars: usize,
     left: Left,
+    no_subagents: bool,
 ) -> Head {
     let may_folder = !matches!(left, Left::Some { folder: false, .. });
     let given = title_of(c, link, left).map(str::to_owned);
     let first = || {
-        let typed = |m: &&Message| !m.hidden && m.role == Role::User;
-        c.messages.iter().find(typed).or_else(|| c.messages.iter().find(|m| !m.hidden)).map(|m| m.text.clone())
+        // What a subagent in the same file was asked comes last.
+        let shown = || c.messages.iter().filter(|m| !m.hidden);
+        let own = || shown().filter(|m| !m.sidechain);
+        let any = || shown().next().filter(|_| !no_subagents);
+        own().find(|m| m.role == Role::User).or_else(|| own().next()).or_else(any).map(|m| m.text.clone())
     };
     let title = given.or_else(first).map_or_else(|| "(no title)".into(), |t| text::shorten(&t, title_chars));
     let own = c.folders.first().filter(|_| !c.no_folder);
@@ -7175,6 +7425,9 @@ mod tests {
             changed,
             pack: None,
             listed: Default::default(),
+            ways: vec![],
+            is_archived: false,
+            tool: Default::default(),
         };
         let since = 100 * time::DAY_MS;
         for adapter in sources::builtin() {
@@ -8724,6 +8977,61 @@ mod tests {
             let answer = Engine { settings: &settings, policy: &policy, ctx: &ctx }.search(&request).unwrap();
             assert_eq!((answer.conversations.len(), answer.searched.incomplete), (1, is_late));
             assert_eq!(answer.searched.hints.len(), usize::from(!is_late), "{:?}", answer.searched);
+        }
+    }
+
+    #[test]
+    fn a_parent_moving_into_an_excluded_folder_drops_its_subagent_in_guarded_search() {
+        let line = |folder: &str, text: &str| {
+            json!({"type": "user", "cwd": folder, "timestamp": "2030-01-02T10:00:00Z",
+                "message": {"role": "user", "content": text}})
+            .to_string()
+                + "\n"
+        };
+        for parent in [SESSION, "ses_parent"] {
+            for moment in [LAST_CHECK, FIRST_CHECK] {
+                let home = tempfile::tempdir().unwrap();
+                let dir = home.path().join(".claude/projects/p");
+                let sub = dir.join(parent).join("subagents");
+                std::fs::create_dir_all(&sub).unwrap();
+                let parent_path = dir.join(format!("{parent}.jsonl"));
+                std::fs::write(&parent_path, line("/w/garden", "parent")).unwrap();
+                // Larger than the parent so family_work reads the child first.
+                std::fs::write(sub.join("agent-one.jsonl"), line("/w/garden", &format!("lantern {}", "x".repeat(500))))
+                    .unwrap();
+                let backup = "0190a000-0000-7000-8000-000000000099";
+                std::fs::write(
+                    dir.join(format!("{backup}.jsonl")),
+                    line("/w/garden", &format!("lantern {}", "word ".repeat(300))),
+                )
+                .unwrap();
+                let ask = json!({
+                    "search": {
+                        "queries": ["lantern"],
+                        "subagents": true,
+                        "exclude_folders": ["/w/shop"],
+                        "limit": 1,
+                    }
+                });
+                // Control: parent stays in /w/garden, so the higher-scoring child wins.
+                let control = ask_with_list(home.path(), &ask);
+                let control_refs = found_and_told(&control).0;
+                assert_eq!(control_refs, ["claude:agent-one"], "control {parent} {moment}");
+
+                // Move parent into /w/shop right before FIRST_CHECK or LAST_CHECK.
+                let moved = parent_path.clone();
+                let moved_text = line("/w/shop", "parent");
+                WRITE.set(Some((moment, Box::new(move || std::fs::write(&moved, &moved_text).unwrap()))));
+                let answer = ask_with_list(home.path(), &ask);
+                assert!(WRITE.take().is_none(), "moment {moment} did not fire for {parent}");
+                let search = answer.search.as_ref().unwrap_or_else(|| panic!("{answer:?}"));
+                let all_refs: Vec<&str> =
+                    search.conversations.iter().chain(&search.weak).map(|c| c.reference.as_str()).collect();
+                assert!(!all_refs.contains(&"claude:agent-one"), "{parent} at {moment}: {all_refs:?}");
+                if moment == FIRST_CHECK {
+                    assert_eq!(all_refs, [format!("claude:{backup}")], "sibling slot {parent}");
+                }
+            }
         }
     }
 }

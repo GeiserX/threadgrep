@@ -380,6 +380,26 @@ fn a_file_with_a_long_window_is_read() {
     assert_eq!(asked(&home, RULES), ["claude:s1"]);
 }
 
+/// Before version 0.8, zstd wrote another format. No tool packs transcripts that way, and the
+/// old C code that unpacks it is not for files from elsewhere.
+#[test]
+fn the_formats_before_zstd_0_8_are_not_unpacked() {
+    let text = claude("/w/shop", &["a zeppelin"]);
+    // The head of version 0.7, one block that is stored as it is, and the end.
+    let mut old = vec![0x27, 0xb5, 0x2f, 0xfd, 0, 0x30, 1 << 6, (text.len() >> 8) as u8, text.len() as u8];
+    old.extend(text.as_bytes());
+    old.extend([3 << 6, 0, 0]);
+    for (next, is_read) in [(old, false), (zstd(&text), true)] {
+        let home = Home::new();
+        let first = zstd(claude("/w/shop", &[CLEAN]));
+        home.write(".claude/projects/p/s1.jsonl.zst", [first, next].concat());
+        let found = home.json(&["zeppelin"]);
+        assert_eq!(!found["conversations"].as_array().unwrap().is_empty(), is_read, "{found:#}");
+        let warnings = found["hosts"][0]["coverage"]["warnings"].as_array().unwrap();
+        assert_eq!(warnings.is_empty(), is_read, "{found:#}");
+    }
+}
+
 /// A damaged file can hold the word, so it hides what belongs to it. So does a plain one.
 #[test]
 fn a_damaged_compressed_file_hides_its_family() {

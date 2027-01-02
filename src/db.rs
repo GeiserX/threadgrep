@@ -224,6 +224,11 @@ fn wait_for_lock(tries: i32) -> bool {
 
 /// The caller sets `WAIT` before.
 pub(crate) fn open(path: &Path, immutable: bool) -> Result<GuardedConn, String> {
+    // SQLite would wait for a writer of a pipe, and no time limit ends that.
+    let is_odd = |end: &&str| side_file(path, end).metadata().is_ok_and(|meta| !meta.is_file());
+    if let Some(end) = ["-wal", "-shm", "-journal"].into_iter().filter(|_| !immutable).find(is_odd) {
+        return Err(format!("cannot be read: the file beside it that ends with {end} is not a regular file"));
+    }
     let uri = uri(path, if immutable { "mode=ro&immutable=1" } else { "mode=ro" });
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let (conn, _counted) = handles::connect(&uri, flags).map_err(explain)?;
@@ -2337,6 +2342,19 @@ fn hear(db: &Connection, about: &About, id: &str, source: &str, ctx: &Ctx) -> ru
         }
     }
     Ok(())
+}
+
+/// Hears the rows of a query about a conversation that they do not name. `?1` stands for `stored`.
+pub fn hear_rows(
+    db: &Connection,
+    query: &str,
+    stored: &str,
+    id: &str,
+    source: &str,
+    ctx: &Ctx,
+) -> rusqlite::Result<()> {
+    let about = About { query: query.to_owned(), ids: vec![stored.to_owned()], message: None, is_main: false };
+    hear(db, &about, id, source, ctx)
 }
 
 /// Owned text/blob columns of one matching row, handed to a worker thread.

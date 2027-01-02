@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 const BLOCK: usize = 512;
 /// A longer name, or a longer list of attributes, is not from a real tool.
 const MAX_ATTRIBUTES: u64 = 1 << 20;
+/// No system opens a longer path. One name can count for every entry after it.
+const MAX_PATH: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -64,7 +66,7 @@ impl Attributes {
     fn add(&mut self, bytes: &[u8]) -> io::Result<()> {
         for (key, value) in attributes(bytes)? {
             match &*key {
-                "path" => self.path = Some(value),
+                "path" => self.path = Some(a_path(value)?),
                 "size" => self.size = Some(value.parse().map_err(|_| damaged("not a number"))?),
                 "mtime" => self.modified = value.split('.').next().and_then(|t| t.parse().ok()),
                 _ if key.starts_with("GNU.sparse") => return Err(damaged("a file is stored with holes")),
@@ -83,6 +85,10 @@ impl std::fmt::Debug for Pack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Pack")
     }
+}
+
+fn a_path(path: String) -> io::Result<String> {
+    if path.len() > MAX_PATH { Err(damaged("a name is too long")) } else { Ok(path) }
 }
 
 fn damaged(what: &str) -> io::Error {
@@ -147,7 +153,7 @@ impl Inner {
             }
             let bytes = number(&head[124..136])?;
             match head[156] {
-                b'L' => own.path = Some(text(&self.attributes(bytes)?)),
+                b'L' => own.path = Some(a_path(text(&self.attributes(bytes)?))?),
                 b'x' => own.add(&self.attributes(bytes)?)?,
                 b'g' => {
                     let more = self.attributes(bytes)?;
@@ -299,6 +305,20 @@ pub(crate) mod tests {
             out.push((entry, String::from_utf8_lossy(&bytes).into_owned()));
         }
         Ok(out)
+    }
+
+    /// A long name for all entries would be copied for each of them.
+    #[test]
+    fn a_name_has_a_limit() {
+        for (kind, len, is_read) in [(b'L', 3000, true), (b'L', 5000, false), (b'x', 5000, false), (b'g', 5000, false)]
+        {
+            let name = "n".repeat(len);
+            let long = if kind == b'L' { name } else { format!("{} path={name}\n", len + 11) };
+            let tar = [entry(kind, "x", long.as_bytes()), entry(b'0', "a", b"text"), vec![0; 2 * BLOCK]].concat();
+            let found = read(&tar);
+            assert_eq!(found.is_ok(), is_read, "{kind} {len}: {found:?}");
+            assert!(is_read || found.unwrap_err().to_string().contains("too long"));
+        }
     }
 
     #[test]

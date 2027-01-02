@@ -141,12 +141,33 @@ fn cut(mut response: Response, request: &Request) -> Response {
     response
 }
 
-/// Another computer is not trusted to have cleaned its texts.
-fn clean(value: &mut Value) {
+fn is_printable_value(value: &Value) -> bool {
     match value {
-        Value::String(s) => *s = text::clean(s),
-        Value::Array(all) => all.iter_mut().for_each(clean),
-        Value::Object(all) => all.values_mut().for_each(clean),
+        Value::String(s) => crate::output::is_printable(s),
+        Value::Array(all) => all.iter().all(is_printable_value),
+        Value::Object(all) => all.values().all(is_printable_value),
+        _ => true,
+    }
+}
+
+/// Another computer is not trusted to have cleaned its texts. In a name, what is taken out leaves
+/// a sign, because without it the name could be that of something else. A resume command with an
+/// unprintable character is dropped rather than rewritten.
+fn clean(value: &mut Value, change: fn(&str) -> String) {
+    match value {
+        Value::String(s) => *s = change(s),
+        Value::Array(all) => all.iter_mut().for_each(|v| clean(v, change)),
+        Value::Object(all) => {
+            let bad_unpack = all.get("unpack").is_some_and(|v| !is_printable_value(v));
+            for (key, v) in all {
+                if key == "resume" && (bad_unpack || !is_printable_value(v)) {
+                    *v = Value::Null;
+                    continue;
+                }
+                let is_name = matches!(key.as_str(), "ref" | "also");
+                clean(v, if is_name { crate::output::reference } else { change });
+            }
+        }
         _ => {}
     }
 }
@@ -220,8 +241,11 @@ fn exchange(mut command: Command, body: &[u8], deadline: Instant, max: usize) ->
             (None, None) => "ssh ended with no answer".into(),
         });
     };
-    let mut value: Value = serde_json::from_slice(line).map_err(|e| format!("unreadable answer: {e}"))?;
-    clean(&mut value);
+    // Read into the known fields first. A tree of everything would take a hundred times the
+    // memory of the answer, also for what nobody uses.
+    let known: Response = serde_json::from_slice(line).map_err(|e| format!("unreadable answer: {e}"))?;
+    let mut value = serde_json::to_value(known).map_err(|e| format!("unreadable answer: {e}"))?;
+    clean(&mut value, text::clean);
     let response: Response = serde_json::from_value(value).map_err(|e| format!("unreadable answer: {e}"))?;
     if response.version != VERSION {
         return Err(format!(

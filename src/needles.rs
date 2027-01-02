@@ -92,7 +92,7 @@ mod tests {
             (r"\bzz(alpha|beta)quarry\b", Some(vec!["quarry"])),
             (r"^(alpha|beta|gam+a)$", Some(vec!["alpha", "beta", "ga"])),
             (r"hollow\s+(reed)\s+bay", Some(vec!["hollowreedbay"])),
-            ("Kiel straße Ünal", Some(vec!["kielstraßeunal"])),
+            ("Kiel straße Ünal", Some(vec!["kielstrasseunal"])),
             (r"(quarry)?\d+", None),
             (r"(quarry|\d+)", None),
             (r"q[xy]v", None),

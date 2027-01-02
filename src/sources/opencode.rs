@@ -175,7 +175,8 @@ fn session(id: String, parent: Option<String>, folder: &str, title: Option<Strin
 
 const OWNERS: db::Owners = db::Owners {
     main: &[("session", "id"), ("session_v2", "id")],
-    columns: &["session_id"],
+    // The log of all changes names the session in `aggregate_id`.
+    columns: &["session_id", "aggregate_id"],
     messages: &[("message", "id"), ("session_message", "id"), ("part", "message_id"), ("session_part", "message_id")],
     through: &[("part", "message_id", "message"), ("session_part", "message_id", "session_message")],
 };
@@ -432,6 +433,22 @@ fn is_known(db: &Connection, table: &str, columns: &[&str]) -> rusqlite::Result<
     is_there.then(|| db::has_columns(db, &[(table, columns)])).transpose()
 }
 
+/// Adds the titles that a session had before, from the log of all changes.
+fn old_titles(db: &Connection, c: &mut Conversation) -> rusqlite::Result<()> {
+    let mut stmt = db.prepare_cached(
+        "select case when json_valid(data) then json_extract(data, '$.info.title') end \
+         from event where aggregate_id = ?1 and data like '%\"title\"%'",
+    )?;
+    let mut rows = stmt.query([&c.id])?;
+    while let Some(row) = rows.next()? {
+        // Half an emoji in the JSON makes a text that is not valid UTF-8.
+        if let rusqlite::types::ValueRef::Text(title) = row.get_ref(0)? {
+            c.titles.push(String::from_utf8_lossy(title).into_owned());
+        }
+    }
+    Ok(())
+}
+
 fn database(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlite::Result<()> {
     let mut known = |table: &str, columns: &[&str]| -> rusqlite::Result<bool> {
         let ok = is_known(db, table, columns)?;
@@ -449,9 +466,13 @@ fn database(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlit
     found.strange |= !(new && projected || old && (messages || projected));
 
     let run = Run { db, ask, ctx };
+    let logs = ask.old_titles && db::has_columns(db, &[("event", &["aggregate_id", "data"])])?;
     if new && projected {
         for mut c in run.sessions("session_v2", "0")? {
             let before = found.trouble();
+            if logs {
+                old_titles(db, &mut c)?;
+            }
             run.projected("session_message", parts, &mut c, found)?;
             if found.trouble() > before {
                 ctx.lose(c.key());
@@ -474,6 +495,9 @@ fn database(db: &Connection, ask: &Ask, ctx: &Ctx, found: &mut Found) -> rusqlit
     };
     for mut c in run.sessions("session", &gone)? {
         let before = found.trouble();
+        if logs {
+            old_titles(db, &mut c)?;
+        }
         let mut any = messages && run.messages(&mut c, found)?;
         // Sessions of the first version 2 are only here.
         for (table, there) in [("session_message", projected), (PARKED, parked)] {

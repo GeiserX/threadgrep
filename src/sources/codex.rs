@@ -209,6 +209,10 @@ impl Adapter for Codex {
             .collect()
     }
 
+    fn is_archive(&self, below: &str) -> bool {
+        below.split('/').next() == Some("archived_sessions")
+    }
+
     fn is_one_file(&self) -> bool {
         true
     }
@@ -223,7 +227,7 @@ impl Adapter for Codex {
 
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let mut c = Conversation::new(ID, id_of(unit));
-        c.archived = unit.path.components().any(|p| p.as_os_str() == "archived_sessions");
+        c.archived = unit.is_archived || unit.path.components().any(|p| p.as_os_str() == "archived_sessions");
         let mut names = names_of(unit, &c.id, ctx);
         c.title = names.pop();
         c.titles = names;
@@ -390,11 +394,13 @@ type IndexCache = HashMap<PathBuf, (IndexStamp, Arc<SessionIndex>)>;
 
 static INDEX_CACHE: LazyLock<Mutex<IndexCache>> = LazyLock::new(Mutex::default);
 
-/// The user's names for a session, from the index file at the root and its
-/// compressed copies. The last name counts, so the plain file comes last.
+/// The user's names for a session, from the index file at each root and its
+/// compressed copies. A file that was moved keeps its name in the root that it came from.
+/// The last name counts, so the plain file of its own root comes last.
 fn names_of(unit: &Unit, id: &str, ctx: &Ctx) -> Vec<String> {
-    let files = copies(&unit.root.join("session_index.jsonl"));
-    files.iter().rev().flat_map(|index| names_in_index(index, id, ctx)).collect()
+    let others = unit.tool.roots.iter().filter(|root| **root != unit.root);
+    let files = others.chain([&unit.root]).flat_map(|root| copies(&root.join("session_index.jsonl")).into_iter().rev());
+    files.flat_map(|index| names_in_index(&index, id, ctx)).collect()
 }
 
 /// Cached in memory per `(path, stamp)` so reading
@@ -706,6 +712,9 @@ mod tests {
                 changed: 0,
                 pack: None,
                 listed: Default::default(),
+                ways: vec![],
+                is_archived: false,
+                tool: Default::default(),
             };
             let mut ctx = Ctx::new(Env::default(), None);
             assert_eq!(names_of(&unit, UUID, &ctx), ["Cart"]);

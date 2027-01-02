@@ -23,7 +23,7 @@ use crate::time;
 use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::value::RawValue;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 pub struct Goose;
@@ -210,12 +210,13 @@ fn read_database(unit: &Unit, ids: &[&str], ask: &Ask, ctx: &Ctx, sink: &mut dyn
     let result = db::listen_and_read_many(ID, &unit.path, &OWNERS, ids, ctx, |db, part| {
         let mut all: Vec<Conversation> = Vec::new();
         let mut outcome = Outcome { known: true, nameless: 0, damaged: 0 };
+        let mut heard_threads = HashMap::new();
         if ids.is_empty() {
-            outcome = rows(db, ask, part, &mut |c| all.push(c))?;
+            outcome = rows(db, ask, part, &mut heard_threads, &mut |c| all.push(c))?;
         } else {
             for &id in ids {
                 let one = Ask { id: Some(id.to_owned()), ..ask.clone() };
-                let o = rows(db, &one, part, &mut |c| all.push(c))?;
+                let o = rows(db, &one, part, &mut heard_threads, &mut |c| all.push(c))?;
                 outcome.known &= o.known;
                 outcome.nameless += o.nameless;
                 outcome.damaged += o.damaged;
@@ -248,7 +249,13 @@ fn text(row: &rusqlite::Row, column: usize) -> Option<String> {
     row.get::<_, Option<String>>(column).ok().flatten()
 }
 
-fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) -> rusqlite::Result<Outcome> {
+fn rows(
+    db: &Connection,
+    ask: &Ask,
+    ctx: &Ctx,
+    heard_threads: &mut HashMap<String, (crate::exclude::Heard, bool)>,
+    sink: &mut dyn FnMut(Conversation),
+) -> rusqlite::Result<Outcome> {
     if !db::has_columns(db, &TABLES)? {
         return Ok(Outcome { known: false, nameless: 0, damaged: 0 });
     }
@@ -269,15 +276,35 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
         &[("sessions", &["thread_id"]), ("threads", &["id", "name", "working_dir", "archived_at"])],
     )?;
     let (thread, join) = if threads {
-        ("t.name, t.working_dir, t.archived_at", "left join threads t on t.id = s.thread_id")
+        ("t.name, t.working_dir, t.archived_at, s.thread_id", "left join threads t on t.id = s.thread_id")
     } else {
-        ("null, null, null", "")
+        ("null, null, null, null", "")
     };
+    let thread_rows = [
+        ("threads", "id", "select t.* from threads t where t.id = ?1"),
+        ("thread_messages", "thread_id", "select t.* from thread_messages t where t.thread_id = ?1"),
+    ];
+    let mut about_thread = Vec::new();
+    for (table, column, query) in thread_rows.into_iter().filter(|_| threads && ctx.checks()) {
+        about_thread.extend(db::has_columns(db, &[(table, &[column])])?.then_some(query));
+    }
+    // Sessions of one thread belong together, and only a message of the thread names one.
+    let mut by_thread: HashMap<String, Vec<String>> = HashMap::new();
+    let may_skip = ctx.may_leave_out();
+    if threads && !may_skip {
+        let mut stmt = db.prepare("select thread_id, id from sessions where thread_id is not null")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            if let (Some(thread), Some(id)) = (text(row, 0), text(row, 1)) {
+                by_thread.entry(thread).or_default().push(id);
+            }
+        }
+    }
     // Subagents, schedules and `goose run --no-session`: nobody typed in them.
     // A schedule from before `session_type` has the type `user`.
     let subagent =
         format!("(coalesce({kind}, 'user') in ('sub_agent', 'scheduled', 'hidden') or coalesce({schedule}, '') <> '')");
-    let all = if ctx.may_leave_out() { "cross" } else { "left" };
+    let all = if may_skip { "cross" } else { "left" };
     // Some messages have their time in seconds and some in milliseconds.
     let query = format!(
         "select s.id, {name}, s.description, s.working_dir, {subagent}, {archived} is not null, {parent}, \
@@ -310,6 +337,30 @@ fn rows(db: &Connection, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation
             c.parent = db::origin(row, 6, &c.key(), ctx).filter(|p| !p.is_empty()).map(|p| format!("{ID}:{p}"));
             for folder in [text(row, 3), text(row, 13)].into_iter().flatten() {
                 c.add_folder(&folder);
+            }
+            if let Some(thread) = text(row, 15) {
+                by_thread.get(&thread).into_iter().flatten().for_each(|id| c.relate(id));
+                if !about_thread.is_empty() {
+                    let (heard, is_lost) = if let Some(cached) = heard_threads.get(&thread) {
+                        cached.clone()
+                    } else {
+                        let once = ctx.one();
+                        for query in &about_thread {
+                            db::hear_rows(db, query, &thread, &thread, ID, &once)?;
+                        }
+                        ctx.absorb_fd_flags(&once);
+                        let entry = (once.heard_about(&thread), !once.lost().names.is_empty());
+                        if !once.expired() && !once.is_cancelled() {
+                            heard_threads.insert(thread, entry.clone());
+                        }
+                        entry
+                    };
+                    if is_lost {
+                        ctx.lose(c.key());
+                    }
+                    ctx.add_heard(&c.id, heard);
+                    ctx.cancel_if_hidden(&c.id);
+                }
             }
             current = Some(c);
         }
@@ -622,6 +673,25 @@ mod tests {
         assert_eq!((all[1].title.as_deref(), all[1].archived), (None, false));
     }
 
+    #[test]
+    fn only_a_search_that_needs_relations_collects_the_other_sessions_of_a_thread() {
+        let db = Connection::open_in_memory().unwrap();
+        let data = r#"insert into threads(id) values('t1');
+            insert into sessions(id, working_dir, thread_id) values('s1', '/w', 't1'), ('s2', '/w', 't1');
+            insert into messages(session_id, role, content_json, created_timestamp) values
+              ('s1', 'user', '[{"type":"text","text":"A pond"}]', 1893578400);"#;
+        db.execute_batch(&format!("{FIRST}{TO_9}{THREADS}{data}")).unwrap();
+        let family = |ctx: &Ctx| {
+            let mut found = Vec::new();
+            rows(&db, &Ask::default(), ctx, &mut HashMap::new(), &mut |c| found.push(c)).unwrap();
+            assert_eq!(found[0].id, "s1");
+            found.remove(0).family
+        };
+        let ctx = Ctx::new(Env::default(), None);
+        assert_eq!(family(&ctx.ruled()), ["goose:s2"]);
+        assert!(family(&ctx).is_empty());
+    }
+
     const CURRENT_ROWS: &str = r#"
         insert into sessions(id, name, working_dir, archived_at) values('s1', 'Beans', '/work/garden', '2030-01-03 10:00:00');
         insert into sessions(id, name, working_dir, session_type, parent_session_id) values('s2', 'helper', '/work', 'sub_agent', 's1');
@@ -744,5 +814,71 @@ mod tests {
         let (heard, lost) = listen_to(&Goose, dir.path());
         assert_eq!(heard, ["a"]);
         assert!(!lost.unit && lost.names.iter().eq(["goose:c", "goose:d"]), "{lost:?}");
+    }
+
+    #[test]
+    fn thread_rows_are_heard_once_per_database_read_and_applied_to_each_session() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut db = Connection::open_in_memory().unwrap();
+        let data = r#"
+            insert into threads(id, name, working_dir) values('t1', 'Shared', '/w/garden');
+            insert into threads(id, name, working_dir) values('t2', 'Damaged', '/w/garden');
+            insert into thread_messages(thread_id, session_id, role, content_json, created_timestamp) values
+              ('t1', 's1', 'user', '[{"type":"text","text":"Juniper Bay"}]', 1),
+              ('t2', 's4', 'user', '{"broken":', 1);
+            insert into sessions(id, working_dir, thread_id) values
+              ('s1', '/w/garden', 't1'),
+              ('s2', '/w/garden', 't1'),
+              ('s3', '/w/garden', 't1'),
+              ('s4', '/w/garden', 't2'),
+              ('s5', '/w/garden', 't2');
+            insert into messages(session_id, role, content_json, created_timestamp) values
+              ('s1', 'user', '[{"type":"text","text":"one"}]', 1),
+              ('s2', 'user', '[{"type":"text","text":"two"}]', 2),
+              ('s3', 'user', '[{"type":"text","text":"three"}]', 3),
+              ('s4', 'user', '[{"type":"text","text":"four"}]', 4),
+              ('s5', 'user', '[{"type":"text","text":"five"}]', 5);"#;
+        db.execute_batch(&format!("{FIRST}{TO_9}{THREADS}{data}")).unwrap();
+
+        let thread_msg_queries = Arc::new(AtomicUsize::new(0));
+        let counter = thread_msg_queries.clone();
+        db.set_prepared_statement_cache_capacity(0);
+        db.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+            if let rusqlite::hooks::AuthAction::Read { table_name, column_name } = ctx.action
+                && table_name == "thread_messages"
+                && column_name == "content_json"
+            {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            rusqlite::hooks::Authorization::Allow
+        }))
+        .unwrap();
+
+        let list = Arc::new(
+            crate::exclude::Exclusions::load(None, Some("[[terms]]\nwords = [\"Juniper Bay\"]\n"), &Env::default())
+                .unwrap(),
+        );
+        let ctx = Ctx::new(Env::default(), None).quiet(Some(list));
+        let mut found = Vec::new();
+        let mut heard_threads = HashMap::new();
+        for id in ["s1", "s2", "s3", "s4", "s5"] {
+            let one = Ask { id: Some(id.to_owned()), ..Ask::default() };
+            rows(&db, &one, &ctx, &mut heard_threads, &mut |c| found.push(c)).unwrap();
+        }
+        assert_eq!(found.len(), 5);
+        // Each session in t1 gets its own heard state; t2's sessions get lost markers without t1's word.
+        for id in ["s1", "s2", "s3"] {
+            assert!(!ctx.heard(id).is_empty(), "{id} should hear thread word");
+        }
+        for id in ["s4", "s5"] {
+            assert!(ctx.heard(id).is_empty(), "{id} should not inherit t1 word");
+        }
+        let lost = ctx.lost();
+        assert!(lost.names.contains("goose:s4") && lost.names.contains("goose:s5"), "{lost:?}");
+        assert!(!lost.names.contains("goose:s1"), "{lost:?}");
+        // Two threads => thread_messages queried once per thread, not once per session.
+        assert_eq!(thread_msg_queries.load(Ordering::Relaxed), 2);
     }
 }

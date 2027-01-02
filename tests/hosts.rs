@@ -176,8 +176,49 @@ fn what_a_host_sends_cannot_drive_the_terminal() {
         );
     }
     let out = me.run(&["--host", "desktop", "cart"]).out;
-    assert!(out.contains("cd '/w; reboot' && claude '$(reboot)'"), "{out}");
+    assert!(!out.contains("continue on desktop:"), "{out}");
     assert!(out.contains(r"show --host desktop 'claude:a@1'\''; reboot'"), "{out}");
+}
+
+/// A character that is taken out must leave a sign, or the command opens another conversation.
+#[test]
+fn a_printed_command_never_names_another_conversation_or_folder() {
+    let (me, desktop) = fleet(DESKTOP);
+    for home in [&me, &desktop] {
+        home.claude("ab", "/work/ship", &["lantern one"]);
+        home.claude("a\u{202e}b", "/work/sh\u{7f}i\np", &["lantern two"]);
+        home.claude("a\u{fffd}b", "/work/sh\u{fffd}i\u{fffd}p", &["lantern three"]);
+    }
+    let lines = |out: &str, start: &str| -> Vec<String> {
+        out.lines().filter_map(|l| l.split_once(start)).map(|(_, rest)| rest.to_owned()).collect()
+    };
+    let literal = "cd '/work/sh\u{fffd}i\u{fffd}p' && claude --resume 'a\u{fffd}b'";
+    for (place, on) in [("laptop", ""), ("desktop", " on desktop")] {
+        // Needs replacement: no runnable command is printed, so it cannot enter the literal U+FFFD folder.
+        let run = me.run(&["--host", place, "--set", "loose.below=0", "lantern two"]);
+        assert!(lines(&run.out, &format!("continue{on}: ")).is_empty(), "{run:?}");
+        assert!(lines(&run.out, "read: threadgrep ").is_empty(), "{run:?}");
+        assert!(run.out.contains("claude:a\u{fffd}b"), "{run:?}");
+        let run = me.run(&["--host", place, "--set", "loose.below=0", "lantern one"]);
+        let read = lines(&run.out, "read: threadgrep ")[0].replace('\'', "");
+        let shown = me.run(&read.split(' ').collect::<Vec<_>>());
+        assert!(shown.code == 0 && shown.out.contains("lantern one"), "{shown:?}");
+        // Literal U+FFFD folder and id are printable as-is and keep their own command.
+        let run = me.run(&["--host", place, "--set", "loose.below=0", "lantern three"]);
+        assert_eq!(lines(&run.out, &format!("continue{on}: "))[0], literal, "{run:?}");
+        assert_eq!(lines(&run.out, "read: threadgrep ").is_empty(), place == "desktop", "{run:?}");
+        let v = me.json(&["--host", place, "lantern"]);
+        assert_eq!(v["conversations"].as_array().unwrap().len(), 3, "{v:#}");
+    }
+    let config = me.write("test\u{202e}.toml", "");
+    let run = me.run(&["--config", config.to_str().unwrap(), "--set", "loose.below=0", "lantern one"]);
+    assert!(run.code == 0 && lines(&run.out, "read: threadgrep ").is_empty(), "{run:?}");
+    let run = me.run(&["resume", "--print", "claude:a\u{202e}b"]);
+    assert!(run.code != 0 && run.out.is_empty(), "{run:?}");
+    let run = me.run(&["resume", "--print", "claude:a\u{fffd}b"]);
+    assert_eq!(run.out, format!("{literal}\n"), "{run:?}");
+    let run = me.run(&["--host", "desktop", "lantern one"]);
+    assert!(run.out.contains("cd /work/ship && claude --resume ab"), "{run:?}");
 }
 
 #[test]

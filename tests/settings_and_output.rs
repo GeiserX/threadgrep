@@ -202,6 +202,20 @@ fn config_check_validates_unused_profiles_and_the_hosts_of_saved_searches() {
     assert_eq!(c3.code, 2, "unknown saved host should fail config check: {c3:?}");
 }
 
+#[test]
+fn config_check_validates_the_folders_of_an_unused_saved_search() {
+    let home = Home::new();
+    for (folder, valid) in [("./shop", false), ("", false), (" shop", false), ("~other/shop", false), ("~/shop", true)]
+    {
+        home.config(&format!("[searches.pick]\nqueries = ['lantern']\nexclude_folders = ['{folder}']\n"));
+        let checked = home.run(&["config", "check"]);
+        assert_eq!(checked.code, if valid { 0 } else { 2 }, "{checked:?}");
+        if !valid {
+            assert!(checked.err.contains("searches.pick.exclude_folders"), "{checked:?}");
+        }
+    }
+}
+
 /// The same number of profiles, once in one long chain and once without a chain. Only the
 /// ratio counts, because a busy computer makes both slower.
 #[test]
@@ -564,6 +578,129 @@ fn a_printed_name_leads_to_its_own_conversation_or_to_none() {
     let text = home.run(&["--limit", "10", "lantern"]).out;
     let compact = home.run(&["--limit", "10", "--format", "compact", "lantern"]).out;
     assert!(text.contains("show 'claude:a  b@1'") && compact.contains("claude:a  b"), "{text}\n{compact}");
+}
+
+/// Whoever can put a file into a history folder chooses its id, and must not choose an option.
+#[test]
+fn an_id_or_a_title_is_never_an_option_of_the_tool() {
+    let home = Home::new();
+    let folder = home.dir.path().to_str().unwrap();
+    for id in ["--skip-all", "s1"] {
+        home.claude(id, folder, &["lantern"]);
+    }
+    home.write("notes/n1.jsonl", "{\"role\":\"user\",\"text\":\"-rf lantern\"}\n");
+    home.write("notes/n2.jsonl", "{\"role\":\"user\",\"text\":\"lantern -rf\"}\n");
+    home.config(
+        "[custom.notes]\nkind = \"jsonl\"\nroots = [\"~/notes\"]\nfields = { text = \"text\", role = \"role\" }\nresume = \"claude {title}\"\n",
+    );
+    let tool = home.write("bin/claude", "#!/bin/sh\nprintf '[%s]' \"$@\"\n");
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", home.path("bin").display());
+    for (name, want) in
+        [("claude:s1", "[--resume][s1]"), ("notes:n2", "[lantern -rf]"), ("claude:--skip-all", ""), ("notes:n1", "")]
+    {
+        let run: common::Run = home.command(&["resume", name]).env("PATH", &path).output().unwrap().into();
+        assert_eq!((run.code, run.out.as_str()), (if want.is_empty() { 2 } else { 0 }, want), "{name}: {run:?}");
+        let printed = home.run(&["resume", "--print", name]);
+        assert_eq!(printed.out.is_empty(), want.is_empty(), "{name}: {printed:?}");
+    }
+    let run = home.run(&["lantern"]);
+    assert_eq!(run.out.matches("continue: ").count(), 2, "{run:?}");
+}
+
+/// The characters that [`threadgrep::text::clean`] takes out, without line breaks.
+const STEERING: &str =
+    "\u{7f}\u{80}\u{85}\u{9b}\u{9d}\u{9f}\u{61c}\u{200e}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}\u{2028}\u{2029}";
+
+fn is_plain(text: &str) -> bool {
+    text.chars().all(|c| matches!(c, '\n' | '\t') || !c.is_control() && !STEERING.contains(c))
+}
+
+/// A program gets the exact value, and a terminal gets nothing that it obeys.
+#[test]
+fn json_escapes_what_could_drive_a_terminal() {
+    let home = Home::new();
+    let (id, folder) = (format!("a{STEERING}é😀"), format!("/w/{STEERING}"));
+    home.claude(&id, &folder, &["lantern"]);
+    let root = home.path(&format!("r{STEERING}")).display().to_string();
+    let quoted = serde_json::json!(root).to_string().replace('\u{7f}', "\\u007f");
+    home.config(&format!("[sources.claude]\nroots = [\"~/.claude\", {quoted}]\n"));
+    home.write(&format!("r{STEERING}/projects/p/b.jsonl"), common::claude("/w", &["roses"]));
+    let name = format!("claude:{id}");
+    let wording = format!("lantern {STEERING}");
+    for args in [&[wording.as_str()][..], &["recent"], &["show", &name], &["sources"], &["config", "list"]] {
+        let run = home.run(&[&["--json"], args].concat());
+        assert!(run.code == 0 && is_plain(&run.out), "{args:?}: {run:?}");
+        let v: serde_json::Value = serde_json::from_str(&run.out).unwrap();
+        let found = match args[0] {
+            "show" => &v,
+            "recent" => v["conversations"].as_array().unwrap().iter().find(|c| c["ref"] == name.as_str()).unwrap(),
+            "config" => continue,
+            "sources" => {
+                let claude = v["sources"].as_array().unwrap().iter().find(|s| s["source"] == "claude").unwrap();
+                assert!(claude["roots"].as_array().unwrap().iter().any(|r| r == root.as_str()), "{claude:#}");
+                continue;
+            }
+            _ => {
+                assert_eq!(v["queries"][0], wording.as_str());
+                &v["conversations"][0]
+            }
+        };
+        assert_eq!(found["ref"], name.as_str());
+        assert_eq!(found["resume"]["folder"], folder.as_str());
+        assert_eq!(found["resume"]["argv"][2], id.as_str());
+    }
+    // Other letters stay as they are.
+    assert!(home.run(&["--json", "lantern"]).out.contains("é😀"));
+}
+
+/// An argument or a value of the config can come from somebody else. Line breaks stay.
+#[test]
+fn errors_and_output_about_the_config_cannot_drive_the_terminal() {
+    let home = Home::new();
+    home.claude("s1", "/work/shop", &["lantern"]);
+    let bad = format!("x\x1b[2J\x1b]52;c;QQ==\x07{STEERING}");
+    let mut raw = Vec::new();
+    let mut check = |what: &str, run: &common::Run, code: i32| {
+        if run.code != code || !is_plain(&run.out) || !is_plain(&run.err) {
+            raw.push(format!("{what}: {run:?}"));
+        }
+    };
+    let flag = format!("--{bad}");
+    for args in [
+        &["--host", &bad, "x"][..],
+        &["--saved", &bad, "x"],
+        &["--set", &bad, "x"],
+        &["--config", &bad, "x"],
+        &["--since", &bad, "x"],
+        &[&flag],
+    ] {
+        check(args[0], &home.run(args), 2);
+        // Also when the parser of the arguments uses colours.
+        check(args[0], &home.command(args).env("CLICOLOR_FORCE", "1").output().unwrap().into(), 2);
+    }
+    let init = home.path(&format!("new {bad}")).display().to_string();
+    check("config init", &home.run(&["--config", &init, "config", "init"]), 0);
+    let quoted = serde_json::json!(format!("~/{bad}")).to_string().replace('\u{7f}', "\\u007f");
+    for (config, args, code) in [
+        (format!("[index]\nfolder = {quoted}\n"), &["index", "state"][..], 0),
+        (format!("[index]\nfolder = {quoted}\n"), &["config", "show"], 0),
+        (format!("[sources.claude]\nroots = [{quoted}]\n"), &["config", "check"], 0),
+        (format!("[custom.{quoted}]\nkind = \"jsonl\"\n"), &["lantern"], 2),
+        (format!("name = {quoted}\n"), &["lantern"], 2),
+        (format!("[[hosts]]\nname = {quoted}\nenabled = false\n"), &["lantern"], 2),
+        ("[[hosts]]\nname = \"a\\u202eb\"\nenabled = false\n".into(), &["lantern"], 2),
+    ] {
+        home.config(&config);
+        check(&format!("{} {args:?}", config.lines().next().unwrap()), &home.run(args), code);
+    }
+    assert!(raw.is_empty(), "{raw:#?}");
+
+    home.config("[search]\nlimit = \n");
+    assert!(home.run(&["lantern"]).err.lines().count() > 2, "an error over several lines keeps them");
+    home.config("");
+    let coloured: common::Run = home.command(&["--since"]).env("CLICOLOR_FORCE", "1").output().unwrap().into();
+    assert!(coloured.err.contains("\x1b["), "{coloured:?}");
 }
 
 #[test]

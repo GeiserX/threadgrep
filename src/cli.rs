@@ -462,7 +462,12 @@ pub fn main() -> ExitCode {
             Cli { global: Global { set, ..cli.global }, ..cli }
         }
         Err(e) => {
-            let _ = e.print();
+            // The message names arguments. With such a one, it goes without its own colours.
+            if e.use_stderr() && raw.iter().any(|a| crate::text::clean(a) != *a) {
+                eprintln!("{}", crate::text::clean(&e.render().to_string()).trim_end());
+            } else {
+                let _ = e.print();
+            }
             return ExitCode::from(if e.use_stderr() { USAGE } else { 0 });
         }
     };
@@ -474,7 +479,7 @@ pub fn main() -> ExitCode {
         eprintln!("threadgrep: {hint}");
     }
     let (code, text) = run(cli, Env::real()).unwrap_or_else(|why| {
-        eprintln!("threadgrep: {why}");
+        eprintln!("threadgrep: {}", crate::text::clean(&why));
         (USAGE, String::new())
     });
     // A closed pipe, as with `| head`, is not a failure.
@@ -577,7 +582,10 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
         }
         Command::Resume(a) => resume_cmd(&a, &load(flags)?.settings, &env),
         Command::Sources => Ok(survey(&load(flags)?.settings, &env)),
-        Command::Index { action } => Ok(index(action, &load(flags)?.settings, &env)),
+        Command::Index { action } => {
+            let (code, out) = index(action, &load(flags)?.settings, &env);
+            Ok((code, crate::text::clean(&out)))
+        }
         Command::Config { action } => match action {
             ConfigAction::Example => Ok((0, config::EXAMPLE.to_owned())),
             ConfigAction::Show { saved } => {
@@ -615,7 +623,8 @@ fn run(cli: Cli, env: Env) -> Result<(u8, String), String> {
                 }
                 Ok((0, out))
             }
-        },
+        }
+        .map(|(code, out)| (code, crate::text::clean(&out))),
         Command::Serve(a) => {
             let started = Instant::now();
             if cli.global.profile.is_some() || flags.0.iter().any(|(k, _, _)| k == "profile") {
@@ -1310,10 +1319,13 @@ fn resume_cmd(a: &ResumeArgs, settings: &Settings, env: &Env) -> Result<(u8, Str
         return Err("this conversation has no resume command".into());
     };
     if a.print || is_remote {
+        let Some(cmd) = output::command(&resume) else {
+            return Err("this conversation has no printable resume command".into());
+        };
         if let Some(file) = shown.unpack.as_deref() {
             eprintln!("threadgrep: unpack {} before running this command", crate::text::clean_line(file));
         }
-        return Ok((HITS, format!("{}\n", output::command(&resume))));
+        return Ok((HITS, format!("{cmd}\n")));
     }
     if shown.unpack.is_some() {
         return Err("cannot run resume directly on a compressed transcript; unpack it first (use --print)".into());
@@ -1357,7 +1369,7 @@ fn claude_cleanup_notes(found: &[crate::engine::Inventory]) -> Vec<String> {
             continue;
         }
         let settings_path = std::path::Path::new(root).join("settings.json");
-        let parsed = match std::fs::read_to_string(&settings_path) {
+        let parsed = match crate::lines::small_regular_file(&settings_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
             Err(_) => None,
             Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {

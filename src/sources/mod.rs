@@ -9,11 +9,11 @@ use crate::index::{self, Picked};
 use crate::lines::{self, Guard, Line, Lines};
 use crate::model::Conversation;
 use crate::pack::{self, Pack};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Read as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use unicode_normalization::UnicodeNormalization;
 
 mod aider;
@@ -80,9 +80,44 @@ pub struct Unit {
     /// [looks beside](Adapter::looks_beside) the file. What is not here is not read. A database
     /// that is a link is also here with the path of the link.
     pub listed: Arc<HashSet<PathBuf>>,
+    /// Where it was found, for each link that led to it.
+    pub ways: Vec<PathBuf>,
+    /// The tool had it in [its own archive](Adapter::is_archive), also when a link led there.
+    pub is_archived: bool,
+    pub tool: Arc<Tool>,
+}
+
+/// What a tool has beside its conversations, wherever the file of one of them is now.
+#[derive(Debug, Default)]
+pub struct Tool {
+    pub roots: Vec<PathBuf>,
+    folders: OnceLock<HashMap<String, Vec<PathBuf>>>,
 }
 
 impl Unit {
+    /// The folders of this conversation that are not beside the real path of its file: the one
+    /// beside a link, and the one that stayed in the tool when the file was moved.
+    fn folders_elsewhere(&self, adapter: &dyn Adapter) -> Vec<PathBuf> {
+        let folders = self.tool.folders.get_or_init(|| {
+            let mut all: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            // The walk through the root reports a folder that cannot be read.
+            let below = |folder: &Path| {
+                let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+                entries.filter(|e| e.file_type().is_ok_and(|kind| !kind.is_file())).map(|entry| entry.path())
+            };
+            let projects = adapter.project_folder().into_iter();
+            let projects = projects.flat_map(|name| self.tool.roots.iter().map(move |root| root.join(name)));
+            for folder in projects.flat_map(|all| below(&all)).flat_map(|project| below(&project)) {
+                let name = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                all.entry(name).or_default().push(folder);
+            }
+            all
+        });
+        let beside = self.ways.iter().map(|way| way.with_file_name(stem(way)));
+        let all = beside.chain(folders.get(&stem(&self.path)).into_iter().flatten().cloned());
+        all.filter_map(|folder| folder.canonicalize().ok()).filter(|folder| folder.is_dir()).collect()
+    }
+
     /// The file on the disk.
     pub fn file(&self) -> &Path {
         self.pack.as_ref().map_or(&self.path, |p| &p.file)
@@ -135,6 +170,8 @@ pub struct Link {
     /// The conversation of this tool, as `source:id`.
     /// Empty when the policy hides that conversation.
     pub outer: String,
+    /// The one that started the conversation of this tool, as `source:id`, or empty.
+    pub parent: String,
     pub title: Option<String>,
     pub folder: Option<String>,
     pub archived: bool,
@@ -410,6 +447,17 @@ pub trait Adapter: Send + Sync {
         vec![unit.path.with_file_name(stem(&unit.path))]
     }
 
+    /// The folder below a root with the projects, when each of them has folders named after
+    /// its sessions.
+    fn project_folder(&self) -> Option<&str> {
+        None
+    }
+
+    /// Whether the tool has its archived conversations at this place below a root.
+    fn is_archive(&self, _below: &str) -> bool {
+        false
+    }
+
     /// The conversations that something in this folder below a root belongs to. An
     /// empty list means that it can hold the transcripts of any. `None` when the path
     /// tells nothing. If it cannot be read, the exclusion list hides the whole source.
@@ -670,13 +718,15 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
         // One file or folder can hold several conversations, and then it counts for all.
         let top = ids.first().and_then(|_| unit.root.canonicalize().ok());
         let mut places: Vec<PathBuf> = ids.iter().flat_map(|id| adapter.beside(unit, id, ctx)).collect();
+        if !ids.is_empty() {
+            let known: HashSet<PathBuf> = places.iter().filter_map(|place| place.canonicalize().ok()).collect();
+            places.extend(unit.folders_elsewhere(adapter).into_iter().filter(|folder| !known.contains(folder)));
+        }
         places.sort();
         places.dedup();
         let is_own = |p: &&PathBuf| **p == unit.path || top.as_ref().is_some_and(|top| top.starts_with(p));
         for place in places.iter().filter(|p| !is_own(p)) {
-            for (path, _) in files_below(adapter.id(), place, ctx) {
-                hear_file(adapter.id(), &path, Spot::About, ctx);
-            }
+            hear_folder(adapter.id(), place, ctx);
         }
         return;
     };
@@ -732,6 +782,9 @@ pub fn read(adapter: &dyn Adapter, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut
                 }
                 ctx.hear(&String::from_utf8_lossy(&bytes), Spot::About);
             }
+        }
+        if ctx.checks() && !ctx.may_leave_out() {
+            unit.folders_elsewhere(adapter).iter().for_each(|folder| hear_folder(id, folder, ctx));
         }
         Ok(())
     };
@@ -1061,7 +1114,7 @@ impl Configured {
         for (root, place) in self.roots(ctx) {
             self.walk(&root, place, &self.files, ctx, seen, &mut out);
         }
-        out.done()
+        out.done(self.tool(ctx))
     }
 
     /// The files of one archive folder.
@@ -1072,7 +1125,14 @@ impl Configured {
         for root in self.expanded(root, ctx) {
             self.walk(&root, Place::Archive, files, ctx, seen, &mut out);
         }
-        out.done()
+        out.done(self.tool(ctx))
+    }
+
+    fn tool(&self, ctx: &Ctx) -> Tool {
+        Tool {
+            roots: self.roots(ctx).into_iter().map(|(root, _)| root).filter(|root| root.is_dir()).collect(),
+            ..Tool::default()
+        }
     }
 
     fn walk(
@@ -1101,6 +1161,9 @@ impl Configured {
             size: 0,
             changed: 0,
             listed: Default::default(),
+            ways: vec![],
+            is_archived: false,
+            tool: Default::default(),
         };
         let id = self.adapter.id();
         let looks_beside = self.adapter.looks_beside();
@@ -1121,7 +1184,7 @@ impl Configured {
             return;
         }
         if top != root {
-            ctx.follow(root.to_owned(), top.clone());
+            follow(root, &top, ctx);
         }
         if top.is_file() {
             // A root may name one file.
@@ -1145,7 +1208,7 @@ impl Configured {
                 && (rel.ends_with(".db") || rel.ends_with(".sqlite"))
                 && globs.iter().any(|p| glob::matches(p, rel))
         };
-        let mut folders = HashSet::from([(top.clone(), left(""))]);
+        let mut folders = HashSet::from([(top.clone(), left(""), false)]);
         let mut databases = HashSet::new();
         let mut todo = vec![(top.clone(), String::new())];
         while let Some((folder, below)) = todo.pop() {
@@ -1190,7 +1253,7 @@ impl Configured {
                     let real = path.canonicalize()?;
                     ctx.follow(root.join(&rel), real.clone());
                     let link = std::mem::replace(&mut path, real.clone());
-                    ctx.follow(link, real);
+                    follow(&link, &real, ctx);
                     Ok(path.metadata()?.file_type())
                 });
                 let is_database = is_database(&rel);
@@ -1210,13 +1273,19 @@ impl Configured {
                     Ok(kind) if index::is_reserved(&path, kind.is_dir()) => {}
                     Ok(kind) if kind.is_dir() && index::is_reserved(Path::new(&rel), true) => {}
                     Ok(kind) if kind.is_dir() => {
-                        if may_contain && folders.insert((path.clone(), left(&rel))) {
+                        if may_contain && folders.insert((path.clone(), left(&rel), self.adapter.is_archive(&rel))) {
                             todo.push((path, rel));
                         }
                     }
                     Ok(_) if !is_file => {}
                     Ok(_) => {
                         out.listed.extend(looks_beside.then(|| path.clone()));
+                        // The first way to a file finds it, and each one tells something about it.
+                        out.archived.extend(self.adapter.is_archive(&rel).then(|| path.clone()));
+                        let way = top.join(&rel);
+                        if way != path {
+                            out.ways.entry(path.clone()).or_default().push(way);
+                        }
                         if seen.insert(path.clone()) {
                             out.units.extend(self.unit(as_unit(&path, in_pack(&path, &rel)), ctx));
                         }
@@ -1247,17 +1316,66 @@ impl Configured {
     }
 }
 
+/// Remembers that this path led to the real one, with every other link on the way.
+fn follow(from: &Path, real: &Path, ctx: &Ctx) {
+    let mut last = from.to_owned();
+    for step in steps(from).into_iter().filter(|step| step != real) {
+        ctx.follow(std::mem::replace(&mut last, step.clone()), step);
+    }
+    ctx.follow(last, real.to_owned());
+}
+
+/// What a path becomes each time that the first link in it is replaced by its target.
+fn steps(path: &Path) -> Vec<PathBuf> {
+    // No system follows more links in one path.
+    const MOST: usize = 40;
+    let parts = |path: &Path| path.components().map(|part| part.as_os_str().to_owned()).collect::<Vec<_>>();
+    let (mut done, mut rest) = (PathBuf::new(), VecDeque::from(parts(path)));
+    let mut out = Vec::new();
+    while let Some(part) = rest.pop_front() {
+        if part == ".." {
+            done.pop();
+            continue;
+        }
+        let next = done.join(&part);
+        let Ok(target) = next.read_link() else {
+            done = next;
+            continue;
+        };
+        if out.len() == MOST {
+            break;
+        }
+        parts(&target).into_iter().rev().for_each(|part| rest.push_front(part));
+        if target.is_absolute() {
+            done = PathBuf::new();
+        }
+        while rest.front().is_some_and(|part| part == "..") {
+            rest.pop_front();
+            done.pop();
+        }
+        out.push(rest.iter().fold(done.clone(), |path, part| path.join(part)));
+    }
+    out
+}
+
 /// What the walks through the folders of one source found.
 #[derive(Default)]
 struct Walked {
     units: Vec<Unit>,
     listed: HashSet<PathBuf>,
+    ways: HashMap<PathBuf, Vec<PathBuf>>,
+    archived: HashSet<PathBuf>,
 }
 
 impl Walked {
-    fn done(mut self) -> Vec<Unit> {
-        let listed = Arc::new(self.listed);
-        self.units.iter_mut().for_each(|unit| unit.listed = listed.clone());
+    fn done(mut self, tool: Tool) -> Vec<Unit> {
+        let (listed, tool) = (Arc::new(self.listed), Arc::new(tool));
+        for unit in &mut self.units {
+            unit.listed = listed.clone();
+            unit.tool = tool.clone();
+            unit.ways = self.ways.remove(unit.file()).unwrap_or_default();
+            unit.is_archived = self.archived.contains(unit.file());
+        }
         self.units
     }
 }
@@ -1509,6 +1627,12 @@ fn files_below(source: &str, place: &Path, ctx: &Ctx) -> Vec<(PathBuf, String)> 
     out
 }
 
+fn hear_folder(source: &str, folder: &Path, ctx: &Ctx) {
+    for (path, _) in files_below(source, folder, ctx) {
+        hear_file(source, &path, Spot::About, ctx);
+    }
+}
+
 fn hear_file(source: &str, path: &Path, spot: Spot, ctx: &Ctx) {
     if !ctx.expired()
         && !ctx.is_cancelled()
@@ -1753,6 +1877,9 @@ pub mod testing {
             changed: 0,
             pack: None,
             listed: Default::default(),
+            ways: vec![],
+            is_archived: false,
+            tool: Default::default(),
         }
     }
 
@@ -2004,7 +2131,7 @@ pub mod testing {
             }
             let text = std::fs::read_to_string(&path).unwrap();
             let code = text.split("\n#[cfg(test)]").next().unwrap();
-            let count: usize = ["fs::read", "read_dir(", "File::open", "read_to_string("]
+            let count: usize = ["fs::read", "read_dir(", "File::open", "read_to_string(", "small_regular_file("]
                 .iter()
                 .map(|call| code.matches(call).count())
                 .sum::<usize>()

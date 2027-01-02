@@ -63,7 +63,15 @@ fn folder(db: &rusqlite::Connection) -> rusqlite::Result<String> {
     Ok(format!("coalesce(json_extract(t.payload_json,'$.worktreePath'), {root})"))
 }
 
+/// The thread that started this one. A delegated thread can name it only in the second place.
+const PARENT: &str = "coalesce(json_extract(t.payload_json,'$.lineage.parentThreadId'), \
+     json_extract(t.payload_json,'$.delegatedFrom.threadId'))";
+
 const ROOT: &str = "(select p.workspace_root from projection_projects p where p.project_id = t.project_id)";
+
+fn parent_in(row: &rusqlite::Row, at: usize) -> String {
+    row.get::<_, Option<String>>(at).ok().flatten().map(|id| format!("{ID}:{id}")).unwrap_or_default()
+}
 
 fn has_projects(db: &rusqlite::Connection) -> rusqlite::Result<bool> {
     db::has_columns(db, &[("projection_projects", &["project_id", "workspace_root"])])
@@ -169,7 +177,7 @@ impl Adapter for T3Code {
             format!(
                 "select n.driver, {NATIVE_ID} native, coalesce(t.thread_id, n.thread_id), t.title, {SUBAGENT}, \
                     t.archived_at is not null, {folder}, t.thread_id is null or t.deleted_at is not null, \
-                    json_extract(n.payload_json,'$.providerInstanceId') \
+                    json_extract(n.payload_json,'$.providerInstanceId'), {PARENT} \
              from {NATIVE} n left join {THREADS} t on t.thread_id = n.thread_id where {IS_WHOLE}"
             )
         };
@@ -193,6 +201,7 @@ impl Adapter for T3Code {
                         inner: format!("{source}:{native}"),
                         not_typed: Arc::default(),
                         outer: format!("{ID}:{thread}"),
+                        parent: parent_in(row, 9),
                         title: row.get(3)?,
                         subagent: row.get::<_, Option<bool>>(4)?.unwrap_or_default(),
                         archived: row.get(5)?,
@@ -380,11 +389,8 @@ impl Adapter for T3Code {
 }
 
 fn environment(unit: &Unit) -> Option<String> {
-    unit.path
-        .parent()
-        .and_then(|p| std::fs::read_to_string(p.join("environment-id")).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    let text = crate::lines::small_regular_file(&unit.path.parent()?.join("environment-id")).ok()?;
+    Some(text.trim().to_owned()).filter(|text| !text.is_empty())
 }
 
 fn read_ids_in_tx(
@@ -628,7 +634,7 @@ fn links_on(
     let query = format!(
         "select n.driver, {NATIVE_ID} native, coalesce(t.thread_id, n.thread_id), t.title, {SUBAGENT}, \
             t.archived_at is not null, {}, t.thread_id is null or t.deleted_at is not null, \
-            json_extract(n.payload_json,'$.providerInstanceId'), {order_col} \
+            json_extract(n.payload_json,'$.providerInstanceId'), {order_col}, {PARENT} \
          from {NATIVE} n left join {THREADS} t on t.thread_id = n.thread_id where n.thread_id = ?1 and {IS_WHOLE}",
         folder(db)?
     );
@@ -648,6 +654,7 @@ fn links_on(
                         inner: format!("{source}:{native}"),
                         not_typed: not_typed.get(&outer).cloned().unwrap_or_default(),
                         outer,
+                        parent: parent_in(row, 10),
                         title: row.get(3)?,
                         subagent: row.get::<_, Option<bool>>(4)?.unwrap_or_default(),
                         archived: row.get(5)?,
@@ -830,7 +837,7 @@ fn parse_message_row(row: &rusqlite::Row, base: usize) -> Option<Message> {
     let key = row.get::<_, String>(base).ok()?;
     let role = row.get::<_, String>(base + 1).ok()?;
     let when = row.get::<_, String>(base + 2).ok().and_then(|t| time::parse(&t));
-    let payload = String::from_utf8_lossy(row.get_ref(base + 3).ok()?.as_bytes().ok()?);
+    let payload = json::lossy(row.get_ref(base + 3).ok()?.as_bytes().ok()?);
     let payload: MessagePayload = serde_json::from_str(&payload).ok()?;
     let text = json::string(payload.text)?;
     let typed = match payload.created_by {
@@ -848,7 +855,7 @@ fn parse_message_row(row: &rusqlite::Row, base: usize) -> Option<Message> {
 /// Returns `Some(mark)` if a `role = 'user'` payload was not typed by a user.
 fn not_typed_mark(row: &rusqlite::Row, payload_col: usize) -> Option<u64> {
     let bytes = row.get_ref(payload_col).ok()?.as_bytes().ok()?;
-    let payload = String::from_utf8_lossy(bytes);
+    let payload = json::lossy(bytes);
     // Fast skip: if neither `createdBy` nor a `\u` escape appears, `created_by` is None (user-typed).
     if !payload.contains("createdBy") && !payload.contains("\\u") {
         return None;

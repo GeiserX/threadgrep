@@ -13,13 +13,15 @@ use crate::sources::Unit;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
 use std::fs::Metadata;
+use std::hash::BuildHasher;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Raise it when the meaning of anything in the file changes.
 const FORMAT: u32 = 5;
@@ -167,13 +169,36 @@ pub struct Facts {
     new: Mutex<HashMap<String, Entry>>,
 }
 
+/// The name of a file that is not written to its end, before the number of the process.
+const PART: &str = "facts.json.part-";
+
+/// Removes what requests left which were stopped while they wrote.
+fn remove_parts(folder: &Path) {
+    const STALE: Duration = Duration::from_secs(60 * 60);
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let number = name.to_str().and_then(|name| name.strip_prefix(PART));
+        let is_part = number.is_some_and(|n| match n.split_once('-') {
+            Some((pid, tag)) => {
+                pid.parse::<u32>().is_ok() && tag.len() == 16 && tag.bytes().all(|b| b.is_ascii_hexdigit())
+            }
+            None => n.parse::<u32>().is_ok(),
+        });
+        let is_stale = |m: &Metadata| m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|age| age > STALE));
+        if is_part && entry.metadata().is_ok_and(|m| m.is_file() && is_own(&m) && is_stale(&m)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Only this account may have written it, and may read it.
 fn is_own(meta: &Metadata) -> bool {
     meta.uid() == nix::unistd::getuid().as_raw() && meta.mode() & 0o077 == 0
 }
 
 fn key(source: &str, unit: &Unit) -> Option<String> {
-    Some(format!("{source}:{}", unit.path.to_str()?))
+    let archive = if unit.is_archived { "archive:" } else { "" };
+    Some(format!("{source}:{archive}{}", unit.path.to_str()?))
 }
 
 /// Whether the last change was so long before `now` that the next one gets another time. A
@@ -206,6 +231,7 @@ impl Facts {
         if !folder.metadata().is_ok_and(|m| m.is_dir() && is_own(&m)) {
             return None;
         }
+        remove_parts(&folder);
         // Another program, also one with the same version, can read a transcript
         // in another way, and another limit can leave something out.
         let program = std::env::current_exe().and_then(std::fs::metadata).ok()?;
@@ -271,10 +297,13 @@ impl Facts {
         let files = files.into_iter().filter_map(seal).map(|(e, k)| (k, e)).collect();
         let Ok(bytes) = serde_json::to_vec(&Stored { head: self.head, files }) else { return };
         // Another request can write at the same time. A reader never sees half a file.
-        let part = self.file.with_file_name(format!("facts.{}", std::process::id()));
-        let _ = std::fs::remove_file(&part);
+        static NEXT_PART: AtomicU64 = AtomicU64::new(0);
+        let tag = RandomState::new().hash_one(NEXT_PART.fetch_add(1, Ordering::Relaxed));
+        let part = self.file.with_file_name(format!("{PART}{}-{tag:016x}", std::process::id()));
         let made = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&part);
-        let done = made.and_then(|mut f| f.write_all(&bytes)).and_then(|()| std::fs::rename(&part, &self.file));
+        // A part that is there already belongs to somebody else, or is from a request that was stopped.
+        let Ok(mut made) = made else { return };
+        let done = made.write_all(&bytes).and_then(|()| std::fs::rename(&part, &self.file));
         if done.is_err() {
             let _ = std::fs::remove_file(&part);
         }
@@ -321,6 +350,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn what_a_stopped_request_left_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("cache");
+        let ctx = Ctx::new(Env { home: dir.path().to_owned(), ..Env::default() }, None);
+        let open = || Facts::open(folder.to_str().unwrap(), &ctx).unwrap();
+        open();
+        let put = |name: &str, age: u64| {
+            let mut made = std::fs::OpenOptions::new();
+            let file = made.write(true).create_new(true).mode(0o600).open(folder.join(name)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+        };
+        put(&format!("{PART}1"), 2 * 60 * 60);
+        put(&format!("{PART}1-0123456789abcdef"), 2 * 60 * 60);
+        put(&format!("{PART}2"), 60);
+        put(&format!("{PART}2-0123456789abcdef"), 60);
+        put(&format!("{PART}a"), 2 * 60 * 60);
+        put(&format!("{PART}1-bad"), 2 * 60 * 60);
+        put(&format!("{PART}1-nothex"), 2 * 60 * 60);
+        put("facts.1", 2 * 60 * 60);
+        open();
+        let mut left: Vec<String> =
+            std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "facts.1",
+                &format!("{PART}1-bad"),
+                &format!("{PART}1-nothex"),
+                &format!("{PART}2"),
+                &format!("{PART}2-0123456789abcdef"),
+                &format!("{PART}a"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_leftover_part_file_with_the_same_pid_does_not_block_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s1.jsonl");
+        std::fs::write(&path, "one line").unwrap();
+        let (unit, folder) = (unit_at(&path, dir.path()), dir.path().join("cache"));
+        let ctx = Ctx::new(Env { home: dir.path().into(), ..Env::default() }, None);
+        let open = || Facts::open(folder.to_str().unwrap(), &ctx).unwrap();
+        let facts = open();
+        // A leftover part file from a stopped process whose PID was reused.
+        let leftover = folder.join(format!("{PART}{}", std::process::id()));
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&leftover).unwrap();
+        let meta = path.metadata().unwrap();
+        let before = Before(stamp(&meta), State::new(&meta));
+        ctx.opened(State::new(&meta));
+        let want = vec![(Conversation::new("claude", "s1"), Some(1), Some(2))];
+        facts.put("claude", &unit, Some(before), want.clone(), &ctx);
+        facts.save();
+        assert_eq!(open().get("claude", &unit), Some(want));
     }
 
     /// Format 4 could hold what another file said.

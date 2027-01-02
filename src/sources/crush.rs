@@ -61,9 +61,14 @@ struct Project {
 /// The registered projects. `None` when the file is not a registry.
 fn projects(file: &Path) -> Option<Vec<Project>> {
     // `read` opens the same file as a unit, and there every problem is named.
+    // The parsed list takes about a hundred times the memory of its text.
+    const MOST: u64 = 4 << 20;
     let guard = Guard { deadline: None, max_unpacked: 1 << 30 };
     let mut bytes = Vec::new();
-    lines::open(file, guard).ok()?.read_to_end(&mut bytes).ok()?;
+    lines::open(file, guard).ok()?.take(MOST + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MOST {
+        return None;
+    }
     let list: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let list = list.get("projects")?;
     if list.is_null() {

@@ -9,7 +9,7 @@ use crate::entities;
 use crate::model::{Conversation, Message, Role};
 use crate::needles::needles;
 use crate::policy::resolve;
-use crate::squeeze::{entity_end, is_accent, may_have, squeeze, with_marks};
+use crate::squeeze::{entity_end, is_accent, is_blank, is_octal, is_terminal_escape, may_have, squeeze, with_marks};
 use crate::{glob, json, text};
 use memchr::memmem::Finder;
 use regex::{Regex, RegexBuilder};
@@ -20,6 +20,7 @@ use regex_syntax::hir::{Hir, HirKind, Look, Repetition};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{ErrorKind, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,9 @@ const MAX_GIT_FILE: u64 = 1 << 20;
 /// In how many ways a text can be read. A link that went through several tools has a
 /// few levels of escapes. A text with more than this counts as hidden.
 const MAX_READINGS: usize = 64;
+/// How many texts may wait to be read when they are long together.
+const MAX_WAITING: usize = 5;
+const MAX_WAITING_BYTES: usize = 32 << 20;
 const PATTERN_SIZE: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
@@ -313,7 +317,14 @@ fn escape(text: &str, step: Step) -> Option<(usize, Cow<'static, str>)> {
             }
         }
         // Old scripts write `%u0020`.
-        (b'%', Step::Links | Step::Codes) if rest.starts_with('u') => one(6, char::from_u32(hex(rest.get(1..5))?)?),
+        (b'%', Step::Links | Step::Codes) if rest.starts_with('u') => {
+            let code = hex(rest.get(1..5))?;
+            if let Some(c) = char::from_u32(code) {
+                return one(6, c);
+            }
+            let low = hex(rest.get(5..)?.strip_prefix("%u")?.get(..4))?;
+            one(12, char::decode_utf16([code as u16, low as u16]).next()?.ok()?)
+        }
         (b'%', Step::Links | Step::Codes) => {
             // Letters outside ASCII take several of these.
             let (mut bytes, mut len) = (vec![hex(rest.get(..2))? as u8], 3);
@@ -436,6 +447,71 @@ fn is_ambiguous(text: &str) -> bool {
     false
 }
 
+/// The closing brace after at most six hexadecimal digits.
+fn unicode_end(bytes: impl Iterator<Item = u8>) -> Option<usize> {
+    bytes.take(7).position(|b| b == b'}')
+}
+
+/// The text with the escapes that stand for bytes, such as `\303\272` from git, `\xc3\xba` from
+/// Python and `%FA` from an old link, and with `\u{fa}`, `\U000000fa` and `&#154;`. `None`
+/// without one of them. Bytes that are no UTF-8 are Latin-1.
+fn bytes_read(text: &str) -> Option<String> {
+    // What browsers make of the numbers 128 to 159.
+    const WINDOWS: &str = "\u{20ac}\u{81}\u{201a}\u{192}\u{201e}\u{2026}\u{2020}\u{2021}\u{2c6}\u{2030}\u{160}\u{2039}\u{152}\u{8d}\u{17d}\u{8f}\u{90}\u{2018}\u{2019}\u{201c}\u{201d}\u{2022}\u{2013}\u{2014}\u{2dc}\u{2122}\u{161}\u{203a}\u{153}\u{9d}\u{17e}\u{178}";
+    let bytes = text.as_bytes();
+    let hex = |digits: &str| u32::from_str_radix(digits, 16).ok();
+    // The length of an escape of one byte, and the byte.
+    let byte = |at: usize| -> Option<(usize, u8)> {
+        match (bytes.get(at)?, bytes.get(at + 1)?) {
+            (b'\\', b'x') => Some((4, hex(text.get(at + 2..at + 4)?)? as u8)).filter(|(_, b)| *b >= 0x80),
+            (b'\\', _) => {
+                let digits = text.get(at + 1..at + 4).filter(|d| is_octal(d.as_bytes()))?;
+                Some((4, u8::from_str_radix(digits, 8).ok()?))
+            }
+            (b'%', _) => Some((3, hex(text.get(at + 1..at + 3)?)? as u8)).filter(|(_, b)| *b >= 0x80),
+            _ => None,
+        }
+    };
+    let one = |at: usize| -> Option<(usize, char)> {
+        let rest = text.get(at..)?;
+        if let Some(rest) = rest.strip_prefix("\\u{") {
+            let end = unicode_end(rest.bytes())?;
+            return Some((end + 4, char::from_u32(hex(&rest[..end])?)?));
+        }
+        if let Some(rest) = rest.strip_prefix("\\U") {
+            return Some((10, char::from_u32(hex(rest.get(..8)?)?)?));
+        }
+        let (len, c) = open_number(rest.strip_prefix('&')?)?;
+        let c = WINDOWS.chars().nth((c as usize).checked_sub(0x80)?)?;
+        Some((1 + len + usize::from(rest[1 + len..].starts_with(';')), c))
+    };
+    let (mut out, mut from, mut at) = (String::new(), 0, 0);
+    while let Some(next) = memchr::memchr3(b'\\', b'%', b'&', &bytes[at..]) {
+        at += next;
+        let (mut end, mut run) = (at, Vec::new());
+        while let Some((len, byte)) = byte(end) {
+            run.push(byte);
+            end += len;
+        }
+        if let Some((len, c)) = one(at).filter(|_| run.is_empty()) {
+            out.push_str(&text[from..at]);
+            out.push(c);
+            at += len;
+            from = at;
+        } else if run.is_empty() {
+            at += 1;
+        } else {
+            out.push_str(&text[from..at]);
+            match std::str::from_utf8(&run) {
+                Ok(text) => out.push_str(text),
+                Err(_) => out.extend(run.iter().map(|b| char::from(*b))),
+            }
+            (from, at) = (end, end);
+        }
+    }
+    (from > 0).then(|| out + &text[from..])
+}
+
 /// Calls `each` with the text as it is, and with every text that comes out when its
 /// escapes are resolved one level at a time, until nothing changes or `each`
 /// returns false. The levels can be of different kinds. Backslashes go first,
@@ -447,9 +523,13 @@ fn is_ambiguous(text: &str) -> bool {
 /// text just before.
 fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
     let mut open = vec![(Cow::Borrowed(text), false)];
-    let mut seen: Vec<Cow<str>> = Vec::new();
+    // A text can have many megabytes, so only a mark of each one stays. Nobody can choose two
+    // texts with the same mark, because its keys are new each time.
+    let keys = [RandomState::new(), RandomState::new()];
+    let mut seen: Vec<(usize, [u64; 2])> = Vec::new();
     while let Some((at, is_same)) = open.pop() {
-        if seen.contains(&at) {
+        let mark = (at.len(), [0, 1].map(|i: usize| keys[i].hash_one(&*at)));
+        if seen.contains(&mark) {
             continue;
         }
         if seen.len() == MAX_READINGS {
@@ -462,7 +542,7 @@ fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
         let level = |step| unescaped(&at, step).map(|text| (Cow::Owned(text), false));
         // This is always the last one here, so it comes next. A backslash before a
         // sign is no letter, unlike `\u004a`.
-        let backslashes = || {
+        let bs = {
             let is_same = !at.contains("\\u") && !at.contains("\\x");
             unescaped(&at, Step::Backslashes).map(|text| (Cow::Owned(text), is_same))
         };
@@ -471,11 +551,10 @@ fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
             open.extend(
                 [Step::Open, Step::Ands, Step::Entities, Step::Links, Step::Numbers].into_iter().filter_map(level),
             );
-            open.extend(backslashes());
-        } else {
-            open.extend(backslashes().or_else(|| level(Step::Codes)));
+        } else if bs.is_none() {
+            open.extend(level(Step::Codes));
         }
-        if open.len() == before {
+        if bs.is_none() && open.len() == before {
             let spaces = |text: &str, names, letters| unescaped(text, Step::Spaces { names, letters });
             let (names, letters) = (spaces(&at, true, false), spaces(&at, false, true));
             let both = names.as_deref().filter(|_| letters.is_some()).and_then(|text| spaces(text, false, true));
@@ -484,14 +563,27 @@ fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
             }
             open.extend(level(Step::Ands).or_else(|| level(Step::Open)));
         }
-        seen.push(at);
+        if let Some(other) = bytes_read(&at) {
+            open.push((Cow::Owned(other), false));
+        }
+        // An answer has no escape sequences of a terminal, so what is left without them counts too.
+        if at.contains(is_terminal_escape) {
+            open.push((Cow::Owned(text::clean(&at)), false));
+        }
+        open.extend(bs);
+        seen.push(mark);
+        let waiting: usize = open.iter().map(|(text, _)| text.len()).sum();
+        if open.len() > MAX_WAITING && waiting > MAX_WAITING_BYTES {
+            return false;
+        }
     }
     true
 }
 
 /// Characters without a width, which can be inside a word.
 fn is_invisible(c: char) -> bool {
-    matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// A text without ids and encoded data, in which a short word can appear by
@@ -592,8 +684,20 @@ impl Term {
                 true => usize::from(c.is_ascii_alphanumeric()),
                 false => squeeze(c.encode_utf8(&mut [0; 4])).len(),
             };
+            // A sign that stands for letters, as in `Name™`, and Japanese or Chinese, which has
+            // no spaces, are no part of the word beside them.
+            if len > before && is_apart(c) {
+                if gaps.last() != Some(&before) {
+                    gaps.push(before);
+                }
+                gaps.push(len);
+            }
             // A mark that counts as a letter was left out, but it ends no word.
-            if len == before && !is_accent(c) && !c.is_alphanumeric() && gaps.last() != Some(&before) {
+            if len == before
+                && !is_accent(c)
+                && (!c.is_alphanumeric() || is_blank(c) && c != '\u{640}')
+                && gaps.last() != Some(&before)
+            {
                 gaps.push(before);
             }
         }
@@ -605,6 +709,13 @@ impl Term {
     }
 }
 
+/// Whether a character with letters or digits in it is a word by itself.
+fn is_apart(c: char) -> bool {
+    !c.is_alphanumeric()
+        || matches!(c, '²' | '³' | '¹' | '\u{2070}'..='\u{2089}')
+        || matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
+}
+
 /// The forms in which a folder is compared.
 #[derive(Clone, Default)]
 struct Forms {
@@ -614,7 +725,8 @@ struct Forms {
     /// folder is not really there.
     read: Vec<String>,
     /// The first ones with the marks that `squeeze` drops. An exception asks these, so
-    /// that two names that differ only in such marks stay two.
+    /// that two names that differ only in such marks stay two. Without the folder as it is
+    /// written: a link or `..` in it can lead out of the exception.
     exact: Vec<String>,
 }
 
@@ -687,7 +799,7 @@ fn unescaped_forms(path: &str) -> Option<Vec<String>> {
         out.push(comparable(Path::new(text), squeeze));
         true
     })
-    .then(|| out.split_off(1))
+    .then_some(out)
 }
 
 fn is_absent(e: &std::io::Error) -> bool {
@@ -1080,7 +1192,9 @@ impl Exclusions {
         let place = resolve(Path::new(folder)).and_then(|real| {
             let main = main_of_worktree(&real)?;
             let mut out = Forms::default();
-            for path in [Some(Path::new(folder)), Some(&*real), main.as_deref()].into_iter().flatten() {
+            out.own.push(comparable(Path::new(folder), squeeze));
+            out.read.extend(unescaped_forms(folder)?);
+            for path in [Some(&*real), main.as_deref()].into_iter().flatten() {
                 out.own.push(comparable(path, squeeze));
                 out.exact.push(comparable(path, with_marks));
                 out.read.extend(unescaped_forms(&path.to_string_lossy())?);
@@ -1140,7 +1254,10 @@ impl Exclusions {
                 let plain = composed.as_ref().map(|c| text::normalize(c, true).replace(is_invisible, ""));
                 let apart: Option<String> = composed.as_ref().map(|c| c.nfd().collect());
                 let forms = [Some(text), composed.as_deref(), apart.as_deref(), plain.as_deref()];
-                for text in forms.into_iter().flatten() {
+                // A pattern can also name one of these.
+                let bare = forms[1..3].iter().flatten().filter(|t| t.contains(is_invisible));
+                let bare: Vec<String> = bare.map(|t| t.replace(is_invisible, "")).collect();
+                for text in forms.into_iter().flatten().chain(bare.iter().map(String::as_str)) {
                     let has = self.patterns.find(text);
                     found.extend(rules.iter().filter(|i| self.rules[**i].patterns.clone().any(&has)));
                 }
@@ -1307,12 +1424,12 @@ impl Exclusions {
     }
 
     /// Removes the messages whose records have a word that is not in their text,
-    /// such as an attachment, a reminder or a linked pull request. False when no
-    /// message can be blamed: the whole conversation is then hidden. `titles`
-    /// are titles from other records.
-    pub fn mute(&self, c: &mut Conversation, titles: &[&str], heard: &Heard) -> bool {
+    /// such as an attachment, a reminder or a linked pull request, and returns them.
+    /// `None` when no message can be blamed: the whole conversation is then hidden.
+    /// `titles` are titles from other records.
+    pub fn mute(&self, c: &mut Conversation, titles: &[&str], heard: &Heard) -> Option<Vec<Message>> {
         if heard.parts.is_empty() {
-            return true;
+            return Some(vec![]);
         }
         let places = self.places(c.sure_folders());
         let known: Vec<&str> =
@@ -1351,23 +1468,27 @@ impl Exclusions {
                 }
                 Place::About => None,
             };
-            match key {
-                Some(m) => keys.insert(m.key.clone()),
-                None => return false,
-            };
+            keys.insert(key?.key.clone());
         }
-        c.messages.retain(|m| !keys.contains(&m.key));
-        true
+        Some(c.messages.extract_if(.., |m| keys.contains(&m.key)).collect())
     }
 
     /// Removes what the rules hide. `titles` are titles from other records,
     /// and `files` is every path that leads to the file.
     pub fn apply(&self, c: &mut Conversation, titles: &[&str], files: &[PathBuf]) -> Left {
-        self.apply_with(&Spare::new(0), c, titles, files)
+        self.apply_with(&Spare::new(0), c, titles, files, &[])
     }
 
-    /// The same, with the help of these threads for a long conversation.
-    pub fn apply_with(&self, spare: &Spare, c: &mut Conversation, titles: &[&str], files: &[PathBuf]) -> Left {
+    /// The same, with the help of these threads for a long conversation. `muted` are the
+    /// messages that are already removed.
+    pub fn apply_with(
+        &self,
+        spare: &Spare,
+        c: &mut Conversation,
+        titles: &[&str],
+        files: &[PathBuf],
+        muted: &[Message],
+    ) -> Left {
         let places = self.places(c.sure_folders());
         if !self.folders.0.is_empty() && places.as_ref().is_none_or(|p| p.iter().any(|p| self.folders.may_have(p))) {
             return Left::Nothing;
@@ -1461,10 +1582,15 @@ impl Exclusions {
         if whole.into_inner() {
             return Left::Nothing;
         }
-        if !hidden.is_empty() {
-            let mut at = 0..;
-            c.messages.retain(|_| at.next().is_none_or(|at: usize| !hidden.contains(&at)));
-        }
+        // Many tools store a tool result in the same record as what was said, and the reader
+        // makes two messages with one key of it.
+        let keys: HashSet<String> =
+            hidden.iter().map(|at| c.messages[*at].key.clone()).filter(|k| !k.is_empty()).collect();
+        // A tool can take the start of the first message for a title, also without the word.
+        let gone = || c.messages.iter().filter(|m| keys.contains(&m.key)).chain(muted);
+        let title = title && !names.iter().any(|title| gone().any(|m| starts_as(&m.text, title)));
+        let mut at = 0..;
+        c.messages.retain(|m| at.next().is_none_or(|at: usize| !hidden.contains(&at)) && !keys.contains(&m.key));
         if title && folder && c.messages.len() == before {
             return Left::All;
         }
@@ -1476,6 +1602,17 @@ impl Exclusions {
         }
         Left::Some { title, folder }
     }
+}
+
+/// Whether a title is the start of this text, or all of it. A tool can have cut it anywhere.
+fn starts_as(text: &str, title: &str) -> bool {
+    let title = title.trim().trim_end_matches(['.', '\u{2026}']);
+    let (mut said, mut words) = (text.split_whitespace(), title.split_whitespace().peekable());
+    let mut is_start = words.peek().is_some();
+    while let Some(word) = words.next().filter(|_| is_start) {
+        is_start = said.next().is_some_and(|own| own == word || words.peek().is_none() && own.starts_with(word));
+    }
+    is_start
 }
 
 #[cfg(test)]
@@ -1598,7 +1735,7 @@ mod tests {
                 places.iter().for_each(|at| said[*at] = "it is for Juniper Bay");
                 let run = |threads| {
                     let mut c = talk("/w", &said);
-                    let left = list.apply_with(&Spare::new(threads), &mut c, &[], &["/s/1".into()]);
+                    let left = list.apply_with(&Spare::new(threads), &mut c, &[], &["/s/1".into()], &[]);
                     (left, c.messages.iter().map(|m| m.key.clone()).collect::<Vec<_>>())
                 };
                 let one = run(0);
@@ -1710,6 +1847,91 @@ mod tests {
         }
     }
 
+    /// What a caller reads has no colours, whatever the tool stored.
+    #[test]
+    fn a_name_is_found_in_coloured_text() {
+        let word = "[[terms]]\nwords = ['Juniper Bay']";
+        let whole = "[[terms]]\nwords = ['Bay']\nwhole_words = true";
+        let pattern = "[[terms]]\npatterns = ['\\bJuniper Bay\\b']";
+        for text in [
+            "\u{1b}[1mJuniper \u{1b}[22mBay",
+            "Jun\u{1b}[01;31m\u{1b}[Kiper Bay",
+            "\u{9b}31mJuniper\u{9b}0m Bay",
+            "\u{1b}]8;;http://x/\u{7}Juniper\u{1b}]8;;\u{7} \u{1b}[7mBay\u{1b}[0m",
+            r"Juniper \u001b[1mBay\u001b[0m",
+        ] {
+            for rules in [word, whole, pattern] {
+                assert_eq!(left(rules, &talk("/w", &["hello", text])), Left::Nothing, "{rules} {text:?}");
+                let tool = serde_json::json!({"type": "tool_result", "content": text}).to_string();
+                assert!(!list(rules).listen(&tool, Spot::Line(1), &Heard::default()).is_empty(), "{rules} {text:?}");
+            }
+            let mut c = talk("/w", &["hello"]);
+            c.title = Some(text.into());
+            assert_eq!(left("titles = ['juniper bay']", &c), Left::Nothing, "{text:?}");
+            assert_eq!(left("folders = ['juniper bay']", &talk(&format!("/w/{text}"), &["hello"])), Left::Nothing);
+        }
+        // The raw text counts too, because the body of a sequence is stored as well.
+        assert_eq!(left(word, &talk("/w", &["\u{1b}]0;Juniper Bay\u{7}hello"])), Left::Nothing);
+        assert_eq!(left(word, &talk("/w", &["\u{1b}[1mJuniper\u{1b}[0m Hill"])), Left::All);
+    }
+
+    #[test]
+    fn capitals_and_ligatures_are_the_same_letters() {
+        for (word, text) in [
+            ("Οδυσσεύς", "ΟΔΥΣΣΕΎΣ"),
+            ("ΟΔΥΣΣΕΥΣ", "Οδυσσεύς"),
+            ("Weißdorn", "WEISSDORN"),
+            ("Weissdorn", "Weißdorn"),
+            ("Işıklar", "IŞIKLAR"),
+            ("Coeurdor", "Cœurdor"),
+            ("Juniper Bay", "🅙🅤🅝🅘🅟🅔🅡 🅱🅰🆈"),
+            ("Juniper Bay", "Juniper\u{3164}Bay"),
+        ] {
+            let rules = format!("[[terms]]\nwords = ['{word}']");
+            assert_eq!(left(&rules, &talk("/w", &["hello", text])), Left::Nothing, "{word} {text}");
+            let title = format!("titles = ['{word}']");
+            assert_eq!(left(&title, &talk("/w", &[text])), Left::Nothing, "{word} {text}");
+            let folder = format!("folders = ['{word}']");
+            assert_eq!(left(&folder, &talk(&format!("/w/{text}"), &["hello"])), Left::Nothing, "{word} {text}");
+        }
+        let whole = "[[terms]]\nwords = ['Bay']\nwhole_words = true";
+        assert_eq!(left(whole, &talk("/w", &["Juniper\u{3164}Bay"])), Left::Nothing);
+    }
+
+    #[test]
+    fn a_pattern_ignores_signs_without_a_width() {
+        for (pattern, text) in [
+            ("Juniper Bay", "\u{2068}Juniper\u{2069} Bay"),
+            ("Juniper Bay", "\u{202a}Juniper\u{202c} Bay"),
+            ("Juniper Bay", "Juniper\u{fe0f} Bay"),
+            ("Júniper", "Jú\u{ad}niper"),
+            ("Júniper", "Ju\u{301}\u{200b}niper"),
+        ] {
+            let rules = format!("[[terms]]\npatterns = ['{pattern}']");
+            assert_eq!(left(&rules, &talk("/w", &["hello", text])), Left::Nothing, "{pattern} {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_leads_out_of_an_exception_is_no_exception() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for folder in ["shop/api", "quarry"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("quarry"), root.join("shop/out")).unwrap();
+        std::os::unix::fs::symlink(root.join("shop/api"), root.join("into")).unwrap();
+        let root = root.display();
+        let rules = format!("[[terms]]\nwords = ['Juniper Bay']\nexcept_folders = ['{root}/shop']");
+        let left = |folder: &str| left(&rules, &talk(&format!("{root}/{folder}"), &["for Juniper Bay"]));
+        for folder in ["shop", "shop/api", "shop/gone", "into"] {
+            assert_eq!(left(folder), Left::All, "{folder}");
+        }
+        for folder in ["quarry", "shop/out", "shop/../quarry", "shop/gone/../../quarry"] {
+            assert_eq!(left(folder), Left::Nothing, "{folder}");
+        }
+    }
+
     #[test]
     fn whole_words_leave_other_words_alone() {
         let rules = "[[terms]]\nwords = [\"JB\", \"Juniper Bay\"]\nwhole_words = true";
@@ -1718,6 +1940,17 @@ mod tests {
         }
         for text in ["objbytes", "ajb", "juniper bayou", "a jbx"] {
             assert_eq!(left(rules, &talk("/w", &[text])), Left::All, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_whole_word_ends_before_a_sign_and_in_text_without_spaces() {
+        let rules = "[[terms]]\nwords = [\"JB\", \"Juniper\"]\nwhole_words = true";
+        for said in ["JB™ shoes", "the JB² note", "Juniper℠", "私はJBの靴", "新しいJuniper靴"] {
+            assert_eq!(left(rules, &talk("/w", &[said])), Left::Nothing, "{said}");
+        }
+        for said in ["objb™", "JBs™", "私はJBsの靴", "JBé", "Junipero™"] {
+            assert_eq!(left(rules, &talk("/w", &[said])), Left::All, "{said}");
         }
     }
 
@@ -2003,6 +2236,94 @@ mod tests {
     }
 
     /// An id or a link can be escaped many times without a name in it.
+    #[test]
+    fn a_name_is_found_in_escaped_bytes() {
+        let rules = "[[terms]]\nwords = [\"J\u{fa}niper Bay\", \"Ji\u{161}ka\"]";
+        for text in [
+            r#"modified: "J\303\272niper Bay/x""#,
+            r"b'J\xc3\xbaniper Bay'",
+            "a?q=J%FAniper%20Bay",
+            r"J\u{fa}niper Bay",
+            r"J\U000000faniper\u{20}Bay",
+            r"J\303\272niper\040Bay",
+            "%uD835%uDC09%FAniper%u0020Bay",
+            "Ji&#154;ka",
+            "Ji&#x9A;ka",
+            r"J\\303\\272niper Bay",
+            r"%4A\303\272niper Bay",
+        ] {
+            let record = serde_json::json!({ "text": text }).to_string();
+            for text in [text, &*record] {
+                assert_eq!(left(rules, &talk("/w", &["hello", text])), Left::Nothing, "{text}");
+                let heard = list(rules).listen(text, Spot::Whole, &Heard::default());
+                assert!(!heard.is_empty(), "{text}");
+            }
+        }
+        // Another letter, and what is no escape.
+        for text in [r"C:\2030\314 wool", r"J\303\251niper Bay", "50%FA", "&#154;", r"\u{110000} \U00110000 \u{}"] {
+            assert_eq!(left(rules, &talk("/w", &["hello", text])), Left::All, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_byte_reading_does_not_replace_the_literal_pattern_check() {
+        let rules = "[[terms]]\npatterns = ['FA/Juniper']";
+        for (text, want) in [
+            ("%FA/Juniper lantern", Left::Nothing),
+            (r"%FA\/Juniper lantern", Left::Nothing),
+            (r"%FA\/Cedar lantern", Left::All),
+        ] {
+            assert_eq!(left(rules, &talk("/w", &[text])), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_byte_reading_goes_through_later_escapes_and_terminal_cleanup() {
+        let rules = "folders = [\"Juniper Bay\"]\ntitles = [\"Juniper Bay\"]\n[[terms]]\nwords = [\"Juniper Bay\"]";
+        let ex = list(rules);
+        for text in [
+            r"\134u004auniper Bay lantern",
+            r"Jun\033[31miper Bay lantern",
+            r"\134033[31mJuniper Bay lantern",
+            r"\u{005c}u004auniper Bay lantern",
+            r"\U0000005cu004auniper Bay lantern",
+            r"Jun\u{1b}[31miper Bay lantern",
+            r"Jun\23331miper Bay lantern",
+            "\\u\x1b[31m004auniper Bay lantern",
+        ] {
+            let record = serde_json::json!({ "text": text }).to_string();
+            for input in [text, &*record] {
+                assert_eq!(left(rules, &talk("/w", &[input])), Left::Nothing, "{input}");
+                assert!(!ex.listen(input, Spot::Whole, &Heard::default()).is_empty(), "{input}");
+            }
+            let mut titled = talk("/w", &["fine"]);
+            titled.title = Some(text.to_owned());
+            assert_eq!(left("titles = [\"Juniper Bay\"]", &titled), Left::Nothing, "title: {text}");
+            assert_eq!(
+                left("folders = [\"Juniper Bay*\"]", &talk(&format!("/w/{text}"), &["fine"])),
+                Left::Nothing,
+                "folder: {text}"
+            );
+        }
+        for safe in [r"\134u0043edar Creek lantern", r"Ced\033[31mar Creek lantern"] {
+            assert_eq!(left(rules, &talk("/w", &[safe])), Left::All, "{safe}");
+            assert!(ex.listen(safe, Spot::Whole, &Heard::default()).is_empty(), "{safe}");
+        }
+    }
+
+    #[test]
+    fn an_unfinished_unicode_escape_reads_at_most_seven_bytes() {
+        let text = r"\u{".repeat(100);
+        let mut rest = text[3..].bytes();
+        let before = rest.len();
+        assert_eq!(unicode_end(&mut rest), None);
+        assert!(before - rest.len() <= 7, "read {} bytes", before - rest.len());
+        assert_eq!(bytes_read(&text), None);
+        assert_eq!(bytes_read(r"\u{000041}").as_deref(), Some("A"));
+        assert_eq!(bytes_read(r"\u{0000041}"), None);
+        assert_eq!(bytes_read(r"\u{00000灯}"), None);
+    }
+
     #[test]
     fn deep_escapes_alone_hide_nothing() {
         let deep = |levels: usize| format!("agent%{}3Aa1/b2", "25".repeat(levels));

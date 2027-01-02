@@ -1378,7 +1378,7 @@ pub fn list_settings(filter: Option<&str>, as_json: bool) -> String {
                 .collect(),
             profiles: BUILTIN_PROFILES.iter().map(|(name, description)| ProfileEntry { name, description }).collect(),
         };
-        return serde_json::to_string_pretty(&out).unwrap_or_default() + "\n";
+        return crate::output::json(&out);
     }
     let mut out = String::new();
     for (key, default, env, desc) in &rows {
@@ -1652,7 +1652,7 @@ fn load_inner(
 ) -> Result<Loaded, String> {
     let chosen = path.or_else(|| env.var("THREADGREP_CONFIG").filter(|_| use_env));
     let file = chosen.map_or_else(|| default_path(env), |p| env.expand(p));
-    let text = match std::fs::read_to_string(&file) {
+    let text = match crate::lines::small_file(&file) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && chosen.is_none() => None,
         Err(e) => return Err(format!("{}: {e}", file.display())),
@@ -1968,6 +1968,37 @@ impl Loaded {
         if s.serve.exclude_file.is_empty() && matches!(self.origins.get("serve.exclude_file"), Some(Origin::Flag(_))) {
             bad("serve.exclude_file", "names no file".into());
         }
+        for entry in &s.search.exclude_conversations {
+            let is_message = entry.rsplit_once('@').is_some_and(|(_, n)| n.parse::<u64>().is_ok());
+            let why = match entry {
+                _ if entry.is_empty() => "is empty. Write source:id or remove the entry",
+                _ if entry.trim() != entry => "has a space around it. Remove the surrounding spaces",
+                _ if is_message => {
+                    "ends like a message reference. Omit the `@` and number for a message. \
+                    If they are part of the id, this setting cannot name it. Use exclude_folders to omit its whole folder"
+                }
+                _ => continue,
+            };
+            bad("search.exclude_conversations", format!("\"{entry}\" {why}"));
+        }
+        let folder_problem = |entry: &str| {
+            let is_home = entry.starts_with('~') && entry != "~" && !entry.starts_with("~/");
+            let why = match entry {
+                _ if entry.is_empty() => "is empty. Remove this entry or use `exclude_folders = []`",
+                _ if entry.trim() != entry => "has a space around it. Remove the surrounding spaces",
+                _ if entry.split('/').any(|part| matches!(part, "." | "..")) => {
+                    "has `.` or `..` in it. Write the whole path without these parts"
+                }
+                _ if is_home => "names the home folder of another account. Write the whole path",
+                _ => return None,
+            };
+            Some(format!("\"{entry}\" {why}"))
+        };
+        for entry in &s.search.exclude_folders {
+            if let Some(why) = folder_problem(entry) {
+                bad("search.exclude_folders", why);
+            }
+        }
         if !(s.serve.cache.is_empty() || s.serve.cache.starts_with(['/', '~'])) {
             bad("serve.cache", "must start with / or ~".into());
         }
@@ -2089,6 +2120,11 @@ impl Loaded {
             {
                 bad(&format!("{key}.days"), format!("{days} is out of range. Use 0 to 100000"));
             }
+            for entry in saved.exclude_folders.iter().flatten() {
+                if let Some(why) = folder_problem(entry) {
+                    bad(&format!("{key}.exclude_folders"), why);
+                }
+            }
             if let Some(hosts) = &saved.hosts {
                 for h in hosts {
                     if !s.is_here(h) && !s.hosts.iter().any(|x| x.name == *h) {
@@ -2157,10 +2193,16 @@ impl Loaded {
                 bad(&format!("{key}.resume"), why);
             }
         }
+        // Every result begins with such a name.
+        let is_odd = |name: &str| name.chars().any(crate::text::is_steering);
+        if is_odd(&s.name) {
+            bad("name", "has control characters or marks that reorder text".into());
+        }
         let mut names = std::collections::HashSet::new();
         for (i, h) in s.hosts.iter().enumerate() {
-            if h.name.is_empty() || h.name.chars().any(char::is_control) {
-                bad(&format!("hosts[{i}].name"), "is empty or has control characters".into());
+            if h.name.is_empty() || is_odd(&h.name) {
+                let why = "is empty or has control characters or marks that reorder text";
+                bad(&format!("hosts[{i}].name"), why.into());
             }
             if !names.insert(&h.name) {
                 bad(&format!("hosts[{i}].name"), format!("\"{}\" is listed twice", h.name));
