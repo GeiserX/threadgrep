@@ -251,7 +251,7 @@ pub(super) fn may_hold(unit: &Unit, id: &str) -> bool {
         return true;
     }
     if name.starts_with("checkpoint") {
-        return id.starts_with(&name);
+        return id.starts_with(&format!("{}-", name.replace('@', "_")));
     }
     let safe = file_part(id);
     name == safe || name == id || name.starts_with("session-") && name.ends_with(&short_ending(&safe))
@@ -1310,6 +1310,7 @@ mod tests {
         assert!(may_hold(&unit(&name, Place::Archive), "22222222-aaaa"));
         assert!(may_hold(&unit("/r/tmp/garden/logs.json", Place::Default), ID1));
         assert!(may_hold(&unit("/r/tmp/g/checkpoint-a.json", Place::Default), "checkpoint-a-g"));
+        assert!(may_hold(&unit("/r/tmp/g/checkpoint-v1@home.json", Place::Default), "checkpoint-v1_home-g"));
         assert!(!may_hold(&unit("/r/tmp/g/checkpoint-a.json", Place::Default), ID1));
     }
 
