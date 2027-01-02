@@ -522,18 +522,6 @@ fn bytes_read(text: &str) -> Option<String> {
 /// The other value for `each` is true when the letters and digits are those of the
 /// text just before.
 fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
-    // An answer has no escape sequences of a terminal, so what is left without them counts too.
-    let mut each = |text: &str, mut is_same: bool| {
-        // Only the immediately preceding reading can tell us whether to skip this one.
-        if let Some(other) = bytes_read(text) {
-            if !each(&other, false) {
-                return false;
-            }
-            is_same = false;
-        }
-        let has_codes = text.contains(is_terminal_escape);
-        (!has_codes || each(&text::clean(text), false)) && each(text, is_same && !has_codes)
-    };
     let mut open = vec![(Cow::Borrowed(text), false)];
     // A text can have many megabytes, so only a mark of each one stays. Nobody can choose two
     // texts with the same mark, because its keys are new each time.
@@ -554,7 +542,7 @@ fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
         let level = |step| unescaped(&at, step).map(|text| (Cow::Owned(text), false));
         // This is always the last one here, so it comes next. A backslash before a
         // sign is no letter, unlike `\u004a`.
-        let backslashes = || {
+        let bs = {
             let is_same = !at.contains("\\u") && !at.contains("\\x");
             unescaped(&at, Step::Backslashes).map(|text| (Cow::Owned(text), is_same))
         };
@@ -563,11 +551,10 @@ fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
             open.extend(
                 [Step::Open, Step::Ands, Step::Entities, Step::Links, Step::Numbers].into_iter().filter_map(level),
             );
-            open.extend(backslashes());
-        } else {
-            open.extend(backslashes().or_else(|| level(Step::Codes)));
+        } else if bs.is_none() {
+            open.extend(level(Step::Codes));
         }
-        if open.len() == before {
+        if bs.is_none() && open.len() == before {
             let spaces = |text: &str, names, letters| unescaped(text, Step::Spaces { names, letters });
             let (names, letters) = (spaces(&at, true, false), spaces(&at, false, true));
             let both = names.as_deref().filter(|_| letters.is_some()).and_then(|text| spaces(text, false, true));
@@ -576,6 +563,14 @@ fn readings(text: &str, each: &mut dyn FnMut(&str, bool) -> bool) -> bool {
             }
             open.extend(level(Step::Ands).or_else(|| level(Step::Open)));
         }
+        if let Some(other) = bytes_read(&at) {
+            open.push((Cow::Owned(other), false));
+        }
+        // An answer has no escape sequences of a terminal, so what is left without them counts too.
+        if at.contains(is_terminal_escape) {
+            open.push((Cow::Owned(text::clean(&at)), false));
+        }
+        open.extend(bs);
         seen.push(mark);
         let waiting: usize = open.iter().map(|(text, _)| text.len()).sum();
         if open.len() > MAX_WAITING && waiting > MAX_WAITING_BYTES {
@@ -2279,6 +2274,40 @@ mod tests {
             (r"%FA\/Cedar lantern", Left::All),
         ] {
             assert_eq!(left(rules, &talk("/w", &[text])), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_byte_reading_goes_through_later_escapes_and_terminal_cleanup() {
+        let rules = "folders = [\"Juniper Bay\"]\ntitles = [\"Juniper Bay\"]\n[[terms]]\nwords = [\"Juniper Bay\"]";
+        let ex = list(rules);
+        for text in [
+            r"\134u004auniper Bay lantern",
+            r"Jun\033[31miper Bay lantern",
+            r"\134033[31mJuniper Bay lantern",
+            r"\u{005c}u004auniper Bay lantern",
+            r"\U0000005cu004auniper Bay lantern",
+            r"Jun\u{1b}[31miper Bay lantern",
+            r"Jun\23331miper Bay lantern",
+            "\\u\x1b[31m004auniper Bay lantern",
+        ] {
+            let record = serde_json::json!({ "text": text }).to_string();
+            for input in [text, &*record] {
+                assert_eq!(left(rules, &talk("/w", &[input])), Left::Nothing, "{input}");
+                assert!(!ex.listen(input, Spot::Whole, &Heard::default()).is_empty(), "{input}");
+            }
+            let mut titled = talk("/w", &["fine"]);
+            titled.title = Some(text.to_owned());
+            assert_eq!(left("titles = [\"Juniper Bay\"]", &titled), Left::Nothing, "title: {text}");
+            assert_eq!(
+                left("folders = [\"Juniper Bay*\"]", &talk(&format!("/w/{text}"), &["fine"])),
+                Left::Nothing,
+                "folder: {text}"
+            );
+        }
+        for safe in [r"\134u0043edar Creek lantern", r"Ced\033[31mar Creek lantern"] {
+            assert_eq!(left(rules, &talk("/w", &[safe])), Left::All, "{safe}");
+            assert!(ex.listen(safe, Spot::Whole, &Heard::default()).is_empty(), "{safe}");
         }
     }
 
