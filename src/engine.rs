@@ -1082,18 +1082,20 @@ impl Engine<'_> {
             return Err(Failure { warnings, ..Failure::new(Code::NothingToSearch, "no conversation store found") });
         }
         let read: BTreeMap<usize, (u64, u64)> = jobs.iter().map(|(i, _)| (*i, (0, 0))).collect();
-        // The number of refused conversations must not follow the date, because it
-        // would tell when each of them changed.
-        let since = request.since.filter(|_| !self.policy.is_restricted());
+        let early = &read_before.links;
+        let links = &early.all;
+        let filter = Filter { lost: Some(&early.lost), ..self.filter(request, links, all, false, extra) };
+        // An old parent can exclude a recent subagent. Read it before filtering messages
+        // by date. With restrictions the refusal count must also be independent of the date.
+        let since = request
+            .since
+            .filter(|_| !self.policy.is_restricted() && filter.skip.is_empty() && filter.exclude.is_empty());
         if let Some(since) = since {
             // A date in the future says nothing about files.
             if since < time::now() {
                 jobs.retain(|(i, u)| may_be_since(&*all[*i].adapter, u, since));
             }
         }
-        // What was read before is judged by the same look at the other tools.
-        let early = &read_before.links;
-        let links = &early.all;
         let before = jobs.len();
         if !request.subagents {
             // One tool can start hundreds of subagents in another. Their files
@@ -1107,7 +1109,6 @@ impl Engine<'_> {
         }
         let skipped = before - jobs.len();
         let hidden = self.policy.hidden(request.hidden);
-        let filter = Filter { lost: Some(&early.lost), ..self.filter(request, links, all, false, extra) };
         // What the second search can need from the same files. The filter leaves it out here.
         let loose = &self.settings.loose;
         let is_first = matcher.loose.is_none() && loose.below > 0 && !matcher.browse;

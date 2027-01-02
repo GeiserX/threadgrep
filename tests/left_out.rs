@@ -270,3 +270,35 @@ fn another_record_excluded_by_folder_is_removed_from_counts_in_either_order() {
         assert_eq!(answer["conversations"], control["conversations"], "live size {size}");
     }
 }
+
+#[test]
+fn an_old_excluded_parent_still_hides_a_recent_subagent() {
+    let home = Home::new();
+    let store = ".local/share/opencode/storage";
+    for (id, folder, parent, created) in [
+        ("ses_parent", "/w/shop", None, 946_684_800_000_i64),
+        ("ses_child", "/w/garden", Some("ses_parent"), 1_893_456_000_000),
+    ] {
+        home.write(
+            &format!("{store}/session/p/{id}.json"),
+            json!({"directory": folder, "parentID": parent}).to_string(),
+        );
+        home.write(
+            &format!("{store}/message/{id}/msg_{id}.json"),
+            json!({"role": "user", "time": {"created": created}, "parts": [{"type":"text", "text":"red lantern"}]})
+                .to_string(),
+        );
+    }
+    home.claude("friend", "/w/garden", &["green lantern"]);
+    let args = ["--since", "2020-01-01", "--subagents", "lantern"];
+    let all = home.json(&args);
+    assert_eq!(refs(&all).len(), 2, "{all:#}");
+    for folder in ["shop", "other"] {
+        let found = home.json(&[&["--exclude-folder", folder][..], &args].concat());
+        if folder == "shop" {
+            assert_eq!(refs(&found), ["claude:friend"], "{found:#}");
+        } else {
+            assert_eq!(refs(&found), refs(&all), "{found:#}");
+        }
+    }
+}

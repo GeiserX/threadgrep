@@ -136,7 +136,7 @@ Omit the `@message` part. This setting rejects an id that ends in `@` and a numb
 
 Remove empty entries and spaces around entries. For a folder with `.` or `..` as a path component, write the full path without those parts. Use `~/` for your home folder and a full path for another account. The `--exclude-folder` flag replaces the whole `exclude_folders` list for that run. Repeat `--exclude-folder` for each folder you want to skip.
 
-Both leave out the whole conversation: its record in another tool, its copies, and what its subagents said or started. `exclude_folders` also counts for a worktree that T3 Code made for a project in such a folder, and, when the entry is a full path, for the same folder written through a link. A subagent or a copy that this search did not read, for example because of `--since`, is not followed.
+Both leave out the whole conversation: its record in another tool, its copies, and what its subagents said or started. `exclude_folders` also counts for a worktree that T3 Code made for a project in such a folder, and, when the entry is a full path, for the same folder written through a link. With either exclusion, `--since` and `--days` still read older records to check which conversations to leave out. A search cannot follow a copy or a subagent in a store it does not read.
 
 These filters still let you read a conversation with `show`. To restrict what another computer can read, set [rules for serve](security.md#restrictions) on the computer that holds the data.
 
