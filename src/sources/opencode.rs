@@ -574,10 +574,11 @@ impl Run<'_> {
             }
             let when = row.get::<_, f64>(1).ok().and_then(crate::time::from_epoch);
             let read = row.get::<_, String>(0).ok().and_then(|key| {
-                let m = serde_json::from_str(row.get_ref(2).ok()?.as_str().ok()?).ok()?;
-                Some((info(&mut talk, &key, when, &m)?, key))
+                let m: Info = serde_json::from_str(row.get_ref(2).ok()?.as_str().ok()?).ok()?;
+                let when = when.or_else(|| m.created());
+                Some((info(&mut talk, &key, when, &m)?, key, when))
             });
-            let Some((reader, key)) = read else {
+            let Some((reader, key, when)) = read else {
                 found.bad += 1;
                 continue;
             };
@@ -1482,5 +1483,8 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         let got: Vec<_> = all.iter().filter(|c| !c.messages.is_empty()).map(|c| c.id.as_str()).collect();
         assert_eq!(got, ["s_null", "s_sec"]);
+        for c in &all {
+            assert_eq!(c.messages[0].time, Some(T), "{}", c.id);
+        }
     }
 }
