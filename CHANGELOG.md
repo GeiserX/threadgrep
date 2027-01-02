@@ -4,36 +4,48 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-02
+
+### Before you update
+
+Run `threadgrep config check` with 0.4.0. The following settings can now cause errors.
+
+- `exclude_folders` and `exclude_conversations` now reject empty entries and entries with leading or trailing spaces.
+- In [folder exclusions](https://github.com/GeiserX/threadgrep/blob/v0.4.0/docs/configuration.md#leave-conversations-out-of-searches) (`exclude_folders`), replace paths that start with `~user` or contain `.` or `..` components with full paths. Check saved searches too.
+- In `exclude_conversations`, use the conversation id without the message number. For example, change `claude:s1@3` to `claude:s1`. This setting also rejects literal ids that end in `@` and a number.
+- Remove control characters and marks that reorder text from `name` and host names.
+
+threadgrep no longer reads files in zstd formats older than 0.8.
+
 ### Security
 
-- A conversation that a search leaves out by name or by folder is now left out as a whole. Before, `exclude_conversations` with the name of a Claude Code or Codex session still found its thread in T3 Code, and both settings could find what a subagent of a subagent did. `exclude_folders` also counts for the worktrees that T3 Code made for a project in such a folder, and for other copies of a conversation.
-- A compressed file in a format from before zstd 0.8 is no longer unpacked. That needed old C code that is not made for files from elsewhere.
+- When you exclude a conversation by name or folder, the search also leaves out its nested subagents. Previously, `exclude_conversations` could still show the T3 Code thread for an excluded Claude Code or Codex session. The `exclude_folders` setting also covers copies and worktrees that T3 Code created for a project in an excluded folder.
+- Reading zstd formats older than 0.8 required old C code unsuitable for files from other sources. This release disables those decoders.
 - An exclusion list finds a word, a title and a folder name also when terminal colours or links are stored inside it. The answer leaves these codes out, so a caller could read the name that the list should hide.
 - An exclusion list takes `ς` and `σ`, `ß` and `ss`, `ı` and `i`, `œ` and `oe`, and `æ` and `ae` for the same letters, so a name in capitals is found too. White letters on black circles or squares and blank letters no longer hide a name from a rule. A pattern ignores marks of the writing direction and other signs without a width. With `whole_words = true`, a word is also found right before a sign such as `™` or `²` and inside Japanese or Chinese text.
 - An exclusion list resolves more escapes: bytes as git, Python and shells write them (`\303\272`, `\xc3\xba`), a single byte in a link (`%FA`), `\u{fa}`, `\U000000fa` and `&#154;`. Before, a file name that git had quoted did not match.
 - `except_folders` no longer counts for a folder that a link or `..` leads out of the exception.
 - `--no-archive` also leaves out the archived sessions of Codex and Qwen Code when their archive folder, or a file in it, is a link.
-- An exclusion list also finds a word in the folder of a Claude Code session when the transcript is a link, lies in an archive or belongs to another project folder.
+- Exclusion rules check the folder of a Claude Code session even when the transcript is a link, is in an archive or belongs to another project folder.
 - The names of sessions in the lists of Codex, Continue and Cline also count for a file that was moved to an archive or to another root. Before, such a session was shown although its name was on the list.
 - A `roots` rule also counts for a link between two other links on the way to a file.
 - With `--no-subagents`, the title and the folder of a Claude Code session no longer come from a subagent that is stored in the same file.
 - A subagent in the folder of a hidden session of Claude Code, Qwen Code or Gemini CLI is hidden too when its records name another session.
-- A rule with `hide = "messages"` also hides a message of Gemini CLI, Continue, Cline, Kimi CLI and OpenCode when the word is in a tool result or an attachment in the same record. A title that is the start of a hidden message is no longer shown.
-- An exclusion list also counts for earlier titles and texts in the log of changes of OpenCode, and for the thread of a Goose session with its other sessions.
+- In Gemini CLI, Continue, Cline, Kimi CLI and OpenCode, `hide = "messages"` checks tool results and attachments in the same record. A match hides the message. The search also hides a title taken from the start of a hidden message.
+- Exclusion rules check earlier titles and text in the OpenCode change log. They also check the thread of a Goose session and the other sessions in that thread.
 - A conversation whose id begins with `-` has no command to continue it. The id could be read as an option of the tool, such as one that skips questions. In a `resume` template of your own, this holds for every word that begins with a placeholder.
-- A character that threadgrep takes out of a conversation's name becomes U+FFFD (`�`), and a command to read or continue a conversation is omitted when any of its words or its folder would need replacement. Until now, removing or replacing characters could point a command at another conversation or folder.
+- threadgrep replaces characters it cannot print in a conversation's name with U+FFFD (`�`). It omits a command to read or continue a conversation if any argument or the folder would need a replacement. Previously, removing or replacing characters could point the command at another conversation or folder.
 - A printed command quotes a word that begins with `=`, which zsh replaces by the path of a program. A folder that begins with `-` gets `./` in front, so that `cd` does not take it for an option.
 - `--json` writes control characters and marks that reorder text as `\u` escapes, so that a terminal does not obey them. A program reads the same values as before.
-- Errors and the output of `index` and `config` no longer have escape sequences from an argument or a config value. `name` and the names of hosts cannot have control characters or marks that reorder text.
-- A config file, a settings file of Claude Code, the installation id of T3 Code and the list of projects of Crush are read up to 4 MB, and a name in a packed conversation up to 4096 bytes. Before, a link to a file without an end or a small compressed list could use up the memory. A pipe in the place of one of the files of a tool, or beside a database, no longer holds up a search.
-- An exclusion list needs much less memory for a long text that begins with many levels of escapes: 113 MB in place of 1204 MB for a text of 12 MB in a test. The same goes for an answer of another computer with many small values: 29 MB in place of 1001 MB for 10 MB.
+- Errors and the output of `index` and `config` no longer include escape sequences from arguments or configuration values.
+- threadgrep reads up to 4 MB per config file, Claude Code settings file, T3 Code installation id or Crush project list. It reads up to 4096 bytes per name in a packed conversation. Previously, a link to an endless file or a small compressed list could exhaust memory. A pipe in place of a tool file or beside a database no longer holds up a search.
+- In a test with 12 MB of text that began with many levels of escapes, exclusion checks used 113 MB of memory instead of 1204 MB. A 10 MB reply from another computer with many small values used 29 MB instead of 1001 MB.
 - `exclude_folders` and `--exclude-folder` also leave out a folder that a conversation recorded through a link, or the other way around. Before, such a conversation was found.
-- Check existing [search filters](docs/configuration.md#leave-conversations-out-of-searches) with `threadgrep config check`. Empty entries and spaces around an entry now cause an error. Use full paths in place of `~user`, `.` or `..` path components. The setting `exclude_conversations` rejects message references such as `claude:s1@3`. This also affects literal ids that end in `@` and a number.
 - `serve` removes the files that stopped requests left in the folder of `serve.cache`. In this folder, old files named `facts.` and a number are from earlier versions, and you can delete them.
 
 ### Changed
 
-- A search needs less processor time: about 20 to 35 % less with `--subagents`, with or without `--include-hidden`, on two histories of 10 and 13 GB. The answers are the same. [A search index](https://github.com/GeiserX/threadgrep/blob/main/docs/search-index.md) still helps a repeated search with `--subagents` more. A search with `--include-hidden` does not use it.
+- A search needs less processor time: about 20 to 35 % less with `--subagents`, with or without `--include-hidden`, on two histories of 10 and 13 GB. The answers are the same. [A search index](https://github.com/GeiserX/threadgrep/blob/v0.4.0/docs/search-index.md) still helps a repeated search with `--subagents` more. A search with `--include-hidden` does not use it.
 
 ### Fixed
 
