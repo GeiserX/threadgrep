@@ -37,18 +37,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
-- Greek text now matches regardless of letter case when a word ends in final sigma (`ς`). Before, an uppercase query missed lowercase words ending in `ς`, and the other way around.
-- Transcript files that begin with a UTF-8 byte order mark are now read normally. Before, JSON transcripts were skipped, JSON lines transcripts lost their first line, and Aider histories lost their first session's date.
-- Packed `.tar.gz` archives with non-file entries that carry data (such as GNU dump directories or Solaris extended headers) no longer fail with a checksum error and skip the transcripts that follow.
-- `threadgrep show` and `threadgrep resume` now open Gemini CLI and Qwen Code checkpoints whose names contain `@`. Before, a search printed a reference that `show` could not find.
+- A search treats Greek `ς` and `σ` as the same letter. Before, `ΧΑΟΣ` missed `χαος`.
+- A leading UTF-8 byte order mark no longer hides the first JSON record, a whole JSON file or the date of the first Aider session.
+- In a `.tar.gz` archive, threadgrep reads past GNU directory listings and Solaris extended headers. Before, it could mistake their data for a file header and miss the files that followed.
+- `threadgrep show` opens Gemini CLI and Qwen Code checkpoints with `@` in the name. Checkpoints still have no `threadgrep resume` command.
 - `--since` finds OpenCode messages whose SQLite timestamps are in Unix seconds. For a missing or nonpositive timestamp in the first database format, threadgrep uses the date in the message if it has one.
-- With `--since`, a weak match in a recent subagent still loads its older parent conversation when the parent is not excluded. Before, the date cutoff left out the parent file before promotion.
-- Crush reads `projects.json` when it begins with a UTF-8 byte order mark or contains an unpaired UTF-16 surrogate escape. Before, all registered projects were missed.
-- Kimi CLI metadata files (`state.json`, `metadata.json`, `kimi.json`) with a UTF-8 byte order mark or an unpaired UTF-16 surrogate escape no longer lose their title, folder or archived state.
-- Gemini CLI and Qwen Code no longer show stale messages from a compressed `logs.json` copy when the plain `logs.json` beside it has a UTF-8 byte order mark or an unpaired UTF-16 surrogate escape.
-- Compressed Aider history files (`.aider.chat.history.md.gz` and `.zst`) in a configured project folder now keep their project folder so `--folder` finds them.
-- Loose name matching and excerpt placement no longer skip a valid whole match that overlaps an earlier rejected one (such as `foo/foo` in `xfoo/foo/foo`).
-- Coloured excerpts now highlight overlapping whole-word matches and keep trailing combining marks inside the highlight instead of placing the reset sequence before them.
+- With `--since`, a weak match in a recent subagent can lead back to an older parent conversation. Excluded parents stay out.
+- threadgrep reads the projects that Crush lists in `projects.json` even if the file starts with a UTF-8 byte order mark or contains an unpaired UTF-16 surrogate escape.
+- With either problem, threadgrep also reads Kimi CLI titles, folders and archive status from `state.json`, `metadata.json` and `kimi.json`.
+- When the plain `logs.json` has either problem, Gemini CLI and Qwen Code no longer show stale messages from a compressed copy of the same session.
+- `--folder` finds Aider histories saved as `.aider.chat.history.md.gz` or `.aider.chat.history.md.zst` in a configured project folder.
+- A loose search for a name and the excerpt it shows can find a whole match that overlaps an earlier partial match, such as `foo/foo` in `xfoo/foo/foo`.
+- Coloured excerpts also find a whole word after an overlapping partial match. An accent stored after a letter keeps the colour of that letter.
 
 ## [0.3.0] - 2026-12-31
 
