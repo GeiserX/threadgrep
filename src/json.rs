@@ -198,6 +198,7 @@ pub fn lossy(bytes: &[u8]) -> Cow<'_, str> {
 
 /// Parses one record. Bytes that are not UTF-8 are replaced, not refused.
 pub fn with_record<T>(bytes: &[u8], read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let text = lossy(bytes);
     match repaired(&text) {
         Some(text) => read(&text),
@@ -208,7 +209,11 @@ pub fn with_record<T>(bytes: &[u8], read: impl FnOnce(&str) -> Option<T>) -> Opt
 /// A whole file as text, with everything replaced that JSON cannot hold.
 pub fn text_of(bytes: Vec<u8>) -> String {
     let text = String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-    repaired(&text).unwrap_or(text)
+    if let Some(rest) = text.strip_prefix('\u{feff}') {
+        repaired(rest).unwrap_or_else(|| rest.to_owned())
+    } else {
+        repaired(&text).unwrap_or(text)
+    }
 }
 
 #[cfg(test)]
@@ -234,6 +239,19 @@ mod tests {
         assert_eq!(
             with_record(br#"["\ud83dx"]"#, |t| serde_json::from_str::<Value>(t).ok()),
             Some(serde_json::json!(["\u{fffd}x"]))
+        );
+    }
+
+    #[test]
+    fn leading_utf8_bom_is_ignored() {
+        let bom_obj = "\u{feff}{\"a\":1}";
+        assert_eq!(
+            serde_json::from_str::<Value>(&text_of(bom_obj.as_bytes().to_vec())).ok(),
+            Some(serde_json::json!({"a": 1}))
+        );
+        assert_eq!(
+            with_record(bom_obj.as_bytes(), |t| serde_json::from_str::<Value>(t).ok()),
+            Some(serde_json::json!({"a": 1}))
         );
     }
 

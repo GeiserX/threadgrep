@@ -446,7 +446,7 @@ fn body(folder: &Path, reference: &Reference, ctx: &Ctx) -> Option<String> {
     };
     let mut bytes = read(reference)?;
     if reference.kind == "managed-message-chunks" {
-        let chunks: Chunks = serde_json::from_slice(&bytes).ok()?;
+        let chunks: Chunks = serde_json::from_str(&crate::json::text_of(bytes)).ok()?;
         bytes = Vec::new();
         for part in &chunks.parts {
             bytes.extend(read(part)?);

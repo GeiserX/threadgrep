@@ -396,4 +396,13 @@ mod tests {
         assert_eq!(all[0].messages.len(), 4);
         assert!(all[0].messages[1].text.contains("\u{fffd}ookie expired"));
     }
+
+    #[test]
+    fn leading_utf8_bom_keeps_first_session_timestamp() {
+        let bom = format!("\u{feff}{}", talk());
+        let (all, warnings) = read_files(&Aider, &[(NAME, bom.as_bytes())], &Ask::default());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(all.len(), 2);
+        assert!(all[0].messages[0].time.is_some());
+    }
 }

@@ -1719,6 +1719,10 @@ fn lines_while(source: &str, unit: &Unit, ctx: &Ctx, mut each: impl FnMut(u64, &
             }
             Ok(Some(Line::TooLong { .. })) => long += 1,
             Ok(Some(Line::Text { number, bytes, ended })) => {
+                let bytes = if number == 1 { bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes) } else { bytes };
+                if bytes.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
                 let is_first = is_empty;
                 is_empty &= bytes.trim_ascii().is_empty();
                 let read = if is_json {
