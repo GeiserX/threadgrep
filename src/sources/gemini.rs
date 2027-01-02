@@ -650,7 +650,8 @@ fn in_plain_list(unit: &Unit, ctx: &Ctx) -> HashSet<String> {
     // The plain name can be a link that leads back to the compressed file.
     let is_same = path.canonicalize().is_ok_and(|real| real == unit.path);
     let bytes = if is_same { None } else { read_capped(&path, ctx.max_line, ctx.guard()).ok().flatten() };
-    let list = bytes.and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok()).unwrap_or_default();
+    let list =
+        bytes.and_then(|b| serde_json::from_str::<Vec<serde_json::Value>>(&json::text_of(b)).ok()).unwrap_or_default();
     list.iter().filter_map(|entry| Some(entry.get("sessionId")?.as_str()?.to_owned())).collect()
 }
 
@@ -1345,5 +1346,22 @@ mod tests {
         survives_damage(&Gemini, "tmp/garden/logs.json", logs);
         let saved = br#"{"history":[{"role":"user","parts":[{"text":"Draw the pond"}]}]}"#;
         survives_damage(&Gemini, "tmp/garden/checkpoint-pond.json", saved);
+    }
+
+    #[test]
+    fn compressed_logs_skip_sessions_present_in_plain_logs_with_surrogate() {
+        let plain = r#"[{"sessionId":"g1","messageId":0,"type":"user","message":"Plain \ud83d","timestamp":"2030-01-01T00:00:00Z"}]"#;
+        let old = r#"[{"sessionId":"g1","messageId":0,"type":"user","message":"Stale compressed","timestamp":"2030-01-01T00:00:00Z"}]"#;
+        let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, old.as_bytes()).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        let (all, warnings) = read_files(
+            &Gemini,
+            &[("tmp/garden/logs.json", plain.as_bytes()), ("tmp/garden/logs.json.gz", &gz_bytes)],
+            &Ask::default(),
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(all.len(), 1);
+        assert_eq!(visible(&all[0]), ["User: Plain \u{fffd}"]);
     }
 }
