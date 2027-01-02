@@ -35,6 +35,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - A search needs less processor time: about 20 to 35 % less with `--subagents`, with or without `--include-hidden`, on two histories of 10 and 13 GB. The answers are the same. [A search index](https://github.com/GeiserX/threadgrep/blob/main/docs/search-index.md) still helps a repeated search with `--subagents` more. A search with `--include-hidden` does not use it.
 
+### Fixed
+
+- Greek text now matches regardless of letter case when a word ends in final sigma (`ς`). Before, an uppercase query missed lowercase words ending in `ς`, and the other way around.
+- Transcript files that begin with a UTF-8 byte order mark are now read normally. Before, JSON transcripts were skipped, JSON lines transcripts lost their first line, and Aider histories lost their first session's date.
+- Packed `.tar.gz` archives with non-file entries that carry data (such as GNU dump directories or Solaris extended headers) no longer fail with a checksum error and skip the transcripts that follow.
+- `threadgrep show` and `threadgrep resume` now open Gemini CLI and Qwen Code checkpoints whose names contain `@`. Before, a search printed a reference that `show` could not find.
+- OpenCode SQLite sessions whose `time_created` column is empty or stored in Unix seconds are no longer skipped by `--since`, and messages with an empty column fall back to the timestamp inside their JSON record.
+- With `--since`, a weak match in a recent subagent still loads its older parent conversation when the parent is not excluded. Before, the date cutoff left out the parent file before promotion.
+- Crush reads `projects.json` when it begins with a UTF-8 byte order mark or contains an unpaired UTF-16 surrogate escape. Before, all registered projects were missed.
+- Kimi CLI metadata files (`state.json`, `metadata.json`, `kimi.json`) with a UTF-8 byte order mark or an unpaired UTF-16 surrogate escape no longer lose their title, folder or archived state.
+- Gemini CLI and Qwen Code no longer show stale messages from a compressed `logs.json` copy when the plain `logs.json` beside it has a UTF-8 byte order mark or an unpaired UTF-16 surrogate escape.
+- Compressed Aider history files (`.aider.chat.history.md.gz` and `.zst`) in a configured project folder now keep their project folder so `--folder` finds them.
+- Loose name matching and excerpt placement no longer skip a valid whole match that overlaps an earlier rejected one (such as `foo/foo` in `xfoo/foo/foo`).
+- Coloured excerpts now highlight overlapping whole-word matches and keep trailing combining marks inside the highlight instead of placing the reset sequence before them.
+
 ## [0.3.0] - 2026-12-31
 
 ### Update if you use `serve` with restrictions
