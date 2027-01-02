@@ -184,8 +184,8 @@ fn own_files(path: &Path, ctx: &Ctx) -> Vec<Value> {
 }
 
 fn object(path: &Path, ctx: &Ctx) -> Option<Value> {
-    let bytes = side_file(ID, path, ctx)?;
-    let value = serde_json::from_slice(&bytes).ok().filter(Value::is_object);
+    let text = crate::json::text_of(side_file(ID, path, ctx)?);
+    let value = serde_json::from_str(&text).ok().filter(Value::is_object);
     if value.is_none() {
         let what = "files with titles or folders are not valid JSON, so these may be missing";
         ctx.warn(ID, what, Some(path));
@@ -904,5 +904,14 @@ mod tests {
         assert!(Kimi.may_hold(&unit(shop("/context.jsonl")), "s1"));
         assert!(!Kimi.may_hold(&unit(shop("/context.jsonl")), "s2"));
         assert!(Kimi.may_hold(&unit(shop("/context_sub_2.jsonl")), "s1_sub_2"));
+    }
+
+    #[test]
+    fn metadata_with_lone_surrogate_keeps_title() {
+        let state = r#"{"version":1,"custom_title":"Cart bug \ud83d"}"#;
+        let files = [(shop("/context.jsonl"), CONTEXT), (shop("/state.json"), state)];
+        let (all, warnings) = read(&files, false);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(all[0].title.as_deref(), Some("Cart bug \u{fffd}"));
     }
 }
