@@ -80,7 +80,7 @@ impl Adapter for Aider {
     fn read(&self, unit: &Unit, ask: &Ask, ctx: &Ctx, sink: &mut dyn FnMut(Conversation)) {
         let project = project(unit);
         // With another name, or in an archive, the file can be anywhere.
-        let at_home = unit.place != Place::Archive && unit.path.file_name().is_some_and(|n| n == FILE);
+        let at_home = unit.place != Place::Archive && super::plain(&unit.path).file_name().is_some_and(|n| n == FILE);
         let folder = unit.path.parent().filter(|_| at_home).map(|p| p.to_string_lossy().into_owned());
         let clock = Clock(rusqlite::Connection::open_in_memory().ok());
         let mut times: HashMap<String, u32> = HashMap::new();
@@ -395,5 +395,28 @@ mod tests {
         let (all, _) = read_files(&Aider, &[(NAME, &bytes)], &Ask::default());
         assert_eq!(all[0].messages.len(), 4);
         assert!(all[0].messages[1].text.contains("\u{fffd}ookie expired"));
+    }
+
+    #[test]
+    fn leading_utf8_bom_keeps_first_session_timestamp() {
+        let bom = format!("\u{feff}{}", talk());
+        let (all, warnings) = read_files(&Aider, &[(NAME, bom.as_bytes())], &Ask::default());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(all.len(), 2);
+        assert!(all[0].messages[0].time.is_some());
+    }
+
+    #[test]
+    fn compressed_history_in_project_keeps_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shop/.aider.chat.history.md.gz");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, talk().as_bytes()).unwrap();
+        std::fs::write(&path, gz.finish().unwrap()).unwrap();
+        let (all, warnings) = read_root(&Aider, &path, &Ask::default());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(all.len(), 2);
+        assert!(all[0].folders.first().is_some_and(|f| f.ends_with("/shop")), "{:?}", all[0].folders);
     }
 }

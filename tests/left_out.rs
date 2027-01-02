@@ -18,7 +18,7 @@ fn refs(v: &Value) -> Vec<&str> {
 fn found(home: &Home, leave_out: &str, query: &str) -> Vec<String> {
     let of = |args: &[&str]| {
         let v = home.json(&[&["--set", leave_out], args].concat());
-        refs(&v).iter().map(|r| format!("{}: {r}", args[0])).collect::<Vec<_>>()
+        refs(&v).iter().map(|r| format!("{}: {r}", args.join(" "))).collect::<Vec<_>>()
     };
     let (name, list) = leave_out.strip_prefix("search.").unwrap().split_once('=').unwrap();
     let list: Value = serde_json::from_str(list).unwrap();
@@ -222,7 +222,9 @@ fn a_folder_excluded_non_uuid_parent_omits_its_subagent_in_another_folder() {
     home.claude(parent, "/w/shop", &["plan the trip"]);
     let child = format!(".claude/projects/p/{parent}/subagents/agent-one.jsonl");
     home.write(&child, claude("/w/garden", &["find the lantern", &"x".repeat(500)]));
-    assert!(!found(&home, NOTHING, "lantern").is_empty(), "the control");
+    let control = found(&home, NOTHING, "lantern");
+    assert!(control.iter().any(|r| r == "lantern --subagents: claude:agent-one"), "{control:?}");
+    assert!(control.iter().any(|r| r == "serve: claude:agent-one"), "{control:?}");
     assert_eq!(found(&home, "search.exclude_folders=[\"shop\"]", "lantern"), [""; 0]);
     // An unrelated conversation with the same non-UUID id in another folder stays visible.
     home.write(&format!(".claude/projects/other/{parent}.jsonl"), claude("/w/garden", &["bench in the garden"]));
@@ -245,7 +247,9 @@ fn a_folder_excluded_t3_parent_omits_its_subagent_session_in_another_folder() {
     )
     .unwrap();
     home.claude("s2", "/work/garden", &["find the lantern", &"x".repeat(500)]);
-    assert!(!found(&home, NOTHING, "lantern").is_empty(), "the control");
+    let control = found(&home, NOTHING, "lantern");
+    assert!(control.iter().any(|r| r == "lantern --subagents: claude:s2"), "{control:?}");
+    assert!(control.iter().any(|r| r == "serve: claude:s2"), "{control:?}");
     assert_eq!(found(&home, "search.exclude_folders=[\"shop\"]", "lantern"), [""; 0]);
 }
 

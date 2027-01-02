@@ -69,7 +69,7 @@ fn projects(file: &Path) -> Option<Vec<Project>> {
     if bytes.len() as u64 > MOST {
         return None;
     }
-    let list: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let list: serde_json::Value = serde_json::from_str(&crate::json::text_of(bytes)).ok()?;
     let list = list.get("projects")?;
     if list.is_null() {
         return Some(vec![]);
@@ -632,5 +632,19 @@ mod tests {
         let (heard, lost) = listen_to(&Crush, root);
         assert!(!lost.unit && lost.sources.is_empty(), "{lost:?}");
         (heard, lost.names.into_iter().collect())
+    }
+
+    #[test]
+    fn registry_with_bom_or_lone_surrogate_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(REGISTRY);
+        std::fs::write(
+            &file,
+            "\u{feff}{\"projects\":[{\"path\":\"/work/shop\",\"data_dir\":\"/data/shop\",\"note\":\"\\ud83d\"}]}",
+        )
+        .unwrap();
+        let found = projects(&file).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path.as_deref(), Some("/work/shop"));
     }
 }

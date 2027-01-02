@@ -35,6 +35,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - A search needs less processor time: about 20 to 35 % less with `--subagents`, with or without `--include-hidden`, on two histories of 10 and 13 GB. The answers are the same. [A search index](https://github.com/GeiserX/threadgrep/blob/main/docs/search-index.md) still helps a repeated search with `--subagents` more. A search with `--include-hidden` does not use it.
 
+### Fixed
+
+- A search treats Greek `ς` and `σ` as the same letter. Before, `ΧΑΟΣ` missed `χαος`.
+- A leading UTF-8 byte order mark no longer hides the first JSON record, a whole JSON file or the date of the first Aider session.
+- In a `.tar.gz` archive, threadgrep reads past GNU directory listings and Solaris extended headers. Before, it could mistake their data for a file header and miss the files that followed.
+- `threadgrep show` opens Gemini CLI and Qwen Code checkpoints with `@` in the name. Checkpoints still have no `threadgrep resume` command.
+- `--since` finds OpenCode messages whose SQLite timestamps are in Unix seconds. For a missing or nonpositive timestamp in the first database format, threadgrep uses the date in the message if it has one.
+- With `--since`, a weak match in a recent subagent can lead back to an older parent conversation. Excluded parents stay out.
+- threadgrep reads the projects that Crush lists in `projects.json` even if the file starts with a UTF-8 byte order mark or contains an unpaired UTF-16 surrogate escape.
+- With either problem, threadgrep also reads Kimi CLI titles, folders and archive status from `state.json`, `metadata.json` and `kimi.json`.
+- When the plain `logs.json` has either problem, Gemini CLI and Qwen Code no longer show stale messages from a compressed copy of the same session.
+- `--folder` finds Aider histories saved as `.aider.chat.history.md.gz` or `.aider.chat.history.md.zst` in a configured project folder.
+- A loose search for a name and the excerpt it shows can find a whole match that overlaps an earlier partial match, such as `foo/foo` in `xfoo/foo/foo`.
+- Coloured excerpts also find a whole word after an overlapping partial match. An accent stored after a letter keeps the colour of that letter.
+
 ## [0.3.0] - 2026-12-31
 
 ### Update if you use `serve` with restrictions
