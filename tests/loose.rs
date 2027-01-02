@@ -362,6 +362,12 @@ fn weak_results_are_not_among_the_conversations_of_an_answer() {
 fn an_older_program_and_this_one_work_together() {
     let old = std::env::var("THREADGREP_OLD").unwrap();
     let (me, far) = (Home::new(), Home::new());
+    let version =
+        std::process::Command::new(&old).arg("--version").env_clear().env("HOME", me.dir.path()).output().unwrap();
+    assert!(version.status.success(), "{version:?}");
+    let version = std::str::from_utf8(&version.stdout).unwrap().trim().strip_prefix("threadgrep ").unwrap();
+    let mut parts = version.split('.').map(|part| part.parse::<u64>().unwrap());
+    let supports_weak = (parts.next().unwrap(), parts.next().unwrap()) >= (0, 3);
     far.claude("a", "/w/shop", &["la factura"]);
     far.claude("b", "/w/shop", &["the walrus is late"]);
     let run = |program: &str, args: &[&str]| {
@@ -377,10 +383,17 @@ fn an_older_program_and_this_one_work_together() {
     for (caller, host) in [(old.as_str(), NEW), (NEW, old.as_str()), (old.as_str(), old.as_str())] {
         asks(&me, &far, host);
         let v = json_of(caller, "invoice");
-        assert_eq!((&v["conversations"], &v["hosts"][0]["ok"]), (&json!([]), &json!(true)), "{caller} {host}: {v:#}");
-        assert_eq!(found(&json_of(caller, "walrus")), [normal("b")], "{caller} {host}");
+        assert_eq!(v["hosts"][0]["ok"], json!(true), "{caller} {host}: {v:#}");
         let (code, out, err) = run(caller, &["invoice"]);
-        assert!(code == Some(1) && !out.contains("factura"), "{caller} {host}: {out} {err}");
+        if supports_weak {
+            assert_eq!(found(&v), [weak("a")], "{caller} {host}: {v:#}");
+            assert_eq!(code, Some(0), "{caller} {host}: {out} {err}");
+            assert!(out.contains("factura") && out.contains("(weak match)"), "{caller} {host}: {out} {err}");
+        } else {
+            assert_eq!(v["conversations"], json!([]), "{caller} {host}: {v:#}");
+            assert!(code == Some(1) && !out.contains("factura"), "{caller} {host}: {out} {err}");
+        }
+        assert_eq!(found(&json_of(caller, "walrus")), [normal("b")], "{caller} {host}");
         assert!(run(caller, &["walrus"]).1.contains("the walrus is late"), "{caller} {host}");
     }
     asks(&me, &far, NEW);
