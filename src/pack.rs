@@ -154,7 +154,7 @@ impl Inner {
             let bytes = number(&head[124..136])?;
             match head[156] {
                 b'L' => own.path = Some(a_path(text(&self.attributes(bytes)?))?),
-                b'x' => own.add(&self.attributes(bytes)?)?,
+                b'x' | b'X' => own.add(&self.attributes(bytes)?)?,
                 b'g' => {
                     let more = self.attributes(bytes)?;
                     self.global.add(&more)?;
@@ -162,23 +162,30 @@ impl Inner {
                 // About a long target of a link.
                 b'K' => drop(self.attributes(bytes)?),
                 b'S' => return Err(damaged("a file is stored with holes")),
-                kind => {
+                raw_kind => {
                     let (name, folder) = (text(&head[..100]), text(&head[345..500]));
                     // GNU tar uses the field of the folder for other things.
                     let is_split = &head[257..263] == b"ustar\0" && !folder.is_empty();
                     let all = self.global.clone();
                     let path =
                         own.path.or(all.path).unwrap_or(if is_split { format!("{folder}/{name}") } else { name });
-                    let kind = match kind {
+                    let kind = match raw_kind {
                         // Old programs mark a folder only with a slash.
                         b'0' | 0 if path.ends_with('/') => Kind::Folder,
                         b'0' | b'7' | 0 => Kind::File,
                         b'5' => Kind::Folder,
                         _ => Kind::Other,
                     };
-                    self.left = if kind == Kind::File { own.size.or(all.size).unwrap_or(bytes) } else { 0 };
-                    self.filling = (BLOCK as u64 - self.left % BLOCK as u64) % BLOCK as u64;
-                    self.left.checked_add(self.filling).ok_or_else(|| damaged("a number is too large"))?;
+                    let size = own.size.or(all.size).unwrap_or(bytes);
+                    let has_body =
+                        kind == Kind::File || (kind == Kind::Other && !matches!(raw_kind, b'1'..=b'6' | b'V'));
+                    let aligned = if has_body {
+                        size.checked_next_multiple_of(BLOCK as u64).ok_or_else(|| damaged("a number is too large"))?
+                    } else {
+                        0
+                    };
+                    self.left = if kind == Kind::File { size } else { 0 };
+                    self.filling = aligned - self.left;
                     let modified = own.modified.or(all.modified).unwrap_or(number(&head[136..148])? as i64);
                     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
                     return Ok(Some(Entry { path: parts.join("/"), kind, modified }));
@@ -386,5 +393,19 @@ pub(crate) mod tests {
         for (kind, text) in [(b'S', "x"), (b'x', "99 path=x\n"), (b'x', "path"), (b'x', "22 GNU.sparse.size=1\n")] {
             assert!(read(&[entry(kind, "a", text.as_bytes()), entry(b'0', "b", b""), vec![0; 1024]].concat()).is_err());
         }
+    }
+
+    #[test]
+    fn skips_payload_of_non_file_entries() {
+        let tar = [
+            entry(b'D', "dir/", b"Yfoo\0Nbar\0"),
+            entry(b'X', "pax", b"11 mtime=9\n"),
+            entry(b'0', "s1.jsonl", b"hello"),
+            vec![0; 2 * BLOCK],
+        ]
+        .concat();
+        let got = read(&tar).unwrap();
+        let got: Vec<_> = got.iter().map(|(e, text)| (e.path.as_str(), e.kind, e.modified, text.as_str())).collect();
+        assert_eq!(got, [("dir", Kind::Other, 100, ""), ("s1.jsonl", Kind::File, 9, "hello")]);
     }
 }
