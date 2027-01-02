@@ -450,7 +450,7 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
     // Consecutive spaces can be part of a file name or reference.
     let mut read = String::from("read: threadgrep show");
     if let Some(path) = config {
-        let _ = write!(read, " --config {}", shell_quote(&reference(path)));
+        let _ = write!(read, " --config {}", shell_quote(path));
     }
     if settings.search.hidden {
         read.push_str(" --include-hidden");
@@ -547,13 +547,18 @@ pub fn results(r: &Results, settings: &Settings, config: Option<&str>) -> String
                     let _ = writeln!(out, "      {}", paint.dim(&line));
                 }
             }
+            // A remote reference already has U+FFFD in place of any unprintable character.
+            // A command using the changed name could open a different conversation.
             if show("read")
+                && config.is_none_or(is_printable)
                 && let Some(h) = found.hits.first()
+                && is_printable(&h.reference)
+                && !(*remote && h.reference.contains(char::REPLACEMENT_CHARACTER))
             {
                 let on = if *remote { format!("--host {} ", shell_quote(host)) } else { String::new() };
                 // The looser search also finds the calls of tools, which are hidden without the flag.
                 let hidden = if h.role == Role::Tool && !settings.search.hidden { " --include-hidden" } else { "" };
-                let line = format!("{read}{hidden} {on}{}", shell_quote(&reference(&h.reference)));
+                let line = format!("{read}{hidden} {on}{}", shell_quote(&h.reference));
                 let _ = writeln!(out, "      {}", paint.dim(&line));
             }
         }

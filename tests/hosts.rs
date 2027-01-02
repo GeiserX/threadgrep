@@ -197,15 +197,22 @@ fn a_printed_command_never_names_another_conversation_or_folder() {
         // Needs replacement: no runnable command is printed, so it cannot enter the literal U+FFFD folder.
         let run = me.run(&["--host", place, "--set", "loose.below=0", "lantern two"]);
         assert!(lines(&run.out, &format!("continue{on}: ")).is_empty(), "{run:?}");
-        // The name that is printed opens this conversation or none (never "ab").
+        assert!(lines(&run.out, "read: threadgrep ").is_empty(), "{run:?}");
+        assert!(run.out.contains("claude:a\u{fffd}b"), "{run:?}");
+        let run = me.run(&["--host", place, "--set", "loose.below=0", "lantern one"]);
         let read = lines(&run.out, "read: threadgrep ")[0].replace('\'', "");
-        assert!(read.ends_with("claude:a\u{fffd}b@1"), "{read}");
+        let shown = me.run(&read.split(' ').collect::<Vec<_>>());
+        assert!(shown.code == 0 && shown.out.contains("lantern one"), "{shown:?}");
         // Literal U+FFFD folder and id are printable as-is and keep their own command.
         let run = me.run(&["--host", place, "--set", "loose.below=0", "lantern three"]);
         assert_eq!(lines(&run.out, &format!("continue{on}: "))[0], literal, "{run:?}");
+        assert_eq!(lines(&run.out, "read: threadgrep ").is_empty(), place == "desktop", "{run:?}");
         let v = me.json(&["--host", place, "lantern"]);
         assert_eq!(v["conversations"].as_array().unwrap().len(), 3, "{v:#}");
     }
+    let config = me.write("test\u{202e}.toml", "");
+    let run = me.run(&["--config", config.to_str().unwrap(), "--set", "loose.below=0", "lantern one"]);
+    assert!(run.code == 0 && lines(&run.out, "read: threadgrep ").is_empty(), "{run:?}");
     let run = me.run(&["resume", "--print", "claude:a\u{202e}b"]);
     assert!(run.code != 0 && run.out.is_empty(), "{run:?}");
     let run = me.run(&["resume", "--print", "claude:a\u{fffd}b"]);
